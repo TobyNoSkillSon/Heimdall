@@ -3,7 +3,7 @@ use crate::background_call::{self as call, Call, Prompt, Tool};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-const T3: &str = "t3:claudeAgent_2";
+const T3: &str = "t3:claudeAgent_claude_code_2";
 
 /// A scripted T3: every call logged; the thread's timeline (`items`), the waits' answers in turn (the last repeats).
 struct Fake {
@@ -133,7 +133,7 @@ fn job() -> Call<'static> {
 fn limits() -> Limits { Limits { total: Duration::from_secs(5), slice: Duration::from_millis(10), cleanup: Duration::from_millis(500) } }
 
 /// The fake registered, a ledger that keeps the runs, and the endpoint a "t3:" choice resolves to.
-fn lab(fake: &Arc<Fake>, dir: &Path) -> (crate::plan_refresher::Endpoint, Arc<Mutex<Vec<Run>>>) {
+fn lab(fake: &Arc<Fake>, dir: &Path) -> (crate::background_call::Endpoint, Arc<Mutex<Vec<Run>>>) {
     set_calls(fake.clone(), dir.join(PROJECT_DIR), limits());
     let runs = Arc::new(Mutex::new(vec![]));
     let keep = runs.clone();
@@ -160,7 +160,7 @@ fn a_call_launches_one_thread_reads_its_json_and_archives_it() {
     assert_eq!((a.usd, a.usage), (0.0, Usage::default()));
     let launch = &fake.args("t3_thread_launch")[0];
     assert_eq!(launch["projectId"], "p-bg");
-    assert_eq!(launch["modelSelection"], json!({"instanceId": "claudeAgent_2", "model": "claude-haiku-5-5", "options": {"effort": "low"}}));
+    assert_eq!(launch["modelSelection"], json!({"instanceId": "claudeAgent_claude_code_2", "model": "claude-haiku-5-5", "options": {"effort": "low"}}));
     assert_eq!((launch["runtimeMode"].as_str(), launch["workspaceStrategy"]["type"].as_str()), (Some("approval-required"), Some("root")));
     assert!(launch["title"].as_str().unwrap().starts_with("[heimdall-bg] test job"));
     let m = launch["message"].as_str().unwrap();
@@ -172,7 +172,7 @@ fn a_call_launches_one_thread_reads_its_json_and_archives_it() {
     assert!(dir.path().join(PROJECT_DIR).is_dir());
     let r = runs.lock().unwrap().clone();
     assert_eq!(r.len(), 1);
-    assert_eq!((r[0].outcome, r[0].usd, r[0].model.as_str()), ("answered", 0.0, "t3:claudeAgent_2/claude-haiku-5-5"));
+    assert_eq!((r[0].outcome, r[0].usd, r[0].model.as_str()), ("answered", 0.0, "t3:claudeAgent_claude_code_2/claude-haiku-5-5"));
     // The next call finds the project already made.
     let before = fake.names().len();
     rt().block_on(call::ask(&e, &job())).unwrap();
@@ -497,7 +497,7 @@ fn a_failed_run_is_an_error_not_settled() {
     assert!(!call::settled(&err) && err.to_string().contains("ended failed"), "{err:#}");
 }
 
-/// The user's level for the model replaces the job's effort; with T3's list known, a level it does not list falls back to
+/// Toby's level for the model replaces the job's effort; with T3's list known, a level it does not list falls back to
 /// the model's default; the prompt hash follows the effort.
 #[test]
 fn the_models_level_reaches_t3_as_options_effort() {
@@ -525,7 +525,7 @@ fn the_models_level_reaches_t3_as_options_effort() {
 }
 
 /// ---- custom1204 ---- A model with no effort option in T3's list (the Custom endpoint's Qwen through OpenCode, as T3
-/// lists it) is launched with no options: T3 refused `effort` on it, so every background job failed.
+/// listed it on 4 Dec) is launched with no options: T3 refused `effort` on it, so every background job failed.
 #[test]
 fn a_model_without_an_effort_option_gets_no_options() {
     let catalog = json!({"providers": [
@@ -534,21 +534,51 @@ fn a_model_without_an_effort_option_gets_no_options() {
             {"id": "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "label": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "options": [{"id": "agent", "values": ["build", "plan"], "default": "build"}]}]},
         {"providerInstanceId": "claudeAgent", "driverKind": "claudeAgent", "displayName": "Claude", "canRunChildTask": true, "constraints": [], "models": [
             {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "options": [{"id": "effort", "values": ["low", "medium", "high"], "default": "medium"}]}]}]});
-    // Every edition's parse (the personal one offers only Claude): the selection is what is pinned here.
+    // Every edition's parse (the personal one offers only Claude; review, 4 Dec): the selection is what is pinned here.
     let (listed, flat) = parse(&catalog, true);
     set_known(flat);
     assert!(listed.iter().any(|i| i.instance == "opencode" && i.models.iter().any(|m| m.id.starts_with("heimdall-custom/"))), "Background Tasks lists the Custom model: {listed:?}");
     let qwen = "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M";
     assert_eq!(selection("opencode", qwen, "low"), json!({"instanceId": "opencode", "model": qwen}));
-    assert_eq!(selection("opencode", "opencode-go/glm-5.3-flash", "low"), json!({"instanceId": "opencode", "model": "opencode-go/glm-5.3-flash"}));
+    // OpenCode models exposing "variant" now carry their selected variant option (2026-12-24T19-52-12).
+    assert_eq!(selection("opencode", "opencode-go/glm-5.3-flash", "low"), json!({"instanceId": "opencode", "model": "opencode-go/glm-5.3-flash", "options": {"variant": "low"}}));
     // A model with an effort option keeps it; a model T3 has not listed keeps the old guess.
     assert_eq!(selection("claudeAgent", "claude-haiku-5-5", "low")["options"], json!({"effort": "low"}));
     assert_eq!(selection("claudeAgent", "claude-unlisted", "low")["options"], json!({"effort": "low"}));
     // VM run C, 5 Dec: a Custom model T3's short list left out gets no options either.
     assert_eq!(selection("opencode", "heimdall-custom/not-listed", "low"), json!({"instanceId": "opencode", "model": "heimdall-custom/not-listed"}));
-    // OpenCode's jobs ask for full access (T3 turns a stricter mode into prompts for every tool); the rest stay strict.
-    assert_eq!((runtime_mode("opencode"), runtime_mode("claudeAgent"), runtime_mode("codex")), ("full-access", RUNTIME_MODE, RUNTIME_MODE));
+    // ---- review1214 ---- Every driver's unattended job asks for the same strict mode, OpenCode's too.
+    assert_eq!((runtime_mode("opencode"), runtime_mode("claudeAgent"), runtime_mode("codex")), (RUNTIME_MODE, RUNTIME_MODE, RUNTIME_MODE));
     assert_eq!(driver_of("opencode").as_deref(), Some("opencode"));
+}
+
+/// ---- review1214 ---- An unattended background job on an OpenCode instance (the Custom provider's route) is launched
+/// in `approval-required`, like every other background job, never `full-access` (independent review, 14 Dec: OpenCode's
+/// jobs asked for full access after setup).
+#[test]
+fn an_opencode_background_job_launches_approval_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(vec![item(1, "assistant_message", "{\"ok\": true, \"word\": \"w\"}")], vec![done()]);
+    let (e, _) = lab(&fake, dir.path());
+    // Synthetic: the job's instance is known as an OpenCode driver.
+    let instance = T3.trim_start_matches("t3:");
+    let model = ui::T3Model { id: "claude-haiku-5-5".into(), name: "Custom".into(), efforts: vec![], default_effort: None };
+    set_known(vec![Known { instance: instance.into(), driver: "opencode".into(), model, option: None }]);
+    assert_eq!(driver_of(instance).as_deref(), Some("opencode"));
+    let result = rt().block_on(call::ask(&e, &job()));
+    if every_instance() {
+        // T3 and public editions offer OpenCode: a real (fake) launch, in approval-required.
+        result.unwrap();
+        let launch = &fake.args("t3_thread_launch")[0];
+        assert_eq!(launch["runtimeMode"].as_str(), Some("approval-required"), "{launch}");
+        assert_ne!(launch["runtimeMode"].as_str(), Some("full-access"));
+    } else {
+        // The personal edition never offers OpenCode: refused before anything reaches T3.
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("is not offered for background tasks"), "{err:#}");
+        assert!(fake.args("t3_thread_launch").is_empty(), "{:?}", fake.names());
+    }
+    set_known(vec![]);
 }
 
 /// A tool loop (deep search) runs tools in Heimdall: not on T3, said plainly, nothing launched. (The suggester on T3 is
@@ -588,18 +618,18 @@ fn agent_off_and_emergency_mode_stop_t3_calls_too() {
 fn the_instances_come_from_t3s_capabilities() {
     let catalog: Value = serde_json::from_str(include_str!("background_t3_capabilities.json")).unwrap();
     let (personal, _) = parse(&catalog, false);
-    assert_eq!(personal.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["claudeAgent", "claudeAgent_2"], "no Codex, nothing disabled");
+    assert_eq!(personal.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["claudeAgent", "claudeAgent_claude_code_2"], "no Codex, nothing disabled");
     let two = &personal[1];
     assert_eq!((two.name.as_str(), two.driver.as_str(), two.models.len()), ("Claude code 2", "claudeAgent", 4));
     let haiku = two.models.iter().find(|m| m.id == "claude-haiku-5-5").unwrap();
     assert_eq!((haiku.name.as_str(), haiku.efforts.join(" "), haiku.default_effort.as_deref()), ("Claude Haiku 5.5", "low medium high xhigh max ultrathink".into(), Some("medium")));
     let (public, flat) = parse(&catalog, true);
-    assert_eq!(public.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["codex", "claudeAgent", "claudeAgent_2", "grok"]);
+    assert_eq!(public.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["codex", "claudeAgent", "claudeAgent_claude_code_2", "grok"]);
     let sol = flat.iter().find(|k| k.model.id == "gpt-6.1-sol").unwrap();
     assert_eq!((sol.option.as_deref(), sol.model.name.as_str(), sol.model.default_effort.as_deref()), (Some("reasoningEffort"), "gpt-6.1-sol", Some("low")));
     // Published: the choices check against it.
     publish_catalog(&catalog);
-    assert!(choice_ok("claudeAgent_2") && !choice_ok("cursor") && !choice_ok("nowhere"));
+    assert!(choice_ok("claudeAgent_claude_code_2") && !choice_ok("cursor") && !choice_ok("nowhere"));
     assert_eq!(choice_ok("codex"), crate::edition::PUBLIC || crate::edition::RELAY_ONLY);
 }
 
@@ -624,7 +654,7 @@ fn t3_choices_are_checked_and_need_a_client() {
 fn the_models_level_replaces_the_jobs_effort_on_every_format() {
     use crate::background_model::{publish_efforts, BackgroundEffort};
     let level = |p: &str, id: &str, l: &str| publish_efforts(&[BackgroundEffort { provider: p.into(), id: id.into(), level: l.into() }]);
-    let ep = |wire: call::Wire, provider: &'static str| crate::plan_refresher::Endpoint { wire, provider, reasoning: true, ..Default::default() };
+    let ep = |wire: call::Wire, provider: &'static str| crate::background_call::Endpoint { wire, provider, reasoning: true, ..Default::default() };
     let c = |model: &str| Call { model: model.into(), effort: "high", ..job() };
     let anth = ep(call::Wire::Anthropic, "anthropic");
     level("anthropic", "claude-haiku-5-5", "max");
@@ -651,7 +681,7 @@ fn the_models_level_replaces_the_jobs_effort_on_every_format() {
 }
 
 /// Live, opt-in (`cargo test -p app background_t3::tests::live -- --ignored`): one tiny Claude Haiku 5.5 call on
-/// claudeAgent_2 through the real T3 client, on the app's own path. It never touches the running app's
+/// claudeAgent_claude_code_2 through the real T3 client, on the app's own path. It never touches the running app's
 /// T3 connection: the lab client pairs a connection of its own (the app's pairing, full access, in a memory store),
 /// and that session is revoked at the end (`t3 auth session revoke`, the sessions that were not there before it).
 /// The project folder is a temporary one, and its T3 project is deleted at the end. A session T3's CLI issues cannot
@@ -717,7 +747,7 @@ fn live_one_tiny_haiku_call_on_claude_code_2() {
 }
 
 /// Live, opt-in, like the one above (Goals, 1 Nov: "make sure the Goals also runs"): a rolling session of two turns on
-/// claudeAgent_2: the first launches the session's thread, the second is sent into the same thread (one
+/// claudeAgent_claude_code_2: the first launches the session's thread, the second is sent into the same thread (one
 /// thread in the lab project), then the session ends. Same lab pairing, revoked; same temporary project, deleted.
 #[test]
 #[ignore]
@@ -1079,8 +1109,8 @@ fn a_background_thread_left_active_past_its_deadline_is_interrupted_and_archived
         // A resumed session's thread mid-turn: out of the session list, but a call works on it (night review, 6 Nov).
         row("t-turn", "[heimdall-bg] goals goals-s2 eeeeeeeeeeee", "running", ago(2 * 3600)),
         archived_row,
-        // The user's own thread that only mentions the prefix, and a finished one T3 lists anyway.
-        row("t-owner", "Fix the [heimdall-bg] sweep", "running", ago(55 * 3600)),
+        // Toby's own thread that only mentions the prefix, and a finished one T3 lists anyway.
+        row("t-toby", "Fix the [heimdall-bg] sweep", "running", ago(55 * 3600)),
         row("t-done", "[heimdall-bg] goals dddddddddddd", "completed", ago(55 * 3600)),
     ];
     sessions(|all| all.push(Session { key: "goals-s1".into(), job: "goals", thread: "t-held".into(), turns: 1, after: None, run: None, on: Default::default() }));
@@ -1134,4 +1164,98 @@ fn heimdall_t3_publishes_every_t3_instance_codex_and_grok_too() {
     assert_eq!(listed, ["codex", "grok", "claudeAgent"]);
     assert!(choice_ok("codex") && choice_ok("grok") && choice_ok("claudeAgent") && !choice_ok("cursor"));
     assert_eq!(instances().len(), 3, "the settings tool sees the same list");
+}
+
+#[cfg(feature = "relay-only")]
+#[test]
+fn glimmer_background_reads_the_reply_and_never_uses_the_old_claude_override() {
+    agent::accounts::isolate_this_thread();
+    use crate::background_model::{self as bg, BackgroundModel, Task};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(vec![item(1, "assistant_message", r#"{"ok":true,"word":"pong"}"#)], vec![done()]);
+    let (old, runs) = lab(&fake, dir.path());
+    let id = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+    let pick = BackgroundModel { provider: "t3:muse".into(), id: id.into() };
+    bg::publish_tasks(&bg::with_task_model(&[], Task::Suggestions, Some(bg::current())));
+    bg::publish(&pick, &[]);
+    agent::accounts::set_allowed(Some(vec!["codex".into()]));
+    let catalog = json!({"providers":[{"providerInstanceId":"muse","driverKind":"muse",
+        "displayName":"Muse Code","runtimeModes":[RUNTIME_MODE],"models":[{"id":id,"label":"Glimmer 1.5 · Local",
+        "options":[{"id":"reasoningEffort","values":["minimal","low","medium","high","xhigh"],"default":"high"}]}]}]});
+    assert_eq!(selection("muse", id, "minimal")["options"], json!({"reasoningEffort":"minimal"}));
+    let menu = publish_catalog(&catalog);
+    assert_eq!(menu[0].models[0].default_effort.as_deref(), Some("high"));
+    bg::publish_efforts(&[bg::BackgroundEffort { provider: pick.provider.clone(), id: id.into(), level: "medium".into() }]);
+    assert!(!crate::background_fallback::falls_back(&pick));
+    let e = bg::task_endpoint(Task::Suggestions);
+    assert_eq!((e.provider, e.model.as_deref()), ("t3:muse", Some(id)));
+    let c = Call { model: id.into(), ..job() };
+    let runtime = rt();
+    assert!(runtime.block_on(call::ask(&old, &job())).is_err());
+    let answer = runtime.block_on(call::ask(&e, &c)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&answer.text).unwrap(), json!({"ok":true,"word":"pong"}));
+    assert_eq!(runs.lock().unwrap()[0].model, format!("t3:muse/{id}"));
+    assert!(!agent::accounts::allowed("muse"));
+    let launches = fake.args("t3_thread_launch");
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["modelSelection"], json!({"instanceId":"muse","model":id,"options":{"reasoningEffort":"medium"}}));
+    let mut disabled = catalog;
+    disabled["providers"][0]["enabled"] = json!(false);
+    assert!(publish_catalog(&disabled)[0].models.is_empty());
+    assert!(bg::task_endpoint(Task::Suggestions).key.is_none());
+    assert!(runtime.block_on(call::ask(&e, &c)).is_err());
+    assert_eq!(fake.args("t3_thread_launch").len(), 1);
+    agent::accounts::set_allowed(None);
+}
+
+#[cfg(feature = "relay-only")]
+#[test]
+fn glimmer_background_surfaces_provider_errors_without_an_assistant_message() {
+    agent::accounts::isolate_this_thread();
+    use crate::background_model::{self as bg, BackgroundModel};
+    for status in ["completed", "idle", "failed"] {
+        crate::background_gate::quota_back("t3:muse");
+        let dir = tempfile::tempdir().unwrap();
+        let mut error = item(1, "error", "Local model could not start");
+        error["title"] = json!("Muse Code");
+        let fake = Fake::new(vec![error], vec![json!({"status":status,"timedOut":false})]);
+        let (_, runs) = lab(&fake, dir.path());
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sent = notices.clone();
+        crate::background_fallback::set_notice_sink(Arc::new(move |_, text| sent.lock().unwrap().push(text)));
+        let id = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+        bg::publish(&BackgroundModel { provider: "t3:muse".into(), id: id.into() }, &[]);
+        let err = rt().block_on(call::ask(&bg::endpoint(), &Call { model: id.into(), ..job() })).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(notices.lock().unwrap()[0].contains("Glimmer"));
+        assert!(message.contains("muse") && message.contains("Local model could not start"), "{message}");
+        assert_eq!(runs.lock().unwrap()[0].outcome, "failed");
+        assert_eq!(fake.args("t3_thread_launch").len(), 1);
+        assert_eq!(fake.args("t3_thread_organize").len(), 1);
+    }
+}
+
+#[cfg(feature = "relay-only")]
+#[test]
+fn glimmer_menu_keeps_unavailable_rows_and_refreshes_spent_accounts() {
+    agent::accounts::isolate_this_thread();
+    let catalog = json!({"providers":[
+        {"providerInstanceId":"muse","driverKind":"muse","displayName":"Muse Code","models":[]},
+        {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","models":[{"id":"claude-haiku-5-5"}]}
+    ]});
+    let now = agent::now_ms();
+    crate::background_gate::quota_spent("t3:claudeAgent", Some(now + 60000), now);
+    let menu = publish_catalog(&catalog);
+    assert_eq!(menu.len(), 2);
+    assert_eq!((menu[0].name.as_str(), menu[0].driver.as_str(), menu[0].instance.as_str()), ("Muse Code", "muse", "muse"));
+    assert!(menu.iter().all(|i| i.models.is_empty()));
+    assert!(!choice_ok("muse") && !choice_ok("claudeAgent"));
+    crate::background_gate::quota_back("t3:claudeAgent");
+    assert_eq!(publish_catalog(&catalog)[1].models.len(), 1);
+    assert!(choice_ok("claudeAgent") && !choice_ok("muse"));
+    assert!(menu_model_ok("claudeAgent","claude-haiku-5-5"));
+    assert!(!menu_model_ok("claudeAgent","meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K"));
+    crate::background_gate::quota_spent("t3:claudeAgent",Some(now+60000),now);
+    assert!(!menu_model_ok("claudeAgent","claude-haiku-5-5"));
+    crate::background_gate::quota_back("t3:claudeAgent");
 }

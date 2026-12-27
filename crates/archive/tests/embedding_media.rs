@@ -176,7 +176,7 @@ fn an_oversized_request_is_drained_and_the_stream_stays_framed() {
     assert_eq!(replies[1]["items"][0][0][0]["samples"], 2);
 }
 
-/// Lab check on real screens (the speed study's sample, RGB PNGs of the user's screen): the port's bytes equal the
+/// Lab check on real screens (the speed study's sample, RGB PNGs of Toby's screen): the port's bytes equal the
 /// worker's `--dump-image` resize of each PNG. No weights, no inference.
 #[test]
 #[ignore = "needs a built worker and the private sample: HEIMDALL_EMBED_WORKER, HEIMDALL_EMBED_PARITY_SAMPLE"]

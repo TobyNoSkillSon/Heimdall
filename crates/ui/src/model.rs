@@ -98,13 +98,13 @@ pub enum PermissionState {
 }
 
 impl PermissionState {
-    /// Nothing for the user to do: granted, or asked with no status to read (System Audio waits for sound, not for him).
+    /// Nothing for Toby to do: granted, or asked with no status to read (System Audio waits for sound, not for him).
     pub fn satisfied(self) -> bool {
         matches!(self, PermissionState::Granted | PermissionState::Unconfirmed)
     }
 }
 
-/// A transcript line's label: `[Discord · Dave]`, `[Mic · User]`, `[Chrome · video]`.
+/// A transcript line's label: `[Discord · Kuba]`, `[Mic · Toby]`, `[Chrome · video]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Label {
     pub source: String,
@@ -140,7 +140,7 @@ pub struct KnownSpeaker {
     pub clips: u32,
     /// "today 14:02".
     pub last_heard: String,
-    /// A voice the user chose not to be asked about (`id` is its store id): listed so it can be asked about again.
+    /// A voice Toby chose not to be asked about (`id` is its store id): listed so it can be asked about again.
     pub ignored: bool,
     /// Whether Heimdall acts on this voice's requests during calls (the row's switch).
     pub listen: Listen,
@@ -153,9 +153,9 @@ pub enum Listen {
     #[default]
     None,
     Off,
-    /// On until the user turns it off.
+    /// On until Toby turns it off.
     On,
-    /// The user himself: on, and it cannot be turned off.
+    /// Toby himself: on, and it cannot be turned off.
     Always,
 }
 
@@ -182,10 +182,10 @@ pub struct Settings {
     /// default effort.
     pub background_efforts: Vec<(String, String, String)>,
     /// A task's own model, overriding `background_model` for that task only, as (task, provider, model id). The
-    /// personal edition's Islands default is `ISLANDS_DEFAULT`; a task without an entry runs on
+    /// personal edition's Islands default is `ISLANDS_DEFAULT` (Toby, 30 Oct 03:37); a task without an entry runs on
     /// `background_model`.
     pub task_models: Vec<(BackgroundTask, String, String)>,
-    /// Background Tasks' toggles: the tasks the user turned off (none by default).
+    /// Background Tasks' toggles: the tasks Toby turned off (none by default).
     pub background_off: Vec<BackgroundTask>,
     // ---- night1130 accounts-routing ----
     /// Background Tasks ▸ All Background Tasks is off.
@@ -212,41 +212,39 @@ pub struct Settings {
     pub agent_relay_model: Option<String>,
     /// The T3 Claude provider instance (account) the relay runs on (`None`: Automatic).
     pub agent_relay_account: Option<String>,
+    /// Agent and Model's thinking level per T3 model, as (provider, model id, level): a model without an entry runs
+    /// T3's default effort.
+    pub agent_relay_efforts: Vec<(String, String, String)>,
     /// Add Provider ▸ Local Splash Engine was added: On This Mac lists its models.
     pub engine_added: bool,
     /// Add Provider ▸ Claude Code subscription was added: Agent ▸ Model lists the relay's row and Add Provider no
-    /// longer offers it. Adding it never makes it the agent.
+    /// longer offers it (Toby, 30 Oct 01:15). Adding it never makes it the agent.
     pub relay_added: bool,
-    /// The menu's sections the user folded to their headers, kept across launches (`MenuSection`).
+    /// The menu's sections Toby folded to their headers, kept across launches (`MenuSection`).
     pub collapsed: Vec<MenuSection>,
     // ---- Camera and gaze (personal edition, night 1120) ----
-    /// Camera ▸ Camera (its own menu below Recording since 20 Nov): the camera records (with where the user looks)
-    /// while Seeing is on (`SetCamera`). Off after install until they say "camera on"; Seeing off always cuts it.
+    /// Camera ▸ Camera (its own menu below Recording since 20 Nov): the camera records (with where Toby looks) while
+    /// Seeing is on (`SetCamera`). Off after install until he says "camera on"; Seeing off always cuts it.
     pub camera: bool,
-    /// Camera ▸ the camera they picked (AVFoundation's unique id); `None` is the Mac's built-in camera, the default
+    /// Camera ▸ the camera he picked (AVFoundation's unique id); `None` is the Mac's built-in camera, the default
     /// (bug notes 2026-11-20T13-33-42, 13-35-29).
     pub camera_device: Option<String>,
     /// Camera ▸ Show Gaze: a small live marker where the gaze estimate is, with its 9-in-10 circle (bug note
     /// 2026-11-20T13-34-01). Drawing only: tracking and recording are the same either way. Off by default.
     pub show_gaze: bool,
-    /// Camera ▸ Eye Tracking (22 Nov): gaze is computed from the camera only while it is on; off, the
+    /// Camera ▸ Eye Tracking (Toby, 22 Nov 19:41): gaze is computed from the camera only while it is on; off, the
     /// camera only records. Show Gaze and the calibration items are dimmed while it is off. Off by default.
     pub eye_tracking: bool,
     // ---- hands (n1122/gestures) ----
     /// Camera ▸ Hand Bar (Heimdall T3): hand gestures on the running camera. Off by default.
     pub hand_bar: bool,
     // ---- end hands ----
-    // ---- Loki, Heimdall's private mode (personal edition) ----
-    /// Agent ▸ Loki ▸ Model: Loki's T3 model; `None`: the same as Heimdall's.
-    pub private_agent_model: Option<String>,
-    /// Loki is on air: the Agent section's row reads "Back to Heimdall", else "Talk to Loki".
+    // ---- Loki, Heimdall's private mode (the app's docs/personal/loki.md) ----
+    /// Loki is on air.
     pub loki_on_air: bool,
-    /// Loki is on in the settings (`private_agent`): off, the menu has no "Talk to Loki" row (a "Back to Heimdall" one
-    /// stays while he is still on air).
-    pub loki_enabled: bool,
 }
 
-/// A section of the menu that folds to its header: a click on the header shows or hides its rows
+/// A section of the menu that folds to its header (Toby, 30 Oct 01:2x): a click on the header shows or hides its rows
 /// in place, and the choice is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MenuSection {
@@ -300,7 +298,7 @@ impl MenuSection {
     }
 }
 
-/// Decider ▸: the decider's version, its precisions and what runs. Keys are the precisions'
+/// Decider ▸ (Toby, 30 Oct 02:59): the decider's version, its precisions and what runs. Keys are the precisions'
 /// settings names ("16bit", "8bit", "4bit").
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeciderStatus {
@@ -362,24 +360,33 @@ pub enum BackgroundTask {
     /// The island agent: one stateless call per job island, woken by its thread's code-derived signals (stage change,
     /// run end, a picture or metric) and a slow heartbeat, to make the island rich (graphic, curve, picture).
     Islands,
-    /// The plan lists (Scheduled, Settled, job islands without a thread): their own stateless job, on the user's words and
+    /// The plan lists (Scheduled, Settled, job islands without a thread): their own stateless job, on Toby's words and
     /// a slow lane.
     Plan,
     /// Goals (31 Oct): the shadow that follows the conversation with a rolling, cached context and keeps the Goals list
-    /// true (a goal moved or finished, something only the user can do asked or answered; `app::goals`, docs/goals.md).
+    /// true (a goal moved or finished, something only Toby can do asked or answered; `app::goals`, docs/goals.md).
     Goals,
     /// The voice namer: proposes names for coded voices during calls.
     VoiceNames,
     /// Where the day went: the left island's timeline of today (`app::day_timeline`).
     DayTimeline,
-    /// The suggestion cards during a conversation (`app::suggester`; its own row and model).
+    /// The suggestion cards during a conversation (`app::suggester`; Toby 30 Oct 07:37: its own row and model).
     Suggestions,
 }
 
 impl BackgroundTask {
-    pub const ALL: [BackgroundTask; 6] = [BackgroundTask::Islands, BackgroundTask::Plan, BackgroundTask::Goals, BackgroundTask::VoiceNames, BackgroundTask::DayTimeline, BackgroundTask::Suggestions];
+    /// Active background capabilities shown in the Background Tasks menu (23 Dec 2026 audit: retired Plan Lists,
+    /// Goals, and Suggestions).
+    pub const ALL: [BackgroundTask; 3] = [BackgroundTask::Islands, BackgroundTask::DayTimeline, BackgroundTask::VoiceNames];
     pub fn title(self) -> &'static str {
-        match self { BackgroundTask::Islands => "Island Agent", BackgroundTask::Plan => "Plan Lists", BackgroundTask::Goals => "Goals", BackgroundTask::VoiceNames => "Voice Names", BackgroundTask::DayTimeline => "Day Timeline", BackgroundTask::Suggestions => "Suggestions" }
+        match self {
+            BackgroundTask::Islands => "Islands",
+            BackgroundTask::Plan => "Plan Lists",
+            BackgroundTask::Goals => "Goals",
+            BackgroundTask::VoiceNames => "Voice Names",
+            BackgroundTask::DayTimeline => "Today (on-open)",
+            BackgroundTask::Suggestions => "Suggestions",
+        }
     }
     /// The SF Symbol on its row.
     pub fn icon(self) -> &'static str {
@@ -394,7 +401,14 @@ impl BackgroundTask {
     }
     /// Its name in the settings file.
     pub fn key(self) -> &'static str {
-        match self { BackgroundTask::Islands => "islands", BackgroundTask::Plan => "plan", BackgroundTask::Goals => "goals", BackgroundTask::VoiceNames => "voice_names", BackgroundTask::DayTimeline => "day_timeline", BackgroundTask::Suggestions => "suggestions" }
+        match self {
+            BackgroundTask::Islands => "islands",
+            BackgroundTask::Plan => "plan",
+            BackgroundTask::Goals => "goals",
+            BackgroundTask::VoiceNames => "voice_names",
+            BackgroundTask::DayTimeline => "day_timeline",
+            BackgroundTask::Suggestions => "suggestions",
+        }
     }
     pub fn from_key(key: &str) -> Option<BackgroundTask> {
         BackgroundTask::ALL.into_iter().find(|t| t.key() == key)
@@ -404,20 +418,17 @@ impl BackgroundTask {
 /// [menu lane] The built-in engine as a provider id in a (provider, model) pair.
 pub const LOCAL_ENGINE: &str = "local";
 /// A Claude Code (or other harness) instance in T3 as a Background Tasks provider: the provider id is this prefix and
-/// T3's `providerInstanceId` ("t3:claudeAgent_2"); the model id is T3's model id. Each call is one
+/// T3's `providerInstanceId` ("t3:claudeAgent_claude_code_2"); the model id is T3's model id. Each call is one
 /// short-lived T3 thread on that instance (the subscription, no API key).
 pub const T3_PROVIDER_PREFIX: &str = "t3:";
-/// The T3 instance a background call uses when the choice names none ("t3:"): in the personal edition the user's
-/// second Claude Code account; in the public edition T3's standard Claude instance, the one every T3 install has.
+/// The T3 instance a background call uses when the choice names none ("t3:"): Toby's second Claude Code account.
 #[cfg(not(feature = "public"))]
-pub const T3_DEFAULT_INSTANCE: &str = "claudeAgent_2";
+pub const T3_DEFAULT_INSTANCE: &str = "claudeAgent_claude_code_2";
+/// ---- public-t3 ---- T3's own first Claude instance: nobody else has the owner's second account.
 #[cfg(feature = "public")]
 pub const T3_DEFAULT_INSTANCE: &str = "claudeAgent";
-/// That instance's name as T3 shows it, for a menu that has not heard T3's list yet.
-#[cfg(not(feature = "public"))]
-pub const T3_DEFAULT_NAME: &str = "Claude code 2";
-#[cfg(feature = "public")]
-pub const T3_DEFAULT_NAME: &str = "Claude";
+/// `T3_DEFAULT_INSTANCE`'s name until T3 lists its instances.
+pub const T3_DEFAULT_NAME: &str = if cfg!(feature = "public") { "Claude" } else { "Claude code 2" };
 
 /// `"t3:<instance>"` → the instance (`"t3:"` alone → `T3_DEFAULT_INSTANCE`); any other provider id → `None`.
 pub fn t3_instance(provider: &str) -> Option<&str> {
@@ -426,7 +437,7 @@ pub fn t3_instance(provider: &str) -> Option<&str> {
 }
 
 // ---- pub1204 picker: the Custom provider's hook ----
-/// The OpenCode provider id a Custom endpoint is written under ("the Custom provider is redirected
+/// The OpenCode provider id a Custom endpoint is written under (Toby, 4 Dec 09:42: "the Custom provider is redirected
 /// through OpenCode in T3 Code"). Whoever registers a user's OpenAI-compatible endpoint writes it into OpenCode's config
 /// as this provider, so T3 lists its models on the OpenCode instance as `"heimdall-custom/<model>"`, each labelled with
 /// the name the user typed. Agent and Model and Background Tasks ▸ Model then show them as their own Custom group (a
@@ -452,7 +463,7 @@ pub fn custom_model_name(id: &str, label: &str) -> String {
 /// A harness instance T3 runs (its live `orchestrator_capabilities`), for Background Tasks ▸ Model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct T3Instance {
-    /// T3's `providerInstanceId` ("claudeAgent_2").
+    /// T3's `providerInstanceId` ("claudeAgent_claude_code_2").
     pub instance: String,
     /// T3's `displayName` ("Claude code 2").
     pub name: String,
@@ -470,11 +481,11 @@ pub struct T3Model {
     pub default_effort: Option<String>,
 }
 
-/// The island agent's default model: Claude Haiku 5.5 through T3 on `T3_DEFAULT_INSTANCE` (the personal edition's second
-/// Claude Code account, the public edition's standard Claude instance).
+/// The island agent's default model (Toby, 30 Oct 03:37): Claude Haiku 5.5 through T3 on the second Claude Code account.
 /// Measured on the island-design rounds: Haiku ~6.9, Opus 5.5 ~7.2, hand-made round 3 8.1.
 #[cfg(not(feature = "public"))]
-pub const ISLANDS_DEFAULT: (&str, &str) = ("t3:claudeAgent_2", "claude-haiku-5-5");
+pub const ISLANDS_DEFAULT: (&str, &str) = ("t3:claudeAgent_claude_code_2", "claude-haiku-5-5");
+/// ---- public-t3 ---- The relay-only public edition's background jobs start on T3's own first Claude instance.
 #[cfg(feature = "public")]
 pub const ISLANDS_DEFAULT: (&str, &str) = ("t3:claudeAgent", "claude-haiku-5-5");
 
@@ -516,8 +527,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings { speak_replies: true, launch_at_login: false, voice_speed_percent: DEFAULT_VOICE_SPEED_PERCENT, engine_thinking: "low".into(), wake_sound: true,
             engine_context: None, background_model: (BACKGROUND_DEFAULT.0.into(), BACKGROUND_DEFAULT.1.into()), background_efforts: vec![], task_models: vec![], background_off: vec![], islands_shown: true,
-            islands_on_streams: false, computer_control: false, islands_display: None, agent_relay: false, agent_relay_model: None, agent_relay_account: None, engine_added: false, relay_added: false, collapsed: vec![], camera: false, camera_device: None, show_gaze: false, eye_tracking: false, hand_bar: false,
-            private_agent_model: None, loki_on_air: false, loki_enabled: true,
+            islands_on_streams: false, computer_control: false, islands_display: None, agent_relay: false, agent_relay_model: None, agent_relay_account: None, agent_relay_efforts: vec![], engine_added: false, relay_added: false, collapsed: vec![], camera: false, camera_device: None, show_gaze: false, eye_tracking: false, hand_bar: false,
+            loki_on_air: false,
             background_all_off: false, allowed_accounts: vec![] } // night1130 accounts-routing
     }
 }
@@ -533,7 +544,7 @@ pub struct Microphone {
     pub built_in: bool,
 }
 
-/// The user's microphones: one primary (chosen, else built-in) plus extras he switched on.
+/// Toby's microphones: one primary (chosen, else built-in) plus extras he switched on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Microphones {
     /// Connected inputs, plus saved choices that are not connected (`connected: false`).
@@ -567,6 +578,7 @@ impl Microphones {
     fn chosen(&self, m: &Microphone) -> bool {
         match &self.primary {
             Some(id) => *id == m.id,
+            None if cfg!(feature = "public") => self.in_use.as_ref() == Some(&m.id),
             None => m.built_in,
         }
     }
@@ -661,7 +673,7 @@ impl Cameras {
         let mut rows: Vec<CameraRow> = ordered
             .iter()
             .map(|c| {
-                let title = if missing.is_some() && c.built_in { format!("{} — In Use", c.name) } else { c.name.clone() };
+                let title = if !cfg!(feature = "public") && missing.is_some() && c.built_in { format!("{} — In Use", c.name) } else { c.name.clone() };
                 CameraRow { id: c.id.clone(), title, on: chosen(c), enabled: true }
             })
             .collect();
@@ -710,7 +722,7 @@ pub const CALIBRATION_SECTOR_COLUMNS: usize = 3;
 pub const CALIBRATION_SECTORS: usize = 9;
 // ---- end camera menu ----
 
-/// An app for the App Audio menu: one that is playing or played sound, or one the user chose to record.
+/// An app for the App Audio menu: one that is playing or played sound, or one Toby chose to record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     /// Capture's app key: bundle ID of the outer app, else its path (unbundled: the executable path).
@@ -800,7 +812,7 @@ pub enum ScreenResolution {
 }
 
 impl ScreenResolution {
-    /// What Seeing ▸ Recording offers. 1080p stays a valid saved choice but is not offered: on the user's Retina laptop it
+    /// What Seeing ▸ Recording offers. 1080p stays a valid saved choice but is not offered: on Toby's Retina laptop it
     /// is 1670 × 1080 against Half's 1728 × 1116, and on a 4K display it equals Half.
     pub const MENU: [ScreenResolution; 4] =
         [ScreenResolution::P540, ScreenResolution::P720, ScreenResolution::HalfNative, ScreenResolution::Native];
@@ -1054,7 +1066,7 @@ pub fn bug_title(text: &str) -> String {
         if !WHEN.contains(&first.as_str()) {
             break;
         }
-        // "At 23:11 the user showed …": the time alone, unless a date or "today" follows it ("At 22:45 on 23 Oct, …").
+        // "At 23:11 Toby showed …": the time alone, unless a date or "today" follows it ("At 22:45 on 23 Oct, …").
         let mut words = s.splitn(3, ' ');
         if let (Some(_), Some(time), Some(rest)) = (words.next(), words.next(), words.next()) {
             let clock = time.contains(':') && time.chars().next().is_some_and(|c| c.is_ascii_digit());
@@ -1170,7 +1182,7 @@ pub fn bug_status(resolution: &str) -> BugStatus {
     }
 }
 
-/// Render/demo fixtures for the Bug Notes window, synthesized (never the user's own notes): open with a cause and files,
+/// Render/demo fixtures for the Bug Notes window, synthesized (never Toby's own notes): open with a cause and files,
 /// open with no cause yet, an unknown class, and fixed and closed ones.
 pub fn demo_bug_notes() -> Vec<BugNote> {
     let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
@@ -1188,7 +1200,7 @@ pub fn demo_bug_notes() -> Vec<BugNote> {
     let memory = "Heimdall's real memory use is hidden. At 23:39 the Mac showed about 60 GB in use while Activity Monitor gave Heimdall 3.7 GB, because the models sit in Metal buffers and helper processes. Expected: the menu shows the true total, broken down per model and helper.";
     let placeholder = "At 23:11 the island chat showed its \"Message Heimdall\" placeholder doubled and smeared, two copies a hair apart. Expected: one crisp line.";
     let dots = "While Heimdall is thinking, the notch island can't be clicked open. Expected: a click opens the conversation in every state, thinking and speaking included.";
-    let wake = "At 00:37, Heimdall woke and answered a line User said to himself (\"so the defaults\"). Expected: no wake for talk not addressed to Heimdall.";
+    let wake = "At 00:37, Heimdall woke and answered a line Toby said to himself (\"so the defaults\"). Expected: no wake for talk not addressed to Heimdall.";
     let table = "At 14:00 on 24 Oct, a table shown in the island looked cut off on its right edge (7 rows, 4 columns).";
     let menu = "The menu highlight stays on Support the Developer after the pointer leaves it (22 Oct 16:52).";
     let mut out = vec![
@@ -1209,7 +1221,7 @@ pub fn demo_bug_notes() -> Vec<BugNote> {
         BugNote { evidence: s(&["Click on the notch at 21:28:40 while the dots showed: no pull-down, no hover lip."]), ..note("2026-10-25T21-28-46", "21:28", dots) },
         BugNote {
             class: Some("decider".into()),
-            cause: Some("The decider judged a line User said to himself as addressed to Heimdall and sent an ack.".into()),
+            cause: Some("The decider judged a line Toby said to himself as addressed to Heimdall and sent an ack.".into()),
             evidence: s(&["decider 00:37:12 send 0.71 \"so the defaults\""]),
             ..note("2026-10-26T00-38-02", "00:38", wake)
         },
@@ -1220,7 +1232,7 @@ pub fn demo_bug_notes() -> Vec<BugNote> {
         },
         BugNote { status: BugStatus::Fixed(Some("4b9117a2".into())), class: Some("code".into()), cause: Some("The toggle rows kept their hover highlight after the pointer left.".into()), files: bug_files(&s(&["crates/ui/src/mac/controls.rs"]), &[]), ..note("2026-10-24T16-53-59", "Fri 16:53", menu) },
     ];
-    out.push(BugNote { status: BugStatus::Closed, ..note("2026-10-23T15-52-22", "Thu 15:52", "Heimdall didn't answer while listening was off for a call. Not a bug: User had turned listening off.") });
+    out.push(BugNote { status: BugStatus::Closed, ..note("2026-10-23T15-52-22", "Thu 15:52", "Heimdall didn't answer while listening was off for a call. Not a bug: Toby had turned listening off.") });
     out
 }
 
@@ -1232,12 +1244,12 @@ mod bug_note_tests {
     #[test]
     fn a_title_is_the_first_sentence_without_its_time() {
         for (text, title) in [
-            ("While the agent is thinking, the island can't be clicked open. At 21:28 User tried.", "While the agent is thinking, the island can't be clicked open"),
+            ("While the agent is thinking, the island can't be clicked open. At 21:28 Toby tried.", "While the agent is thinking, the island can't be clicked open"),
             ("At 22:45 on 23 Oct, false wakes kept producing acks. More.", "False wakes kept producing acks"),
             ("On 23 Oct, shortly before 22:35, Arsenal's speech tool played clips aloud.", "Arsenal's speech tool played clips aloud"),
-            ("At 23:11 User showed a screenshot of the chat. It was doubled.", "User showed a screenshot of the chat"),
+            ("At 23:11 Toby showed a screenshot of the chat. It was doubled.", "Toby showed a screenshot of the chat"),
             ("At 23:11 the chat drew it doubled, two copies apart.", "The chat drew it doubled, two copies apart"),
-            ("At 21:28 today, User tried to click the island.", "User tried to click the island"),
+            ("At 21:28 today, Toby tried to click the island.", "Toby tried to click the island"),
             ("During an echo test at 13:34 on 24 Oct (build ce898af, MV7i), the echo leaked.", "The echo leaked"),
             ("Plan-list updates play a burst of sounds (22 Oct 13:49–13:52). When…", "Plan-list updates play a burst of sounds"),
             ("At the start of the call, nothing worked.", "At the start of the call, nothing worked"),
@@ -1260,7 +1272,7 @@ mod bug_note_tests {
     fn files_come_from_the_suspected_paths_then_the_cited_lines() {
         let files = bug_files(
             &["crates/ui/src/island/object/layout.rs".into()],
-            &["layout.rs:950:12 b.push(…)".into(), "seen at 9 a.m. and p.m.".into(), "field.rs:121 let x".into(), "see `scene.rs` and v2.5".into(), "User said hi.".into(), "a.rs b.rs".into()],
+            &["layout.rs:950:12 b.push(…)".into(), "seen at 9 a.m. and p.m.".into(), "field.rs:121 let x".into(), "see `scene.rs` and v2.5".into(), "Toby said hi.".into(), "a.rs b.rs".into()],
         );
         assert_eq!(files, vec!["layout.rs", "field.rs:121", "scene.rs", "a.rs"]);
         assert!(bug_files(&[], &["Screenshot: /Users/x/drops/shot.png at 23:11.".into()]).is_empty());
@@ -1274,7 +1286,7 @@ mod bug_note_tests {
         assert_eq!(bug_status("Duplicate of 2026-10-24T16-53-59, which found the cause."), BugStatus::Closed);
         assert_eq!(bug_status("Duplicate of the note fixed in 4b9117a."), BugStatus::Closed);
         assert_eq!(bug_status("Night pass fixed it."), BugStatus::Fixed(None));
-        assert_eq!(bug_status("Not a bug: User had turned listening off. Nothing changed; added a deadbeef note."), BugStatus::Closed);
+        assert_eq!(bug_status("Not a bug: Toby had turned listening off. Nothing changed; added a deadbeef note."), BugStatus::Closed);
         assert_eq!(bug_notes_title(0), "Bug Notes");
         let demo = demo_bug_notes();
         assert_eq!(bug_notes_title(demo.iter().filter(|n| n.is_open()).count()), "Bug Notes (5)");
@@ -1336,7 +1348,7 @@ pub struct RelayModel {
     pub name: String,
 }
 
-/// A Claude account the relay can run on: one of T3's Claude provider instances (`id`, e.g. `claudeAgent_2`)
+/// A Claude account the relay can run on: one of T3's Claude provider instances (`id`, e.g. `claudeAgent_claude_code_2`)
 /// by its display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayAccount {
@@ -1348,7 +1360,7 @@ pub enum EngineState {
     Off,
     /// Asked for, its process not loading a model yet.
     Starting,
-    /// On with no model loaded: waiting for the user to pick one (none picked, or the picked one is not on this Mac). Nothing
+    /// On with no model loaded: waiting for Toby to pick one (none picked, or the picked one is not on this Mac). Nothing
     /// runs; nothing loads or downloads by itself.
     Waiting,
     /// Loading the model's weights; `percent` when Splash reports any (its `Downloading · … N%` lines), else `None`
@@ -1362,13 +1374,13 @@ pub enum EngineState {
 }
 
 impl EngineState {
-    /// The user asked for it on: every state but Off. A failed engine was asked for too, so its tile's click turns it off
-    /// like any on tile (a click that retried left him unable to tell what happened); a second click
+    /// Toby asked for it on: every state but Off. A failed engine was asked for too, so its tile's click turns it off
+    /// like any on tile (Toby, 30 Oct: a click that retried left him unable to tell what happened); a second click
     /// starts it again.
     pub fn wants_on(&self) -> bool {
         !matches!(self, EngineState::Off)
     }
-    /// How its tile shows it: four looks that never blend: off, on its way (with progress), on, failed;
+    /// How its tile shows it: four looks that never blend (Toby, 30 Oct): off, on its way (with progress), on, failed;
     /// on without a model is the soft blue the Engine section shares.
     pub fn look(&self) -> TileLook {
         match self {
@@ -1480,27 +1492,11 @@ pub enum TileLook {
     Problem,
 }
 
-/// One friend in the Friends submenu (personal edition): the endpoint ID that actions name, the label, and whether
-/// the user revoked them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FriendRow {
-    pub id: String,
-    pub label: String,
-    pub revoked: bool,
-}
-
-/// An invite for a friend: the QR code as PNG bytes, shown in a panel until the app closes it (expiry, pairing).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FriendInvite {
-    pub label: String,
-    pub png: Vec<u8>,
-}
-
 /// The relay's state as the notch and the menu show it (docs/claude-relay.md). `Emergency` pauses background tasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayIndicator {
     Off,
-    /// The user chose Claude Code subscription as the agent.
+    /// Toby chose Claude Code subscription as the agent.
     Relay,
     /// The agent failed; the relay covers until the quota renews (`reset_ms` when the provider stated it).
     Emergency { reset_ms: Option<u64> },
@@ -1602,19 +1598,23 @@ pub enum UiUpdate {
     AgentNotice(crate::agent_notice::AgentNotice),
     ClearAgentNotices,
     DismissAgentNotice(String),
-    /// The agent closed question `id` after the user answered by voice: the card shows `answer` and closes.
+    /// The agent closed question `id` after Toby answered by voice: the card shows `answer` and closes.
     CloseQuestion { id: String, answer: String },
     /// Voice answered one question of card `id` while it is still incomplete: the card shows that pick and moves to
     /// the next open question (it is not closed; the app commits the card when it is complete).
     AskSet { id: String, answer: crate::agent_notice::QuestionAnswer },
-    /// The user's speech was delivered to the agent (a decider send or an explicit trigger): the island's send arrow.
+    /// Toby's speech was delivered to the agent (a decider send or an explicit trigger): the island's send arrow.
     AgentSent,
     /// Who answers for Heimdall's agent (docs/claude-relay.md): Pi, the chosen Claude relay, or emergency mode's relay.
     AgentRelay(RelayIndicator),
+    /// Account id, provider name and served model. Independent of the configured picker selection.
+    LiveRelay(Option<(String, String, String)>),
     /// The Claude models the relay can run (T3's live catalog), for Agent ▸ Model ▸ Claude Code subscription.
     RelayModels(Vec<RelayModel>),
     /// The harness instances T3 runs and their models (T3's live catalog), for Background Tasks ▸ Model's T3 providers.
     T3Instances(Vec<T3Instance>),
+    /// Full-access relay routes, independent of the restricted background catalog.
+    RelayInstances(Vec<T3Instance>),
     /// What each background task runs on now when the fallback moved it off its pick (a spent quota, a provider
     /// down): (task, provider, model id). A task not listed runs on its pick. Background Tasks shows a small sign.
     BackgroundRoutes(Vec<(BackgroundTask, String, String)>),
@@ -1641,20 +1641,21 @@ pub enum UiUpdate {
     /// island's pull-down shows it ("we should be also able to pull the dynamic island down and that
     /// should show the last response"). Speech and the island line carry the words separately (`SpokenText`).
     LastReply(String),
-    /// That reply never reached the user after all (its speech was skipped because he was talking, or dropped unheard): it
+    PublishedReply(String, String),
+    /// That reply never reached Toby after all (its speech was skipped because he was talking, or dropped unheard): it
     /// leaves the pull-down, so it is neither said nor shown (night 1022 review). Ignored when a later reply replaced it.
     WithdrawReply(String),
     /// The conversation the pulled-down notch shows above and below the last turn, oldest first:
-    /// The user's words to Heimdall, the replies, compact actions and notices. Sent whole when it changes.
+    /// Toby's words to Heimdall, the replies, compact actions and notices. Sent whole when it changes.
     Chat(Vec<crate::chat::ChatEntry>),
-    /// Persona mode (`island::persona`): the persona the user is talking with, their conversation and whether it is preparing
+    /// Persona mode (`island::persona`): the persona Toby is talking with, his conversation and whether he is preparing
     /// an answer, sent whole on every change; `None` when the mode ends and Heimdall's own conversation returns.
     Persona(Option<crate::persona::PersonaView>),
-    /// Night 1022: a floating island newly needs the user (its `attention` set, or a plan's new waiting item): the notch
+    /// Night 1022: a floating island newly needs Toby (its `attention` set, or a plan's new waiting item): the notch
     /// plays one small nudge (an orange bell, or a blue question mark for a question), also when the side dock is off
     /// screen. Bursts coalesce; while the notch shows anything else (pulled down, speaking…) one waits up to 30 s.
     FloatingNudge { question: bool },
-    /// The user started (`on`) or stopped dictating to Vella (docs/vella.md): the island shows Vella's mark, and rests with
+    /// Toby started (`on`) or stopped dictating to Vella (docs/vella.md): the island shows Vella's mark, and rests with
     /// it in an ear beside Vella's shortcut (`keys`, e.g. `⌃⌘N`) while his words cannot wake Heimdall.
     Vella { on: bool, keys: Option<String> },
     /// The playing voice's loudness for the island's speech waveform: RMS over ~30 ms of the audio actually sent to
@@ -1673,7 +1674,7 @@ pub enum UiUpdate {
     BugNotes(Vec<BugNote>),
     /// A spoken command was heard, decided or dropped: the notch island shows it.
     Command(crate::island::CommandCue),
-    /// Heimdall's health: restarting, back, dropped or needing the user. The island shows it whether or not Heimdall
+    /// Heimdall's health: restarting, back, dropped or needing Toby. The island shows it whether or not Heimdall
     /// listens; a problem turns the menu-bar helmet red.
     Health(crate::island::HealthCue),
     ShowTranscript,
@@ -1685,7 +1686,7 @@ pub enum UiUpdate {
     /// connected (app `setup_wizard::update_setup_due`).
     ShowSetupUpdate,
     /// Setup's last step was said (the app heard "…, show me what you can do": app `pipeline::setup_phrase`): Setup
-    /// closes as Start would.
+    /// closes as Start would (Toby, 5 Nov 09:44).
     SetupHeard,
     /// Setup ▸ Home: where Heimdall works and keeps its files, a move waiting for a confirm, or why a choice failed.
     Home(HomeState),
@@ -1712,33 +1713,73 @@ pub enum UiUpdate {
     UpdateAlert(UpdateAlert),
     /// Fast reading: a `fast_read` message for the island's reader.
     FastRead(crate::reader::FastReadUpdate),
-    /// Friends (personal edition): the friends the Friends submenu lists, oldest first.
-    Friends(Vec<FriendRow>),
-    /// Friends: the invite's QR panel opens; `None` closes it (expiry, pairing).
-    FriendInvite(Option<FriendInvite>),
-    /// Friends: ask the user for the name of a friend to invite, with `suggested` in the field. Answered with
-    /// `UiAction::InviteFriendNamed`.
-    FriendName(String),
-    /// Friends: an ask card's Answer… opens the reply prompt, with the friend's `question` as its quote. Answered with
-    /// `UiAction::FriendReply` for the card `card_id`.
-    FriendReply { card_id: String, question: String },
+    /// Engine packages v1: per-capability engine choices (`legacy`, built-in profiles, local custom packages).
+    EnginePackages(EnginePackagesState),
+}
+
+/// One selectable engine choice row for a capability (`legacy` or `pkg:<manifest id>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineChoiceOption {
+    /// Option ID: `"legacy"` or `"pkg:<manifest id>"`.
+    pub id: String,
+    /// Safe display label (never raw paths or errors).
+    pub title: String,
+    /// True for an unapproved local custom executable that requires explicit local code-trust approval.
+    pub needs_approval: bool,
+    /// The verified content pin of the package as this row shows it (`None` for `legacy`). A click or an approval
+    /// carries it back, and the app refuses it unless the catalog still holds exactly this content.
+    pub pin: Option<String>,
+}
+
+/// One capability's engine picker state shown in the Mac menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineCapabilityRow {
+    /// Capability key: `"decider"`, `"speech"`, `"transcription"`, `"gaze"`, `"gesture"`.
+    pub capability: String,
+    /// Human title: `"Decider"`, `"Speech"`, `"Transcription"`, `"Gaze"`, `"Gesture"`.
+    pub title: String,
+    /// Effective active option ID (`"legacy"` or `"pkg:<id>"`); pending switches do not overwrite this.
+    pub current: String,
+    /// `"ready"`, `"switching"`, or `"fallback"`.
+    pub state: String,
+    /// Short safe status/error text (never raw paths, prompts, arbitrary errors, sample data or asset names).
+    pub error: Option<String>,
+    /// Selectable options, starting with `"legacy"`.
+    pub options: Vec<EngineChoiceOption>,
+}
+
+/// Full engine-package menu snapshot pushed from `crates/app` to `crates/ui` (no `heimdall_engines` dependency in `ui`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnginePackagesState {
+    pub voices: Vec<crate::voice_packs::Pack>,
+    pub capabilities: Vec<EngineCapabilityRow>,
+    pub has_custom: bool,
+    pub docs_available: bool,
 }
 
 /// UI → crates/app. Delivered on the main thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     AgentWindow(AgentWindowAction),
-    /// The user dropped something onto the notch (`island::drop`): it goes to the agent as his message, joined to his
+    /// Toby dropped something onto the notch (`island::drop`): it goes to the agent as his message, joined to his
     /// words when he is speaking or starts within a few seconds (`crates/app/src/pipeline/drops.rs`).
     Dropped(crate::island::drop::Dropped),
-    /// The user sent the open pull-down's composer with what he dropped onto it while writing (30 Oct 03:00): his typed
+    /// A drop onto the notch whose files were only promised (Photos, Mail): sent at the drop, before the files arrive,
+    /// so the app holds the drop's place among his words from its moment (`crates/app/src/drop_reserve.rs`).
+    DropPromised { at_ms: u64 },
+    /// The files of a `DropPromised` drop, with its `at_ms`, when they land (no items: none landed). Never an ordinary
+    /// `Dropped`: however late they land, they go only where that drop's place was held, or nowhere.
+    PromisedFiles(crate::island::drop::Dropped),
+    /// Toby sent the open pull-down's composer with what he dropped onto it while writing (30 Oct 03:00): his typed
     /// `text` (trimmed, possibly empty) with the drop, as one message (`crates/app/src/pipeline/drops.rs`).
     TypedWithDrop { text: String, dropped: crate::island::drop::Dropped },
     /// Persona mode's Back in the pulled-down panel: the mode ends and Heimdall's own conversation returns.
     PersonaEnd,
-    /// The user sent the composer in persona mode: their typed words go to the persona, not to Heimdall's agent.
+    /// Toby sent the composer in persona mode: his typed words go to the persona, not to Heimdall's agent.
     PersonaTyped(String),
-    /// Night 1022: the user pulled the last turn out of the pulled-down notch (dragged down past the threshold, or its
+    /// Toby opened or clicked the Mac notch to view visible messages: marks them read across Mac and phone.
+    NotchOpened(Option<String>),
+    /// Night 1022: Toby pulled the last turn out of the pulled-down notch (dragged down past the threshold, or its
     /// pin): the app keeps it as a floating document island. `text` is the reply as written (markdown), empty when
     /// the turn had none; `notes` the ids of the notices to keep with it (`island_notice` with a detail: text, table,
     /// SVG or image), in order. A note's own pin or an earlier notice's row in the conversation sends one note alone.
@@ -1748,7 +1789,7 @@ pub enum UiAction {
     /// Independent of Listening. Persisted in app settings.
     SetEngine(bool),
     /// The agent on the local engine with this engine model loaded (engine on): the island's "Switch to the local
-    /// model?" Yes and the `settings` tool's `agent_model`, both the user's own words. The menu sends `LoadEngineModel` and
+    /// model?" Yes and the `settings` tool's `agent_model`, both Toby's own words. The menu sends `LoadEngineModel` and
     /// `SelectLocalAgent` instead, each doing one thing.
     SelectEngineModel(String),
     /// The Engine section's quick-pick: the engine on, serving this downloaded precision. The agent's model stays.
@@ -1786,17 +1827,17 @@ pub enum UiAction {
     DeleteEngineModel { id: String, quant: String },
     /// Agent ▸ Model ▸ Claude Code subscription ▸ a model, confirmed: the relay runs that T3 Claude model.
     SelectRelayModel(String),
-    /// Agent ▸ Talk to Loki / Back to Heimdall (personal edition): the mode switch, as the voice phrases.
+    /// Agent ▸ Talk to Loki / Back to Heimdall (the app's docs/personal/loki.md): the mode switch, as the voice phrases.
     ToggleLoki,
     /// Loki on or off (settings tool `private_agent`): off, no phrase or menu row switches to him.
     SetLokiEnabled(bool),
-    /// Agent ▸ Loki ▸ a model (`None`: the same as Heimdall's): Loki's next turn runs there, on a new thread.
+    /// Loki's model (`None`: the same as Heimdall's): Loki's next turn runs there, on a new thread.
     SelectLokiModel(Option<String>),
     /// Loki's voice (settings tool `private_agent_voice`): a quoted voice's folder name; `None`: the default.
     SelectLokiVoice(Option<String>),
     /// Agent ▸ Model ▸ Claude Code subscription ▸ an account, confirmed: the relay on that T3 Claude instance (`None`: Automatic).
     SelectRelayAccount(Option<String>),
-    /// Relay mode on this account and (a Claude account's) model in one settings change: the user stays on the account that
+    /// Relay mode on this account and (a Claude account's) model in one settings change: Toby stays on the account that
     /// took over after a failure (`emergency_recovery`, "Stay on …").
     SelectRelayRoute { model: Option<String>, account: String },
     /// An added API model chosen as the agent's model (one selection across local and API models).
@@ -1817,6 +1858,8 @@ pub enum UiAction {
     SetBackgroundModel { provider: String, id: String },
     /// Background Tasks ▸ Model: a model's thinking level (`Settings::background_efforts`).
     SetBackgroundEffort { provider: String, id: String, level: String },
+    /// Agent and Model ▸ a T3 model's thinking level: that model's relay runs at `level` (empty: T3's default).
+    SetAgentRelayEffort { provider: String, id: String, level: String },
     /// Background Tasks ▸ a task's own Model (`Settings::task_models`); empty provider: back to Background Tasks ▸ Model.
     SetTaskModel { task: BackgroundTask, provider: String, id: String },
     /// Background Tasks ▸ a task's toggle.
@@ -1842,7 +1885,7 @@ pub enum UiAction {
     /// no menu row: the agent's `settings` tool sends it); persisted, off by default.
     SetBackgroundFallbackPaid(bool),
     /// The provider was just connected: its default model joins Agent ▸ Model's list (added if it was removed). The
-    /// agent keeps its model: nothing switches it but the user's own pick (30 Oct 01:2x).
+    /// agent keeps its model: nothing switches it but Toby's own pick (30 Oct 01:2x).
     AddProviderDefault { provider: String },
     /// Not a menu click: the provider's catalog loaded with newer metadata for models already added (the app's own
     /// provider hub sends it; `ApiModel::refreshed`).
@@ -1853,14 +1896,19 @@ pub enum UiAction {
     CancelProviderLogin { provider: String },
     /// The key panel's Connect: verify, then keep in the Keychain. The key never reaches a log or file.
     ConnectProviderKey { provider: String, key: String },
-    /// [providers] Connect a provider on the user's own URL: its base URL and key (empty for a keyless local engine).
+    /// [providers] Connect a provider on Toby's own URL: its base URL and key (empty for a keyless local engine).
     ConnectProviderEndpoint { provider: String, url: String, key: String },
     DisconnectProvider { provider: String },
     /// The menu opened: refresh the model catalog if it failed or is stale.
     RefreshApiCatalog,
+    /// A harness/provider disclosure section was uncollapsed (or a model picker submenu opened): refresh the
+    /// available model catalog from T3 Code / the underlying harness without waiting for a restart or cache TTL.
+    /// `provider` is the picker row id (`"t3:opencode"`, `"t3:opencode#custom"`, `"t3:claudeAgent"`, `"relay"`, an API
+    /// provider id, or empty for all harness providers).
+    RefreshHarnessModels { provider: String },
     /// App Audio ▸ an app checked (recorded from now on, whenever it plays) or unchecked (never tapped).
     SetAppRecorded { id: String, on: bool },
-    /// Microphone ▸ primary: the device UID the user chose.
+    /// Microphone ▸ primary: the device UID Toby chose.
     SelectMicrophone { id: String },
     /// Microphone ▸ an extra mic switched on or off. It opens only after this click.
     SetMicrophoneOn { id: String, on: bool },
@@ -1912,6 +1960,10 @@ pub enum UiAction {
     OpenRelayThread,
     /// Setup ▸ T3 Code ▸ Install: download, verify and install the newest public T3 Code into ~/Applications.
     InstallT3,
+    SetupT3Pick { account: String, model: String, background: bool },
+    SetupT3Login(String),
+    SetupT3Help(String,String),
+    SetupT3Retry,
     /// Setup ▸ Vella ▸ Install: `brew trust --tap tobynoskillson/tap`, then `brew install --cask tobynoskillson/tap/vella`, only on this click.
     InstallVella,
     /// Setup ▸ Arsenal ▸ Continue with Add Arsenal: Homebrew installs its cask; Heimdall uses it once it is here.
@@ -1947,7 +1999,7 @@ pub enum UiAction {
     /// Islands Display: follow the pointer (`None`) or stay on the named display; persisted.
     SetIslandsDisplay(Option<String>),
     // ---- end islands display ----
-    /// ⌃⌘\: wake the agent now with the user's unsent lines, labelled "send" for the decider (pipeline/hotkeys.rs).
+    /// ⌃⌘\: wake the agent now with Toby's unsent lines, labelled "send" for the decider (pipeline/hotkeys.rs).
     ForceWake,
     /// ⌃⌘': a suggestion card now from the conversation, labelled "suggest" for the decider.
     ForceSuggest,
@@ -1963,7 +2015,7 @@ pub enum UiAction {
     /// Voice ▸ Speed released at this percent of natural speed: persisted, applied to the next sentence, and a
     /// short sample plays at that speed.
     SetVoiceSpeed(u16),
-    /// The quiet after the user's last voice before the spoken ack and the island's arrow and dots, in milliseconds
+    /// The quiet after Toby's last voice before the spoken ack and the island's arrow and dots, in milliseconds
     /// (`Settings::ack_delay_ms`; no menu row: the agent's `settings` tool sends it); persisted.
     SetAckDelay(u32),
     /// The agent's speed, "standard" or "fast" (`Settings::agent_speed`; no menu row yet: the `settings` tool sends it,
@@ -2010,40 +2062,48 @@ pub enum UiAction {
     UpdateRow,
     /// The update offer's Update button: download, verify, install and restart.
     InstallUpdate,
-    /// The user clicked the island's red pill for health condition `key`. The UI already opened Settings or the menu for
+    /// Toby clicked the island's red pill for health condition `key`. The UI already opened Settings or the menu for
     /// those controls; crates/app acts on the rest (relaunch, login, archive).
     Health { key: String, control: crate::island::HealthControl },
     /// What the island did with a cue (shown, or cut before it was readable), for the diagnostics record.
     Island(crate::island::IslandReport),
-    /// Fast reading: the user read (or closed) a `fast_read` message.
+    /// Fast reading: Toby read (or closed) a `fast_read` message.
     FastRead(crate::reader::ReadResult),
-    /// Drawing mode's Send: the display captured without Heimdall's windows, the user's strokes drawn on it. It goes with
+    /// Drawing mode's Send: the display captured without Heimdall's windows, Toby's strokes drawn on it. It goes with
     /// his pending utterance when the decider sends it; it never wakes the agent and the decider is never told.
     DrawingSent(crate::drawing::MarkedShot),
-    /// Friends ▸ Invite a friend…: the app answers with `UiUpdate::FriendName` (the name prompt).
-    InviteFriend,
-    /// The name the user typed in the invite prompt: the invite is made for it.
-    InviteFriendNamed { name: String },
-    /// Friends ▸ a friend ▸ Revoke, by the friend's endpoint ID.
-    RevokeFriend { id: String },
-    /// The reply the user typed for the friend's ask card `card_id` (`UiUpdate::FriendReply`).
-    FriendReply { card_id: String, text: String },
     // ---- Night 1111 [input]: the composer's secret field (bug note 2026-11-10T16-30-03) ----
-    /// The user sent a secret from the composer's lock (a secure field): the app keeps it in a 0600 file under its data
+    /// Toby sent a secret from the composer's lock (a secure field): the app keeps it in a 0600 file under its data
     /// directory and tells the agent only where it is (`crates/app/src/secrets.rs`). Never logged: `SecretText` prints
     /// as `<secret>`.
     Secret(SecretText),
     // ---- night1206 secret ----
-    /// The user typed the secret Heimdall's agent asked for on secret card `request_id` (`ask_secret`, bug note
+    /// Toby typed the secret Heimdall's agent asked for on secret card `request_id` (`ask_secret`, bug note
     /// 2026-12-06T23-47-01): the app writes it to a one-use file and tells the agent only the path. Never logged:
     /// `SecretText` prints as `<secret>`.
     AskSecret { request_id: String, secret: SecretText },
     // ---- end night1206 secret ----
+    /// Engine packages v1: re-scan manifests from `<data>/engines` without restarting or running code.
+    RefreshEngines,
+    ChooseStockSpeaker { option: String, pin: String, speaker: String },
+    /// Engine packages v1: switch capability `capability` to `option` off-main. `local` is true only for
+    /// Mac UI selections (never phone); `approve_custom` is true ONLY after explicit local code-trust approval.
+    /// `pin` is the content pin the clicked row or approval alert showed; a local switch is refused when the
+    /// package's content no longer matches it.
+    SelectEngine { capability: String, option: String, local: bool, approve_custom: bool, pin: Option<String> },
+    /// Engine packages v1, app-internal (never sent by the menu): the engine host settled `capability`'s selection (a
+    /// switch from the Mac or the phone, a put-back, or the host's start restoring a saved choice). The pipeline
+    /// reconciles what runs (the decider's owner) without restarting Heimdall.
+    EngineSettled { capability: String },
+    /// Engine packages v1: reveal `<data>/engines` in Finder.
+    OpenEnginesFolder,
+    /// Engine packages v1: open local engine author docs (`None` = protocol README, `Some(cap)` = capability doc).
+    OpenEngineDoc(Option<String>),
 }
 
 // ---- Night 1111 [input]: a secret's text, never printed ----
 
-/// A secret the user typed or pasted into the secret field. Its `Debug` never shows the value, so a logged action, output
+/// A secret Toby typed or pasted into the secret field. Its `Debug` never shows the value, so a logged action, output
 /// or event carries `<secret>` instead.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretText(String);
@@ -2097,7 +2157,7 @@ pub enum SetupStep {
     /// How should I sound? Phonon S and its voices.
     Voice,
     Permissions,
-    /// The microphone (required): the input in use, its live level, another to choose.
+    /// The microphone (required): the input in use, its live level, another to choose (Toby, 5 Nov 04:11).
     Microphone,
     Home,
     T3,
@@ -2108,7 +2168,7 @@ pub enum SetupStep {
     /// Arsenal, the on-device models app Heimdall can call as tools (public edition only).
     Arsenal,
     /// Getting ready: the last step (public edition only): every model, the voice, listening, the decider and the
-    /// agent, one row each; Start waits until all are green.
+    /// agent, one row each; Start waits until all are green (Toby, 5 Nov 02:36).
     Models,
     /// Customise me: the assistant's name and mark; the last step (Start Heimdall).
     Customise,
@@ -2209,12 +2269,12 @@ pub struct HomeMove {
 }
 
 /// Setup ▸ Providers: the four rows, in order. Nothing is chosen by default. A new user only signs in to a
-/// subscription or picks the local engine (the user's rule; readiness audit, 3 Nov): the API-key rows (Custom API, Anthropic
+/// subscription or picks the local engine (Toby's rule; readiness audit, 3 Nov): the API-key rows (Custom API, Anthropic
 /// API) stay in the menu's Add Provider, not here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderChoice {
     SplashEngine,
-    /// An OpenAI- or Anthropic-compatible server of the user's own: its URL and an optional key.
+    /// An OpenAI- or Anthropic-compatible server of the user's own: its URL and an optional key (Toby, 5 Nov 02:36).
     Custom,
     OpenCodeGo,
     ClaudeViaT3,
@@ -2260,10 +2320,10 @@ impl ProviderChoice {
     }
 }
 
-/// [providers] every provider says how Heimdall reaches it, API or subscription, the same in every
+/// [providers] Toby, 30 Oct 01:15: every provider says how Heimdall reaches it, API or subscription, the same in every
 /// picker. The built-in engine's name says it runs on this Mac.
 pub const LOCAL_ENGINE_TITLE: &str = "Local Splash Engine";
-/// The Claude relay (`Settings::agent_relay`, docs/claude-relay.md): the user's Claude Code plan, reached through T3 Code.
+/// The Claude relay (`Settings::agent_relay`, docs/claude-relay.md): Toby's Claude Code plan, reached through T3 Code.
 pub const RELAY_TITLE: &str = "Claude Code subscription";
 
 /// [providers] How the menus name a provider: who serves it and how it is reached ("Anthropic API", "OpenCode Go
@@ -2308,6 +2368,7 @@ pub struct UpdateAlert {
 /// Setup ▸ T3 Code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct T3Setup {
+    pub onboarding: T3Onboarding,
     /// The T3 Code app found (the newest with Orchestrator V2, else the newest).
     pub found: Option<T3App>,
     /// Heimdall may connect to T3 Code (the saved Connect, or the personal edition).
@@ -2348,7 +2409,27 @@ pub struct HarnessMcpRow {
     pub command: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct T3Onboarding {
+    pub rechecked: bool,
+    /// (provider instance, model ID, display name). Never identify a route by its label.
+    pub routes: Vec<(String, String, String)>,
+    pub main: Option<String>,
+    pub background: Option<String>,
+    pub update: Option<String>,
+    pub reply: Option<String>,
+    pub link: Option<String>,
+    pub busy: bool,
+    pub login: Option<String>,
+}
+
 impl T3Setup {
+    pub fn repaired(&self) -> bool {
+        self.t3native_continue() && self.note.is_none() && self.no_account.is_none()
+            && !self.onboarding.routes.is_empty() && self.onboarding.login.is_none()
+            && self.relay_harness.as_ref().is_some_and(|id| self.harness_mcp.iter().any(|h| &h.id == id && h.written))
+    }
+
     /// Found and new enough: the step offers Connect; otherwise Install.
     pub fn ready(&self) -> bool {
         self.found.as_ref().is_some_and(|a| a.supports_v2)
@@ -2365,7 +2446,7 @@ impl T3Setup {
             Some(id) => self.harness_mcp.iter().any(|h| h.id == id && h.written),
             None => self.harness_mcp.iter().any(|h| h.written),
         };
-        self.connected() && !self.unanswered && written
+        self.connected() && !self.unanswered && (written || self.custom.is_some())
     }
     /// ---- public-t3 ---- Whether Connect T3 Code lets Setup go on: connected as `t3native_continue` says; in the public
     /// edition always, except while T3 Code installs. A download that fails, T3 Code closed, a pairing that does not
@@ -2475,6 +2556,16 @@ impl ReadyFix {
 }
 
 impl SetupReadiness {
+    pub const FIRST_REPLY: &'static str = "Connected · waiting for the first reply";
+
+    /// The first conversation requires Start. Keep readiness unverified until a reply arrives.
+    pub fn can_start(&self) -> bool {
+        !self.rows.is_empty() && self.rows.iter().all(|r| {
+            matches!(r.state, ReadyState::Ready | ReadyState::Optional { .. })
+                || (r.key == "agent" && matches!(&r.state, ReadyState::Working { words, .. } if words == Self::FIRST_REPLY))
+        })
+    }
+
     /// Every row green (none at all: nothing to wait for).
     pub fn ready(&self) -> bool {
         self.rows.iter().all(|r| matches!(r.state, ReadyState::Ready | ReadyState::Optional { .. }))
@@ -2665,7 +2756,7 @@ pub struct PermissionRequests {
 impl PermissionRequests {
     /// The permissions a click on Allow All asks macOS for: every one not granted, asked before or not (bug note
     /// 2026-11-21T19-24-49: the once-only rule skipped every permission an earlier build's Setup had asked, so Heimdall
-    /// T3 raised no prompt, macOS never listed it, and the user had to add it with '+'). The user's click is the consent.
+    /// T3 raised no prompt, macOS never listed it, and Toby had to add it with '+'). Toby's click is the consent.
     pub fn begin(&mut self, states: &[(Permission, PermissionState)]) -> Option<Vec<Permission>> {
         if self.in_flight { return None; }
         let pending: Vec<_> = Permission::ALL.into_iter().filter(|p| {
@@ -2741,7 +2832,7 @@ mod screen_recording_tests {
     use super::*;
     #[test]
     fn frame_sizes_match_the_screen_crate() {
-        // crates/screen's ScreenConfig::size on the user's 3456 × 2234 panel (docs/screen.md: 1728 × 1116 coded).
+        // crates/screen's ScreenConfig::size on Toby's 3456 × 2234 panel (docs/screen.md: 1728 × 1116 coded).
         let laptop = (3456, 2234);
         assert_eq!(ScreenResolution::HalfNative.frame_size(laptop), (1728, 1116));
         assert_eq!(ScreenResolution::P1080.frame_size(laptop), (1670, 1080));
@@ -2909,7 +3000,7 @@ mod tile_tests {
         assert_eq!(Tile::Agent.is_on(&listen, &runtime, &settings, &engine), !runtime.dry_run);
     }
     #[test]
-    /// the tile's states must read at a glance and a click must toggle. Off, on its way (with its
+    /// Toby, 30 Oct: the tile's states must read at a glance and a click must toggle. Off, on its way (with its
     /// progress), on, on without a model, failed: one look each; every state but Off is on, so one click turns it off
     /// (a failed one included) and a click on Off turns it on.
     fn engine_tile_has_one_look_per_state_and_a_click_always_toggles() {
@@ -3003,7 +3094,7 @@ pub struct ApiModelRow {
     pub detail: Option<ApiModelDetail>,
 }
 
-/// An added model's details under its row, collapsed until the user opens them.
+/// An added model's details under its row, collapsed until Toby opens them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiModelDetail {
     /// The context slider's stops, in tokens (evenly spaced from 128K to the model's window; one stop = no slider).
@@ -3066,7 +3157,7 @@ impl ApiProviderRow {
 pub enum ProviderGroup {
     /// Signed in with a plan: ChatGPT, OpenCode Go.
     Subscription,
-    /// The built-in engine and the user's own engine on localhost.
+    /// The built-in engine and Toby's own engine on localhost.
     OnThisMac,
     /// A pasted key: Anthropic, OpenRouter, OpenAI-compatible.
     #[default]
@@ -3096,7 +3187,7 @@ impl ApiProviders {
     }
 }
 
-/// [providers] Looks-only fixture for the Agent ▸ Model sub-table: the user's live setup (Anthropic connected, Claude Opus
+/// [providers] Looks-only fixture for the Agent ▸ Model sub-table: Toby's live setup (Anthropic connected, Claude Opus
 /// 5.5 selected) beside every other provider in `others` (Connected or Missing): OpenRouter with a searchable list,
 /// an OpenAI-compatible server, the own local engine on LM Studio's port.
 #[doc(hidden)]
@@ -3216,7 +3307,7 @@ pub fn demo_anthropic_providers(anthropic: ProviderAuth) -> ApiProviders {
         auth: anthropic, notice: None, sign_in: false, custom_url: false, key_required: true, endpoint: None,
         group: ProviderGroup::ApiKey, key_fallback: false,
     });
-    // [providers] ChatGPT, not signed in yet (the subscription the user is about to connect).
+    // [providers] ChatGPT, not signed in yet (the subscription Toby is about to connect).
     providers.push(demo_chatgpt_row(ProviderAuth::Missing));
     ApiProviders {
         unchosen: false,
@@ -3256,7 +3347,7 @@ mod camera_menu_tests {
     fn cameras() -> Cameras {
         let c = |id: &str, name: &str, built_in| CameraChoice { id: id.into(), name: name.into(), built_in };
         // The phone listed first, as macOS does when it is its default: the menu still puts the built-in one first.
-        Cameras { devices: vec![c("iphone", "Alex’s iPhone Camera", false), c("facetime", "MacBook Pro Camera", true)], caption: None, can_calibrate: false }
+        Cameras { devices: vec![c("iphone", "Toby’s iPhone Camera", false), c("facetime", "MacBook Pro Camera", true)], caption: None, can_calibrate: false }
     }
 
     /// Bug note 2026-11-20T13-35-29: a Camera menu like Microphone's, built-in first and the default.
@@ -3271,7 +3362,7 @@ mod camera_menu_tests {
     #[test]
     fn a_picked_camera_that_left_stays_ticked_and_the_built_in_one_stands_in() {
         let rows = cameras().rows(Some("usb-gone"));
-        assert_eq!(rows[0].title, "MacBook Pro Camera — In Use");
+        assert_eq!(rows[0].title, if cfg!(feature = "public") { "MacBook Pro Camera" } else { "MacBook Pro Camera — In Use" });
         assert!(!rows[0].on && !rows[1].on);
         let gone = rows.last().unwrap();
         assert!(gone.on && !gone.enabled && gone.title.contains("Not Connected"), "{gone:?}");

@@ -1,5 +1,5 @@
 //! ---- public-t3 (t3pub/edition, 28 Nov) ---- The first launch of the relay-only public edition over an alpha.2
-//! profile (docs/editions.md, "The public edition becomes relay-only"; "an update shouldn't break
+//! profile (docs/editions.md, "The public edition becomes relay-only"; Toby, 28 Nov 11:17: "an update shouldn't break
 //! it. Heimdall T3 is not a new edition. It's just an update that removes a lot of old stuff").
 //!
 //! - The agent setting moves to the relay in memory only (`Settings::t3native_normalize`, `Kept`): the file keeps
@@ -127,9 +127,7 @@ pub fn run(data: &Path) -> Result<Outcome> {
     };
     let sink = heimdall_journal::images::DirImages(data.join("journal").join("images"));
     let mut report = heimdall_journal::salvage::Report::default();
-    // Night 1203 (VM run B): alpha.2 labelled the user's lines with the name from Setup.
-    let names: Vec<String> = crate::settings::Settings::load(&data.join("settings.json")).ok().map(|s| s.identity.user_name).into_iter().collect();
-    let read = heimdall_journal::salvage::with_owner_names(&names, || heimdall_journal::salvage::pi_session(&source, &sink, &mut report));
+    let read = heimdall_journal::salvage::pi_session(&source, &sink, &mut report);
     if stamp.is_some() { let _ = std::fs::remove_file(&part); }
     let records = read.with_context(|| format!("reading {}", session.display()))?;
     let n = records.len();

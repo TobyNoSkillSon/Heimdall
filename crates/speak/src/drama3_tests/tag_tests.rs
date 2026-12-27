@@ -1,4 +1,4 @@
-//! Drama 3's delivery tags (library entry drama3-expressive-tags-2026-11): point tags, scoped
+//! Drama 3's delivery tags (Toby, 21 Nov 20:05; library entry drama3-expressive-tags-2026-11): point tags, scoped
 //! tags and a line-start style prefix reach Jarvis's `engine.generate`; the island, the word check, the duration
 //! floor and every other voice keep the plain words. Anything bracketed that is not a known tag is dropped as before.
 use super::*;
@@ -189,3 +189,12 @@ for line in sys.stdin:
     service.stop();
 }
 
+/// The workers repeat the tag lists; a tag added here and not there would be refused by the worker.
+#[test]
+fn the_workers_list_the_same_tags() {
+    for source in [include_str!("../../drama3/text.py"), include_str!("../../../drama-engine/src/text.rs")] {
+        for tag in POINT_TAGS.iter().chain(SCOPED_TAGS) {
+            assert!(source.contains(&format!("'{tag}'")) || source.contains(&format!("\"{tag}\"")), "{tag}");
+        }
+    }
+}

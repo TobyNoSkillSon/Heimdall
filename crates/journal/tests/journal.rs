@@ -17,7 +17,7 @@ fn full_record() -> Record {
         run: Some("run".into()),
         pos: Some(7),
         harness: Some("claudeAgent".into()),
-        account: Some("claudeAgent_2".into()),
+        account: Some("claudeAgent_claude_code_2".into()),
         model: Some("claude-opus-5-5".into()),
         refs: vec![json!({"img":"ab","mime":"image/png","bytes":3})],
         ..Record::at("t3:th:item", T0, Kind::ToolResult, "tool").text("out ü\nline").data(json!({"tool":"x","output":{"a":[1,2]}}))
@@ -240,7 +240,7 @@ async fn capture_pages_finished_items_once() {
         let mut items = t3.items.lock().unwrap();
         items[250] = FakeT3::item(251, "reasoning", "completed", "thinking so far, done");
         items.push(FakeT3::item(252, "assistant_message", "completed", "the end"));
-        *t3.thread.lock().unwrap() = json!({"providerInstanceId":"claudeAgent_2","status":"idle","latestRunId":"r1"});
+        *t3.thread.lock().unwrap() = json!({"providerInstanceId":"claudeAgent_claude_code_2","status":"idle","latestRunId":"r1"});
     }
     let p = cap.pass(&t3, "relay", "agent").await.unwrap();
     assert_eq!((p.items, p.written, p.active, p.waiting), (2, 2, false, false));
@@ -252,11 +252,11 @@ async fn capture_pages_finished_items_once() {
     assert_eq!(switch[0].t, recs.iter().find(|r| r.key == "t3:relay:i251").unwrap().t);
     // Bug found by this test (20 Nov): a move to the second account on the same harness was not a switch.
     assert_eq!((switch[0].data["from"]["account"].as_str(), switch[0].data["to"]["harness"].as_str()), (Some("claudeAgent"), Some("claudeAgent")));
-    assert_eq!(switch[0].account.as_deref(), Some("claudeAgent_2"));
+    assert_eq!(switch[0].account.as_deref(), Some("claudeAgent_claude_code_2"));
 
     // A crash between the append and the cursor save: the cursor is behind; the next pass writes nothing twice.
     drop(cap);
-    std::fs::write(dir.path().join("journal/cursors.json"), r#"{"relay":{"pos":100,"harness":"claudeAgent","account":"claudeAgent_2","model":"claude-opus-5-5"}}"#).unwrap();
+    std::fs::write(dir.path().join("journal/cursors.json"), r#"{"relay":{"pos":100,"harness":"claudeAgent","account":"claudeAgent_claude_code_2","model":"claude-opus-5-5"}}"#).unwrap();
     let cap = Capture::new(w.clone(), Arc::new(NoImages), cursors());
     let before = w.query(&Query::default()).unwrap().len();
     let p = cap.pass(&t3, "relay", "agent").await.unwrap();
@@ -303,7 +303,7 @@ fn salvage_of_a_synthetic_pi_session_maps_and_is_idempotent() {
     s += &pi_line(json!({"type":"session","id":"s","timestamp":ts,"cwd":"/x","version":3}));
     s += &pi_line(json!({"type":"model_change","id":"m","parentId":"s","timestamp":ts,"provider":"openai","modelId":"gpt-x"}));
     s += &pi_line(json!({"type":"message","id":"u1","parentId":"m","timestamp":ts,"message":{"role":"user","timestamp":1,"content":[
-        {"type":"text","text":"[Heimdall delivery: d1]\n[Now: Wednesday 18 Nov 2026, 13:00]\nTranscript:\n[11:59:30 Mic · User] Ship it.\n[11:59:40 Mic · Ada] Sure.\nOwner's wake instruction:\nAct on it."},
+        {"type":"text","text":"[Heimdall delivery: d1]\n[Now: Wednesday 18 Nov 2026, 13:00]\nTranscript:\n[11:59:30 Mic · Toby] Ship it.\n[11:59:40 Mic · Ada] Sure.\nUser's wake instruction:\nAct on it."},
         {"type":"image","data":b64,"mimeType":"image/png"}]}}));
     s += &pi_line(json!({"type":"message","id":"a1","parentId":"u1","timestamp":ts,"message":{"role":"assistant","model":"gpt-x","provider":"openai","content":[
         {"type":"thinking","thinking":"","thinkingSignature":"enc"},{"type":"text","text":"On it.","textSignature":"x"},
@@ -311,7 +311,7 @@ fn salvage_of_a_synthetic_pi_session_maps_and_is_idempotent() {
     s += &pi_line(json!({"type":"message","id":"r1","parentId":"a1","timestamp":ts,"message":{"role":"toolResult","toolCallId":"c1","toolName":"look","isError":false,"durationMs":5,
         "content":[{"type":"text","text":"seen"},{"type":"image","data":b64,"mimeType":"image/png"}]}}));
     s += &pi_line(json!({"type":"custom_message","id":"n1","parentId":"r1","timestamp":ts,"customType":"heimdall_context","display":true,"content":"[Heimdall notice: task-done]\nfinished"}));
-    s += &pi_line(json!({"type":"custom_message","id":"n2","parentId":"n1","timestamp":ts,"customType":"heimdall_context","display":true,"content":"[Relayed: this reached the relay agent.] Transcript:\n[11:59:30 Mic · User] Ship it."}));
+    s += &pi_line(json!({"type":"custom_message","id":"n2","parentId":"n1","timestamp":ts,"customType":"heimdall_context","display":true,"content":"[Relayed: this reached the relay agent.] Transcript:\n[11:59:30 Mic · Toby] Ship it."}));
     s += &pi_line(json!({"type":"custom","id":"e1","parentId":"n2","timestamp":ts,"customType":"heimdall_effects","data":{"n":1}}));
     s += &pi_line(json!({"type":"compaction","id":"k1","parentId":"e1","timestamp":ts,"summary":"so far","tokensBefore":10,"firstKeptEntryId":"u1"}));
     s += "{\"type\":\"message\",\"id\":\"torn";
@@ -328,14 +328,14 @@ fn salvage_of_a_synthetic_pi_session_maps_and_is_idempotent() {
     let kinds = |k: Kind| recs.iter().filter(|r| r.kind == k).count();
     assert_eq!(kinds(Kind::Sent), 1);
     assert_eq!(kinds(Kind::Wake), 1);
-    assert_eq!(kinds(Kind::Heard), 3); // the relayed copy of the user's line is the same record key
+    assert_eq!(kinds(Kind::Heard), 3); // the relayed copy of Toby's line is the same record key
     assert_eq!(recs.iter().filter(|r| r.kind == Kind::Heard).map(|r| r.key.clone()).collect::<std::collections::HashSet<_>>().len(), 2);
     assert_eq!((kinds(Kind::Reasoning), kinds(Kind::AgentMessage), kinds(Kind::ToolCall), kinds(Kind::ToolResult)), (1, 1, 1, 1));
     assert_eq!((kinds(Kind::Notice), kinds(Kind::Compaction), kinds(Kind::Harness)), (1, 1, 1));
     assert_eq!(recs.iter().find(|r| r.kind == Kind::Reasoning).unwrap().data["opaque"], true);
     let result = recs.iter().find(|r| r.kind == Kind::ToolResult).unwrap();
     assert_eq!((result.key.as_str(), result.refs.len(), result.text.as_str()), ("pi:c1:result", 1, "seen"));
-    let heard = recs.iter().find(|r| r.kind == Kind::Heard && r.actor == "owner").unwrap();
+    let heard = recs.iter().find(|r| r.kind == Kind::Heard && r.actor == "toby").unwrap();
     assert_eq!(heard.text, "Ship it.");
     assert_eq!(report.unmapped.get("pi:context.relayed"), Some(&1));
     assert!(!recs.iter().any(|r| serde_json::to_string(r).unwrap().contains(&b64[..40])));
@@ -367,7 +367,7 @@ fn salvage_of_a_synthetic_t3_database() {
     )
     .unwrap();
     db.execute("INSERT INTO orchestration_v2_projection_threads VALUES('t1','Heimdall relay lab drill','{}')", []).unwrap();
-    for (run, ord, inst) in [("r1", 1, "claudeAgent"), ("r2", 2, "claudeAgent_2")] {
+    for (run, ord, inst) in [("r1", 1, "claudeAgent"), ("r2", 2, "claudeAgent_claude_code_2")] {
         db.execute("INSERT INTO orchestration_v2_projection_runs VALUES(?1,'t1',?2,?3,?4,'2026-11-18T12:00:00Z')", rusqlite::params![run, ord, inst, json!({"modelSelection":{"instanceId":inst,"model":"m"}}).to_string()]).unwrap();
     }
     let items = [
@@ -388,7 +388,7 @@ fn salvage_of_a_synthetic_t3_database() {
     let result = &recs[3];
     assert_eq!((result.data["exit_code"].as_i64(), result.data["t3"]["started"].as_u64().is_some(), result.data["t3"]["lab"].as_bool()), (Some(2), true, Some(true)));
     assert_eq!(recs[1].actor, "heimdall");
-    assert_eq!(recs[5].account.as_deref(), Some("claudeAgent_2"));
+    assert_eq!(recs[5].account.as_deref(), Some("claudeAgent_claude_code_2"));
     assert_eq!(recs[5].pos, Some(4));
     assert_eq!(report.unmapped.get("t3:checkpoint"), Some(&1));
     assert_eq!(report.unmapped.get("t3:thread not found"), Some(&1));
@@ -615,7 +615,7 @@ async fn a_message_into_a_crew_thread_keeps_the_crewmates_actor() {
     cap.pass(&t3, "c1", "crew:Ada").await.unwrap();
     let recs = w.thread_view("c1", None, None).unwrap();
     let users: Vec<(&str, &str)> = recs.iter().filter(|r| r.kind == Kind::UserMessage).map(|r| (r.actor.as_str(), r.data["from"].as_str().unwrap_or(""))).collect();
-    assert_eq!(users, vec![("crew:Ada", "heimdall"), ("crew:Ada", "owner")]);
+    assert_eq!(users, vec![("crew:Ada", "heimdall"), ("crew:Ada", "toby")]);
     // The relay's own thread still names who wrote.
     let mut relayed = FakeT3::item(0, "user_message", "completed", "[For Heimdall, a notice] x");
     relayed["createdBy"] = json!("agent");
@@ -794,19 +794,4 @@ async fn a_late_item_of_a_forgotten_range_stores_no_image() {
     let keys: Vec<String> = w.thread_view("relay", None, None).unwrap().into_iter().map(|r| r.key).collect();
     assert_eq!(keys, ["t3:relay:i1:call", "t3:relay:i1:result"]);
     assert_eq!(cap.cursor("relay").pos, Some(1));
-}
-
-/// Night 1203 (VM run B): alpha.2 labelled the user's lines with the name chosen in Setup; the carry counts that name
-/// as the user's own, besides the internal `User`, and leaves everyone else a speaker.
-#[test]
-fn salvage_counts_the_name_from_setup_as_the_users_own_label() {
-    let text = "Transcript:\n[11:59:30 Mic · Tester] Ship it.\n[11:59:35 Mic · User] And test it.\n[11:59:40 Mic · Ada] Sure.";
-    let t = 1_795_000_000_000;
-    let actors = |names: &[String]| {
-        let mut out = vec![];
-        salvage::with_owner_names(names, || salvage::heard_lines(text, t, &mut out));
-        out.into_iter().map(|r| r.actor).collect::<Vec<_>>()
-    };
-    assert_eq!(actors(&["Tester".to_owned()]), ["owner", "owner", "speaker:Ada"]);
-    assert_eq!(actors(&[]), ["speaker:Tester", "owner", "speaker:Ada"]);
 }

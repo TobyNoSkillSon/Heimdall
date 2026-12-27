@@ -47,7 +47,7 @@ struct Sink {
     /// The next byte starts a line (it gets the time).
     line_start: bool,
     clock: fn() -> String,
-    /// The last whole line written, when it repeats ("repeated identical log lines must collapse
+    /// The last whole line written, when it repeats (Toby, 1 Nov: "repeated identical log lines must collapse
     /// everywhere … one line with a count").
     last_line: Option<Vec<u8>>,
     /// Copies of `last_line` held back since `since`, written as one count line.
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(real.len(), "2026-10-19 18:48:32.123 ".len(), "{real}");
         assert_eq!(&real[4..5], "-");
     }
-    /// "repeated identical log lines must collapse everywhere … one line with a count" (31 Oct 22:21:
+    /// Toby, 1 Nov: "repeated identical log lines must collapse everywhere … one line with a count" (31 Oct 22:21:
     /// one failure logged 1,000+ times in 90 s).
     #[test]
     fn identical_lines_collapse_into_one_count_line() {

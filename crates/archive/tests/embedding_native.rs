@@ -236,22 +236,17 @@ for line in sys.stdin:
 "#;
 
 struct Fake { _dir: tempfile::TempDir, models: PathBuf, native: PathBuf }
-/// The fake worker's interpreter: HEIMDALL_TEST_PYTHON, else the first `python3` on PATH.
-/// Never /usr/bin/python3 (Xcode's 3.9 stub). Missing → the test fails with a clear message.
+/// The fake worker's interpreter: HEIMDALL_TEST_PYTHON, else Homebrew python3, else python3 in PATH.
 fn python() -> PathBuf {
-    let path = std::env::var_os("HEIMDALL_TEST_PYTHON").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|d| d != Path::new("/usr/bin"))
-            .map(|d| d.join("python3"))
-            .find(|p| p.is_file())
-            .unwrap_or_default()
-    });
-    assert!(path.is_file(), "fake embedding worker needs a Python: set HEIMDALL_TEST_PYTHON or put python3 on PATH (found {:?})", path);
-    // A wrapper script cannot be a shebang interpreter: use the binary it runs.
-    let out = Command::new(&path).args(["-I", "-c", "import sys; print(sys.executable)"]).output().expect("run the test Python");
-    let real = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    assert!(real.is_file(), "{} names no interpreter: {:?}", path.display(), out);
-    real
+    if let Some(p) = std::env::var_os("HEIMDALL_TEST_PYTHON").map(PathBuf::from) {
+        assert!(p.is_file(), "fake embedding worker needs a Python: set HEIMDALL_TEST_PYTHON (looked for {})", p.display());
+        return p;
+    }
+    for cand in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+        let p = PathBuf::from(cand);
+        if p.is_file() { return p; }
+    }
+    panic!("fake embedding worker needs a Python: set HEIMDALL_TEST_PYTHON");
 }
 fn fake(extra: &str) -> Fake {
     use std::os::unix::fs::PermissionsExt;
@@ -484,7 +479,7 @@ fn indexer_groups_same_kind_chunks_one_group_per_limit_and_isolates_failures() -
     for i in 0..7u64 {
         let (start, end) = (S + i * 3 * S, 2 * S + i * 3 * S);
         let text = if i == 2 { "this one is broken" } else { "plain words here" };
-        db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,?3,'mic','User',?4,?5,?6,'[]')",
+        db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,?3,'mic','Toby',?4,?5,?6,'[]')",
             params![sid, format!("u{i}"), ((WALL + end) / 1_000_000) as i64, start as i64, end as i64, text])?;
         timeline::utterance(&db, sid, &format!("u{i}"))?;
     }
@@ -523,7 +518,7 @@ fn indexer_without_grouping_keeps_one_chunk_per_call() -> Result<()> {
     store::create_segment(&db, sid, "capture", WALL, 0, "native")?;
     for i in 0..3u64 {
         let (start, end) = (S + i * 3 * S, 2 * S + i * 3 * S);
-        db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,?3,'mic','User',?4,?5,'words','[]')",
+        db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,?3,'mic','Toby',?4,?5,'words','[]')",
             params![sid, format!("u{i}"), ((WALL + end) / 1_000_000) as i64, start as i64, end as i64])?;
         timeline::utterance(&db, sid, &format!("u{i}"))?;
     }
@@ -558,7 +553,7 @@ fn cancel_while_starting_keeps_the_worker_and_drops_only_that_request() {
     assert_eq!(f.ops(), ["embed", "embed"]);
 }
 
-/// Backlog indexing cancels every time the user touches the Mac, and a short-budget search can
+/// Backlog indexing cancels every time Toby touches the Mac, and a short-budget search can
 /// cancel too: however often that happens during start-up, the start is never repeated.
 #[test]
 fn repeated_cancels_during_start_never_restart_it() {

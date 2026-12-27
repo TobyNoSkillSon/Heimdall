@@ -177,7 +177,7 @@ const FRAMES: &[&[&str]] = &[
 fn request_frame(normalized: &[String], end: usize) -> bool {
     FRAMES.iter().any(|f| end >= f.len() && normalized[end - f.len()..end].iter().zip(f.iter()).all(|(a, b)| a == b))
 }
-/// Verbs that open an imperative clause the user joins to a quick command with "and"/"then" ("open Safari and take a
+/// Verbs that open an imperative clause Toby joins to a quick command with "and"/"then" ("open Safari and take a
 /// screenshot", "scroll down and look at this"). A positive list: a statement's first word ("we", "everything",
 /// "when") never joins.
 fn imperative_verb(w: &str) -> bool {
@@ -851,7 +851,7 @@ mod tests {
             assert!(PhraseMatcher::default().observe_utterance("mic", "x", &words(text, 0), true).is_empty(), "{text}");
         }
     }
-    /// Night review D4: the user's own microphone lines from the archive (12–20 Oct). A quick command fires in command
+    /// Night review D4: Toby's own microphone lines from the archive (12–20 Oct). A quick command fires in command
     /// position; the same words inside a statement do not. Each line is verbatim from the transcript, except the two "my screen" variants.
     #[test]
     fn archive_lines_fire_only_as_commands() {
@@ -862,7 +862,7 @@ mod tests {
             ("Take a look at it.", "take a look"),
             ("Take a screenshot again.", "take a screenshot"),
             ("Yo, look at this.", "look at this"),
-            ("Oh shit, yeah, Morgen found it. Look at this.", "look at this"),
+            ("Oh shit, yeah, Fosta found it. Look at this.", "look at this"),
             ("Hello, take a screenshot.", "take a screenshot"),
             ("Uh look at this.", "look at this"),
             ("Hey, take a screenshot.", "take a screenshot"),
@@ -882,7 +882,7 @@ mod tests {
             ("Okay take a look at my screen", "look at my screen"),
         ];
         let silent: &[&str] = &[
-            // 20 Oct 18:39:46, to Morgan (the stuck-island bug note's heard cue).
+            // 20 Oct 18:39:46, to Foster (the stuck-island bug note's heard cue).
             "9 billion. Yeah, I mean 9 billion are suck anyway. But yeah, like like like he literally figured out that the PP people on the forum, they complain that this entire family is benchmark max, you know? So yeah, I wouldn't even look at this. Yeah, Heimdal, we are not doing this.",
             // 20 Oct 19:14:43.
             "Do we send images to the decider right now? Uh, especially when we uh like when I take a screenshot for him to decide whether to send it or not? I think we do, right?",
@@ -893,7 +893,7 @@ mod tests {
             "I don't know, like I just always look at this that's, you know, unless my salary depends on like how",
             "Okay, there is a little bit of a um animation problem, so like when the look at the screen.",
             "on the edges, for example, when I say look at this, or like use some commands that there is like the edges of the screen",
-            // 16 Oct, showing Morgan his screen on the call.
+            // 16 Oct, showing Foster his screen on the call.
             "So you can look at this",
             "We should take a look at my screen later",
         ];

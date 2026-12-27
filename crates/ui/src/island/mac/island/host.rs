@@ -82,7 +82,7 @@ impl Place {
         (self.center_x - w / 2.0, self.top - h, w, h)
     }
 
-    /// The user's 16" MacBook Pro, placed far off every display (checks and renders: nothing reaches the screen).
+    /// Toby's 16" MacBook Pro, placed far off every display (checks and renders: nothing reaches the screen).
     pub(crate) fn offscreen() -> Place {
         Place { display: Display::MBP16, center_x: -60_000.0, top: 60_000.0, id: 0 }
     }
@@ -197,6 +197,7 @@ pub(crate) struct Host {
     /// The native text fields (the Other rows, the composer) and the digit keys the card on screen has registered.
     pub(crate) fields: Fields,
     digits: usize,
+    requested_digits: usize,
     /// Where the press began (screen points), for a drag that pulls the reply down or up.
     pressed_at: Option<NSPoint>,
     /// A swipe down over the notch at rest, in points, and when it last moved.
@@ -357,6 +358,7 @@ impl Host {
             pressed_source: crate::island::click_source::EventSource::NONE,
             fields: Fields::default(),
             digits: 0,
+            requested_digits: 0,
             pressed_at: None,
             swipe: (0.0, None),
             pull_from: None,
@@ -396,7 +398,7 @@ impl Host {
         self.view.setFrame(rect(0.0, 0.0, w, h));
     }
 
-    /// The island moves to the display the user is on (when it starts showing): drawing mode's display, else the display
+    /// The island moves to the display Toby is on (when it starts showing): drawing mode's display, else the display
     /// the islands are locked to, else the pointer's.
     fn follow_pointer(&mut self, mtm: MainThreadMarker) {
         self.move_to(mtm, None);
@@ -450,7 +452,12 @@ impl Host {
             return;
         }
         let screens = NSScreen::screens(mtm);
-        let infos: Vec<ScreenInfo> = screens.iter().map(|s| ScreenInfo::of(&s)).collect();
+        let mut infos: Vec<ScreenInfo> = screens.iter().map(|s| ScreenInfo::of(&s)).collect();
+        // The lock matches the names the menu lists, read live: twins numbered by the panel, not by the order macOS
+        // connected them (bug 2026-12-14T17-41-33).
+        for (info, name) in infos.iter_mut().zip(crate::islands_display::screen_names(mtm)) {
+            info.name = name;
+        }
         let lock = locked();
         let place = match choose_display(&infos, self.pinned, lock.as_deref(), keep) {
             Some(id) => infos.iter().find(|s| s.id == id).map(Place::from_info),
@@ -495,7 +502,7 @@ impl Host {
         }
         // ---- end night1206 secret ----
         // Night 1111 [input]: the lock swaps the composer's field (or a secret's Return swaps it back): the keyboard
-        // goes to the new field, not back to the app the user was in.
+        // goes to the new field, not back to the app Toby was in.
         if matches!(ev, Event::Click(Target::ComposerLock) | Event::SecretSent(_)) {
             self.fields.composer_switching();
         }
@@ -556,7 +563,7 @@ impl Host {
         B_AFTER_NS.store(ta.elapsed().as_nanos() as u64, Relaxed);
     }
 
-    /// ⌃⌘H: pulls the conversation down as the user's and puts the keyboard in its composer once the composer is placed.
+    /// ⌃⌘H: pulls the conversation down as Toby's and puts the keyboard in its composer once the composer is placed.
     /// Pressed again while his conversation is open, however it opened (⌃⌘H, a click) and wherever the keyboard is,
     /// it pulls it up (bug note 2026-10-26T19-14-21-2: "I should be just able to open the island whenever I want").
     /// A pull-down an agent's note opened becomes his conversation, with the keyboard; one hidden under the reader or
@@ -570,6 +577,14 @@ impl Host {
         self.apply(Event::OpenChat);
         if !self.island.reply_open() {
             self.fields.cancel_focus();
+        }
+    }
+
+    /// Recheck a stationary card on activation, without redrawing or touching its answers.
+    pub(super) fn refresh_digits(&mut self, mtm: MainThreadMarker) {
+        if !self.offscreen {
+            self.requested_digits = self.island.card_keys();
+            self.digits = sync_digits(self.digits, self.requested_digits, mtm);
         }
     }
 
@@ -650,7 +665,7 @@ impl Host {
                 _ => self.fields.hide(),
             }
             // A field that had the keyboard left (sent, pulled up): the click target gives the keyboard back to the app
-            // the user was in. Ordering the non-activating panel out does that; it comes straight back for the notch's
+            // Toby was in. Ordering the non-activating panel out does that; it comes straight back for the notch's
             // target, without the keyboard.
             if self.fields.take_released() && self.control.isKeyWindow() {
                 self.control.orderOut(None);
@@ -660,9 +675,9 @@ impl Host {
                 }
             }
             // Every live frame, not only at rest: a tab change or a close during a motion releases or takes its digits
-            // at once (the user: the keys follow the card's current tab).
-            if !self.offscreen {
-                self.digits = sync_digits(self.digits, self.island.card_keys(), mtm);
+            // at once (Toby: the keys follow the card's current tab).
+            if self.requested_digits != self.island.card_keys() {
+                self.refresh_digits(mtm);
             }
         }
         if self.lab_log.is_some() {
@@ -1015,7 +1030,7 @@ impl Host {
                 let card = matches!(a, Target::AskPick { .. } | Target::AskSend(_));
                 let by_hand = crate::island::click_source::real_click(&down, &source);
                 if card && !by_hand {
-                    eprintln!("island: a click on {a:?} is not User's own pointer (press: {}; release: {}): it grants nothing", down.describe(), source.describe());
+                    eprintln!("island: a click on {a:?} is not the user's own pointer (press: {}; release: {}): it grants nothing", down.describe(), source.describe());
                 }
                 self.apply(if card && by_hand { Event::HardwareClick(a) } else { Event::Click(a) });
             }
@@ -1088,6 +1103,7 @@ pub(crate) fn dispatch(o: Output) {
         Output::PullOut { text, notes } => emit(UiAction::PullOut { text, notes }),
         Output::PersonaBack => emit(UiAction::PersonaEnd),
         Output::PersonaTyped(text) => emit(UiAction::PersonaTyped(text)),
+        Output::NotchOpened(id) => emit(UiAction::NotchOpened(id)),
         Output::StopSpeech => emit(UiAction::StopSpeaking),
         Output::Secret(secret) => emit(UiAction::Secret(secret)),
         Output::AskSecret { id, secret } => emit(UiAction::AskSecret { request_id: id, secret }), // night1206 secret
@@ -1308,7 +1324,7 @@ mod pointer_tests {
 mod display_tests {
     use super::{choose_display, Place, ScreenInfo};
 
-    /// The user's 16" MacBook Pro (notch 185 × 32: menu bar areas of 771.5 pt each side) with its frame's origin at (x, y).
+    /// Toby's 16" MacBook Pro (notch 185 × 32: menu bar areas of 771.5 pt each side) with its frame's origin at (x, y).
     fn mbp(x: f64, y: f64) -> ScreenInfo {
         ScreenInfo { id: 1, name: "Built-in Retina Display".into(), frame: (x, y, 1728.0, 1117.0), inset: 32.0, aux: (771.5, 771.5), scale: 2.0 }
     }
@@ -1370,7 +1386,22 @@ mod display_tests {
         assert_eq!(choose_display(&both, None, None, Some(1)), Some(1), "re-anchoring keeps its display");
     }
 
-    /// Morgan item 3 (3 Dec): at every scaling System Settings offers (14" and 16", "Larger Text" to "More Space",
+    /// Bug 2026-12-14T17-41-33: locked to one of two identical panels, the island goes to that panel by the number
+    /// its identity gives it, wherever macOS lists it; the built-in display and Follow Cursor are unchanged.
+    #[test]
+    fn a_lock_on_one_of_twin_panels_finds_that_panel() {
+        let dell = |id: u32, name: &str, x: f64| ScreenInfo { id, name: name.into(), frame: (x, 0.0, 2560.0, 1440.0), inset: 0.0, aux: (0.0, 0.0), scale: 2.0 };
+        let both = [mbp(0.0, 0.0), dell(7, "DELL U2723QE (2)", 1728.0), dell(8, "DELL U2723QE (1)", 4288.0)];
+        assert_eq!(choose_display(&both, None, Some("DELL U2723QE (1)"), None), Some(8));
+        assert_eq!(choose_display(&both, None, Some("DELL U2723QE (2)"), None), Some(7));
+        assert_eq!(choose_display(&both, None, Some("Built-in Retina Display"), None), Some(1));
+        assert_eq!(choose_display(&both, None, None, None), None, "Follow Cursor: the pointer's display");
+        // The twin unplugged: the lock on it is not handed to the other panel; the island follows the pointer.
+        let one = [mbp(0.0, 0.0), dell(7, "DELL U2723QE", 1728.0)];
+        assert_eq!(choose_display(&one, None, Some("DELL U2723QE (1)"), None), None);
+    }
+
+    /// Foster item 3 (3 Dec): at every scaling System Settings offers (14" and 16", "Larger Text" to "More Space",
     /// and external displays), the island reads the display as AppKit reports it at that scaling: its notch in that
     /// scaling's points, its window hung from the top edge, centred on the notch and wholly inside the display, and the
     /// deepest shape it lays out inside that window.

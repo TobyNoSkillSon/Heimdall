@@ -961,7 +961,7 @@ fn foreign_alike(expected: &str, actual: &str) -> bool {
     row[y.len()] <= 1
 }
 /// `parts` (two to `MAX_PARTS` words) heard as the single word `whole`, or the reverse: a compound written as one word
-/// or several ("pull down"/"pulldown", "13 51"/"1351", "OneForAll"/"one for all", "DFlash2"/"D Flash 2"). Number words
+/// or several ("pull down"/"pulldown", "13 51"/"1351", "AllForOne"/"all for one", "DFlash2"/"D Flash 2"). Number words
 /// were turned into digits by `words`, so a digit part is also tried spelled out ("every one" is "every 1" here).
 /// Without a number or negation, the joined spelling may also sound alike ("a Vercel" heard as "Aversel").
 fn joined(parts: &[String], whole: &str) -> bool {
@@ -1193,7 +1193,7 @@ fn polish_glued(parts: &[String], whole: &str, names: &HashSet<String>) -> bool 
     })
 }
 /// A name written as one word of several ("TobyNoSkillSon", a handle) heard as its parts, one of them spelled by sound
-/// ("the user No Skilson", "the user or no Skillsun", "the user no skills and"; 9 Nov 11:58 to 13:22: four sentences went to the
+/// ("Toby No Skilson", "Toby or no Skillsun", "Toby no skills and"; 9 Nov 11:58 to 13:22: four sentences went to the
 /// lighter voice). Only a mixed-case or capitalised name of the expected text (`proper_nouns`), of eight letters or more,
 /// heard as two to `MAX_PARTS` plain words whose joined sound is at most one sound from the name's: the parts may hold
 /// "no" or "and", which belong to the name, never a digit.
@@ -1213,7 +1213,7 @@ fn name_split(parts: &[String], whole: &str, names: &HashSet<String>) -> bool {
         _ => false,
     }
 }
-/// The most words one compound may be heard as ("one for all").
+/// The most words one compound may be heard as ("all for one").
 const MAX_PARTS: usize = 4;
 /// Words the recognizer writes for one another: homophones, and a word said in full that it writes short.
 const SAME_SPEECH: [(&str, &str); 29] = [
@@ -1639,9 +1639,9 @@ pub fn check(expected: &str, transcript: &str) -> Value {
     let unit_after_number = |w: &[String], at: usize| unit_after_number(w, at) || carried(w, at);
     let spoken = |w: &[String]| (0..w.len()).filter(|&k| !unit_after_number(w, k) && w[k] != RANGE).map(|k| w[k].clone()).collect::<Vec<_>>();
     // Edit distance in words, where the recognizer's other spellings of what was said cost nothing: a compound
-    // written as one word or up to four ("pull-down"/"pulldown", "13 51"/"1351", "OneForAll"/"one for all"), a Roman
+    // written as one word or up to four ("pull-down"/"pulldown", "13 51"/"1351", "AllForOne"/"all for one"), a Roman
     // numeral, an inflected ending (`near`) and a word that sounds the same (`sounds_alike`: "cache"/"cash"). Measured
-    // 18–19 Oct: each of these rejected all three Jarvis takes of a correctly spoken sentence and switched the user's
+    // 18–19 Oct: each of these rejected all three Jarvis takes of a correctly spoken sentence and switched Toby's
     // reply to the lighter voice.
     let names = proper_nouns(expected);
     let mut costs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
@@ -1987,7 +1987,7 @@ pub fn keepable(evidence: &Value) -> Option<usize> {
         .all(|e| e["kind"] == "substitution" && !meaning_changed(&e["expected"], &e["actual"]))
         .then_some(edits.len())
 }
-/// How far a take is from the sentence, for the last resort (bug note 2026-11-27T13-08-22, Drama 3
+/// How far a take is from the sentence, for the last resort (bug note 2026-11-27T13-08-22, Toby 27 Nov 13:08: Drama 3
 /// speaks every sentence, and a voice never changes mid-reply): once every retry is spent and no take is `keepable`,
 /// Jarvis says the heard take that scores lowest rather than hand the sentence to the lighter voice. Its wrong, dropped
 /// and added words, two more for a cut end and two more for a repeat; an accepted take (its verdict came too late) is
@@ -2276,7 +2276,7 @@ mod tests {
         }
     }
     /// The recognizer's transcripts of correctly spoken Jarvis takes that rejected all three attempts on 18–19 Oct and
-    /// switched the user's reply to the lighter voice (archive `drama3` sentence_coverage records), plus one that cost a
+    /// switched Toby's reply to the lighter voice (archive `drama3` sentence_coverage records), plus one that cost a
     /// retry. Each is the same speech written another way.
     #[test]
     fn other_spellings_of_the_same_speech_are_accepted() {
@@ -2339,10 +2339,10 @@ mod tests {
              "The top bar shows the max GPU and memory load plus tokens used today."),
             ("It also has to confirm or refute your bet on DFlash2 and keep the reply short.",
              "It also has to confirm or refute your bet on D Flash 2 and keep the reply short."),
-            ("The one thing I held back is deleting OneForAll since that can't be undone.",
-             "The one thing I held back is deleting one for all, since that can't be undone."),
-            ("It will delete OneForAll's weights build files and caches and archive the code notes and results.",
-             "It will delete one for all's weights build files and caches and archive the code notes and results."),
+            ("The one thing I held back is deleting AllForOne since that can't be undone.",
+             "The one thing I held back is deleting all for one, since that can't be undone."),
+            ("It will delete AllForOne's weights build files and caches and archive the code notes and results.",
+             "It will delete all for one's weights build files and caches and archive the code notes and results."),
             ("The ones that look good are built like Linear a Vercel dashboard or Apple's widget grid.",
              "The ones that look good are built like Linear Aversel dashboard or Apple's widget grid."),
             ("The ones that look good are built like Linear a Vercel dashboard or Apple's widget grid.",
@@ -2379,7 +2379,7 @@ mod tests {
             ("I will not ever delete the archive for you.", "I will never delete the archive for you."),
             ("It will test the last 1000 characters to see which length wakes me.", "It will test the last 1,001 characters to see which length wakes me."),
             // A compound with a part missing is not the compound.
-            ("The one thing I held back is deleting OneForAll today.", "The one thing I held back is deleting all for today."),
+            ("The one thing I held back is deleting AllForOne today.", "The one thing I held back is deleting all for today."),
         ] {
             let r = check(expected, heard);
             assert_eq!(r["accepted"], false, "{expected} / {heard}: {r}");
@@ -2478,7 +2478,7 @@ mod tests {
     #[test]
     fn punctuation_case_apostrophes_and_numbers_are_shared() {
         assert_eq!(
-            check("It's ready User.", "IT’S READY, USER!")["accepted"],
+            check("It's ready Toby.", "IT’S READY, TOBY!")["accepted"],
             true
         );
         assert_eq!(words("twenty eight"), words("28"));
@@ -2680,7 +2680,7 @@ mod night_log_tests {
             assert_eq!(check(expected, heard)["accepted"], true, "{expected} / {heard}: {}", check(expected, heard));
         }
     }
-    /// Bug note 2026-11-17T14-48-55 (14:48, the reply the user was screen-recording): the second sentence went to the
+    /// Bug note 2026-11-17T14-48-55 (14:48, the reply Toby was screen-recording): the second sentence went to the
     /// lighter voice after three takes heard "version 7's" for "version seven's"; the first, with "the 7th" and "the
     /// 15th", passes however the recognizer writes its ordinals. Both stay on Jarvis.
     #[test]
@@ -3151,21 +3151,21 @@ mod sweep_1110_tests {
     fn a_handle_heard_as_its_parts_is_the_name() {
         // 9 Nov 12:14 (three takes), 13:02 (three), 13:22 (two of three), 11:58 (three).
         for (expected, heard) in [
-            ("MayaNoSkillSon is the light elf building in the open.", "Maya No Skilson is the light elf building in the open."),
-            ("MayaNoSkillSon is the light elf building in the open.", "Maya No Skillzen is the light elf building in the open."),
-            ("MayaNoSkillSon is the light elf building in the open.", "Maya no skillzon is the light elf building in the open."),
-            ("The card asks whether to upload the white one to MayaNoSkillSon and the black one to SkillfulMaya.",
-                "The card asks whether to upload the white one to Maya No Skilson and the black one to Skillful Maya."),
-            ("MayaNoSkillSon has the cleaned up white astronauts still with the blue check, and SkillfulMaya has the black twin.",
-                "Maya no skills and has the cleaned up white astronauts still with the blue check, and skillful Maya has the black twin."),
-            ("All without Maya or NoSkillSon in them.", "All without Maya or no Skillsun in them."),
+            ("TobyNoSkillSon is the light elf building in the open.", "Toby No Skilson is the light elf building in the open."),
+            ("TobyNoSkillSon is the light elf building in the open.", "Toby No Skillzen is the light elf building in the open."),
+            ("TobyNoSkillSon is the light elf building in the open.", "Toby no skillzon is the light elf building in the open."),
+            ("The card asks whether to upload the white one to TobyNoSkillSon and the black one to SkillfulToby.",
+                "The card asks whether to upload the white one to Toby No Skilson and the black one to Skillful Toby."),
+            ("TobyNoSkillSon has the cleaned up white astronauts still with the blue check, and SkillfulToby has the black twin.",
+                "Toby no skills and has the cleaned up white astronauts still with the blue check, and skillful Toby has the black twin."),
+            ("All without Toby or NoSkillSon in them.", "All without Toby or no Skillsun in them."),
         ] {
             assert_eq!(check(expected, heard)["accepted"], true, "{expected} / {heard}: {}", check(expected, heard));
         }
         // Not a name in the text: plain words heard as other words still fail, and a name is no licence to drop words.
-        assert_eq!(check("Maya is not skilled at this.", "Maya is no skilled at this.")["accepted"], false);
-        assert_eq!(check("MayaNoSkillSon is the light elf building in the open.", "Maya is the light elf building in the open.")["accepted"], false);
-        assert_eq!(check("MayaNoSkillSon is the light elf building in the open.", "Maya No Killer is the light elf building in the open.")["accepted"], false);
+        assert_eq!(check("Toby is not skilled at this.", "Toby is no skilled at this.")["accepted"], false);
+        assert_eq!(check("TobyNoSkillSon is the light elf building in the open.", "Toby is the light elf building in the open.")["accepted"], false);
+        assert_eq!(check("TobyNoSkillSon is the light elf building in the open.", "Toby No Killer is the light elf building in the open.")["accepted"], false);
     }
 
     #[test]
@@ -3456,7 +3456,7 @@ mod sweep_1110_tests {
             assert_eq!(v["accepted"], false, "{expected} / {heard}: {v}");
         }
     }
-    /// Voice-drop sweep 14 Nov: false rejections that each left the user 8-17 s of silence mid-reply ("an" heard "and" at
+    /// Voice-drop sweep 14 Nov: false rejections that each left Toby 8-17 s of silence mid-reply ("an" heard "and" at
     /// 13:51 and 19:08, "or" heard "all" at 19:08, "c" heard "see" at 15:18, "T3.codes" heard "T3 dot codes" at 15:22).
     #[test]
     fn sweep_1115_function_words_letter_names_and_a_dotted_name_pass() {

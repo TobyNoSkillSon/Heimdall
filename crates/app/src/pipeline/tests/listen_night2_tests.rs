@@ -1,6 +1,6 @@
 //! Night review 20→21 Oct, listen part, end to end through the real `Pipeline` with stubbed models: words after a
 //! capture gap reach the agent (L1), quick-command phrases inside statements raise no cue (D4), a heard cue always
-//! leaves the island (I1), and triggers during a call wait for d1 (D3). Lines are the user's own from the 20 Oct archive.
+//! leaves the island (I1), and triggers during a call wait for d1 (D3). Lines are Toby's own from the 20 Oct archive.
 use super::plumbing_tests::{rig, turn, Detect};
 use super::*;
 use std::time::Duration;
@@ -62,8 +62,8 @@ fn words_after_a_capture_gap_reach_the_agent_as_text() {
     assert_eq!(gap["decision"]["given_to_agent"], true);
 }
 
-/// D4: the 18:39:46 line to Morgan raised a "look at this" cue; the 19:14:43 line a "take a screenshot" cue. Inside a
-/// statement neither phrase is a command now: no candidate, no heard glyph. The user's own command still is.
+/// D4: the 18:39:46 line to Foster raised a "look at this" cue; the 19:14:43 line a "take a screenshot" cue. Inside a
+/// statement neither phrase is a command now: no candidate, no heard glyph. Toby's own command still is.
 #[test]
 fn command_phrases_inside_statements_raise_no_heard_cue() {
     let (_t, mut a, mic) = rig(false);
@@ -109,7 +109,7 @@ fn a_verdict_after_its_turn_ended_drops_the_heard_cue() {
     assert!(records(&a).iter().any(|r| r.kind == "command_decision" && r.payload["reason"] == "turn_ended_before_verdict"));
 }
 
-/// D3 (20 Oct, Discord call with Morgan) made mentions in a call wait for d1. Night 1115 ("You
+/// D3 (20 Oct, Discord call with Foster) made mentions in a call wait for d1. Night 1115 (Toby 14 Nov 19:03: "You
 /// shouldn't be less reactive because we are on the call"): his name wakes at once in a call as off it, whatever d1
 /// says, and nothing waits for d1's verdict (no `call_gate`).
 #[test]
@@ -134,11 +134,11 @@ fn during_a_call_his_name_wakes_at_once_as_off_a_call() {
     a.agent.as_ref().unwrap().barrier().unwrap();
     let all = decisions(&a);
     let outcome = |d: &serde_json::Value| (d["outcome"].as_str().unwrap_or("").to_string(), d["trigger"].as_str().map(str::to_string), d["call_gate"]["wakes"].as_bool());
-    let owner: Vec<_> = all.iter().filter(|d| d["audio"]["source_id"] == mic.as_str()).map(outcome).collect();
-    assert_eq!(owner, [
+    let toby: Vec<_> = all.iter().filter(|d| d["audio"]["source_id"] == mic.as_str()).map(outcome).collect();
+    assert_eq!(toby, [
         ("send".into(), Some("name".into()), None),
         ("send".into(), Some("name".into()), None),
         ("send".into(), Some("name".into()), None),
         ("send".into(), Some("name".into()), None),
-    ], "{owner:#?}");
+    ], "{toby:#?}");
 }

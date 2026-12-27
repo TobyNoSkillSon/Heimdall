@@ -59,7 +59,7 @@
                 let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let summary = body.to_string().contains("<conversation>");
                 seen.lock().unwrap().push(body);
-                if summary { anthropic_sse(&format!("## Goal\nOwner keeps Heimdall running. The release codeword is {MARK}."), 90_000) } else { anthropic_sse("LAB_OK", 3_000) }
+                if summary { anthropic_sse(&format!("## Goal\nToby keeps Heimdall running. The release codeword is {MARK}."), 90_000) } else { anthropic_sse("LAB_OK", 3_000) }
             }
         })).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
@@ -151,7 +151,7 @@
         let runtime = start(&data, &session, true)?;
         // Archived as the pipeline records speech while the agent is off.
         let archive = heimdall_archive::store::open(&crate::archive::store_root(&session))?;
-        for (id, minutes, source_id, source, speaker, text) in [("old", 50, "mic:x", "Shure MV7i", "User", "said long ago"), ("k", 12, "app:discord", "Discord", "Dave", "the build is green"), ("t", 1, "mic:x", "Shure MV7i", "User", "ship it tonight")] {
+        for (id, minutes, source_id, source, speaker, text) in [("old", 50, "mic:x", "Shure MV7i", "Toby", "said long ago"), ("k", 12, "app:discord", "Discord", "Kuba", "the build is green"), ("t", 1, "mic:x", "Shure MV7i", "Toby", "ship it tonight")] {
             archive.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(1,?1,?2,?3,?4,?5,0,0,?6,'[]','[]','{}')",
                 rusqlite::params![id, (agent::now_ms() - minutes * 60_000) as i64, source_id, source, speaker, text])?;
         }
@@ -169,8 +169,8 @@
         let context = lines.iter().position(|l| l["type"] == "custom_message" && l["customType"] == "heimdall_context").context("catch-up not in the session")?;
         assert!(compaction < context, "compaction must come before the catch-up");
         let text = lines[context]["content"].as_str().unwrap_or_default();
-        // Each line carries the clock time it was heard: `[HH:MM:SS Discord · Dave] …`.
-        assert!(text.contains(" Discord · Dave] the build is green") && text.contains(" Mic · User] ship it tonight") && !text.contains("said long ago"), "{text}");
+        // Each line carries the clock time it was heard: `[HH:MM:SS Discord · Kuba] …`.
+        assert!(text.contains(" Discord · Kuba] the build is green") && text.contains(" Mic · User] ship it tonight") && !text.contains("said long ago"), "{text}");
         assert!(!lines[compaction..].iter().any(|l| l["message"]["role"] == "assistant"), "no reply to the catch-up");
         let summary = lines[compaction]["summary"].as_str().unwrap_or_default().to_owned();
         assert!(summary.contains(MARK));
@@ -205,7 +205,7 @@
         Ok(())
     }
 
-    /// Acceptance on the user's real conversation (a copy; the profile is never written): the production start path
+    /// Acceptance on Toby's real conversation (a copy; the profile is never written): the production start path
     /// with Haiku 5.5 on the real OpenCode Go endpoint. Explicit and paid: HEIMDALL_REAL_SESSION names the session
     /// file to copy, HEIMDALL_REAL_OPENCODE_TOKEN carries a current Console access token (kept in memory only).
     /// Writes real-compaction-receipt.json beside the lab data with the summary, kept tail and request sizes.

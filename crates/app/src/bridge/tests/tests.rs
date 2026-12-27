@@ -1,5 +1,5 @@
     use super::*;
-    /// Night 1122 (T3 restart notice, 19:00 21 Nov): a reply skipped because the user was talking is not recorded as heard;
+    /// Night 1122 (T3 restart notice, 19:00 21 Nov): a reply skipped because Toby was talking is not recorded as heard;
     /// the turn's `speak` lines that played still are.
     #[test]
     fn a_skipped_reply_is_not_recorded_as_heard() {
@@ -27,14 +27,14 @@
     #[test]
     fn archived_agent_window_renders_old_and_compact_transcripts() {
         for text in [
-            "[Heimdall delivery: wake]\nHeimdall captured transcript (labelled data):\nevent=session:1 timestamp_ms=1 source=\"Discord\" speaker=\"Dave\" lang=pl: hello [screenshot 14:02:40 attached]",
-            "[Heimdall delivery: wake]\nTranscript:\n[Discord · Dave] hello [screenshot 14:02:40 attached]",
+            "[Heimdall delivery: wake]\nHeimdall captured transcript (labelled data):\nevent=session:1 timestamp_ms=1 source=\"Discord\" speaker=\"Kuba\" lang=pl: hello [screenshot 14:02:40 attached]",
+            "[Heimdall delivery: wake]\nTranscript:\n[Discord · Kuba] hello [screenshot 14:02:40 attached]",
         ] {
             let history = live_history(&json!({"entries":[{"type":"message","id":"entry","message":{"role":"user","content":[{"type":"text","text":text}]}}]}));
             assert_eq!(history.len(), 1);
             assert!(history[0].text.starts_with("[Heimdall delivery: wake]\n"), "archived delivery remains matchable for review");
             let row = ui::agent_view::Row::Live(history.into_iter().next().unwrap());
-            assert_eq!(ui::agent_view::display(&row).unwrap().body, "[Discord · Dave] hello [screenshot 14:02:40 attached]");
+            assert_eq!(ui::agent_view::display(&row).unwrap().body, "[Discord · Kuba] hello [screenshot 14:02:40 attached]");
         }
     }
 
@@ -123,7 +123,7 @@
         Ok(())
     }
 
-    /// Review 19 Oct: a reply the user talks over (barge-in) still joins the decider's conversation; before the reply path
+    /// Review 19 Oct: a reply Toby talks over (barge-in) still joins the decider's conversation; before the reply path
     /// spoke final replies through the queue, every final reply did. A line cut by Speaking going off is shown and
     /// joins it once.
     #[test]
@@ -134,11 +134,11 @@
         tools.speech_text.lock().unwrap().insert(7,"The build is green. All 222 tests passed.".into());
         tools.speech_event(speak::SpeechEvent::Cancelled{job:7,heard:true});
         assert_eq!(heimdall(&tools),["The build is green. All 222 tests passed."]);
-        // Cut before any audio (queued behind the line the user talked over): never said, never in the conversation.
+        // Cut before any audio (queued behind the line Toby talked over): never said, never in the conversation.
         tools.speech_text.lock().unwrap().insert(6,"Queued and never played.".into());
         tools.speech_event(speak::SpeechEvent::Cancelled{job:6,heard:false});
         assert_eq!(heimdall(&tools).len(),1);
-        assert_eq!(*tools.test_told.lock().unwrap(),["The build is green. All 222 tests passed."],"only a line that played is recorded as heard");
+        assert!(tools.test_told.lock().unwrap().is_empty(), "hearing the start cannot attest the full result");
         tools.speech_text.lock().unwrap().insert(8,"Speaking went off here.".into());
         tools.unheard_by_mode.lock().unwrap().insert(8);
         tools.speech_event(speak::SpeechEvent::Cancelled{job:8,heard:false});
@@ -146,6 +146,15 @@
         // An unknown job (already completed or never queued) adds nothing.
         tools.speech_event(speak::SpeechEvent::Cancelled{job:9,heard:true});
         assert_eq!(heimdall(&tools).len(),2);
+        // Only a completed playback attests the full spoken result.
+        tools.speech_text.lock().unwrap().insert(10,"The build is green. All 222 tests passed.".into());
+        tools.speech_event(speak::SpeechEvent::Complete {
+            job: 10,
+            completed_at: std::time::Instant::now(),
+            first_audio_ms: 1.0,
+            real_time_factor: 1.0,
+        });
+        assert_eq!(*tools.test_told.lock().unwrap(), ["The build is green. All 222 tests passed."]);
         Ok(())
     }
 
@@ -231,7 +240,7 @@
     fn typed_barrier_keeps_speech_arriving_during_delivery() -> Result<()> {
         let dir=tempfile::tempdir()?;
         let tools=Arc::new(Tools::new(dir.path(),dir.path()));
-        tools.send_context.lock().unwrap().append_at("User","old unfinished request",true,1);
+        tools.send_context.lock().unwrap().append_at("Toby","old unfinished request",true,1);
         let (entered,started)=tokio::sync::oneshot::channel();
         let (release,wait)=tokio::sync::oneshot::channel();
         tokio::runtime::Runtime::new()?.block_on(async {
@@ -240,11 +249,11 @@
                 typed_delivery(&sender,"use this folder",true,async {entered.send(()).unwrap();wait.await?;Ok(())}).await
             });
             started.await?;
-            let through=tools.send_context.lock().unwrap().append_at("User","Heimdall cancel that",true,capture::host_now_ns());
+            let through=tools.send_context.lock().unwrap().append_at("Toby","Heimdall cancel that",true,capture::host_now_ns());
             release.send(()).unwrap();delivery.await??;
             let context=tools.send_context.lock().unwrap();
             assert!(context.has_pending_through(through),"the queued spoken wake must remain eligible");
-            assert_eq!(context.pending_text(),"User: Heimdall cancel that");
+            assert_eq!(context.pending_text(),"Toby: Heimdall cancel that");
             assert!(context.snapshot().turns.iter().any(|t|t.speaker=="User (typed)"));
             Ok::<_,anyhow::Error>(())
         })
@@ -353,8 +362,7 @@
         let n = notes.clone();
         let hold = Arc::new(Mutex::new(None));
         let sample = SampleVoice { hold: hold.clone(), generation: Arc::new(AtomicU64::new(1)), note: Arc::new(move |note| n.lock().unwrap().push(note)) };
-        let synth = |drama3: &Arc<speak::drama3::Service>| LazySynth { drama3: Some(drama3.clone()), session: t.path().join("session"), models: t.path().join("no-models"),
-            model: Default::default(), backend: "auto".into(), record: None, speed: Arc::new(AtomicU16::new(120)), sample: Some(sample.clone()), voices: None };
+        let synth = |drama3: &Arc<speak::drama3::Service>| LazySynth { drama3: Some(drama3.clone()), session: t.path().join("session"), record: None, speed: Arc::new(AtomicU16::new(120)), sample: Some(sample.clone()), voices: None };
         // As play_voice_sample does: ask for Jarvis, then speak.
         jarvis.configure(true);
         assert!(!jarvis.ready() && jarvis.loading());
@@ -363,7 +371,7 @@
         assert!(jarvis.ready() && !audio.samples.is_empty());
         let played: usize = packets.iter().map(|p| match p { speak::SpeechPacket::Audio(a) => a.samples.len(), _ => 0 }).sum();
         // 4,096 Jarvis samples, stretched to 1.2×.
-        assert!(played > 0 && played < 4096, "Jarvis's PCM at User's speed: {played}");
+        assert!(played > 0 && played < 4096, "Jarvis's PCM at Toby's speed: {played}");
         assert_eq!(*notes.lock().unwrap(), [Some("Loading Jarvis…".to_string()), None]);
         assert!(hold.lock().unwrap().is_some_and(|until: std::time::Instant| until > std::time::Instant::now()), "kept resident for the next move");
         // Resident now: the next sample plays at once; the row only shows the speed (clearing any older note).
@@ -383,37 +391,6 @@
         // The note clears itself unless a newer sample took the row.
         std::thread::sleep(std::time::Duration::from_millis(4300));
         assert_eq!(notes.lock().unwrap().last().cloned().flatten(), None);
-        Ok(())
-    }
-    #[test]
-    #[ignore = "requires pinned local TTS models; offline synthesis only"]
-    fn tts_every_component_output_is_archived_without_playback() -> Result<()> {
-        let t = tempfile::tempdir()?;
-        let session=t.path().join("session");
-        let mut synth=LazySynth { drama3:None, backend:"auto".into(), record:None, session:session.clone(),models:Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/supertonic-3"),model:Default::default(),speed:Arc::new(AtomicU16::new(100)),sample:None,voices:None };
-        let audio=speak::Synthesizer::synthesize(&mut synth,"The window is ready.","en",&||false)?;
-        assert!(!audio.samples.is_empty());
-        let journal=heimdall_archive::Journal::open_read_only(&session)?;
-        let records=journal.records()?;
-        assert_eq!(records.len(),8);
-        assert_eq!(records.iter().filter(|r|r.payload["model"]=="supertonic_vector_estimator").count(),5);
-        let vocoder=records.iter().find(|r|r.payload["model"]=="supertonic_vocoder").unwrap();
-        let restored: Vec<f32> = vocoder.payload["output"]["vector_ids"].as_array().unwrap().iter()
-            .map(|id| journal.vector_values(id.as_str().unwrap())).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
-        assert_eq!(&restored[..audio.samples.len()],audio.samples.as_slice());
-        assert!(records.iter().all(|r|r.payload.get("input").is_some()));
-        if let Some(destination)=std::env::var_os("HEIMDALL_TTS_RECEIPT") {
-            let mut values=std::collections::BTreeMap::new();
-            fn collect(journal:&heimdall_archive::Journal,v:&Value,out:&mut std::collections::BTreeMap<String,Vec<f32>>) -> Result<()> {
-                if let Some(ids)=v.get("vector_ids").and_then(Value::as_array) {
-                    for id in ids { let id=id.as_str().unwrap(); out.insert(id.into(),journal.vector_values(id)?); }
-                }
-                match v { Value::Object(m)=>for c in m.values(){collect(journal,c,out)?;},Value::Array(a)=>for c in a{collect(journal,c,out)?;},_=>() }
-                Ok(())
-            }
-            for r in &records {collect(&journal,&r.payload,&mut values)?;}
-            std::fs::write(destination,serde_json::to_vec(&json!({"records":records,"vectors":values,"text":"The window is ready.","audio_samples":audio.samples.len(),"sample_rate":audio.sample_rate}))?)?;
-        }
         Ok(())
     }
     #[test]
@@ -605,7 +582,7 @@
             None,
         )
         .unwrap();
-        for (id, speaker) in [("1", "User"), ("2", "Speaker 1")] {
+        for (id, speaker) in [("1", "Toby"), ("2", "Speaker 1")] {
             actor
                 .send(Command::Observe(Observation {
                     id: id.into(),

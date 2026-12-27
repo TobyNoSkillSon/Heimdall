@@ -1,15 +1,17 @@
 //! The Floating Islands file protocol, Heimdall's side (night 1022). The helper (`crates/islands`) reads and writes the
-//! same files: one JSON object per island in `<root>/islands/<id>.json`, the user's clicks in `<root>/responses/`,
+//! same files: one JSON object per island in `<root>/islands/<id>.json`, Toby's clicks in `<root>/responses/`,
 //! what is on screen in `<root>/state.json`. Every read-modify-write holds the same `flock` on
 //! `islands/.write.lock` as the helper, and writes go through a hidden temp file plus rename.
 //! Contract: `docs/archive/briefs/night-1022-islands.md`.
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The islands data folder: `FLOATING_ISLANDS_DIR` when set (lab runs, tests), else
 /// `~/Library/Application Support/FloatingIslands` (shared with the helper and the `islands` CLI).
@@ -51,22 +53,55 @@ impl Root {
         out
     }
 
-    pub fn read(&self, id: &str) -> Option<Map<String, Value>> { read_object(&self.file(id)) }
+    pub fn read(&self, id: &str) -> Option<Map<String, Value>> { self.read_shared(id).map(|o| (*o).clone()) }
 
-    /// Every island on disk, by id, sorted by id.
-    pub fn all(&self) -> Vec<(String, Map<String, Value>)> {
+    pub fn read_shared(&self, id: &str) -> Option<Arc<Map<String, Value>>> { read_island_shared(&self.file(id)) }
+
+    /// Every island id on disk, sorted, without reading the files.
+    pub fn ids(&self) -> Vec<String> {
+        let Ok(dir) = fs::read_dir(self.islands()) else { return vec![] };
+        let mut out: Vec<String> = dir.flatten().filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            (!name.starts_with('.') && p.extension()?.to_str()? == "json").then(|| p.file_stem()?.to_str().map(str::to_owned))?
+        }).collect();
+        out.sort();
+        out
+    }
+
+    /// Every island on disk, by id, sorted by id, sharing cached parsed objects without cloning each map.
+    pub fn all_shared(&self) -> Vec<(String, Arc<Map<String, Value>>)> {
+        let dir_path = self.islands();
         let mut out = Vec::new();
-        let Ok(dir) = fs::read_dir(self.islands()) else { return out };
-        for e in dir.flatten() {
+        let dir = match fs::read_dir(&dir_path) {
+            Ok(d) => d,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    cache_evict_dir(&dir_path);
+                }
+                return out;
+            }
+        };
+        let mut live = HashSet::new();
+        let mut dir_ok = true;
+        for entry in dir {
+            let Ok(e) = entry else { dir_ok = false; continue; };
             let p = e.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with('.') || p.extension().and_then(|x| x.to_str()) != Some("json") { continue }
-            if let (Some(id), Some(o)) = (p.file_stem().and_then(|s| s.to_str()), read_object(&p)) {
+            live.insert(p.clone());
+            if let (Some(id), Some(o)) = (p.file_stem().and_then(|s| s.to_str()), read_island_shared(&p)) {
                 out.push((id.to_string(), o));
             }
         }
+        if dir_ok { cache_prune_dir(&dir_path, &live); }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// Every island on disk, by id, sorted by id.
+    pub fn all(&self) -> Vec<(String, Map<String, Value>)> {
+        self.all_shared().into_iter().map(|(id, o)| (id, (*o).clone())).collect()
     }
 
     /// Merge `over` into the island (creating it); `null` values remove keys. Returns the written object.
@@ -96,29 +131,46 @@ impl Root {
     }
 
     pub fn remove(&self, id: &str) -> Result<bool> {
-        match fs::remove_file(self.file(id)) {
+        let p = self.file(id);
+        cache_evict(&p);
+        match fs::remove_file(p) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// The user's clicks, oldest first, consumed (deleted) as they are read. Malformed files are deleted too.
+    /// Toby's clicks, oldest first, consumed (deleted) as they are read. Malformed files are deleted too.
+    #[cfg(test)]
     pub fn take_responses(&self) -> Vec<Map<String, Value>> {
-        let Ok(dir) = fs::read_dir(self.responses()) else { return Vec::new() };
+        let mut out = Vec::new();
+        self.consume_responses(|r| out.push(r));
+        out
+    }
+
+    pub fn consume_responses(&self, mut consume: impl FnMut(Map<String, Value>)) {
+        let Ok(dir) = fs::read_dir(self.responses()) else { return };
         let mut files: Vec<PathBuf> = dir.flatten().map(|e| e.path())
             .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json")
                 && !p.file_name().and_then(|n| n.to_str()).unwrap_or(".").starts_with('.'))
             .collect();
         // Names are `<island>-<ms>-<pid>-<n>.json`: order by the millisecond stamp, then the name.
         files.sort_by_key(|p| (response_ms(p), p.clone()));
-        let mut out = Vec::new();
         for p in files {
             let o = read_object(&p);
-            let _ = fs::remove_file(&p);
-            if let Some(o) = o { out.push(o) }
+            // Bound actions persist a request receipt before dispatch. Leave later
+            // clicks on disk across a crash, and preserve consume-first for other actions.
+            match o {
+                Some(r) if r.get("kind").and_then(Value::as_str) == Some("boundAction") => {
+                    consume(r);
+                    let _ = fs::remove_file(&p);
+                }
+                other => {
+                    let _ = fs::remove_file(&p);
+                    if let Some(r) = other { consume(r) }
+                }
+            }
         }
-        out
     }
 
     /// What the helper last reported on screen (`state.json`), by island id.
@@ -173,11 +225,167 @@ pub fn merge(base: &mut Map<String, Value>, over: &Map<String, Value>) {
     }
 }
 
-pub fn read_object(path: &Path) -> Option<Map<String, Value>> {
-    match serde_json::from_slice::<Value>(&fs::read(path).ok()?).ok()? {
-        Value::Object(o) => Some(o),
+/// File metadata that changes whenever an island JSON file is created, replaced, edited, chmodded or removed.
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64, u32);
+
+/// Upper bound on cached island objects in memory.
+const MAX_OBJECT_CACHE: usize = 512;
+/// Per-file byte admission bound: oversized island files bypass the cache and read directly from disk.
+const MAX_OBJECT_FILE_BYTES: u64 = 128 * 1024;
+/// Total source-byte admission bound across all cached island objects in memory (4 MiB).
+const MAX_OBJECT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ObjectCache {
+    entries: HashMap<PathBuf, (FileStamp, usize, Arc<Map<String, Value>>)>,
+    total_bytes: usize,
+}
+impl ObjectCache {
+    fn remove(&mut self, path: &Path) {
+        if let Some((_, bytes, _)) = self.entries.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&PathBuf) -> bool) {
+        let mut total = 0usize;
+        self.entries.retain(|p, (_, bytes, _)| {
+            if keep(p) {
+                total += *bytes;
+                true
+            } else {
+                false
+            }
+        });
+        self.total_bytes = total;
+    }
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, bytes: usize, obj: Arc<Map<String, Value>>) {
+        if bytes as u64 > MAX_OBJECT_FILE_BYTES || bytes > MAX_OBJECT_CACHE_BYTES { return; }
+        self.remove(&path);
+        if self.entries.len() >= MAX_OBJECT_CACHE || self.total_bytes.saturating_add(bytes) > MAX_OBJECT_CACHE_BYTES {
+            self.entries.clear();
+            self.total_bytes = 0;
+        }
+        self.total_bytes += bytes;
+        self.entries.insert(path, (stamp, bytes, obj));
+    }
+}
+
+static OBJECT_CACHE: Mutex<Option<ObjectCache>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: returns and resets the number of uncached disk reads + JSON parses on this thread.
+#[cfg(test)]
+pub fn take_full_reads() -> usize {
+    FULL_READS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn cache_total_bytes() -> usize {
+    OBJECT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.total_bytes)
+}
+
+enum StampLookup {
+    Cacheable(FileStamp),
+    Missing,
+    Uncacheable,
+}
+
+fn island_file_stamp(path: &Path) -> StampLookup {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(m) => {
+            if m.len() > MAX_OBJECT_FILE_BYTES {
+                return StampLookup::Uncacheable;
+            }
+            StampLookup::Cacheable((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StampLookup::Missing,
+        Err(_) => StampLookup::Uncacheable,
+    }
+}
+
+fn cache_evict(path: &Path) {
+    let mut guard = OBJECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_mut() { cache.remove(path); }
+}
+
+fn cache_evict_dir(dir: &Path) {
+    let mut guard = OBJECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_mut() { cache.retain(|p| p.parent() != Some(dir)); }
+}
+
+fn cache_prune_dir(dir: &Path, live: &HashSet<PathBuf>) {
+    let mut guard = OBJECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_mut() {
+        cache.retain(|p| {
+            if p.parent() != Some(dir) { return true; }
+            let is_regular_island = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.starts_with('.') && n.ends_with(".json"));
+            !is_regular_island || live.contains(p)
+        });
+    }
+}
+
+fn read_object_with_len(path: &Path) -> Option<(usize, Map<String, Value>)> {
+    #[cfg(test)]
+    FULL_READS.with(|c| c.set(c.get() + 1));
+    let bytes = fs::read(path).ok()?;
+    let len = bytes.len();
+    match serde_json::from_slice::<Value>(&bytes).ok()? {
+        Value::Object(o) => Some((len, o)),
         _ => None,
     }
+}
+
+/// Reads and parses a JSON object from `path` directly from disk without touching the island object cache.
+pub fn read_object_uncached(path: &Path) -> Option<Map<String, Value>> {
+    read_object_with_len(path).map(|(_, o)| o)
+}
+
+/// Reads an island JSON object from `path`, reusing a metadata-validated parsed `Arc<Map>` when the file's
+/// `(dev, ino, len, mtime, ctime, mode)` is unchanged and within `MAX_OBJECT_FILE_BYTES` / `MAX_OBJECT_CACHE_BYTES`.
+/// Never holds the cache lock during disk I/O, falls back to uncached disk semantics for oversized or uncacheable
+/// stamps, never caches missing/unreadable/corrupt/torn reads, and evicts stale entries on delete or error.
+fn read_island_shared(path: &Path) -> Option<Arc<Map<String, Value>>> {
+    let before = match island_file_stamp(path) {
+        StampLookup::Cacheable(s) => s,
+        StampLookup::Missing => {
+            cache_evict(path);
+            return None;
+        }
+        StampLookup::Uncacheable => {
+            cache_evict(path);
+            return read_object_uncached(path).map(Arc::new);
+        }
+    };
+    {
+        let guard = OBJECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((stamp, _, obj)) = guard.as_ref().and_then(|c| c.entries.get(path)) {
+            if *stamp == before {
+                return Some(Arc::clone(obj));
+            }
+        }
+    }
+    let Some((bytes_len, obj)) = read_object_with_len(path) else {
+        cache_evict(path);
+        return None;
+    };
+    let arc = Arc::new(obj);
+    if bytes_len as u64 <= MAX_OBJECT_FILE_BYTES && matches!(island_file_stamp(path), StampLookup::Cacheable(after) if after == before) {
+        let mut guard = OBJECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(ObjectCache::default).insert(path.to_path_buf(), before, bytes_len, Arc::clone(&arc));
+    } else {
+        cache_evict(path);
+    }
+    Some(arc)
+}
+
+/// Generic uncached JSON object read (titles, crew-titles, state, responses and other non-island files).
+pub fn read_object(path: &Path) -> Option<Map<String, Value>> {
+    read_object_uncached(path)
 }
 
 static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -194,6 +402,7 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })?;
+    cache_evict(path);
     Ok(())
 }
 
@@ -271,5 +480,100 @@ mod tests {
         r.patch("a", |o| { o.insert("title".into(), serde_json::json!("B")); }).unwrap();
         assert_ne!(ino(&r), before);
         assert_eq!(r.read("a").unwrap()["title"], "B");
+    }
+
+    #[test]
+    fn per_file_object_cache_cuts_100_file_re_reads_and_invalidates_every_change() {
+        let (_d, r) = root();
+        for i in 0..100 {
+            r.put(&format!("job-{i:03}"), &obj(json!({"title": format!("Job {i}"), "state": "running"}))).unwrap();
+        }
+        // Baseline: uncached scan of all 100 files reads all 100.
+        take_full_reads();
+        let baseline: Vec<(String, Map<String, Value>)> = (0..100)
+            .map(|i| {
+                let id = format!("job-{i:03}");
+                (id.clone(), read_object_uncached(&r.file(&id)).unwrap())
+            })
+            .collect();
+        assert_eq!(take_full_reads(), 100);
+
+        // Cold cached scan: reads all 100 once and matches baseline byte for byte.
+        let cold = r.all();
+        assert_eq!(take_full_reads(), 100);
+        assert_eq!(cold, baseline);
+
+        // Warm steady-state scan: 0 full reads across all 100 files, identical output.
+        let warm = r.all();
+        assert_eq!(take_full_reads(), 0);
+        assert_eq!(warm, baseline);
+
+        // Single-file edit: exactly 1 full read instead of 100 (100x fewer).
+        r.put("job-042", &obj(json!({"title": "Job 42 renamed"}))).unwrap();
+        take_full_reads();
+        let after_edit = r.all_shared();
+        assert_eq!(take_full_reads(), 1);
+        assert_eq!(after_edit.iter().find(|(id, _)| id == "job-042").unwrap().1["title"], "Job 42 renamed");
+
+        // External deletion (bypassing Root::remove): 0 full reads and immediately evicted.
+        fs::remove_file(r.file("job-007")).unwrap();
+        take_full_reads();
+        assert!(r.read_shared("job-007").is_none());
+        assert_eq!(r.all_shared().len(), 99);
+        assert_eq!(take_full_reads(), 0);
+
+        // Transient corrupt JSON is never cached and recovers cleanly once restored.
+        let p = r.file("job-010");
+        fs::write(&p, "{truncated").unwrap();
+        take_full_reads();
+        assert!(read_island_shared(&p).is_none());
+        assert_eq!(take_full_reads(), 1);
+        assert!(read_island_shared(&p).is_none(), "corrupt read is never cached");
+        assert_eq!(take_full_reads(), 1);
+        r.put("job-010", &obj(json!({"title": "Job 10 restored"}))).unwrap();
+        take_full_reads();
+        assert_eq!(r.read_shared("job-010").unwrap()["title"], "Job 10 restored");
+        assert_eq!(take_full_reads(), 1);
+        assert_eq!(r.read_shared("job-010").unwrap()["title"], "Job 10 restored");
+        assert_eq!(take_full_reads(), 0);
+    }
+
+    #[test]
+    fn island_cache_enforces_per_file_and_total_byte_bounds_and_keeps_generic_read_object_uncached() {
+        let (_d, r) = root();
+        r.put("a-small", &obj(json!({"title": "Small A"}))).unwrap();
+        r.put("m-large", &obj(json!({"title": "Large M", "body": "x".repeat(MAX_OBJECT_FILE_BYTES as usize + 4096)}))).unwrap();
+        r.put("z-small", &obj(json!({"title": "Small Z"}))).unwrap();
+
+        // Cold pass reads all 3 and preserves sorted order.
+        take_full_reads();
+        let cold = r.all_shared();
+        assert_eq!(take_full_reads(), 3);
+        let ids: Vec<&str> = cold.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["a-small", "m-large", "z-small"]);
+        assert_eq!(cold[1].1["title"], "Large M");
+
+        // Warm pass: small files stay cached (0 reads), oversized file falls back to uncached disk read (1 read).
+        let warm = r.all_shared();
+        assert_eq!(take_full_reads(), 1);
+        assert_eq!(warm.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a-small", "m-large", "z-small"]);
+        assert_eq!(warm[1].1["title"], "Large M");
+
+        // Total-byte cap: inserting 40 x ~120 KiB files (~4.8 MiB > 4 MiB cap) never exceeds MAX_OBJECT_CACHE_BYTES.
+        let chunk = "b".repeat(120 * 1024);
+        for i in 0..40 {
+            let id = format!("big-{i:02}");
+            r.put(&id, &obj(json!({"title": id, "body": chunk}))).unwrap();
+            assert!(r.read_shared(&id).is_some());
+            assert!(cache_total_bytes() <= MAX_OBJECT_CACHE_BYTES, "bytes {} exceeded cap", cache_total_bytes());
+        }
+
+        // Generic `read_object` (non-island files like titles.json) remains uncached on every call.
+        let non_island = r.0.join("titles.json");
+        write_atomic(&non_island, &json!({"mcp:1": {"title": "Name"}})).unwrap();
+        take_full_reads();
+        assert!(read_object(&non_island).is_some());
+        assert!(read_object(&non_island).is_some());
+        assert_eq!(take_full_reads(), 2, "generic read_object bypasses island object cache");
     }
 }

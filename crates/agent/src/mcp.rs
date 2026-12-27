@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 #[async_trait]
 pub trait TranscriptSearch: Send + Sync {
@@ -68,7 +69,7 @@ pub trait ToolHost: Send + Sync {
 
     /// Enqueue speech; never wait for inference/playback. Return the speech job ID.
     fn speak(&self, text: &str, language: &str, permit: &DeliveryPermit) -> Result<u64>;
-    /// `look`: bring `app` forward (if given) and return the display the user is on as image content.
+    /// `look`: bring `app` forward (if given) and return the display Toby is on as image content.
     async fn look(&self, _app: Option<&str>, _permit: &DeliveryPermit) -> Result<Value> {
         anyhow::bail!("CAPTURE_UNAVAILABLE: screen capture is not attached")
     }
@@ -76,7 +77,7 @@ pub trait ToolHost: Send + Sync {
 struct Service {
     host: Arc<dyn ToolHost>,
     archive: Arc<dyn TranscriptSearch>,
-    token: String,
+    bearer: String,
     authority: String,
     generation: String,
     gate: Arc<DeliveryGate>,
@@ -148,6 +149,12 @@ pub trait ScopedTools: Send + Sync {
     async fn call(&self, name: &str, args: &Value, permit: &DeliveryPermit) -> Option<Result<String>>;
     /// Every call that ran, with its plain-text answer or error.
     fn record(&self, name: &str, args: &Value, result: &std::result::Result<String, String>);
+    /// ---- dup1214 ---- `record` with the call's action id (`_meta.heimdallActionId`, else `<generation>:<request id>`):
+    /// the same id when a call is replayed, its own for every other call, whatever its words. The relay's `speak`
+    /// names it so the chat shows one row per call (`chat_history::speak_call`).
+    fn record_action(&self, name: &str, args: &Value, result: &std::result::Result<String, String>, _action: &str) {
+        self.record(name, args, result)
+    }
     /// Where each call is logged as one line (`tool_log::record`, the file Pi's calls go to): the relay's calls never
     /// pass through Pi's events (bug note 2026-11-05T02-53-27-4). `None`: not logged.
     fn tool_log(&self) -> Option<std::path::PathBuf> { None }
@@ -179,7 +186,7 @@ impl McpServer {
         let service = Arc::new(Service {
             host,
             archive,
-            token: token.clone(),
+            bearer: format!("Bearer {token}"),
             authority: listener.local_addr()?.to_string(),
             generation: uuid::Uuid::new_v4().to_string(),
             gate,
@@ -282,31 +289,89 @@ async fn timeline_clip(s: &Service, page: &Value, result: &mut Value, op: &str, 
     };
     push_text(result, &text);
 }
+/// Zero-allocation byte counter for `serde_json::to_writer`, matching `serde_json::to_vec(&v)?.len()` byte for byte.
+struct CountingWriter(usize);
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+fn json_byte_len(v: &Value) -> Result<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, v)?;
+    Ok(counter.0)
+}
+
 /// Tools that take a timeline id take a `timeline_search` handle too (token diet, 26 Oct): `screen_frames.chunk_id`,
 /// `taste_note.lines` and an island notice's image `archive_id` get the full id before validation. Unknown handles
-/// pass unchanged (and fail as an unknown id would).
-fn resolve_handles(archive: &dyn TranscriptSearch, name: &str, args: &Value) -> Value {
-    let mut args = args.clone();
+/// pass unchanged (and fail as an unknown id would). Copy-on-write: avoids cloning `args` when nothing rewrites.
+fn resolve_handles_cow<'a>(archive: &dyn TranscriptSearch, name: &str, args: &'a Value) -> Cow<'a, Value> {
     let is_handle = |v: &Value| v.as_str().is_some_and(|s| s.len() > 1 && s.starts_with('h') && s[1..].bytes().all(|b| b.is_ascii_digit()));
-    let mut fix = |v: &mut Value| if is_handle(v) { if let Some(id) = archive.resolve_handle(v.as_str().unwrap()) { *v = json!(id); } };
-    // `get_mut`, never indexing: indexing a missing key would add it as null and fail validation.
+    let needs_toby_rename = args.as_object().is_some_and(|m| !m.contains_key("owner_asked") && m.contains_key("toby_asked"));
+    let mut single_chunk: Option<String> = None;
+    let mut taste_updates: Vec<(usize, String)> = Vec::new();
+    let mut notice_archive: Option<String> = None;
     match name {
-        "screen_frames" | "look" => if let Some(v) = args.get_mut("chunk_id") { fix(v) },
-        "taste_note" => if let Some(lines) = args.get_mut("lines").and_then(Value::as_array_mut) { lines.iter_mut().for_each(&mut fix) },
-        "island_notice" => if let Some(v) = args.get_mut("detail").and_then(|d| d.get_mut("archive_id")) { fix(v) },
+        "screen_frames" | "look" => {
+            if let Some(h) = args.get("chunk_id").filter(|v| is_handle(v)).and_then(Value::as_str) {
+                single_chunk = archive.resolve_handle(h);
+            }
+        }
+        "taste_note" => {
+            if let Some(lines) = args.get("lines").and_then(Value::as_array) {
+                for (i, v) in lines.iter().enumerate() {
+                    if is_handle(v) {
+                        if let Some(id) = archive.resolve_handle(v.as_str().unwrap()) {
+                            taste_updates.push((i, id));
+                        }
+                    }
+                }
+            }
+        }
+        "island_notice" => {
+            if let Some(h) = args.get("detail").and_then(|d| d.get("archive_id")).filter(|v| is_handle(v)).and_then(Value::as_str) {
+                notice_archive = archive.resolve_handle(h);
+            }
+        }
         _ => {}
     }
-    // `owner_asked` was `owner_asked` before 14 Nov: a session or relay prompt from an older build still passes it.
-    if let Some(map) = args.as_object_mut().filter(|m| !m.contains_key("owner_asked")) {
-        if let Some(words) = map.remove("owner_asked") { map.insert("owner_asked".into(), words); }
+    if single_chunk.is_none() && taste_updates.is_empty() && notice_archive.is_none() && !needs_toby_rename {
+        return Cow::Borrowed(args);
     }
-    args
+    let mut out = args.clone();
+    // `get_mut`, never indexing: indexing a missing key would add it as null and fail validation.
+    if let Some(id) = single_chunk {
+        if let Some(v) = out.get_mut("chunk_id") { *v = json!(id); }
+    }
+    if !taste_updates.is_empty() {
+        if let Some(lines) = out.get_mut("lines").and_then(Value::as_array_mut) {
+            for (i, id) in taste_updates {
+                if let Some(slot) = lines.get_mut(i) { *slot = json!(id); }
+            }
+        }
+    }
+    if let Some(id) = notice_archive {
+        if let Some(v) = out.get_mut("detail").and_then(|d| d.get_mut("archive_id")) { *v = json!(id); }
+    }
+    // `owner_asked` was `toby_asked` before 14 Nov: a session or relay prompt from an older build still passes it.
+    if needs_toby_rename {
+        if let Some(map) = out.as_object_mut().filter(|m| !m.contains_key("owner_asked")) {
+            if let Some(words) = map.remove("toby_asked") { map.insert("owner_asked".into(), words); }
+        }
+    }
+    Cow::Owned(out)
+}
+#[cfg(test)]
+fn resolve_handles(archive: &dyn TranscriptSearch, name: &str, args: &Value) -> Value {
+    resolve_handles_cow(archive, name, args).into_owned()
 }
 /// One tool call, validated and gated: the main server's and the scoped one's shared path.
 async fn dispatch(s: &Service, name: &str, args: &Value, action: &str, permit: &DeliveryPermit) -> Result<Value> {
     // A title too long is shortened and a time without offset read as local, not refused.
-    let (fitted, fit_notes) = crate::mcp_contract::fit_args(name, args);
-    let args = &fitted;
+    let (fitted, fit_notes) = crate::mcp_contract::fit_args_cow(name, args);
+    let args = fitted.as_ref();
     // ---- end lane T fit ----
     crate::mcp_contract::validate_tool(name, args)
         .map_err(|e| anyhow::anyhow!("INVALID_ARGUMENT: {e}"))?;
@@ -360,7 +425,7 @@ async fn dispatch(s: &Service, name: &str, args: &Value, action: &str, permit: &
             // Every image leaves labelled from its own bytes (20 Oct: a JPEG labelled PNG
             // poisoned the conversation; `history`).
             crate::history::normalize_tool_images(&mut result);
-            let bytes = serde_json::to_vec(&result)?.len();
+            let bytes = json_byte_len(&result)?;
             anyhow::ensure!(
                 bytes
                     <= crate::mcp_contract::IMAGE_BYTES
@@ -379,32 +444,41 @@ async fn scoped_call(s: &Service, p: &Value, id: &Value, permit: &DeliveryPermit
     let scope = s.scope.as_ref().unwrap();
     if let Some(log) = scope.own.tool_log() {
         let name = p["name"].as_str().unwrap_or("?");
-        let args = if p["arguments"].is_null() { json!({}) } else { p["arguments"].clone() };
-        let result = match &answer { Ok(v) => v.clone(), Err((_, why)) => json!({"isError":true,"content":[{"type":"text","text":why}]}) };
-        crate::tool_log::record(&log, crate::now_ms(), name, started.elapsed().as_millis() as u64, &args, &result);
+        let empty = Value::Object(serde_json::Map::new());
+        let args = if p["arguments"].is_null() { &empty } else { &p["arguments"] };
+        let err_val;
+        let result = match &answer {
+            Ok(v) => v,
+            Err((_, why)) => {
+                err_val = json!({"isError":true,"content":[{"type":"text","text":why}]});
+                &err_val
+            }
+        };
+        crate::tool_log::record(&log, crate::now_ms(), name, started.elapsed().as_millis() as u64, args, result);
     }
     answer
 }
 async fn scoped_answer(s: &Service, p: &Value, id: &Value, permit: &DeliveryPermit) -> std::result::Result<Value, (i64, String)> {
     let scope = s.scope.as_ref().unwrap();
     let name = p["name"].as_str().unwrap_or("");
-    let args = if p["arguments"].is_null() { json!({}) } else { p["arguments"].clone() };
+    let empty = Value::Object(serde_json::Map::new());
+    let args = if p["arguments"].is_null() { &empty } else { &p["arguments"] };
     let action = p["_meta"]["heimdallActionId"].as_str().filter(|a| !a.is_empty() && a.len() <= 128).map(str::to_owned).unwrap_or_else(|| format!("{}:{id}", s.generation));
-    let answer: Result<String> = match scope.own.call(name, &args, permit).await {
+    let answer: Result<String> = match scope.own.call(name, args, permit).await {
         Some(r) => r,
         // A host tool answers in full, its images included (the CLI writes them to files).
         None if scope.allow.allows(name) && crate::mcp_contract::known(name) => {
-            let resolved = resolve_handles(&*s.archive, name, &args);
-            let result = dispatch(s, name, &resolved, &action, permit).await.map_err(|e| e.to_string().chars().take(1024).collect::<String>());
+            let resolved = resolve_handles_cow(&*s.archive, name, args);
+            let result = dispatch(s, name, resolved.as_ref(), &action, permit).await.map_err(|e| e.to_string().chars().take(1024).collect::<String>());
             let text = result.as_ref().map(|v| v["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")).map_err(Clone::clone);
-            scope.own.record(name, &args, &text);
+            scope.own.record_action(name, args, &text, &action);
             return Ok(match result { Ok(v) => v, Err(e) => json!({"isError":true,"content":[{"type":"text","text":e}]}) });
         }
         None if !crate::mcp_contract::known(name) => return Ok(json!({"isError":true,"content":[{"type":"text","text":crate::mcp_contract::unknown_tool(name)}]})),
         None => return Err((-32602, format!("{name} is not available to this agent"))),
     };
     let answer = answer.map_err(|e| e.to_string().chars().take(1024).collect::<String>());
-    scope.own.record(name, &args, &answer);
+    scope.own.record_action(name, args, &answer, &action);
     Ok(match answer {
         Ok(text) => text_result(text),
         Err(e) => json!({"isError":true,"content":[{"type":"text","text":e}]}),
@@ -451,7 +525,7 @@ async fn request(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if headers.get("authorization").and_then(|h| h.to_str().ok())
-        != Some(&format!("Bearer {}", s.token))
+        != Some(s.bearer.as_str())
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -520,10 +594,11 @@ async fn request(
     } else {
         let result: Result<Value, (i64, String)> = match method {
             "initialize" => {
-                // Night 1203: a client asking for another revision is answered with ours, as the MCP lifecycle says
-                // ("the server MUST respond with another protocol version it supports"); the client then goes on with
-                // ours or disconnects. An error here refused every Claude Code session: 2.1.333 asks for 2025-11-25,
-                // so its threads ran without Heimdall's tools ("failed to connect", -32602).
+                // Night 1203, persona MCP connect: a client asking for another revision is answered with ours, as the
+                // MCP lifecycle says ("the server MUST respond with another protocol version it supports"); the client
+                // then goes on with ours or disconnects. An error here refused every Claude Code session: 2.1.333 asks
+                // for 2025-11-25, so a persona's tell_heimdall "failed to connect" in every Claude thread since 30 Nov
+                // (-32602, seen in Peterson's sessions of 30 Nov, 2 Dec and 3 Dec 00:41).
                 if v["params"]["protocolVersion"].is_string()
                     && v["params"]["capabilities"].is_object()
                     && v["params"]["clientInfo"]["name"].is_string()
@@ -543,9 +618,10 @@ async fn request(
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools":match &s.scope {
-                None => tools(),
+                None => (*crate::mcp_contract::tools_shared()).clone(),
                 Some(scope) => {
-                    let mut list: Vec<Value> = tools().as_array().unwrap().iter().filter(|t| t["name"].as_str().is_some_and(|n| scope.allow.allows(n))).cloned().collect();
+                    let shared = crate::mcp_contract::tools_shared();
+                    let mut list: Vec<Value> = shared.as_array().unwrap().iter().filter(|t| t["name"].as_str().is_some_and(|n| scope.allow.allows(n))).cloned().collect();
                     list.extend(scope.own.definitions());
                     Value::Array(list)
                 }
@@ -571,8 +647,8 @@ async fn request(
                         "tools/call requires name, arguments and optional _meta".into(),
                     ))
                 } else {
-                    let resolved = resolve_handles(&*s.archive, name, &p["arguments"]);
-                    let args = &resolved;
+                    let resolved = resolve_handles_cow(&*s.archive, name, &p["arguments"]);
+                    let args = resolved.as_ref();
                     let action = p["_meta"]["heimdallActionId"]
                         .as_str()
                         .map(str::to_owned)
@@ -586,7 +662,10 @@ async fn request(
         match result {
             Ok(mut result) => {
                 // The edition's wording in what the agent reads (the public one never names the owner).
-                crate::identity::for_agent_json(&mut result, &crate::identity::current());
+                let names = crate::identity::current();
+                if cfg!(feature = "public") || names.user != crate::identity::DEFAULT_USER {
+                    crate::identity::for_agent_json(&mut result, &names);
+                }
                 json!({"jsonrpc":"2.0","id":id,"result":result})
             }
             Err((code, message)) => protocol_error(&id, code, &message),
@@ -711,10 +790,160 @@ mod handle_tests {
         assert_eq!(resolve_handles(&Handles, "taste_note", &json!({"lines":["h3","session-2:9","h99"]}))["lines"], json!([id, "session-2:9", "h99"]));
         assert_eq!(resolve_handles(&Handles, "island_notice", &json!({"text":"x","detail":{"type":"image","archive_id":"h3"}}))["detail"]["archive_id"], id);
         assert_eq!(resolve_handles(&Handles, "speak", &json!({"text":"h3"}))["text"], "h3", "other tools are untouched");
-        assert_eq!(resolve_handles(&Handles, "settings", &json!({"action":"set","owner_asked":"turn yourself off now"})), json!({"action":"set","owner_asked":"turn yourself off now"}), "the old argument name still works");
+        assert_eq!(resolve_handles(&Handles, "settings", &json!({"action":"set","toby_asked":"turn yourself off now"})), json!({"action":"set","owner_asked":"turn yourself off now"}), "the old argument name still works");
         for (name, args) in [("screen_frames", json!({})), ("island_notice", json!({"text":"x"})), ("taste_note", json!({"subject":"s"}))] {
             assert_eq!(resolve_handles(&Handles, name, &args), args, "nothing is added to {name}");
         }
     }
 }
 
+#[cfg(test)]
+mod shared_path_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingHandles(AtomicUsize);
+    #[async_trait::async_trait]
+    impl TranscriptSearch for CountingHandles {
+        fn resolve_handle(&self, h: &str) -> Option<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            (h == "h7").then(|| "99:text:utterance:s1:7".to_owned())
+        }
+    }
+
+    struct StubHost {
+        actions: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+    #[async_trait::async_trait]
+    impl ToolHost for StubHost {
+        fn speak(&self, _text: &str, _language: &str, _permit: &DeliveryPermit) -> Result<u64> {
+            Ok(1)
+        }
+        async fn action(&self, name: &str, args: Value, _action_id: &str, _permit: &DeliveryPermit) -> Result<String> {
+            self.actions.lock().unwrap().push((name.to_owned(), args));
+            Ok(format!("stub:{name}"))
+        }
+    }
+
+    struct StubScope {
+        recorded: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl ScopedTools for StubScope {
+        fn definitions(&self) -> Vec<Value> {
+            vec![json!({"name": "own_ping", "description": "Stub own tool", "inputSchema": {"type": "object", "properties": {}, "required": []}})]
+        }
+        async fn call(&self, name: &str, _args: &Value, _permit: &DeliveryPermit) -> Option<Result<String>> {
+            (name == "own_ping").then(|| Ok("pong".into()))
+        }
+        fn record(&self, name: &str, _args: &Value, _result: &std::result::Result<String, String>) {
+            self.recorded.lock().unwrap().push(name.to_owned());
+        }
+    }
+
+    static DYNAMIC_ALLOW_FORGET: AtomicBool = AtomicBool::new(false);
+    fn dynamic_policy(name: &str) -> bool {
+        name == "list_wakes" || (name == "forget_range" && DYNAMIC_ALLOW_FORGET.load(Ordering::Acquire))
+    }
+
+    /// Identical-fixture counted comparison for `json_byte_len`, `resolve_handles_cow` and scoped permissions with
+    /// zero real side effects: verifies exact byte/output parity, 0 clones on unchanged args, single handle resolution,
+    /// and dynamic `Allow::Where` exposure preservation.
+    #[tokio::test]
+    async fn shared_mcp_path_counts_clones_and_preserves_size_handles_and_scoped_permissions() {
+        // 1. Zero-alloc `json_byte_len` matches `serde_json::to_vec` byte for byte, including large image payloads.
+        for sample in [
+            json!({"content": [{"type": "text", "text": "Plain ASCII"}]}),
+            json!({"content": [{"type": "text", "text": "Zażółć gęślą jaźń — \n\"quotes\""}]}),
+            json!({"content": [{"type": "image", "mimeType": "image/jpeg", "data": "A".repeat(262_144)}]}),
+        ] {
+            assert_eq!(json_byte_len(&sample).unwrap(), serde_json::to_vec(&sample).unwrap().len());
+        }
+
+        // 2. `resolve_handles_cow`: 0 clones across 100 unchanged calls (frequent + rare tools) vs 100 old clones,
+        //    and single handle lookup (never double-resolved) when a handle rewrites.
+        let handles = CountingHandles(AtomicUsize::new(0));
+        let unchanged: Vec<(&str, Value)> = vec![
+            ("delegate_task", json!({"title": "Audit", "task": "x".repeat(32_768)})),
+            ("forget_range", json!({"start": "2026-12-15T10:00:00+01:00", "end": "2026-12-15T10:05:00+01:00", "dry_run": true})),
+            ("ask_secret", json!({"label": "Token", "reason": "Test"})),
+            ("panel", json!({"op": "close", "id": "p1"})),
+            ("speak", json!({"text": "h7"})),
+            ("screen_frames", json!({"at": "now"})),
+            ("taste_note", json!({"subject": "S", "kind": "report", "verdict": "like", "words": "w", "why": "y", "lines": ["session-1:2"]})),
+            ("island_notice", json!({"text": "T", "detail": {"type": "text", "text": "Body"}})),
+            ("settings", json!({"action": "list"})),
+            ("list_wakes", json!({})),
+        ];
+        let mut owned_clones = 0usize;
+        for _ in 0..10 {
+            for (name, args) in &unchanged {
+                let got = resolve_handles_cow(&handles, name, args);
+                if matches!(got, Cow::Owned(_)) { owned_clones += 1; }
+                assert_eq!(got.as_ref(), args);
+            }
+        }
+        assert_eq!(owned_clones, 0, "100 unchanged calls: 0 clones vs 100 old clones");
+        assert_eq!(handles.0.load(Ordering::Relaxed), 0, "non-handle strings never query archive");
+
+        let input_fixture = json!({"chunk_id": "h7"});
+        let rewrote = resolve_handles_cow(&handles, "screen_frames", &input_fixture);
+        assert!(matches!(rewrote, Cow::Owned(_)));
+        assert_eq!(rewrote["chunk_id"], "99:text:utterance:s1:7");
+        assert_eq!(handles.0.load(Ordering::Relaxed), 1, "handle resolved once, not twice");
+
+        // 3. Scoped permissions + dynamic `Allow::Where` exposure preservation (zero real side effects).
+        DYNAMIC_ALLOW_FORGET.store(false, Ordering::Release);
+        let host = Arc::new(StubHost { actions: Default::default() });
+        let own = Arc::new(StubScope { recorded: Default::default() });
+        let gate = Arc::new(DeliveryGate::new(true));
+        let lifetime = Arc::new(DeliveryGate::new(true));
+        let service = Service {
+            host: host.clone(),
+            archive: Arc::new(UnavailableArchive),
+            bearer: "Bearer test-token".into(),
+            authority: "127.0.0.1:0".into(),
+            generation: "gen1".into(),
+            gate: gate.clone(),
+            lifetime: lifetime.clone(),
+            scope: Some(Scope { token: "test-token".into(), allow: Allow::Where(dynamic_policy), own: own.clone() }),
+            more: Default::default(),
+        };
+        let permit = gate.permit().unwrap().scoped(lifetime.permit().unwrap());
+
+        // Own tool runs first.
+        let own_res = scoped_answer(&service, &json!({"name": "own_ping", "arguments": {}}), &json!(1), &permit).await.unwrap();
+        assert_eq!(own_res["content"][0]["text"], "pong");
+
+        // Allowed host tool (`list_wakes`) succeeds via stub host.
+        let ok_res = scoped_answer(&service, &json!({"name": "list_wakes", "arguments": {}}), &json!(2), &permit).await.unwrap();
+        assert_eq!(ok_res["content"][0]["text"], "stub:list_wakes");
+
+        // Rare tool denied while dynamic flag is false.
+        let denied = scoped_answer(
+            &service,
+            &json!({"name": "forget_range", "arguments": {"start": "2026-12-15T10:00:00+01:00", "end": "2026-12-15T10:05:00+01:00", "dry_run": true}}),
+            &json!(3),
+            &permit,
+        ).await.unwrap_err();
+        assert_eq!(denied.0, -32602);
+        assert!(denied.1.contains("not available to this agent"));
+
+        // Dynamic flag flips to true: immediately allowed with no stale caching of permissions.
+        DYNAMIC_ALLOW_FORGET.store(true, Ordering::Release);
+        let allowed = scoped_answer(
+            &service,
+            &json!({"name": "forget_range", "arguments": {"start": "2026-12-15T10:00:00+01:00", "end": "2026-12-15T10:05:00+01:00", "dry_run": true}}),
+            &json!(4),
+            &permit,
+        ).await.unwrap();
+        assert_eq!(allowed["content"][0]["text"], "stub:forget_range");
+
+        // Unknown tool still returns helpful `isError` suggestions.
+        let unk = scoped_answer(&service, &json!({"name": "speek", "arguments": {}}), &json!(5), &permit).await.unwrap();
+        assert_eq!(unk["isError"], true);
+        assert!(unk["content"][0]["text"].as_str().unwrap().contains("speak"));
+        assert_eq!(host.actions.lock().unwrap().len(), 2);
+        assert_eq!(own.recorded.lock().unwrap().len(), 3);
+    }
+}

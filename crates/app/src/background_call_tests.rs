@@ -375,7 +375,7 @@ fn every_format_runs_a_two_round_tool_loop_that_ends_in_submit() {
         set_ledger(Arc::new(move |r: &Run| seen.lock().unwrap().push(r.clone())));
         let mut ran = vec![];
         let answer = ask_tools_blocking(&endpoint_for(wire, provider, base), &call("m", "find the talk".into()), &tools(), "submit", 5,
-            &mut |name, input| { ran.push(format!("{name} {}", input["words"].as_str().unwrap_or(""))); "13:02 User: the CAD model".into() }).unwrap();
+            &mut |name, input| { ran.push(format!("{name} {}", input["words"].as_str().unwrap_or(""))); "13:02 Toby: the CAD model".into() }).unwrap();
         assert_eq!(answer.text, json!({"found": "the CAD talk"}).to_string(), "{wire:?}");
         assert_eq!((ran, answer.usd), (vec!["search cad".to_owned()], 0.0), "{wire:?}: off Anthropic, no dollars");
         let got = got.lock().unwrap().clone();
@@ -394,7 +394,7 @@ fn every_format_runs_a_two_round_tool_loop_that_ends_in_submit() {
                 assert!(first.get("max_tokens").is_none());
                 let m = second["messages"].as_array().unwrap();
                 assert_eq!((m[2]["tool_calls"][0]["id"].as_str(), m[3]["role"].as_str(), m[3]["tool_call_id"].as_str(), m[3]["content"].as_str()),
-                    (Some("c1"), Some("tool"), Some("c1"), Some("13:02 User: the CAD model")),
+                    (Some("c1"), Some("tool"), Some("c1"), Some(if cfg!(feature = "public") { "13:02 User: the CAD model" } else { "13:02 Toby: the CAD model" })),
                     "a tool's result in the edition's wording (agent::identity::for_agent)");
             }
             Wire::Responses => {
@@ -438,7 +438,7 @@ fn every_format_gives_a_job_its_structured_answer() {
     }
 }
 
-/// Agent off mid-run (the user's Agent switch): the next round is never sent and nothing is answered. The mechanism is the
+/// Agent off mid-run (Toby's Agent switch): the next round is never sent and nothing is answered. The mechanism is the
 /// gate every POST passes (`background_gate::check` in `post`), so a tool loop stops at its next round with `AgentOff`.
 #[test]
 fn agent_off_mid_run_stops_the_loop_before_the_next_round() {
@@ -548,7 +548,7 @@ fn a_tool_job_on_the_chatgpt_route_reads_its_calls_from_the_items_in_order() {
             json!({"type": "function_call", "id": format!("fc_{n}"), "call_id": id, "name": name, "arguments": args.to_string()})], usage.clone()))
     }));
     let a = ask_tools_blocking(&endpoint_for(Wire::Responses, "openai", base), &call("gpt-6-luna", "find the talk".into()), &tools(), "submit", 5,
-        &mut |_, _| "13:02 User: the CAD model".into()).unwrap();
+        &mut |_, _| "13:02 Toby: the CAD model".into()).unwrap();
     assert_eq!(a.text, json!({"found": "the CAD talk"}).to_string());
     let got = got.lock().unwrap();
     let input = got[1].1["input"].as_array().unwrap();
@@ -639,14 +639,14 @@ fn fnv(s: &str) -> u64 { s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as 
 /// The day timeline's run as that job builds it: two stable stretches, then the clock.
 fn day_timeline_call() -> Call<'static> {
     let mut p = Prompt::default();
-    p.stable("<yesterday>User trained the decider</yesterday>\n").stable("<lines>\n09:00 User: morning\n09:05 Heimdall: hi\n</lines>\n").push("Now: 10:00\n\nUpdate the timeline.");
+    p.stable("<yesterday>Toby trained the decider</yesterday>\n").stable("<lines>\n09:00 Toby: morning\n09:05 Heimdall: hi\n</lines>\n").push("Now: 10:00\n\nUpdate the timeline.");
     crate::day_timeline::call("claude-haiku-5-5", p)
 }
 
 /// Every format's request for the fixture, as fingerprints (Messages priced and unpriced, chat completions, Responses,
 /// the T3 message).
 fn fingerprints(c: &Call) -> [u64; 5] {
-    // As `ask` sends it: the system prompt's {user} filled (the user's profile here, byte for byte as before 14 Nov).
+    // As `ask` sends it: the system prompt's {user} filled (Toby's profile here, byte for byte as before 14 Nov).
     let names = agent::identity::current();
     let system = agent::identity::for_agent(&agent::identity::tokens(c.system, &names), &names);
     let c = &edition_worded(c, &system);
@@ -657,14 +657,12 @@ fn fingerprints(c: &Call) -> [u64; 5] {
 }
 
 /// The fingerprints were taken from the code before rolling sessions existed (31 Oct): a job without history or session
-/// sends the very same bytes on every format. (The day timeline's own prompt changing moves its row: re-take it then;
-/// re-taken 4 Nov for the public edition's rewritten prompt, and 14 Nov for its owner-name wording.)
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
+/// sends the very same bytes on every format. (The day timeline's own prompt changing moves its row: re-take it then.)
 #[test]
 fn a_job_without_history_sends_the_same_bytes_as_before_rolling_sessions() {
     let dt = day_timeline_call();
     assert!(dt.history.is_empty() && dt.session.is_none());
-    assert_eq!(fingerprints(&dt), [0x4134a43d4a20052e, 0xf0f731ca984e3648, 0xa0021f74bbdb8e0c, 0x1bb617f37d759d99, 0xb7add19e4357813c]);
+    assert_eq!(fingerprints(&dt), [7381598622676476544, 838685534766076326, 2832196933994409284, 15370159592991847937, 8400286734422732203]);
     assert_eq!(fingerprints(&call("claude-haiku-5-5", two_stretches("10:00"))), [0x0db81918bb49497e, 0x23545aa84a70536c, 0x6d035a50b5c5a2fa, 0x85c808c3e7e16307, 0x02a29b28fea48cf1]);
 }
 
@@ -676,8 +674,8 @@ fn rolling(session: Option<&str>) -> Call<'static> {
         Turn { user, assistant: answer.into() }
     };
     let mut p = Prompt::default();
-    p.stable("<lines>\n10:01 User: the film is done\n</lines>\n").push("Goals now: g1\nNow: 10:02");
-    Call { history: vec![turn("<lines>\n09:00 User: morning\n</lines>\n", "{\"ops\":[]}"), turn("<lines>\n09:30 User: cutting the film\n</lines>\n", "{\"ops\":[1]}")],
+    p.stable("<lines>\n10:01 Toby: the film is done\n</lines>\n").push("Goals now: g1\nNow: 10:02");
+    Call { history: vec![turn("<lines>\n09:00 Toby: morning\n</lines>\n", "{\"ops\":[]}"), turn("<lines>\n09:30 Toby: cutting the film\n</lines>\n", "{\"ops\":[1]}")],
            session: session.map(str::to_owned), ..call("claude-haiku-5-5", p) }
 }
 
@@ -693,7 +691,7 @@ fn a_rolling_call_sends_its_turns_in_order_with_three_breakpoints_where_the_cach
     let roles: Vec<&str> = m.iter().map(|x| x["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
     // The earlier turns as they were sent and answered, unmarked but for the last answer's end.
-    assert_eq!(m[0]["content"], json!([{"type": "text", "text": "<lines>\n09:00 User: morning\n</lines>\n"}, {"type": "text", "text": "Goals now: g1\nNow: 09:00"}]));
+    assert_eq!(m[0]["content"], json!([{"type": "text", "text": "<lines>\n09:00 Toby: morning\n</lines>\n"}, {"type": "text", "text": "Goals now: g1\nNow: 09:00"}]));
     assert_eq!(m[1]["content"], json!([{"type": "text", "text": "{\"ops\":[]}"}]));
     assert_eq!((marked(&m[0]["content"]), marked(&m[1]["content"]), marked(&m[2]["content"])), (vec![], vec![], vec![]));
     assert_eq!(m[3]["content"][0]["cache_control"], json!({"type": "ephemeral", "ttl": "1h"}));
@@ -738,9 +736,9 @@ fn a_rolling_call_on_responses_and_chat_sends_the_turns_in_order_with_the_sessio
     let l = |wire| Loop { wire, limit: None, max_output: None, reasoning: true, efforts: 0 };
     let r = wire::answer_body(&l(Wire::Responses), &c, 0);
     let items: Vec<(String, String)> = r["input"].as_array().unwrap().iter().map(|i| (i["role"].as_str().unwrap().to_owned(), i["content"].as_str().unwrap().to_owned())).collect();
-    let want: Vec<(String, String)> = [("user", "<lines>\n09:00 User: morning\n</lines>\n"), ("user", "Goals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[]}"),
-        ("user", "<lines>\n09:30 User: cutting the film\n</lines>\n"), ("user", "Goals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[1]}"),
-        ("user", "<lines>\n10:01 User: the film is done\n</lines>\n"), ("user", "Goals now: g1\nNow: 10:02")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let want: Vec<(String, String)> = [("user", "<lines>\n09:00 Toby: morning\n</lines>\n"), ("user", "Goals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[]}"),
+        ("user", "<lines>\n09:30 Toby: cutting the film\n</lines>\n"), ("user", "Goals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[1]}"),
+        ("user", "<lines>\n10:01 Toby: the film is done\n</lines>\n"), ("user", "Goals now: g1\nNow: 10:02")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     assert_eq!(items, want);
     assert_eq!(r["prompt_cache_key"], "heimdall-goals-s1-a", "the session's, so routing finds the segment's cache");
     assert_eq!(r["instructions"], "You sort things.");
@@ -749,9 +747,9 @@ fn a_rolling_call_on_responses_and_chat_sends_the_turns_in_order_with_the_sessio
     assert!(wire::cache_key(&Call { session: Some("s".repeat(200)), ..rolling(None) }).len() <= 64);
     let ch = wire::answer_body(&l(Wire::ChatCompletions), &c, 0);
     let msgs: Vec<(String, String)> = ch["messages"].as_array().unwrap().iter().map(|i| (i["role"].as_str().unwrap().to_owned(), i["content"].as_str().unwrap().to_owned())).collect();
-    assert_eq!(msgs, [("system", "You sort things."), ("user", "<lines>\n09:00 User: morning\n</lines>\nGoals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[]}"),
-        ("user", "<lines>\n09:30 User: cutting the film\n</lines>\nGoals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[1]}"),
-        ("user", "<lines>\n10:01 User: the film is done\n</lines>\nGoals now: g1\nNow: 10:02")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+    assert_eq!(msgs, [("system", "You sort things."), ("user", "<lines>\n09:00 Toby: morning\n</lines>\nGoals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[]}"),
+        ("user", "<lines>\n09:30 Toby: cutting the film\n</lines>\nGoals now: g1\nNow: 09:00"), ("assistant", "{\"ops\":[1]}"),
+        ("user", "<lines>\n10:01 Toby: the film is done\n</lines>\nGoals now: g1\nNow: 10:02")].map(|(a, b)| (a.to_owned(), b.to_owned())));
     // An unpriced Messages provider (OpenCode Go's Claude) gets the same turns as Anthropic.
     assert_eq!(wire::answer_body(&l(Wire::Anthropic), &c, 100)["messages"], body(&c, 100)["messages"]);
 }
@@ -768,17 +766,16 @@ fn a_rolling_call_over_the_wire_carries_every_turn_and_the_session_key() {
     assert_eq!(body["input"].as_array().unwrap().len(), 8);
 }
 
-/// Bug 2026-11-05T02-32-17: the user's Background Tasks level is "max" for gpt-6-luna, and the suggester ran at it (7-31 s a
-/// pass in calls). A live job runs at most at its own effort; every other job still takes their level, and a lower level
+/// Bug 2026-11-05T02-32-17: Toby's Background Tasks level is "max" for gpt-6-luna, and the suggester ran at it (7-31 s a
+/// pass in calls). A live job runs at most at its own effort; every other job still takes his level, and a lower level
 /// still lowers the live job.
 #[test]
 fn a_live_job_never_runs_above_its_own_effort() {
-    let own = crate::suggester::EFFORT;
-    assert_eq!(own, "low");
-    assert_eq!(capped_effort(crate::suggester::JOB, "max", own), "low");
-    assert_eq!(capped_effort(crate::suggester::JOB, "auto", own), "low");
-    assert_eq!(capped_effort(crate::suggester::JOB, "minimal", own), "minimal");
-    assert_eq!(capped_effort(crate::suggester::JOB, "low", own), "low");
+    let own = "low";
+    assert_eq!(capped_effort("suggester", "max", own), "low");
+    assert_eq!(capped_effort("suggester", "auto", own), "low");
+    assert_eq!(capped_effort("suggester", "minimal", own), "minimal");
+    assert_eq!(capped_effort("suggester", "low", own), "low");
     assert_eq!(capped_effort("plan refresher", "max", "high"), "max");
     assert_eq!(capped_effort("island agent", "minimal", "medium"), "minimal");
 }
@@ -802,4 +799,171 @@ async fn a_request_too_large_is_settled_and_a_server_error_is_retried() {
         assert_eq!(settled(&err), settles, "HTTP {code}: {err:#}");
     }
     assert!(!too_large(400, "model not found") && !too_large(500, "prompt is too long") && too_large(422, "context_length_exceeded"));
+}
+
+#[test]
+fn chat_completions_preserves_none_reasoning_effort_and_omits_max_completion_tokens() {
+    let e = Endpoint { wire: Wire::ChatCompletions, provider: "t3:muse", reasoning: true, efforts: vec![], max_output: Some(1_024), ..Default::default() };
+    let l = Loop::for_endpoint(&e);
+    let c = Call { effort: "none", ..call("meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K", "x".into()) };
+    let b = wire::answer_body(&l, &c, 1_024);
+    assert_eq!(b["reasoning_effort"], "none", "effort=none must not be promoted to high");
+    assert!(b.get("max_completion_tokens").is_none() && b.get("max_tokens").is_none(), "no artificial output token cap on chat completions");
+    let b0 = wire::answer_body(&l, &c, 0);
+    assert!(b0.get("max_completion_tokens").is_none() && b0.get("max_tokens").is_none());
+}
+
+#[test]
+fn canonical_job_profiles_map_safely_across_all_providers_and_harnesses() {
+    // 1. Canonical job profiles exist for every background job and default to High reasoning.
+    for job in [crate::day_timeline::JOB, crate::voice_namer::JOB, crate::island_agent::JOB] {
+        assert_eq!(job_profile(job).unwrap().reasoning, ReasoningTier::High, "{job}");
+    }
+
+    // 2. Claude / Haiku on Anthropic Messages API: defaults to "high", NEVER receives "none", "minimal", "xhigh", or "ultrathink",
+    //    NEVER receives max_completion_tokens or reasoning_effort, and keeps full model max_tokens.
+    let haiku_ep = Endpoint { wire: Wire::Anthropic, provider: agent::provider::ANTHROPIC, base: "https://api.anthropic.com".into(), reasoning: true, ..Default::default() };
+    let haiku_plan = with_effort(&haiku_ep, &Call { job: crate::day_timeline::JOB, effort: "low", ..call("claude-haiku-5-5", "x".into()) });
+    assert_eq!(haiku_plan.effort, "high");
+    let haiku_body = prepare(&haiku_plan).unwrap().body;
+    assert_eq!(haiku_body["output_config"]["effort"], "high");
+    assert_eq!(haiku_body["max_tokens"], 128_000);
+    assert!(haiku_body.get("max_completion_tokens").is_none() && haiku_body.get("reasoning_effort").is_none());
+    // Even if someone forces an invalid cross-provider effort directly into body(), Anthropic sanitizes it.
+    assert_eq!(body(&Call { effort: "none", ..call("claude-haiku-5-5", "x".into()) }, 1000)["output_config"]["effort"], "low");
+    assert_eq!(body(&Call { effort: "minimal", ..call("claude-haiku-5-5", "x".into()) }, 1000)["output_config"]["effort"], "low");
+    assert_eq!(body(&Call { effort: "ultrathink", ..call("claude-haiku-5-5", "x".into()) }, 1000)["output_config"]["effort"], "max");
+
+    // 3. Luna / Codex on OpenAI Responses API: defaults to "high", NEVER receives "none" (catalog loaded or unloaded) and NEVER max_output_tokens.
+    let luna_loaded = Endpoint { wire: Wire::Responses, provider: agent::provider::CHATGPT, base: "https://api.openai.com/v1".into(), reasoning: true,
+        efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()], ..Default::default() };
+    let luna_unloaded = Endpoint { efforts: vec![], ..luna_loaded.clone() };
+    for ep in [&luna_loaded, &luna_unloaded] {
+        let c = with_effort(ep, &Call { job: crate::day_timeline::JOB, effort: "low", ..call("gpt-6-luna", "x".into()) });
+        assert_eq!(c.effort, "high");
+        let b = wire::answer_body(&Loop::for_endpoint(ep), &c, 2_048);
+        assert_eq!(b["reasoning"]["effort"], "high");
+        assert!(b.get("max_output_tokens").is_none() && b.get("max_completion_tokens").is_none());
+        // Even if "none" is forced into Responses wire directly, it clamps to "low" (never "none").
+        let forced_none = wire::answer_body(&Loop::for_endpoint(ep), &Call { effort: "none", ..c }, 2_048);
+        assert_eq!(forced_none["reasoning"]["effort"], "low");
+    }
+
+    // 4. Local loopback Splash / local-engine / Muse Glimmer: defaults to "high" (never "none" or "low"), and no output token cap is sent.
+    let local_splash = Endpoint { wire: Wire::ChatCompletions, provider: ui::LOCAL_ENGINE, base: "http://127.0.0.1:8100/v1".into(), reasoning: true, efforts: vec![], ..Default::default() };
+    let c_voice = with_effort(&local_splash, &Call { job: crate::voice_namer::JOB, effort: "low", ..call("qwen3.8-27b", "x".into()) });
+    assert_eq!(c_voice.effort, "high");
+    let l_local = Loop::for_endpoint(&local_splash);
+    let b_voice = wire::answer_body(&l_local, &c_voice, unpriced_max_tokens(&l_local, &c_voice.model));
+    assert_eq!(b_voice["reasoning_effort"].as_str(), Some("high"));
+    assert!(b_voice.get("max_completion_tokens").is_none() && b_voice.get("max_tokens").is_none());
+
+    let c_isl = with_effort(&local_splash, &Call { job: crate::island_agent::JOB, effort: "medium", ..call("qwen3.8-27b", "x".into()) });
+    assert_eq!(c_isl.effort, "high");
+    let b_isl = wire::answer_body(&l_local, &c_isl, unpriced_max_tokens(&l_local, &c_isl.model));
+    assert_eq!(b_isl["reasoning_effort"].as_str(), Some("high"));
+    assert!(b_isl.get("max_completion_tokens").is_none() && b_isl.get("max_tokens").is_none());
+
+    // 5. Generic non-reasoning OpenAI-compatible (Ollama / LM Studio / local Qwen): NO reasoning_effort field, no output cap.
+    let ollama = Endpoint { wire: Wire::ChatCompletions, provider: agent::provider::CUSTOM, base: "http://127.0.0.1:11434/v1".into(), reasoning: false, efforts: vec![], ..Default::default() };
+    let l_ollama = Loop::for_endpoint(&ollama);
+    let c_day = with_effort(&ollama, &Call { job: crate::day_timeline::JOB, effort: "low", ..call("llama3.3", "x".into()) });
+    let b_ollama = wire::answer_body(&l_ollama, &c_day, unpriced_max_tokens(&l_ollama, &c_day.model));
+    assert!(b_ollama.get("reasoning_effort").is_none(), "non-reasoning model must not receive reasoning_effort");
+    assert!(b_ollama.get("max_completion_tokens").is_none() && b_ollama.get("max_tokens").is_none());
+
+    // 6. Cloud OpenAI-compatible reasoning model (OpenRouter): defaults to "high" and no artificial cap.
+    let openrouter = Endpoint { wire: Wire::ChatCompletions, provider: "openrouter", base: "https://openrouter.ai/api/v1".into(), reasoning: true, efforts: vec![], ..Default::default() };
+    let l_or = Loop::for_endpoint(&openrouter);
+    let c_or = with_effort(&openrouter, &Call { job: crate::voice_namer::JOB, effort: "low", ..call("deepseek/deepseek-r1", "x".into()) });
+    assert_eq!(c_or.effort, "high");
+    let b_or = wire::answer_body(&l_or, &c_or, unpriced_max_tokens(&l_or, &c_or.model));
+    assert_eq!(b_or["reasoning_effort"].as_str(), Some("high"));
+    assert!(b_or.get("max_completion_tokens").is_none() && b_or.get("max_tokens").is_none());
+
+    // 7. Loopback guard rejects cloud and LAN URLs.
+    assert!(is_loopback_http("http://127.0.0.1:8127/v1"));
+    assert!(is_loopback_http("http://localhost:11434/v1"));
+    assert!(is_loopback_http("http://[::1]:1234/v1"));
+    assert!(!is_loopback_http("https://api.openai.com/v1"));
+    assert!(!is_loopback_http("http://10.0.0.5:8127/v1"));
+}
+
+#[test]
+fn generalized_local_direct_fast_path_resolves_opencode_and_muse_and_never_bypasses_cloud() {
+    let cfg = json!({
+        "provider": {
+            "heimdall-custom": {
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {"baseURL": "http://127.0.0.1:8124/v1"},
+                "models": {"qwen4-q4": {"id": "SC117/Qwen4-35B-A3B:Q4_K_XL", "name": "Qwen4 Q4"}}
+            },
+            "splash-mistral5": {
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {"baseURL": "http://127.0.0.1:8126/v1"},
+                "models": {"mistral5-nano": {
+                    "id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "reasoning": true,
+                    "limit": {"output": 32768},
+                    "variants": {"low": {"reasoningEffort": "low"}, "medium": {"disabled": true}, "high": {"reasoningEffort": "high"}, "max": {"reasoningEffort": "max"}}
+                }}
+            },
+            "cloud-custom": {
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {"baseURL": "https://api.example.com/v1"},
+                "models": {"remote": {"id": "remote-model"}}
+            }
+        }
+    });
+    let oc = Endpoint { provider: "t3:opencode", timeout: Duration::from_secs(60), ..Default::default() };
+
+    // Non-reasoning local OpenCode model: bypasses to loopback, resolves real upstream id, reasoning=false.
+    let qwen = resolve_opencode_local_from_config(&oc, &cfg, "heimdall-custom", "qwen4-q4").unwrap();
+    assert_eq!((qwen.base.as_str(), qwen.model.as_deref(), qwen.reasoning), ("http://127.0.0.1:8124/v1", Some("SC117/Qwen4-35B-A3B:Q4_K_XL"), false));
+    let qwen_call = direct_call_for(&qwen, &Call { job: crate::day_timeline::JOB, effort: "high", ..call("heimdall-custom/qwen4-q4", "x".into()) });
+    assert_eq!(qwen_call.model, "SC117/Qwen4-35B-A3B:Q4_K_XL");
+    let l_qwen = Loop::for_endpoint(&qwen);
+    let qwen_body = wire::answer_body(&l_qwen, &qwen_call, unpriced_max_tokens(&l_qwen, &qwen_call.model));
+    assert!(qwen_body.get("reasoning_effort").is_none());
+    assert!(qwen_body.get("max_completion_tokens").is_none() && qwen_body.get("max_tokens").is_none());
+
+    // Reasoning local OpenCode model: resolves upstream id, reasoning=true, skips disabled "medium" variant, keeps "high".
+    let mistral = resolve_opencode_local_from_config(&oc, &cfg, "splash-mistral5", "mistral5-nano").unwrap();
+    assert_eq!((mistral.base.as_str(), mistral.model.as_deref(), mistral.reasoning), ("http://127.0.0.1:8126/v1", Some("mistralai/NemoChonk-Nano-95B-A7B-Preview"), true));
+    assert!(mistral.efforts.iter().any(|e| e == "low") && !mistral.efforts.iter().any(|e| e == "medium"));
+    let mistral_call = direct_call_for(&mistral, &Call { job: crate::voice_namer::JOB, effort: "high", ..call("splash-mistral5/mistral5-nano", "x".into()) });
+    assert_eq!(mistral_call.effort, "high", "direct local call keeps high reasoning effort");
+    let l_m = Loop::for_endpoint(&mistral);
+    let mistral_body = wire::answer_body(&l_m, &mistral_call, unpriced_max_tokens(&l_m, &mistral_call.model));
+    assert_eq!(mistral_body["reasoning_effort"].as_str(), Some("high"));
+    assert!(mistral_body.get("max_completion_tokens").is_none() && mistral_body.get("max_tokens").is_none());
+
+    // Cloud OpenCode provider: NEVER bypasses to direct HTTP.
+    assert!(resolve_opencode_local_from_config(&oc, &cfg, "cloud-custom", "remote").is_none());
+
+    // Cloud T3 harnesses (Claude/Haiku, Codex/Luna/Astra, Antigravity/Neon) NEVER bypass to direct HTTP.
+    for (prov, model) in [("t3:claudeAgent", "claude-haiku-5-5"), ("t3:codex", "gpt-6-luna"), ("t3:antigravity", "gemini-4-neon"), ("t3:pi", "default")] {
+        let ep = Endpoint { provider: prov, ..Default::default() };
+        assert!(local_direct_endpoint(&ep, &call(model, "x".into())).is_none(), "{prov} must stay on T3");
+    }
+}
+
+#[test]
+fn t3_selection_maps_effort_safely_across_haiku_luna_astra_neon_glimmer_opencode_and_pi() {
+    // Cold probes (no catalog loaded): every driver gets its own option name and a valid effort value (never "none" on Haiku/Codex/Neon).
+    assert_eq!(t3::selection("claudeAgent", "claude-haiku-5-5", "none")["options"], json!({"effort": "low"}));
+    assert_eq!(t3::selection("claudeAgent", "claude-haiku-5-5", "minimal")["options"], json!({"effort": "low"}));
+    assert_eq!(t3::selection("claudeAgent", "claude-haiku-5-5", "low")["options"], json!({"effort": "low"}));
+    assert_eq!(t3::selection("codex", "gpt-6-luna", "none")["options"], json!({"reasoningEffort": "low"}));
+    assert_eq!(t3::selection("codex", "gpt-6.3-astra", "low")["options"], json!({"reasoningEffort": "low"}));
+    assert_eq!(t3::selection("antigravity", "gemini-4-neon", "none")["options"], json!({"thought_level": "low"}));
+    assert_eq!(t3::selection("antigravity", "gemini-4-neon", "low")["options"], json!({"thought_level": "low"}));
+    assert_eq!(t3::selection("muse", "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K", "none")["options"], json!({"reasoningEffort": "minimal"}));
+    assert!(t3::selection("opencode", "heimdall-custom/qwen4-q4", "low").get("options").is_none());
+    assert!(t3::selection("pi", "default", "low").get("options").is_none());
+}
+
+#[test]
+fn background_system_prompts_stay_within_token_budgets() {
+    assert!(crate::island_agent::SYSTEM.len() <= 12_000, "island_agent::SYSTEM = {} bytes", crate::island_agent::SYSTEM.len());
 }

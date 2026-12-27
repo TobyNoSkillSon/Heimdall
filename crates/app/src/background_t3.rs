@@ -1,16 +1,16 @@
 //! A background job's call on a harness T3 runs (Background Tasks ▸ Model "t3:<instance>", docs/background-call.md):
-//! The user's Claude subscription through T3 Code, with no API key ("every background job is a short stateless call
+//! Toby's Claude subscription through T3 Code, with no API key ("every background job is a short stateless call
 //! through one shared call path whose backend is selectable", 30 Oct 01:08). `background_call::ask` comes here when the
 //! endpoint's provider is a T3 instance; the jobs never see which backend ran.
 //!
 //! One call is one short-lived T3 thread:
 //! - launched in the "Heimdall background" project (an empty folder under Heimdall's data folder, so no project's
-//!   instructions reach the model and nothing lands in the user's own projects; a client T3 does not let make projects
+//!   instructions reach the model and nothing lands in Toby's own projects; a client T3 does not let make projects
 //!   falls back to the project holding Heimdall's home, as the relay uses), titled `[heimdall-bg] <job>`, on the
 //!   instance with `modelSelection {instanceId, model, options {effort}}`;
 //! - in `approval-required`, T3's most restrictive mode: nothing runs without a yes. Heimdall's permission hook
 //!   declines a prompt in a thread Heimdall launched (the client records the launch), and any tool item or a wait on an
-//!   approval or question stops the run here at once (interrupt, `Stopped`), so nothing ever waits for the user;
+//!   approval or question stops the run here at once (interrupt, `Stopped`), so nothing ever waits for Toby;
 //! - one message: the job's system prompt, the JSON schema and the whole prompt (stable parts first, so Claude Code's
 //!   own prompt cache can reuse the prefix), with the instruction to use no tools and answer with only the JSON;
 //! - followed with `t3_thread_wait` in short slices (the activity is read between them), its last assistant message
@@ -29,7 +29,7 @@
 //! T3 reports no token counts: each call is one ledger line at $0 (`agent/background-runs.jsonl`), like the other
 //! subscriptions. The whole call, archive included, stays within `background_call::TIMEOUT`.
 //!
-//! A rolling session (`Call::session`, the Goals shadow only;, docs/background-call.md) keeps one thread per
+//! A rolling session (`Call::session`, the Goals shadow only; Toby 31 Oct, docs/background-call.md) keeps one thread per
 //! session key instead: the first call launches it as above (title `[heimdall-bg] <job> <session> <tag>`) with the
 //! whole history rendered into its first message, and each later call sends only the new turn into it
 //! (`t3_thread_send`), followed the same way, so Claude Code's own cache serves the rest. The thread stays open after an
@@ -44,7 +44,7 @@
 //! them, so `ask_tools_blocking` answers `NoToolsOnT3` instead of faking a loop in text. The suggester on T3 is two
 //! plain calls with its searches run in Heimdall between them (`suggester::t3`).
 //!
-//! The personal edition offers only Claude-driver instances (the user: never start Codex agents for his work; the Codex
+//! The personal edition offers only Claude-driver instances (Toby: never start Codex agents for his work; the Codex
 //! subscription's background calls go through the ChatGPT sign-in provider). The public edition and Heimdall T3 list
 //! every usable one.
 
@@ -64,15 +64,12 @@ pub const PROJECT_TITLE: &str = "Heimdall background";
 pub const PROJECT_DIR: &str = "background-t3";
 /// T3's most restrictive runtime mode (`approval-required`, `auto-accept-edits`, `auto`, `full-access`).
 pub const RUNTIME_MODE: &str = "approval-required";
-/// ---- custom1204 ---- T3's least supervised mode, for OpenCode's jobs.
-pub const FULL_ACCESS: &str = "full-access";
 
-/// The runtime mode a job asks T3 for on a driver: OpenCode (the Custom provider's route) runs with full access, as the
-/// relay and T3's own new threads do; T3 turns a stricter mode into OpenCode rules that deny or ask for every tool, and
-/// by default OpenCode runs in the least supervised way possible. The others keep `RUNTIME_MODE`.
-pub fn runtime_mode(driver: &str) -> &'static str {
-    if driver.eq_ignore_ascii_case("opencode") { FULL_ACCESS } else { RUNTIME_MODE }
-}
+/// ---- review1214 ---- The runtime mode a job asks T3 for: `RUNTIME_MODE` on every driver, OpenCode included. These
+/// jobs run unattended, use no tools and are stopped at the first tool item, so full access buys them nothing and
+/// would let an unattended model act with no yes (independent review, 14 Dec). The relay and the threads Toby or
+/// Heimdall's agent start keep their own modes; they are not launched here.
+pub fn runtime_mode(_driver: &str) -> &'static str { RUNTIME_MODE }
 
 /// A known instance's driver (`None` before T3's list is in).
 fn driver_of(instance: &str) -> Option<String> {
@@ -196,20 +193,27 @@ fn parse(catalog: &Value, public: bool) -> (Vec<ui::T3Instance>, Vec<Known>) {
     for p in catalog["providers"].as_array().into_iter().flatten() {
         let Some(instance) = p["providerInstanceId"].as_str() else { continue };
         let driver = p["driverKind"].as_str().unwrap_or(instance).to_owned();
-        let disabled = p["enabled"] == false || p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|c| c.to_ascii_lowercase().contains("disabled")));
+        let disabled = p["available"] == false || p["enabled"] == false || p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|c| c.to_ascii_lowercase().contains("disabled")));
         // A thread must be able to run, in the mode these calls use (no list: every mode).
         let runs = p["canRunChildTask"] != false;
         let mode = p["runtimeModes"].as_array().is_none_or(|m| m.iter().any(|x| x == runtime_mode(&driver)));
         if disabled || !runs || !mode || !offered(&driver, public) { continue }
         let mut models = Vec::new();
         for m in p["models"].as_array().into_iter().flatten() {
-            let Some(id) = m["id"].as_str() else { continue };
-            let option = m["options"].as_array().into_iter().flatten().find(|o| o["id"] == "effort" || o["id"] == "reasoningEffort");
+            if m["enabled"] == false || m["available"] == false { continue; }
+            let Some(id) = m["id"].as_str().filter(|id| !id.trim().is_empty()) else { continue };
+            if instance == "opencode_ultra" && (id != "google-ai-plan/gemini-helium"
+                || !::t3::client::ultra_permitted(catalog, true)) { continue; }
+            let option = m["options"].as_array().and_then(|options| ::t3::text::effort_option(options));
             let choices = option.map(::t3::text::option_choices).unwrap_or_default();
-            let efforts: Vec<String> = choices.iter().filter_map(|(v, _)| v.as_str().map(str::to_owned)).collect();
-            let default_effort = choices.iter().find(|(_, d)| *d).and_then(|(v, _)| v.as_str().map(str::to_owned));
+            let efforts: Vec<String> = choices.iter()
+                .filter_map(|(v, _)| v.as_str().filter(|s| *s != "t3:default").map(str::to_owned))
+                .collect();
+            let default_effort = choices.iter().find(|(_, d)| *d)
+                .and_then(|(v, _)| v.as_str().filter(|s| *s != "t3:default").map(str::to_owned));
+            let option_id = (!efforts.is_empty()).then(|| option.and_then(|o| o["id"].as_str()).map(str::to_owned)).flatten();
             let model = ui::T3Model { id: id.into(), name: m["label"].as_str().or(m["name"].as_str()).unwrap_or(id).into(), efforts, default_effort };
-            flat.push(Known { instance: instance.into(), driver: driver.clone(), model: model.clone(), option: option.and_then(|o| o["id"].as_str()).map(str::to_owned) });
+            flat.push(Known { instance: instance.into(), driver: driver.clone(), model: model.clone(), option: option_id });
             models.push(model);
         }
         if models.is_empty() { continue }
@@ -222,9 +226,31 @@ fn parse(catalog: &Value, public: bool) -> (Vec<ui::T3Instance>, Vec<Known>) {
 /// run a thread in `RUNTIME_MODE` and lists models; the personal edition's Claude ones only), kept for the calls
 /// (each model's effort option) and the menu's choices.
 pub fn publish_catalog(catalog: &Value) -> Vec<ui::T3Instance> {
-    let (list, flat) = parse(catalog, every_instance());
+    let (list, mut flat) = parse(catalog, every_instance());
+    let now = agent::now_ms();
+    // The picker keeps unavailable harnesses in catalog order. Only usable
+    // models reach the settings tool or become candidates for dispatch.
+    let mut menu = Vec::new();
+    for p in catalog["providers"].as_array().into_iter().flatten() {
+        let Some(id) = p["providerInstanceId"].as_str() else { continue };
+        let driver = p["driverKind"].as_str().unwrap_or(id);
+        if !offered(driver, every_instance()) { continue }
+        let ready = selectable(id, now);
+        let models = list.iter().find(|i| i.instance == id && ready)
+            .map(|i| i.models.clone()).unwrap_or_default();
+        if models.is_empty() { flat.retain(|row| row.instance != id); }
+        menu.push(ui::T3Instance { instance: id.into(), name: p["displayName"].as_str().unwrap_or(id).into(),
+            driver: driver.into(), models });
+    }
     set_known(flat);
-    list
+    menu
+}
+
+pub fn catalog_unavailable() {
+    if let Some(mut rows) = known() {
+        rows.retain(|row| row.instance != "opencode_ultra" && row.instance != "muse");
+        set_known(rows);
+    }
 }
 
 /// The instances as last published, for the settings tool.
@@ -245,38 +271,80 @@ pub fn efforts(instance: &str, model: &str) -> Vec<String> {
     known().into_iter().flatten().find(|k| k.instance == instance && k.model.id == model).map(|k| k.model.efforts).unwrap_or_default()
 }
 
+/// Manual menu picks and catalog rows must agree even if the quota changes while open.
+pub(crate) fn selectable(instance: &str, now: u64) -> bool {
+    agent::accounts::selectable(instance, now)
+        && crate::background_gate::usable(&format!("t3:{instance}"), now)
+        && crate::background_fallback::quota_board().and_then(|b| b.cached())
+            .is_none_or(|rows| rows.iter().filter(|a| a.instance == instance).all(|a| agent::accounts::usable(a, now)))
+}
+
+pub(crate) fn menu_model_ok(instance: &str, model: &str) -> bool {
+    choice_ok(instance) && selectable(instance, agent::now_ms()) &&
+        known().is_none_or(|list| list.iter().any(|m| m.instance == instance && m.model.id == model))
+}
+
 /// Whether a menu choice is one this edition offers: a plausible instance id, and (once T3's list is known) a listed
 /// instance this edition offers. Before the list loads the personal edition still refuses any Codex instance.
 pub fn choice_ok(instance: &str) -> bool {
     let plain = !instance.is_empty() && instance.len() <= 128 && instance.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
     if !plain { return false }
     match known() {
-        Some(k) if !k.is_empty() => k.iter().any(|m| m.instance == instance && offered(&m.driver, every_instance())),
+        Some(k) => k.iter().any(|m| m.instance == instance && offered(&m.driver, every_instance())),
         _ => every_instance() || !instance.to_ascii_lowercase().contains("codex"),
     }
 }
 
-/// The effort a call asks T3 for: the level when the model lists it (or nothing is known), else the model's default
-/// (`None`: T3 picks).
+/// The effort a call asks T3 for: the level when the model lists it (or nothing is known); `"none"` maps to the lowest
+/// listed level (so a canonical minimal job never jumps up to `"medium"`/`"high"` default); any other unlisted level
+/// falls back to the model's default (`None`: T3 picks).
 fn pick_effort(level: &str, listed: &[String], default: Option<&str>) -> Option<String> {
     if listed.is_empty() || listed.iter().any(|l| l == level) { return Some(level.to_owned()) }
+    if level == "none" {
+        if let Some(lowest) = wire::EFFORT_NAMES.iter().find(|n| listed.iter().any(|l| l == *n)) {
+            return Some((*lowest).to_owned());
+        }
+    }
     default.map(str::to_owned)
 }
 
-/// The `modelSelection` of a call.
-fn selection(instance: &str, model: &str, effort: &str) -> Value {
+/// The `modelSelection` of a call, generalized across all T3 drivers (Claude/Haiku, Codex/Luna/Astra, Antigravity/Neon,
+/// Muse/Glimmer, OpenCode, Pi) both when T3's catalog is loaded and on a cold probe before the catalog arrives.
+pub(crate) fn selection(instance: &str, model: &str, effort: &str) -> Value {
     let k = known().into_iter().flatten().find(|k| k.instance == instance && k.model.id == model);
-    let option = k.as_ref().and_then(|k| k.option.clone()).unwrap_or_else(|| if instance.to_ascii_lowercase().contains("codex") { "reasoningEffort".into() } else { "effort".into() });
-    let (listed, default) = k.as_ref().map_or((vec![], None), |k| (k.model.efforts.clone(), k.model.default_effort.clone()));
-    let mut s = json!({"instanceId": instance, "model": model});
-    // ---- custom1204 ---- A model T3 lists with no effort option (a Custom endpoint's model through OpenCode, whose
-    // options are `agent` and maybe `variant`) gets none: T3 refuses an option the model does not have ("rejected
-    // options: Unknown option effort; supported options: agent"), so every job on it failed.
-    if k.as_ref().is_some_and(|k| k.option.is_none()) { return s; }
-    // VM run C, 5 Dec: a Custom model T3's short list left out: none either (its models list no effort).
-    if k.is_none() && model.starts_with(&format!("{}/", crate::custom_opencode::PROVIDER_ID)) { return s; }
-    if let Some(e) = pick_effort(effort, &listed, default.as_deref()) { s["options"] = json!({ option: e }); }
-    s
+    if let Some(k) = k {
+        let mut s = json!({"instanceId": instance, "model": model});
+        // ---- custom1204 ---- A model T3 lists with no effort option gets none: T3 refuses an unknown option.
+        let Some(option) = k.option else { return s };
+        if let Some(e) = pick_effort(effort, &k.model.efforts, k.model.default_effort.as_deref()) {
+            s["options"] = json!({ option: e });
+        }
+        return s;
+    }
+    // Cold probe (catalog not yet loaded): infer option name and safe level range from the driver family so no harness
+    // (Haiku, Luna, Astra, Neon, Glimmer, OpenCode, Pi) ever gets a rejected option name or unsupported effort level.
+    let lower = instance.to_ascii_lowercase();
+    if lower.contains("antigravity") {
+        let level = match effort { "none" | "minimal" | "low" => "low", "medium" | "high" | "xhigh" => effort, _ => "low" };
+        return json!({"instanceId": instance, "model": model, "options": {"thought_level": level}});
+    }
+    if lower.contains("codex") {
+        let level = match effort { "none" | "minimal" | "low" => "low", "medium" | "high" | "xhigh" | "max" => effort, _ => "low" };
+        return json!({"instanceId": instance, "model": model, "options": {"reasoningEffort": level}});
+    }
+    if instance == "muse" {
+        if model.starts_with("meta-models/Muse-Glimmer-") {
+            let level = match effort { "none" | "minimal" => "minimal", "low" | "medium" | "high" | "xhigh" => effort, _ => "high" };
+            return json!({"instanceId": instance, "model": model, "options": {"reasoningEffort": level}});
+        }
+        return json!({"instanceId": instance, "model": model});
+    }
+    if lower.contains("opencode") || lower == "pi" || model.starts_with(&format!("{}/", crate::custom_opencode::PROVIDER_ID)) {
+        return json!({"instanceId": instance, "model": model});
+    }
+    // Claude / Haiku default cold probe: Claude CLI never accepts `"none"` or `"minimal"` (minimum is `"low"`).
+    let level = match effort { "none" | "minimal" => "low", other => other };
+    json!({"instanceId": instance, "model": model, "options": {"effort": level}})
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -293,13 +361,35 @@ fn interned(provider: &str) -> &'static str {
     s
 }
 
+// A stale endpoint, default account or another model on the same driver is not an Ultra grant.
+fn allowed_route(provider: &str, model: &str) -> bool {
+    let instance = ui::t3_instance(provider).unwrap_or(provider);
+    if crate::background_fallback::glimmer(provider, model) {
+        let now = agent::now_ms();
+        return instance == "muse" && selectable(instance, now)
+            && known().is_none_or(|rows| rows.iter().any(|k| k.instance == instance && k.model.id == model));
+    }
+    if !agent::routing::promo_only(instance, model) { return true; }
+    let now = agent::now_ms();
+    let shared = crate::background_model::current();
+    shared.provider == provider && shared.id == model
+        && crate::edition::RELAY_ONLY && provider == "t3:opencode_ultra"
+        && model == "google-ai-plan/gemini-helium"
+        && known().is_some_and(|rows| rows.iter().any(|k|
+            k.instance == instance && k.driver == "opencode" && k.model.id == model))
+        && agent::accounts::routable(instance, now)
+        && crate::background_gate::usable(provider, now)
+        && crate::background_fallback::quota_board().and_then(|b| b.cached())
+            .is_none_or(|rows| rows.iter().filter(|a| a.instance == instance).all(|a| agent::accounts::usable(a, now)))
+}
+
 /// A background choice on a T3 instance as an endpoint (`background_model::endpoint_for`): the provider id
 /// "t3:<instance>", the model, no key but the marker that a client is there (no client, or an instance this edition
 /// does not offer: no call). Unpriced (`Loop::for_endpoint`: not Anthropic), reasoning, the model's listed efforts.
-pub fn endpoint(provider: &str, model: &str) -> crate::plan_refresher::Endpoint {
+pub fn endpoint(provider: &str, model: &str) -> crate::background_call::Endpoint {
     let instance = ui::t3_instance(provider).unwrap_or(ui::T3_DEFAULT_INSTANCE);
-    let ok = available() && choice_ok(instance) && !model.trim().is_empty();
-    crate::plan_refresher::Endpoint {
+    let ok = allowed_route(provider, model) && available() && choice_ok(instance) && !model.trim().is_empty();
+    crate::background_call::Endpoint {
         base: format!("t3://{instance}"),
         key: ok.then(|| agent::provider::NO_KEY.into()),
         timeout: TIMEOUT,
@@ -485,7 +575,18 @@ pub fn end_session(session: &str) {
 }
 
 /// One call on `e`'s T3 instance (`background_call::ask`).
-pub async fn ask(e: &crate::plan_refresher::Endpoint, c: &Call<'_>) -> Result<Answer> {
+pub async fn ask(e: &crate::background_call::Endpoint, c: &Call<'_>) -> Result<Answer> {
+    let account = ui::t3_instance(e.provider).unwrap_or(ui::T3_DEFAULT_INSTANCE);
+    if crate::background_fallback::glimmer(e.provider, e.model.as_deref().unwrap_or_default())
+        || crate::background_fallback::glimmer(e.provider, &c.model) {
+        anyhow::ensure!(e.key.is_some() && e.model.as_deref() == Some(c.model.as_str())
+            && allowed_route(e.provider, &c.model), "Muse Glimmer background selection unavailable");
+    }
+    if agent::routing::promo_only(account, &c.model)
+        || agent::routing::promo_only(account, e.model.as_deref().unwrap_or_default()) {
+        anyhow::ensure!(e.key.is_some() && e.model.as_deref() == Some(c.model.as_str())
+            && allowed_route(e.provider, &c.model), "Ultra background selection unavailable");
+    }
     // Setup's agent check asks before Agent is on (setup_ready.rs).
     if c.job != crate::pipeline::setup_ready::AGENT_CHECK_JOB { crate::background_gate::check()?; }
     crate::background_gate::quota_check(e.provider, agent::now_ms())?;
@@ -496,10 +597,22 @@ pub async fn ask(e: &crate::plan_refresher::Endpoint, c: &Call<'_>) -> Result<An
     anyhow::ensure!(choice_ok(&instance), "the T3 instance {instance} is not offered for background tasks");
     // Bug note 2026-11-21T19-15-58-2: a message over T3's cap is fitted under it, never refused whole.
     let job = Job { job: c.job, provider: interned(e.provider), instance, model: c.model.clone(), effort: c.effort.to_owned(), message: fit(c, message),
-        schema: c.schema.clone(), hash: crate::background_call::prompt_hash(c), session: c.session.clone().filter(|s| !s.is_empty()), turns: c.history.len(),
+        schema: c.schema.clone(), hash: crate::background_call::prompt_hash(c), session: c.session.clone().filter(|s| !s.is_empty() && !agent::routing::promo_only(account, &c.model)), turns: c.history.len(),
         // A later turn carries the new input alone: no earlier turns to leave out.
         next: fit(&Call { history: Vec::new(), ..c.clone() }, next_message) };
-    if r.own_runtime { runtime().spawn(run(r, job)).await.context("the background T3 call stopped")? } else { run(r, job).await }
+    let result = if r.own_runtime { runtime().spawn(run(r, job)).await.context("the background T3 call stopped")? } else { run(r, job).await };
+    if crate::background_fallback::glimmer(e.provider, &c.model) {
+        match &result {
+            Ok(_) => crate::background_fallback::glimmer_succeeded(c.job),
+            Err(err) => {
+                if !err.is::<Stopped>() && crate::background_fallback::glimmer_unreachable(err) {
+                    crate::background_gate::backend_down(e.provider, &format!("{err:#}"), agent::now_ms());
+                }
+                crate::background_fallback::glimmer_failed(c.job, err.is::<Stopped>());
+            }
+        }
+    }
+    result
 }
 
 fn line(j: &Job, outcome: &'static str) {
@@ -665,9 +778,18 @@ async fn launch(r: &Registered, j: &Job, project: &str, deadline: Duration) -> R
     let request = uuid::Uuid::new_v4().simple().to_string();
     let tag = &request[..12];
     let title = match &j.session { Some(key) => format!("{TITLE} {} {key} {tag}", j.job), None => format!("{TITLE} {} {tag}", j.job) };
-    let args = json!({"projectId": project, "title": title, "message": j.message,
+    // Search the exact slug again immediately before dispatch. The broad list is capped,
+    // and is only a menu snapshot. Neither a stale allow nor a failed read grants a turn.
+    if agent::routing::promo_only(&j.instance, &j.model) {
+        let fresh = r.calls.call("orchestrator_capabilities", json!({"search":j.model}), deadline).await?;
+        let (_, rows) = parse(&fresh, every_instance());
+        anyhow::ensure!(rows.iter().any(|k| k.instance == j.instance && k.driver == "opencode"
+            && k.model.id == j.model), "Ultra unavailable in current T3 catalog");
+    }
+    let args = json!({"projectId": project, "title": title, "generateTitle": false, "message": j.message,
         "modelSelection": selection(&j.instance, &j.model, &j.effort), "runtimeMode": runtime_mode(&driver_of(&j.instance).unwrap_or_else(|| j.instance.clone())), "interactionMode": "default",
         "workspaceStrategy": {"type": "root"}, "clientRequestId": request});
+    anyhow::ensure!(allowed_route(j.provider, &j.model), "{} / {} unavailable before launch", j.instance, j.model);
     let launched = r.calls.call("t3_thread_launch", args, deadline).await;
     match launched.as_ref().ok().and_then(|v| v["threadId"].as_str()) {
         Some(t) => Ok((t.to_owned(), launched.as_ref().ok().and_then(|v| v["runId"].as_str()).map(str::to_owned))),
@@ -796,7 +918,7 @@ async fn cleanup(r: &Registered, job: &str, thread: &str, interrupt: bool) {
     }
     match r.calls.call("t3_thread_organize", json!({"threadId": thread, "action": "archive"}), r.limits.cleanup).await {
         Ok(_) => mark_archived(thread),
-        // Archived already (by the user, or an earlier sweep): done, never swept again.
+        // Archived already (by Toby, or an earlier sweep): done, never swept again.
         Err(err) if format!("{err:#}").contains("already archived") => mark_archived(thread),
         Err(err) => eprintln!("Background tasks · {job}: the T3 thread {thread} was not archived: {err:#}"),
     }
@@ -926,18 +1048,19 @@ fn t3_down(err: &anyhow::Error) -> bool {
 
 fn bounded(s: &str, chars: usize) -> String { s.chars().take(chars).collect() }
 
-/// The run until it ends, a tool appears, or it waits on the user.
+/// The run until it ends, a tool appears, or it waits on Toby.
 /// `after`: the last position already read (a rolling session's earlier turns), moved on as items are read. `stale`: the
 /// previous turn's run, never taken for this one when the send named none (T3 queued it).
 async fn follow(calls: &dyn Calls, thread: &str, run: &mut Option<String>, stale: Option<&str>, slice: Duration, after: &mut Option<u64>) -> Result<Follow> {
     let mut last: Option<String> = None;
     // T3's notices and errors for this run (a usage limit, a provider error): the failure's own words.
     let mut notes: Vec<String> = Vec::new();
+    let mut saw_error = false;
     loop {
         let mut args = json!({"threadId": thread, "timeoutMs": slice.as_millis() as u64});
         if let Some(r) = run.as_ref() { args["runId"] = json!(r); }
         let w = calls.call("t3_thread_wait", args, slice + Duration::from_secs(15)).await?;
-        let (tool, waiting, latest) = read_activity(calls, thread, after, &mut last, &mut notes).await?;
+        let (tool, waiting, latest) = read_activity(calls, thread, after, &mut last, &mut notes, &mut saw_error).await?;
         if let Some(kind) = tool { return Ok(Follow::Tool(kind)) }
         if waiting { return Ok(Follow::Tool("an approval or question".into())) }
         // A usage-limit notice (its id) while the run still waits ("paused until the 7-day limit resets"): the
@@ -953,6 +1076,11 @@ async fn follow(calls: &dyn Calls, thread: &str, run: &mut Option<String>, stale
         }
         let status = w["status"].as_str().unwrap_or("");
         return Ok(match status {
+            // Some providers finish without an assistant message. Preserve the
+            // actual failure instead of reporting empty text or polling idle forever.
+            "completed" | "idle" if last.as_deref().is_none_or(|s| s.trim().is_empty()) && !notes.is_empty()
+                && (status == "completed" || saw_error) =>
+                Follow::Failed("without an answer".into(), Some(notes.join("\n"))),
             "completed" => Follow::Reply(last),
             // Idle: the launched run has not started yet (a wait without its run id answers at once), or it ended and
             // the thread rests. With a reply, it ended; without one, the wait goes on for the run it launched.
@@ -975,7 +1103,7 @@ async fn follow(calls: &dyn Calls, thread: &str, run: &mut Option<String>, stale
 
 /// The thread's new timeline items: the first tool among them, whether it waits on an approval or question, and its
 /// latest run id; the latest assistant message's whole text into `last`. An item still running is read again next time.
-async fn read_activity(calls: &dyn Calls, thread: &str, after: &mut Option<u64>, last: &mut Option<String>, notes: &mut Vec<String>) -> Result<(Option<String>, bool, Option<String>)> {
+async fn read_activity(calls: &dyn Calls, thread: &str, after: &mut Option<u64>, last: &mut Option<String>, notes: &mut Vec<String>, saw_error: &mut bool) -> Result<(Option<String>, bool, Option<String>)> {
     let mut waiting = false;
     let mut latest = None;
     for _ in 0..20 {
@@ -992,6 +1120,7 @@ async fn read_activity(calls: &dyn Calls, thread: &str, after: &mut Option<u64>,
             let text = item["text"].as_str().unwrap_or("");
             // T3's own notice or error about the run (a usage limit, a provider error): its failure, never a tool.
             if matches!(kind, "system_notice" | "error") {
+                *saw_error |= kind == "error";
                 notes.push(format!("{}: {text} [{}]", item["title"].as_str().unwrap_or(kind), item["itemId"].as_str().unwrap_or("")));
                 *after = Some(at);
                 continue;

@@ -37,7 +37,7 @@ fn one_utterance_on_two_microphones_reaches_the_decider_and_the_agent_once() {
     assert_eq!(copy["decision"]["same_as"], first["id"]);
     assert_eq!(copy["decision"]["given_to_agent"], false);
 
-    // Worst cases after it: the second microphone alone is heard as before, and the user repeating himself on one
+    // Worst cases after it: the second microphone alone is heard as before, and Toby repeating himself on one
     // microphone is two utterances.
     turn(&mut a, &airpods, 60 * S, "And now it's only the AirPods.", Detect::Final, 0, Some(0.), 2 * S, |_| {});
     turn(&mut a, &shure, 90 * S, "Heimdall, are you there?", Detect::Final, 0, Some(0.), 2 * S, |_| {});
@@ -46,11 +46,10 @@ fn one_utterance_on_two_microphones_reaches_the_decider_and_the_agent_once() {
     assert_eq!(records(&a).iter().filter(|r| r.kind == "send_decision").count(), 4);
 }
 
-/// night1110 phone-core, bug note 2026-11-09T07-09-44 (9 Nov 07:05:57: the Mac microphone heard the words the user typed
+/// night1110 phone-core, bug note 2026-11-09T07-09-44 (9 Nov 07:05:57: the Mac microphone heard the words Toby typed
 /// and said into the phone, d1 woke on them 1.7 s later and took the turn from the phone): while the phone has pressed
 /// to talk (or its turn is in flight), the Mac microphone's line is archived only, never decided on or given to the
 /// agent; once the press ends the same line wakes as before.
-#[cfg(feature = "phone")]
 #[test]
 fn the_mac_microphone_wakes_nothing_while_the_phone_holds_the_turn() {
     let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

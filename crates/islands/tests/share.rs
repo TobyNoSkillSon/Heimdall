@@ -6,30 +6,10 @@ use std::time::Duration;
 
 use islands::model::share::{base64, shareable, sweep, Shared};
 
-struct Dir(PathBuf);
-impl Dir {
-    fn new(tag: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("share-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Dir(d.canonicalize().unwrap())
-    }
-    fn file(&self, name: &str, data: &[u8]) -> PathBuf {
-        let u = self.0.join(name);
-        std::fs::create_dir_all(u.parent().unwrap()).unwrap();
-        std::fs::write(&u, data).unwrap();
-        u
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod share_support;
+use share_support::{data_uri, Dir};
 
-fn data_uri(mime: &str, bytes: &[u8]) -> String {
-    format!("data:{mime};base64,{}", base64(bytes))
-}
+fn dir(tag: &str) -> Dir { Dir::new("share", tag) }
 
 const PNG1: &[u8] = b"\x89PNG\r\n\x1a\nshot-one";
 const PNG2: &[u8] = b"\x89PNG\r\n\x1a\nshot two";
@@ -70,7 +50,7 @@ fn report(d: &Dir) -> PathBuf {
 /// report in its usual shape (`report-src/` beside the page) is the next test.
 #[test]
 fn only_the_pages_own_folder_is_inlined() {
-    let d = Dir::new("scope");
+    let d = dir("scope");
     let page = report(&d);
     let shares = d.0.join("shares");
     let s = shareable(&page, &shares).unwrap();
@@ -84,7 +64,7 @@ fn only_the_pages_own_folder_is_inlined() {
 
 #[test]
 fn a_report_with_local_files_becomes_one_self_contained_file() {
-    let d = Dir::new("report");
+    let d = dir("report");
     let src = report(&d);
     // The usual shape: the page beside its report-src/ folder.
     let html = std::fs::read_to_string(&src).unwrap().replace("../report-src/", "report-src/").replace("local/inside.png", "../secret.txt");
@@ -124,7 +104,7 @@ fn a_report_with_local_files_becomes_one_self_contained_file() {
 
 #[test]
 fn other_files_go_as_they_are() {
-    let d = Dir::new("plain");
+    let d = dir("plain");
     let shares = d.0.join("shares");
     for (name, data) in [("dusk.png", PNG1 as &[u8]), ("notes.md", b"# Notes\n![x](report-src/a.png)"), ("report.pdf", b"%PDF-1.4")] {
         let p = d.file(name, data);
@@ -143,8 +123,8 @@ fn other_files_go_as_they_are() {
 
 #[test]
 fn a_symlink_out_of_the_folder_is_not_followed() {
-    let d = Dir::new("link");
-    let outside = Dir::new("link-outside");
+    let d = dir("link");
+    let outside = dir("link-outside");
     let secret = outside.file("key.txt", b"secret key");
     std::os::unix::fs::symlink(&secret, d.0.join("key.png")).unwrap();
     d.file("shot.png", PNG1);
@@ -157,7 +137,7 @@ fn a_symlink_out_of_the_folder_is_not_followed() {
 
 #[test]
 fn two_shares_of_one_page_never_collide_and_old_ones_are_swept() {
-    let d = Dir::new("sweep");
+    let d = dir("sweep");
     d.file("a.png", PNG1);
     let page = d.file("r.html", b"<img src=a.png>");
     let shares = d.0.join("shares");
@@ -174,7 +154,7 @@ fn two_shares_of_one_page_never_collide_and_old_ones_are_swept() {
 /// Review (fresh Opus, 2 Nov): a non-ASCII file name or CSS text crashed the inliner (a slice inside a letter).
 #[test]
 fn non_ascii_names_and_css_are_safe() {
-    let d = Dir::new("utf8");
+    let d = dir("utf8");
     d.file("zrzut-ąę.png", PNG1);
     d.file("résumé.png", PNG2);
     let page = d.file(
@@ -196,7 +176,7 @@ fn non_ascii_names_and_css_are_safe() {
 /// Review (fresh Opus, 2 Nov): a page could carry hidden or unrelated files beside it out through hidden elements.
 #[test]
 fn a_page_cannot_smuggle_files_out() {
-    let d = Dir::new("smuggle");
+    let d = dir("smuggle");
     d.file(".ssh/id_ed25519", b"PRIVATE KEY");
     d.file(".env", b"TOKEN=1");
     d.file(".hidden.png", PNG1);
@@ -224,7 +204,7 @@ fn a_page_cannot_smuggle_files_out() {
 #[test]
 fn a_page_in_the_home_folder_or_a_relative_path_is_safe() {
     // A relative path resolves against the working folder, never the root.
-    let d = Dir::new("rel");
+    let d = dir("rel");
     d.file("a.png", PNG1);
     d.file("r.html", b"<img src=\"a.png\"><img src=\"/etc/hosts\">");
     let prev = std::env::current_dir().unwrap();
@@ -238,7 +218,7 @@ fn a_page_in_the_home_folder_or_a_relative_path_is_safe() {
 
 #[test]
 fn entity_encoded_style_base_href_and_data_srcset() {
-    let d = Dir::new("edge");
+    let d = dir("edge");
     d.file("sub/a.png", PNG1);
     d.file("b.png", PNG2);
     let page = d.file(
@@ -258,7 +238,7 @@ fn entity_encoded_style_base_href_and_data_srcset() {
 #[test]
 fn a_copy_knows_what_it_was_made_from() {
     use islands::model::share::{fingerprint, shareable_with_deps};
-    let d = Dir::new("deps");
+    let d = dir("deps");
     let a = d.file("a.png", PNG1);
     let page = d.file("r.html", b"<img src=\"a.png\">");
     let (_, deps) = shareable_with_deps(&page, &d.0.join("shares")).unwrap();

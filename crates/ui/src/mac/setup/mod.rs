@@ -14,6 +14,7 @@ mod camera;
 mod downloads;
 mod microphone;
 pub(crate) mod phrase;
+pub(crate) mod prompt;
 mod kit;
 mod pages;
 #[cfg(feature = "lab")]
@@ -46,9 +47,9 @@ pub(crate) use render::render_t3native;
 #[cfg(all(feature = "lab", feature = "public", feature = "relay-only"))]
 pub(crate) use render::render_public_t3;
 
-/// `#win`: 800 × 680, resizable down to 640 × 520.
-pub(crate) const W: f64 = 800.0;
-pub(crate) const H: f64 = 680.0;
+/// `#win`: 780 × 648, resizable down to 640 × 520 (tight Apple proportions, zero clipping on 3-card T3 step).
+pub(crate) const W: f64 = 780.0;
+pub(crate) const H: f64 = 648.0;
 pub(crate) const MIN: (f64, f64) = (640.0, 520.0);
 /// `#titlebar` and `#footer`.
 pub(crate) const TITLEBAR: f64 = 52.0;
@@ -131,7 +132,7 @@ pub(crate) fn leaving_name(identity: &Identity, field: super::personalise::Field
 /// Start on Getting ready: every model downloaded and checked, and every readiness row green. Nothing reported yet
 /// (the app has not sent its rows) is not ready.
 pub(crate) fn start_allowed(downloads: &ModelDownloads, readiness: &SetupReadiness) -> bool {
-    downloads.finished() && !readiness.rows.is_empty() && readiness.ready()
+    downloads.finished() && readiness.can_start()
 }
 
 /// Getting ready's row `index`, as the list draws it (`downloads::lines`): what its button does.
@@ -174,10 +175,9 @@ pub(crate) fn leaving_decider(decider: &DeciderStatus, choice: Option<&str>) -> 
     choice.filter(|c| *c != decider.chosen && decider.option(c).is_some_and(|o| o.present || decider.downloadable)).map(|c| UiAction::SetDeciderPrecision(c.to_string()))
 }
 
-/// Continue on the listening page: the precision (when changed), then the downloads it needs (public edition; the app
-/// ignores it when every model is here). The order matters: the downloads read the precision in settings.
+/// The public wizard applies the precision here. Voice Continue starts the whole pipeline.
 pub(crate) fn leaving_listening(decider: &DeciderStatus, choice: Option<&str>) -> Vec<UiAction> {
-    leaving_decider(decider, choice).into_iter().chain([UiAction::StartModelDownloads]).collect()
+    leaving_decider(decider, choice).into_iter().chain((!cfg!(feature = "public")).then_some(UiAction::StartModelDownloads)).collect()
 }
 
 /// The precision the listening page shows chosen: the one picked there, else the one in settings, else 4-bit.
@@ -189,8 +189,17 @@ pub(crate) fn decider_checked(decider: &DeciderStatus, choice: Option<&str>) -> 
 /// setup was never requested: what Allow All sends, once, so the app records it and starts listening. With the grants
 /// present no prompt appears. Nothing while one is missing (Allow All is the button), once Allow All was clicked, or
 /// once setup was requested (Setup reopened later must not turn Heimdall back on).
-pub(crate) fn leaving_permissions(all_granted: bool, allow_sent: bool, setup_requested: bool) -> Vec<UiAction> {
-    if all_granted && !allow_sent && !setup_requested { vec![UiAction::SetupAllowed, UiAction::RequestSystemAudio] } else { vec![] }
+pub(crate) fn leaving_permissions(all_granted: bool, mic_allowed: bool, allow_sent: bool, setup_requested: bool) -> Vec<UiAction> {
+    if allow_sent || setup_requested {
+        return vec![];
+    }
+    if all_granted {
+        vec![UiAction::SetupAllowed, UiAction::RequestSystemAudio]
+    } else if mic_allowed {
+        vec![UiAction::SetupAllowed]
+    } else {
+        vec![]
+    }
 }
 
 /// What Continue on Vella does.
@@ -252,7 +261,7 @@ pub(crate) fn leaving_arsenal(a: &ArsenalSetup, add: bool) -> ArsenalLeave {
 }
 
 /// Arsenal's default: Use it when it is already here (or on); otherwise Not now. Nothing is installed unless the user
-/// picks Add Arsenal (Morgan item 7, 3 Dec: Setup installed Arsenal before he knew what it was).
+/// picks Add Arsenal (Foster item 7, 3 Dec: Setup installed Arsenal before he knew what it was).
 pub(crate) fn arsenal_add_default(a: &ArsenalSetup) -> bool {
     a.on || a.found.is_some()
 }
@@ -263,7 +272,7 @@ pub(crate) fn leaving_harnesses(harnesses: &HarnessSetup) -> Option<UiAction> {
 }
 
 /// Whether Setup has the Coding Agents step: the public edition asks; the personal edition sets the harnesses itself
-/// (decided 2 Nov; docs/harness-autonomy.md).
+/// (Toby decided, 2 Nov; docs/harness-autonomy.md).
 pub(crate) const HARNESS_STEP: bool = cfg!(feature = "public");
 
 /// A provider tile's state, from what the menu knows (`provider_status`).
@@ -316,7 +325,9 @@ pub(crate) enum ReturnKey {
 
 // ---- t3native ----
 /// Heimdall T3's page order from the built-in one: Providers goes and Connect T3 Code comes third, after Welcome and
-/// Name (`SetupStep::T3NATIVE`); every other page keeps its place.
+/// Name (`SetupStep::T3NATIVE`). Both Personal and Public manual setup keep the full set of real screens
+/// (including Files/Archive, Unified Listening, Voice + Custom/Later, Permissions & Mic, Arsenal, Vella, Customise, Ready;
+/// Toby, 24 Dec 01:53).
 pub(crate) fn t3native_flow<T>(pages: &mut Vec<(PageKind, T)>) {
     pages.retain(|(k, _)| *k != PageKind::Builtin(SetupStep::Providers));
     if let Some(i) = pages.iter().position(|(k, _)| *k == PageKind::Builtin(SetupStep::T3)) {
@@ -338,6 +349,7 @@ pub struct SetupWindow {
     brain: BrainPage,
     listen: ListenPage,
     voice_page: VoicePage,
+    pipeline_summary: Option<Retained<objc2_app_kit::NSTextField>>,
     allow_page: AllowPage,
     mic_page: microphone::MicPage,
     home_page: HomePage,
@@ -391,8 +403,8 @@ pub struct SetupWindow {
     prompt_up: bool,
     /// A voice was clicked on the Voice step: a mark's voice no longer replaces it (`mark_choice`).
     voice_picked: bool,
-    /// Welcome offers Let my agent set it up (the public edition's Setup; its command is the public app's).
-    agent_offered: bool,
+    /// Dynamic Copy Agent Setup Prompt state (Welcome & T3 local card).
+    pub(crate) prompt: prompt::PromptBuilder,
     pub(crate) t3: T3Setup,
     // ---- t3native ---- The harness picked on Connect T3 Code (its command shows); `None`: `pages::harness_shown`'s.
     pub(crate) harness_picked: Option<String>,
@@ -400,6 +412,8 @@ pub struct SetupWindow {
     /// no dots, and its Done closes Setup.
     pub(crate) update_only: bool,
     back: Retained<Pad>,
+    /// Subtle Skip button on optional stages (Voice, Providers/T3, Harnesses, Vella, Arsenal, Customise, Extra).
+    skip_btn: Retained<Pad>,
     /// Coding Agents' Leave as Is, left of Set Up (Continue retitled) while a harness still asks.
     leave: Retained<Pad>,
     /// Welcome's Let my agent set it up, left of Set Up: the one line to paste into a coding agent (docs/setup.md).
@@ -444,6 +458,8 @@ impl SetupWindow {
         window.setToolbar(Some(&toolbar));
         window.setToolbarStyle(objc2_app_kit::NSWindowToolbarStyle::Unified);
         let root = FlippedView::new(rect(0.0, 0.0, W, H), mtm);
+        let backdrop = kit::AmbientBackdrop::new(rect(0.0, 0.0, W, H), mtm);
+        root.addSubview(&backdrop);
         window.setContentView(Some(&root));
         // Closing before Setup is finished asks to quit (the Controller's `windowShouldClose:`).
         if let Some(delegate) = target.downcast_ref::<super::Controller>() {
@@ -451,11 +467,12 @@ impl SetupWindow {
         }
 
         let identity = crate::identity::current();
-        let welcome = WelcomePage::build(&identity, mtm);
+        let welcome = WelcomePage::build(&identity, target, mtm);
         let name = NamePage::build(&identity, mtm);
         let brain = BrainPage::build(target, mtm);
         let listen = ListenPage::build(target, mtm);
         let voice_page = VoicePage::build(target, mtm);
+        let pipeline_summary = pipeline_rows(&voice_page.frame.doc, mtm);
         let allow_page = AllowPage::build(target, mtm);
         let mic_page = microphone::MicPage::build(target, mtm);
         let home_page = HomePage::build(target, mtm);
@@ -479,16 +496,12 @@ impl SetupWindow {
             (PageKind::Builtin(SetupStep::Home), home_page.frame.view.clone()),
             (PageKind::Builtin(SetupStep::T3), t3_page.frame.view.clone()),
         ];
-        // ---- t3native ---- No Providers; Connect T3 Code third (`SetupStep::T3NATIVE`).
-        if crate::RELAY_ONLY { t3native_flow(&mut pages); }
         if harness_step {
             pages.push((PageKind::Builtin(SetupStep::Harnesses), harness_page.frame.view.clone()));
         }
         pages.push((PageKind::Builtin(SetupStep::Vella), vella_page.frame.view.clone()));
-        // ---- public-t3 ---- Use it registered Arsenal with the built-in agent only, so the relay-only edition has no step.
-        if harness_step && !crate::RELAY_ONLY {
-            pages.push((PageKind::Builtin(SetupStep::Arsenal), arsenal_page.frame.view.clone()));
-        }
+        // Arsenal stays available in both Personal and Public manual setup (with clean Install / Not now; Toby, 24 Dec 01:51).
+        pages.push((PageKind::Builtin(SetupStep::Arsenal), arsenal_page.frame.view.clone()));
         for (i, extra) in extra_steps(target, mtm).into_iter().enumerate() {
             pages.push((PageKind::Extra(i), extra.view));
         }
@@ -505,6 +518,8 @@ impl SetupWindow {
         if harness_step {
             pages.push((PageKind::Builtin(SetupStep::Models), downloads_page.frame.view.clone()));
         }
+        // ---- t3native ---- Put Connect T3 Code third in relay-only flows while keeping all real manual steps.
+        if crate::RELAY_ONLY { t3native_flow(&mut pages); }
         for (_, view) in &pages {
             view.setFrame(rect(0.0, TITLEBAR, W, PAGE_H));
             view.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
@@ -522,13 +537,15 @@ impl SetupWindow {
         footer.addSubview(&dots);
         let next = Pad::button("Continue", true, false, PRIMARY_MIN, target, sel!(setupNext:), mtm);
         let back = Pad::button("Back", false, false, 0.0, target, sel!(setupBack:), mtm);
+        let skip_btn = Pad::button("Skip", false, false, 0.0, target, sel!(setupSkip:), mtm);
         let leave = Pad::button("Leave as Is", false, false, 0.0, target, sel!(setupLeaveHarnesses:), mtm);
         let agent = Pad::button(AGENT_BUTTON, false, false, 0.0, target, sel!(setupLetAgent:), mtm);
-        for b in [&next, &back, &leave, &agent] {
+        for b in [&next, &back, &skip_btn, &leave, &agent] {
             b.setAutoresizingMask(Mask::ViewMinXMargin);
             footer.addSubview(b);
         }
         leave.setHidden(true);
+        skip_btn.setHidden(true);
 
         let allow = allow_page.allow.clone();
         let mut setup = SetupWindow {
@@ -540,6 +557,7 @@ impl SetupWindow {
             brain,
             listen,
             voice_page,
+            pipeline_summary,
             allow_page,
             mic_page,
             home_page,
@@ -581,13 +599,14 @@ impl SetupWindow {
             prompt_watch: None,
             prompt_up: false,
             voice_picked: false,
-            agent_offered: harness_step,
+            prompt: prompt::PromptBuilder::default(),
             #[cfg(not(feature = "public"))]
             camera,
             t3: T3Setup::default(),
             harness_picked: None,
             update_only: false,
             back,
+            skip_btn,
             leave,
             agent,
             next,
@@ -627,12 +646,12 @@ impl SetupWindow {
             let f = view.frame();
             view.setFrameOrigin(NSPoint::new(0.0, f.origin.y));
         }
-        // Motion only on arrival, and only on screen: the page slides 24 pt in from the side it comes from and fades
-        // in (`.page` → `.page.on`); offscreen renders get the settled frame.
+        // Motion only on arrival, and only on screen: sequenced directional glide + fade matching `set_transition_frame`.
         if self.window.isVisible() && from != self.current {
-            arrive(&self.pages[self.current].1, self.current > from);
+            arrive_sequenced(&self.pages[from].1, &self.pages[self.current].1, self.current > from);
         }
         self.dots.set_current(self.current);
+        self.back.setAlphaValue(1.0);
         self.back.setHidden(self.current == 0 || self.update_only);
         self.dots.setHidden(self.update_only);
         if self.current() == PageKind::Builtin(SetupStep::Name) {
@@ -676,9 +695,11 @@ impl SetupWindow {
         }
     }
 
-    /// Getting ready's last card (`phrase`): shown in place of Start once every row is green, in its state now.
+    /// Getting ready's recovery card: hidden on all-green Ready (Toby, 24 Dec 00:31: clicking Start <Name>
+    /// automatically prompts Heimdall to greet the user). Shown only if microphone failed and needs recovery.
     fn sync_phrase(&mut self) {
-        let shown = self.current() == PageKind::Builtin(SetupStep::Models) && phrase::card_shown(&self.downloads, &self.readiness);
+        let mic_failed = phrase::mic_failure(&self.readiness).is_some();
+        let shown = self.current() == PageKind::Builtin(SetupStep::Models) && mic_failed && phrase::card_shown(&self.downloads, &self.readiness);
         if !shown {
             if self.phrase_card.state.is_some() { self.phrase_card.hide(); }
             self.phrase_quiet_since = None;
@@ -769,7 +790,7 @@ impl SetupWindow {
                 }
             }
             PageKind::Builtin(SetupStep::Permissions) => {
-                let tell = leaving_permissions(self.all_granted, self.allow_sent, self.setup_requested);
+                let tell = leaving_permissions(self.all_granted, self.mic_allowed, self.allow_sent, self.setup_requested);
                 self.allow_sent |= !tell.is_empty();
                 tell
             }
@@ -793,10 +814,22 @@ impl SetupWindow {
                     return Advance::Wait(vec![UiAction::InstallArsenal]);
                 }
             },
-            // Getting ready ends when the phrase is heard (or, with a failed microphone, Start without speaking):
-            // `finish`. Its button and Return do nothing.
-            PageKind::Builtin(SetupStep::Models) => return Advance::Stay,
+            // Getting ready ends when the phrase is heard, or when Start <Name> is clicked once all checks are green.
+            PageKind::Builtin(SetupStep::Models) => {
+                if self.start_ready() {
+                    return Advance::Close(vec![]);
+                }
+                return Advance::Stay;
+            }
             PageKind::Builtin(SetupStep::Home) => leaving_home(&self.home).into_iter().collect(),
+            PageKind::Builtin(SetupStep::Voice) if cfg!(feature = "public") => {
+                // Reopening Setup after initial completion only triggers downloads if the user changed voice/pack.
+                if !self.setup_requested || self.voice_picked {
+                    vec![UiAction::StartModelDownloads]
+                } else {
+                    vec![]
+                }
+            }
             PageKind::Builtin(SetupStep::Decider) => leaving_listening(&self.decider, self.decider_choice.as_deref()),
             PageKind::Builtin(SetupStep::Harnesses) => leaving_harnesses(&self.harnesses).into_iter().collect(),
             // ---- t3native ---- Required: T3 Code connected and one harness written (Return too).
@@ -806,6 +839,50 @@ impl SetupWindow {
         // ---- public-t3 ---- the update's Setup is this one page: its Done closes it.
         if self.update_only && self.current() == PageKind::Builtin(SetupStep::T3) {
             return Advance::Close(tell);
+        }
+        if self.current + 1 >= self.pages.len() {
+            return Advance::Close(tell);
+        }
+        self.go(self.current + 1);
+        Advance::Next(tell)
+    }
+
+    /// Optional stages that may be skipped (Toby, 24 Dec 00:34: Listening/Decider & essential mic/permissions
+    /// cannot be skipped; Voice, Providers, T3 when not yet connected, Harnesses, Customise, and Extra can;
+    /// Vella & Arsenal already have dedicated "Not now" cards so they don't show a duplicate Skip button).
+    pub(crate) fn can_skip_current(&self) -> bool {
+        if self.update_only {
+            return false;
+        }
+        match self.current() {
+            PageKind::Builtin(SetupStep::T3) => !self.t3.connect_allowed,
+            PageKind::Builtin(
+                SetupStep::Providers
+                    | SetupStep::Voice
+                    | SetupStep::Harnesses
+                    | SetupStep::Customise,
+            )
+            | PageKind::Extra(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Skip the current optional stage cleanly without firing blocking installs.
+    /// Skipping Voice sets voice cleanly to `LocalVoice::None` (silent mode; changeable later in Personalisation).
+    pub fn skip(&mut self) -> Advance {
+        if !self.can_skip_current() {
+            return Advance::Stay;
+        }
+        let mut tell = vec![];
+        if self.current() == PageKind::Builtin(SetupStep::Voice) {
+            self.voice.local = crate::speech_voice::LocalVoice::None;
+            self.voice.pokka_voice.clear();
+            self.voice.preset.clear();
+            self.voice_picked = false;
+            self.voice_page.sync(&self.voice, self.mtm);
+            tell.push(UiAction::SpeechVoice(crate::speech_voice::SpeechVoiceAction::SetLocal(
+                crate::speech_voice::LocalVoice::None,
+            )));
         }
         if self.current + 1 >= self.pages.len() {
             return Advance::Close(tell);
@@ -859,22 +936,35 @@ impl SetupWindow {
     fn sync_buttons(&self) {
         let choosing = self.current() == PageKind::Builtin(SetupStep::Harnesses) && self.harnesses.pending();
         let width = self.footer.frame().size.width;
-        self.next.retitle(&self.primary_title(), PRIMARY_MIN);
-        self.next.setEnabled((self.current() != PageKind::Builtin(SetupStep::Models) || self.start_ready())
+        // On Allow, while Microphone is still required and ungranted, disable Continue so the required action is unmistakable (`V1`, `E2`).
+        let mic_blocks = self.current() == PageKind::Builtin(SetupStep::Permissions) && !self.mic_allowed;
+        let allow_primary = self.current() == PageKind::Builtin(SetupStep::Permissions) && !self.all_granted;
+        self.next.set_look(kit::Look::Button { title: self.primary_title(), primary: !allow_primary, small: false });
+        self.next.fit(PRIMARY_MIN);
+        self.next.setEnabled(!mic_blocks
+            && (self.current() != PageKind::Builtin(SetupStep::Models) || self.start_ready())
             // ---- t3native ---- Connect T3 Code is required.
             && !(crate::RELAY_ONLY && self.current() == PageKind::Builtin(SetupStep::T3) && !self.t3.may_continue()));
-        // Getting ready's phrase card stands in for Start.
-        self.next.setHidden(self.current() == PageKind::Builtin(SetupStep::Models) && phrase::card_shown(&self.downloads, &self.readiness));
+        // On Welcome, the Hero "Set up with an AI Agent" card and the quiet "Set up manually" button below it own the
+        // page's actions so there is no competing blue button in the footer (Toby, 24 Dec 01:51).
+        let on_welcome = self.current() == PageKind::Builtin(SetupStep::Welcome);
+        self.next.setHidden(on_welcome);
         let key = self.return_key();
         self.allow.setKeyEquivalent(&ns(if key == ReturnKey::Allow { "\r" } else { "" }));
         self.leave.setKeyEquivalent(&ns(if key == ReturnKey::Leave { "\r" } else { "" }));
-        self.next.setKeyEquivalent(&ns(if key == ReturnKey::Next { "\r" } else { "" }));
+        self.next.setKeyEquivalent(&ns(if !on_welcome && key == ReturnKey::Next { "\r" } else { "" }));
         self.leave.setHidden(!choosing);
-        self.agent.setHidden(self.current() != PageKind::Builtin(SetupStep::Welcome) || !self.agent_offered);
-        // Right to left from the primary button: Leave as Is when shown, then Back.
+        // Optional stages show a clean Skip button (Voice reads "Skip (silent)" alongside "Custom voice / Set up later").
+        let skip_title = if self.current() == PageKind::Builtin(SetupStep::Voice) { "Skip (silent)" } else { "Skip" };
+        self.skip_btn.retitle(skip_title, 0.0);
+        self.skip_btn.setHidden(choosing || !self.can_skip_current());
+        self.dots.set_optional(self.can_skip_current());
+        // Welcome now has the inline Dynamic Agent Setup Prompt card with Copy button; keep footer clean.
+        self.agent.setHidden(true);
+        // Right to left from the primary button: Leave as Is when shown, then Skip, then Back.
         let y = ((FOOTER - 32.0) / 2.0).round();
         let mut x = width - FOOTER_PAD;
-        for b in [&self.next, &self.leave, &self.agent, &self.back] {
+        for b in [&self.next, &self.leave, &self.skip_btn, &self.agent, &self.back] {
             if b.isHidden() {
                 continue;
             }
@@ -1034,7 +1124,9 @@ impl SetupWindow {
     }
 
     fn sync_decider(&self) {
-        self.listen.sync(&self.decider, &decider_checked(&self.decider, self.decider_choice.as_deref()));
+        let key = decider_checked(&self.decider, self.decider_choice.as_deref());
+        self.listen.sync(&self.decider, &key);
+        sync_pipeline(self.pipeline_summary.as_ref(), &key);
     }
 
     /// Speaking's state from the app: the presets in the grid, the chosen one.
@@ -1044,10 +1136,63 @@ impl SetupWindow {
         self.custom.set_voice(voice_name(voice).as_deref());
     }
 
-    /// The voice tile at `index`: what choosing it sends (Phonon S with that preset), unless it is already the voice.
+    pub(crate) fn set_voice_packages(&mut self, state: &EnginePackagesState) {
+        let controls = &mut self.voice_page.packs;
+        if controls.state == *state { return; }
+        let first = controls.state.capabilities.is_empty();
+        controls.state = state.clone();
+        if first {
+            if let Some(current) = controls.row().map(|r| r.current.clone()) { controls.key = current; }
+        }
+        self.voice_page.sync(&self.voice, self.mtm);
+    }
+
+    pub(crate) fn browse_voice(&mut self, index: usize) {
+        self.voice_page.packs.browse(index);
+        self.voice_page.sync(&self.voice, self.mtm);
+    }
+
+    pub(crate) fn first_phonon(&self) -> Option<String> { voice_list(&self.voice).first().map(|p| p.name.clone()) }
+
+    pub(crate) fn preview_voice(&self) {
+        let c = &self.voice_page.packs;
+        if !c.active() { return; }
+        let Some(p) = c.pack() else { return };
+        let Some(root) = &p.preview_root else { return };
+        let Ok(app) = std::env::current_exe() else { return };
+        let helper = app.with_file_name("heimdall-voice-preview");
+        match std::process::Command::new(helper).arg(&p.option).arg(root).spawn() {
+            Ok(mut child) => { std::thread::spawn(move || { let _ = child.wait(); }); }
+            Err(_) => eprintln!("Setup: voice preview helper unavailable"),
+        }
+    }
+
+    pub(crate) fn pack_key(&self) -> &str { &self.voice_page.packs.key }
+
+    pub(crate) fn stock_action(&self, index: usize) -> Option<UiAction> {
+        let controls = &self.voice_page.packs;
+        if !controls.active() { return None; }
+        let pack = controls.pack()?;
+        let speaker = pack.speakers.get(index)?.clone();
+        Some(UiAction::ChooseStockSpeaker { option: pack.option.clone(), pin: pack.pin.clone(), speaker })
+    }
+
+    /// The voice tile at `index`: resolves directly from `self.voice_page.tiles` so filtered Pokka Mini grids never
+    /// mismatch indices against the unfiltered list.
     pub(crate) fn voice_action(&self, index: usize) -> Option<crate::speech_voice::SpeechVoiceAction> {
-        let preset = voice_list(&self.voice).get(index)?;
-        (voice_chosen(&self.voice) != Some(preset.name.as_str())).then(|| crate::speech_voice::SpeechVoiceAction::SetPreset(preset.name.clone()))
+        if self.pack_key() != "legacy" || !self.voice_page.packs.active() { return None; }
+        let (name, _) = self.voice_page.tiles.get(index)?;
+        if voice_chosen(&self.voice) == Some(name.as_str()) {
+            return None;
+        }
+        if self.voice.local.is_pokka() || (self.voice.local == crate::speech_voice::LocalVoice::None && !self.voice.pokka_voices.is_empty()) {
+            Some(crate::speech_voice::SpeechVoiceAction::SetPokkaVoice {
+                full: self.voice.local == crate::speech_voice::LocalVoice::PokkaFull,
+                id: name.clone(),
+            })
+        } else {
+            Some(crate::speech_voice::SpeechVoiceAction::SetPreset(name.clone()))
+        }
     }
 
     /// ---- public-t3 ---- Connect T3 Code alone (`on`), or the whole tour again (Setup closed, or opened from the menu).
@@ -1132,10 +1277,16 @@ impl SetupWindow {
         self.arsenal_page.sync(&self.arsenal, add);
     }
 
+    fn effective_assistant_name(&self) -> String {
+        let typed = self.custom.field.stringValue().to_string();
+        if typed.trim().is_empty() { self.identity.name.clone() } else { typed.trim().to_string() }
+    }
+
     /// Getting ready's rows from the app.
     pub fn set_downloads(&mut self, downloads: &ModelDownloads) {
         self.downloads = downloads.clone();
-        self.downloads_page.sync(downloads, &self.readiness);
+        let name = self.effective_assistant_name();
+        self.downloads_page.sync(downloads, &self.readiness, &name, &self.identity.icon);
         self.sync_phrase();
         self.sync_buttons();
         self.sync_meter();
@@ -1144,10 +1295,147 @@ impl SetupWindow {
     /// Getting ready's other rows (the voice, listening, the decider, This Mac's model, the agent).
     pub fn set_readiness(&mut self, readiness: &SetupReadiness) {
         self.readiness = readiness.clone();
-        self.downloads_page.sync(&self.downloads, readiness);
+        let name = self.effective_assistant_name();
+        self.downloads_page.sync(&self.downloads, readiness, &name, &self.identity.icon);
         self.sync_phrase();
         self.sync_buttons();
         self.sync_meter();
+    }
+
+    /// Toggles one checkbox section of the Dynamic Copy Agent Setup Prompt on Welcome.
+    pub(crate) fn toggle_prompt(&mut self, index: usize) {
+        if let Some(sec) = prompt::PromptSection::from_index(index) {
+            self.prompt.toggle(sec);
+            self.welcome.sync_prompt(&self.prompt);
+        }
+    }
+
+    /// Dynamically assembles and copies the full agent setup prompt to the clipboard.
+    pub(crate) fn copy_prompt(&mut self) -> String {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/Applications/Heimdall.app/Contents/MacOS/Heimdall".into());
+        let text = self.prompt.assemble(&exe);
+        self.prompt.copied = prompt::copy_to_clipboard(&text);
+        self.welcome.sync_prompt(&self.prompt);
+        text
+    }
+
+    /// Copies the focused 2-phase Local Model Agent Prompt (from BrainPage "This Mac" or T3Page).
+    pub(crate) fn copy_local_prompt(&mut self) -> String {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/Applications/Heimdall.app/Contents/MacOS/Heimdall".into());
+        let text = self.prompt.assemble_local(&exe);
+        let ok = prompt::copy_to_clipboard(&text);
+        self.prompt.local_copied = ok;
+        self.brain.set_local_copied(ok);
+        if ok {
+            self.t3_page.local_copy.retitle("Copied \u{2713}", 0.0);
+        }
+        text
+    }
+
+    /// Selects a language in Level 1 of the Voice picker, filters Level 2 speakers to that language,
+    /// and auto-selects the first speaker in that language.
+    pub(crate) fn choose_voice_lang(&mut self, index: usize) -> Option<crate::speech_voice::SpeechVoiceAction> {
+        let code = self.voice_page.lang_pills.get(index)?.0.clone();
+        self.voice_page.selected_lang = code.clone();
+        self.voice_picked = true;
+        let is_full = self.voice.local == crate::speech_voice::LocalVoice::PokkaFull;
+        if self.voice.local == crate::speech_voice::LocalVoice::None {
+            self.voice.local = if is_full {
+                crate::speech_voice::LocalVoice::PokkaFull
+            } else {
+                crate::speech_voice::LocalVoice::PokkaMini
+            };
+        }
+        let first_id = self
+            .voice
+            .pokka_voices
+            .iter()
+            .find(|p| pages::voice_lang_badge(p).as_deref() == Some(code.as_str()))
+            .map(|p| p.name.clone());
+        if let Some(id) = first_id {
+            self.voice.pokka_voice = id.clone();
+            self.voice_page.sync(&self.voice, self.mtm);
+            return Some(crate::speech_voice::SpeechVoiceAction::SetPokkaVoice { full: is_full, id });
+        }
+        self.voice_page.sync(&self.voice, self.mtm);
+        None
+    }
+
+    /// Switches between Pokka Mini (`full = false`) and Pokka Full (`full = true`) on the Voice page.
+    /// Validates the active speaker against the target pack so Full -> Mini never keeps a Full-only voice selected.
+    pub(crate) fn choose_pokka_pack(&mut self, full: bool) -> crate::speech_voice::SpeechVoiceAction {
+        self.prompt.pokka_full = full;
+        self.prompt.copied = false;
+        self.welcome.sync_prompt(&self.prompt);
+        self.voice_picked = true;
+        let current = self.voice.pokka_voice.as_str();
+        let valid_in_target = self.voice.pokka_voices.iter().find(|p| p.name == current).is_some_and(|p| {
+            full || !pages::is_full_only_lang(pages::voice_lang_badge(p).as_deref())
+        });
+        let id = if valid_in_target && !current.is_empty() {
+            current.to_string()
+        } else if let Some(first) = self.voice.pokka_voices.iter().find(|p| full || !pages::is_full_only_lang(pages::voice_lang_badge(p).as_deref())) {
+            first.name.clone()
+        } else if full {
+            "pl".to_string()
+        } else {
+            "en-us-f".to_string()
+        };
+        crate::speech_voice::SpeechVoiceAction::SetPokkaVoice { full, id }
+    }
+
+    /// Offscreen transition sampler for frame-by-frame motion strip verification (Next/Back directional cross-glide).
+    /// Outgoing glides out & fades over t ∈ [0.0, 0.42]; incoming glides in & fades over t ∈ [0.28, 1.0] from the
+    /// opposite side so there is zero dark midpoint trough and zero text collision.
+    /// Offscreen transition sampler for frame-by-frame motion strip verification (Next/Back directional push+crossfade).
+    /// Outgoing glides 96pt opposite the travel direction while fading out over t ∈ [0.0, 0.56]; incoming glides in
+    /// 96pt from the travel side while fading in over t ∈ [0.32, 1.0]; footer progress interpolates continuously and
+    /// Back button alpha fades smoothly so there is zero blank frame and unmistakable forward vs backward directionality.
+    #[cfg(feature = "lab")]
+    pub(crate) fn set_transition_frame(&mut self, from: usize, to: usize, t: f64) {
+        let t = t.clamp(0.0, 1.0);
+        let forward = to >= from;
+        let shift = 96.0;
+        let active_step = if t >= 0.45 { to } else { from };
+        self.current = active_step;
+        for (i, (_, view)) in self.pages.iter().enumerate() {
+            let y = view.frame().origin.y;
+            if i == from && from != to && t < 0.56 {
+                let p = (t / 0.56).clamp(0.0, 1.0);
+                let ease = p * p * (3.0 - 2.0 * p);
+                view.setHidden(false);
+                view.setAlphaValue((1.0 - ease).clamp(0.0, 1.0));
+                let dx = if forward { -shift * ease } else { shift * ease };
+                view.setFrameOrigin(NSPoint::new(dx, y));
+            } else if i == to && t >= 0.32 {
+                let p = ((t - 0.32) / 0.68).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - p).powi(3);
+                view.setHidden(false);
+                view.setAlphaValue(ease.clamp(0.0, 1.0));
+                let dx = if forward { shift * (1.0 - ease) } else { -shift * (1.0 - ease) };
+                view.setFrameOrigin(NSPoint::new(dx, y));
+            } else {
+                view.setHidden(true);
+                view.setAlphaValue(1.0);
+                view.setFrameOrigin(NSPoint::new(0.0, y));
+            }
+        }
+        let n = self.pages.len().max(1) as f64;
+        let f_from = (from + 1) as f64 / n;
+        let f_to = (to + 1) as f64 / n;
+        let ease_t = t * t * (3.0 - 2.0 * t);
+        self.dots.set_transition_progress(active_step, f_from + (f_to - f_from) * ease_t);
+        if from == 0 && to > 0 {
+            self.back.setHidden(false);
+            self.back.setAlphaValue(ease_t);
+        } else if to == 0 && from > 0 {
+            self.back.setHidden(t >= 0.99);
+            self.back.setAlphaValue(1.0 - ease_t);
+        } else {
+            self.back.setHidden(active_step == 0 || self.update_only);
+            self.back.setAlphaValue(1.0);
+        }
+        self.sync_buttons();
     }
 
     /// Start may close Setup: every model in place and every readiness row green (Getting ready is the last step).
@@ -1198,6 +1486,9 @@ impl SetupWindow {
     /// The app's word on whether setup was requested (`RuntimeSettings`).
     pub(crate) fn set_setup_requested(&mut self, requested: bool) {
         self.setup_requested = requested;
+        if requested {
+            self.voice_picked = false;
+        }
     }
 
     /// Allow All was clicked: Continue sends nothing more.
@@ -1418,18 +1709,21 @@ pub(crate) fn confirm_quit(mtm: MainThreadMarker) -> bool {
     alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
 }
 
-/// The arrival: from 24 pt to the side and transparent, to in place and opaque, on the prototype's curve.
-fn arrive(view: &NSView, forward: bool) {
-    let f = view.frame();
-    let dx = if forward { 24.0 } else { -24.0 };
-    view.setAlphaValue(0.0);
-    view.setFrameOrigin(NSPoint::new(f.origin.x + dx, f.origin.y));
-    let target = unsafe { Retained::retain(view as *const NSView as *mut NSView) };
+/// Directional push + fade matching `set_transition_frame` (respects Reduce Motion).
+fn arrive_sequenced(outgoing: &NSView, incoming: &NSView, forward: bool) {
+    let reduce = objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+    let f = incoming.frame();
+    let dx = if reduce { 0.0 } else if forward { 96.0 } else { -96.0 };
+    outgoing.setHidden(true);
+    incoming.setHidden(false);
+    incoming.setAlphaValue(0.0);
+    incoming.setFrameOrigin(NSPoint::new(f.origin.x + dx, f.origin.y));
+    let target = unsafe { Retained::retain(incoming as *const NSView as *mut NSView) };
     let Some(target) = target else { return };
     let block = block2::RcBlock::new(move |context: std::ptr::NonNull<objc2_app_kit::NSAnimationContext>| {
         let context = unsafe { context.as_ref() };
-        context.setDuration(0.34);
-        let curve = objc2_quartz_core::CAMediaTimingFunction::functionWithControlPoints(0.3, 1.0, 0.4, 1.0);
+        context.setDuration(if reduce { 0.14 } else { 0.24 });
+        let curve = objc2_quartz_core::CAMediaTimingFunction::functionWithControlPoints(0.22, 1.0, 0.36, 1.0);
         let _: () = unsafe { objc2::msg_send![context, setTimingFunction: &*curve] };
         use objc2_app_kit::NSAnimatablePropertyContainer as _;
         let animator = target.animator();
@@ -1460,10 +1754,15 @@ mod tests {
     }
 
     #[test]
-    fn wizard_leaving_listening_sets_the_precision_then_starts_the_downloads() {
+    fn wizard_leaving_listening_defers_public_downloads_to_voice() {
         let d = render::demo_decider();
-        assert_eq!(leaving_listening(&d, None), vec![UiAction::StartModelDownloads]);
-        assert_eq!(leaving_listening(&d, Some("8bit")), vec![UiAction::SetDeciderPrecision("8bit".into()), UiAction::StartModelDownloads]);
+        if cfg!(feature = "public") {
+            assert!(leaving_listening(&d, None).is_empty());
+            assert_eq!(leaving_listening(&d, Some("8bit")), vec![UiAction::SetDeciderPrecision("8bit".into())]);
+        } else {
+            assert_eq!(leaving_listening(&d, None), vec![UiAction::StartModelDownloads]);
+            assert_eq!(leaving_listening(&d, Some("8bit")), vec![UiAction::SetDeciderPrecision("8bit".into()), UiAction::StartModelDownloads]);
+        }
         // The public edition: a precision not on this Mac can be chosen; choosing it downloads it.
         let mut public = d.clone();
         public.options[1].present = false;
@@ -1519,7 +1818,7 @@ mod tests {
     fn wizard_arsenal_installs_only_on_continue_with_add_and_use_it_turns_it_on() {
         let found = ArsenalApp { path: "/Applications/Arsenal.app".into(), version: "1.0.2".into() };
         let missing = ArsenalSetup { found: None, brew: true, install: T3Install::Idle, on: false };
-        assert!(!arsenal_add_default(&missing), "Morgan item 7: not here, Not now until he picks Add");
+        assert!(!arsenal_add_default(&missing), "Foster item 7: not here, Not now until he picks Add");
         assert_eq!(leaving_arsenal(&missing, true), ArsenalLeave::Install);
         assert_eq!(leaving_arsenal(&missing, false), ArsenalLeave::Next(vec![]), "Not now does nothing");
         let no_brew = ArsenalSetup { brew: false, ..missing.clone() };
@@ -1556,8 +1855,8 @@ mod tests {
             assert_eq!(permission_words(Permission::ScreenRecording, state), ("Optional", false));
             assert_eq!(permission_words(Permission::Accessibility, state), ("Optional", false));
         }
-        assert_eq!(permission_words(Permission::Microphone, PermissionState::NotDetermined).0, "Not asked");
-        // System audio is optional as well: listening runs on the microphone alone.
+        assert_eq!(permission_words(Permission::Microphone, PermissionState::NotDetermined).0, "Required");
+        // System audio is optional as well: listening runs on the microphone alone (Toby, 5 Nov 07:45).
         for state in [PermissionState::NotDetermined, PermissionState::Unconfirmed, PermissionState::Denied] {
             assert_eq!(permission_words(Permission::SystemAudio, state), ("Optional", false));
         }
@@ -1700,9 +1999,9 @@ mod tests {
         assert!(leaving_name(&identity, Field::Name, "Hey").is_err(), "a greeting can't be the name");
         // The public placeholder user is never shown as if the user had typed it.
         assert_eq!(user_name_shown(&identity), "");
-        assert_eq!(user_name_shown(&Identity { user_name: "Ada".into(), ..identity.clone() }), "Ada");
+        assert_eq!(user_name_shown(&Identity { user_name: "Toby".into(), ..identity.clone() }), "Toby");
         assert_eq!(greeting("User", "Ivy"), "Hi. I’m Ivy.");
-        assert_eq!(greeting("Ada", "Heimdall"), "Hi Ada. I’m Heimdall.");
+        assert_eq!(greeting("Toby", "Heimdall"), "Hi Toby. I’m Heimdall.");
     }
 
     #[test]
@@ -1753,10 +2052,11 @@ mod tests {
     #[test]
     fn wizard_continue_on_an_all_granted_allow_page_sends_allow_all_once() {
         let allow = vec![UiAction::SetupAllowed, UiAction::RequestSystemAudio];
-        assert_eq!(leaving_permissions(true, false, false), allow, "Allow All is hidden: Continue records setup");
-        assert_eq!(leaving_permissions(true, true, false), vec![], "once: Allow All clicked, or Continue already sent it");
-        assert_eq!(leaving_permissions(false, false, false), vec![], "one missing: Allow All is the button");
-        assert_eq!(leaving_permissions(true, false, true), vec![], "setup was requested: reopened Setup never turns Heimdall on");
+        assert_eq!(leaving_permissions(true, true, false, false), allow, "Allow All is hidden: Continue records setup");
+        assert_eq!(leaving_permissions(true, true, true, false), vec![], "once: Allow All clicked, or Continue already sent it");
+        assert_eq!(leaving_permissions(false, false, false, false), vec![], "mic missing: Allow is required");
+        assert_eq!(leaving_permissions(false, true, false, false), vec![UiAction::SetupAllowed], "mic granted alone still records SetupAllowed");
+        assert_eq!(leaving_permissions(true, true, false, true), vec![], "setup was requested: reopened Setup never turns Heimdall on");
     }
 
     #[test]
@@ -1834,7 +2134,8 @@ mod t3native_tests {
         let kinds: Vec<PageKind> = pages.iter().map(|(k, _)| *k).collect();
         assert_eq!(kinds[..3], [PageKind::Builtin(SetupStep::Welcome), PageKind::Builtin(SetupStep::Name), PageKind::Builtin(SetupStep::T3)]);
         assert!(!kinds.contains(&PageKind::Builtin(SetupStep::Providers)));
-        assert_eq!(kinds.len(), personal.len() + 1, "only Providers left");
+        let expected_len = personal.len() + 1;
+        assert_eq!(kinds.len(), expected_len, "t3native_flow keeps all manual steps in both Personal and Public");
         assert_eq!(kinds.last(), Some(&PageKind::Builtin(SetupStep::Customise)));
         let builtin: Vec<SetupStep> = kinds.iter().filter_map(|k| match k { PageKind::Builtin(s) => Some(*s), _ => None }).collect();
         let want: Vec<SetupStep> = SetupStep::T3NATIVE.iter().copied().filter(|s| builtin.contains(s)).collect();

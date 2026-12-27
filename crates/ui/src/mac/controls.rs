@@ -47,7 +47,7 @@ pub struct TileIvars {
 
 define_class!(
     /// One switch: a rounded box, glyph over label; accent blue with white ink when on, a quiet fill when off. The
-    /// Engine tile has three more looks, never blended ("its states must be obvious at a glance"): on its
+    /// Engine tile has three more looks, never blended (Toby, 30 Oct: "its states must be obvious at a glance"): on its
     /// way is the blue with a native spinner in the glyph's place (a filling ring when Splash reports progress), on
     /// with no model loaded the soft blue the Engine section shares, failed solid red with a warning glyph.
     /// Unavailable (Listening off), a tile keeps showing its saved state, faded, and takes no press or hover.
@@ -400,6 +400,11 @@ define_class!(
         fn resize_subviews(&self, _old: NSSize) {
             self.layout_tiles();
         }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            NSSize::new(TILE_ROW_WIDTH, TILE_ROW_HEIGHT)
+        }
     }
 );
 
@@ -454,6 +459,7 @@ const SWITCH_HEIGHT: f64 = 15.0;
 pub struct CheckRowIvars {
     row: Cell<usize>,
     on: Cell<bool>,
+    base_width: Cell<f64>,
     title: RefCell<String>,
     icon: RefCell<Option<String>>,
     hover: Cell<bool>,
@@ -473,7 +479,7 @@ pub struct CheckRowIvars {
 /// A disclosure's round chip, in points.
 const CHIP: f64 = 16.0;
 
-/// A header status's colour: grey (plain facts), the soft accent (on, waiting for the user), red (failed).
+/// A header status's colour: grey (plain facts), the soft accent (on, waiting for Toby), red (failed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusTone { Grey, Accent, Alert, Warning }
 
@@ -615,16 +621,22 @@ define_class!(
         fn ax_enabled(&self) -> bool {
             !self.ivars().dimmed.get()
         }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            NSSize::new(self.ivars().base_width.get(), self.frame().size.height)
+        }
     }
 );
 
 impl CheckRow {
     /// `row` identifies the row to `check_row_clicked`; `width` is the title's room (the menu may widen it).
     pub fn new(row: usize, title: &str, icon: Option<&str>, on: bool, mtm: MainThreadMarker) -> Retained<Self> {
-        let width = TITLE_X + super::util::text_width(title, &menu_font()) + 24.0 + SWITCH_WIDTH + SWITCH_RIGHT;
+        let width = (TITLE_X + super::util::text_width(title, &menu_font()) + 24.0 + SWITCH_WIDTH + SWITCH_RIGHT).min(TILE_ROW_WIDTH);
         let this = Self::alloc(mtm).set_ivars(CheckRowIvars {
             row: Cell::new(row),
             on: Cell::new(on),
+            base_width: Cell::new(width),
             title: RefCell::new(title.into()),
             icon: RefCell::new(icon.map(Into::into)),
             hover: Cell::new(false),
@@ -687,7 +699,11 @@ impl CheckRow {
         let title_w = super::util::text_width(&self.ivars().title.borrow(), &menu_font());
         let need = TITLE_X + title_w + 24.0 + text_w + if progress.is_some() { STATUS_SPIN + 6.0 } else { 0.0 } + self.status_right();
         // A header never widens the menu for its status (climb 2: one width in every state); its callers cut it to fit.
-        if self.frame().size.width < need && !self.ivars().chevron.get() && !self.ivars().plain.get() { self.setFrameSize(NSSize::new(need.ceil(), self.frame().size.height)); }
+        if self.frame().size.width < need && !self.ivars().chevron.get() && !self.ivars().plain.get() {
+            let w = need.ceil().min(TILE_ROW_WIDTH);
+            self.ivars().base_width.set(w.max(self.ivars().base_width.get()));
+            self.setFrameSize(NSSize::new(w, self.frame().size.height));
+        }
         let mut slot = self.ivars().spinner.borrow_mut();
         let Some(progress) = progress else {
             if let Some(old) = slot.take() { unsafe { old.stopAnimation(None) }; old.removeFromSuperview(); }
@@ -1097,6 +1113,11 @@ define_class!(
             unsafe { let _: () = msg_send![super(self), resizeSubviewsWithOldSize: old]; }
             self.sync_tooltip();
         }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            NSSize::new(140.0, self.frame().size.height)
+        }
     }
 );
 
@@ -1353,6 +1374,11 @@ define_class!(
             self.step(-1);
             Bool::YES
         }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            NSSize::new(200.0, SPEED_ROW_HEIGHT)
+        }
     }
 );
 
@@ -1406,7 +1432,7 @@ impl SpeedRow {
         self.ivars().note.borrow().clone()
     }
 
-    /// The saved value, unless the user is dragging it right now.
+    /// The saved value, unless Toby is dragging it right now.
     pub fn set_percent(&self, percent: u16) {
         if !self.ivars().dragging.get() && self.ivars().percent.replace(percent) != percent {
             self.setNeedsDisplay(true);
@@ -1447,7 +1473,7 @@ impl SpeedRow {
         let title = attributed("Speed", &font, &ink);
         let size = title.size();
         title.drawAtPoint(NSPoint::new(TITLE_X, ((ROW_HEIGHT - size.height) / 2.0).round()));
-        // While the user drags, the speed; while the sample waits for Jarvis, the note.
+        // While Toby drags, the speed; while the sample waits for Jarvis, the note.
         let note = self.ivars().note.borrow().clone().filter(|_| !self.ivars().dragging.get());
         let value = attributed(note.as_deref().unwrap_or(&speed_title(self.percent())), &font, &grey);
         let size = value.size();

@@ -12,7 +12,6 @@
         let callback = ui_action_callback(tools, tx, ui::Ui::handle());
         let answer = || vec![QuestionAnswer { question_id: "q1".into(), labels: vec!["Yes".into()], other: None }];
         let owned = [
-            crate::suggester::CARD_PREFIX,
             crate::emergency_recovery::PREFIX,
             crate::emergency_recovery::RETURN_PREFIX,
             crate::emergency_local::CARD_PREFIX,

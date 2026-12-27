@@ -66,12 +66,27 @@ pub const BACKGROUND_TITLE: &str = heimdall_emergency::approvals::BACKGROUND_PRE
 /// The throwaway thread that checks whether an account works (the app's `emergency`): never followed (bug note
 /// 2026-11-29T07-16-27: several run at once in an outage, and each would be a notice).
 pub const ACCOUNT_CHECK_TITLE: &str = "Heimdall account check";
+#[cfg(test)]
 fn relay_thread(row: &Value) -> bool {
-    row["title"].as_str().is_some_and(|t| RELAY_TITLES.iter().any(|r| t.starts_with(r)) || t.starts_with(BACKGROUND_TITLE) || t.starts_with(ACCOUNT_CHECK_TITLE) || other_editions_relay(t) || private_title(t) || t.starts_with(PERSONA_TITLE))
+    row["title"].as_str().is_some_and(|t| relay_titled(t) || never_followed(t))
+}
+/// A relay's title, this edition's or the other's. Toby, 14 Dec 18:10: a title alone never makes one of Heimdall's
+/// own tasks a relay ("Heimdall relay audit · …"); `unfollowed` puts ownership first.
+fn relay_titled(t: &str) -> bool {
+    RELAY_TITLES.iter().any(|r| t.starts_with(r)) || other_editions_relay(t)
+}
+/// Threads never followed whoever made them: background calls, account checks, Loki's, a persona's.
+pub(crate) fn never_followed(t: &str) -> bool {
+    t.starts_with(BACKGROUND_TITLE) || t.starts_with(ACCOUNT_CHECK_TITLE) || private_title(t) || t.starts_with(PERSONA_TITLE)
+}
+/// `relay_thread` with ownership first: a thread Heimdall started (`owned`) is followed like its other tasks even when
+/// its title begins like a relay's.
+fn unfollowed(row: &Value, owned: bool) -> bool {
+    row["title"].as_str().is_some_and(|t| never_followed(t) || (relay_titled(t) && !owned))
 }
 // ---- night1130 persona-threads ----
 /// The title prefix of a persona's own thread (the app's `persona::thread`, bug note 2026-11-30T12-36-49): his turns are
-/// The user's conversation with him, read by persona mode itself, so the observer never follows it and no turn of his wakes
+/// Toby's conversation with him, read by persona mode itself, so the observer never follows it and no turn of his wakes
 /// Heimdall's agent.
 pub const PERSONA_TITLE: &str = "Persona · ";
 // ---- end night1130 persona-threads ----
@@ -98,7 +113,7 @@ fn stands_in() -> bool {
     cfg!(feature = "t3-coexist") && heimdall_emergency::takeover::active()
 }
 /// The titles a new relay thread gets now (the emergency cover's, then the relay's): Heimdall T3's own, or after a
-/// switchover the installed Heimdall's, so T3's thread list reads as it did ("I don't want anything to
+/// switchover the installed Heimdall's, so T3's thread list reads as it did (Toby, 21 Nov: "I don't want anything to
 /// change").
 pub fn relay_titles() -> &'static [&'static str] {
     if stands_in() { PERSONAL_RELAY_TITLES } else { RELAY_TITLES }
@@ -264,11 +279,32 @@ impl Workers {
             .lock()
             .unwrap()
             // Tasks and watched runs report through workers.rs; a watched thread is the observer's again afterwards.
-            .prepare("SELECT thread FROM workers WHERE archived=0 OR kind='task'")?
+            // Review of fa3ed5fb3: a closed task still bound to an island is the observer's too, so its question or
+            // approval reaches the relay (the island says "Asks Heimdall" and no longer shows Toby a card).
+            .prepare("SELECT thread FROM workers WHERE archived=0 OR (kind='task' AND thread NOT IN (SELECT thread FROM island_threads))")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let ignored = |row: &Value| {
-            row["threadId"].as_str().is_none_or(|t| skip.contains(t)) || row["relationshipToParent"] == "subagent" || row["archived"] == true || relay_thread(row)
+        // Review of fa3ed5fb3: a sub-agent thread bound to an island whose parent Heimdall does not follow (else
+        // `subagent_requests` reports it) is the observer's like any other thread. Toby, 14 Dec 18:10: only when it is
+        // a job Heimdall manages directly (`surface_of`); a worker's own sub-agent bound by an older build, or restored
+        // with its island after a restart, stays its worker's and wakes nothing here.
+        if let Err(e) = self.repair_surfaces() {
+            log_failure(&e);
+        }
+        let bound = self.island_threads()?;
+        let followed: HashSet<String> = self.db.lock().unwrap().prepare("SELECT thread FROM workers WHERE archived=0")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let owned = self.heimdall_threads()?;
+        let bound_child = |row: &Value| {
+            row["relationshipToParent"] == "subagent"
+                && row["threadId"].as_str().is_some_and(|t| bound.contains(t))
+                && row["parentThreadId"].as_str().is_none_or(|p| !followed.contains(p))
+        };
+        // `direct`: a bound sub-agent row judged a direct job (`surface_of`) this pass.
+        let ignored = |row: &Value, direct: bool| {
+            row["threadId"].as_str().is_none_or(|t| skip.contains(t))
+                || (row["relationshipToParent"] == "subagent" && !(direct && bound_child(row)))
+                || row["archived"] == true
+                || unfollowed(row, row["threadId"].as_str().is_some_and(|t| owned.contains(t)))
         };
         let mut projects = vec![];
         let mut cursor = Value::Null;
@@ -291,13 +327,22 @@ impl Workers {
         for project in &projects {
             permit.check()?;
             for row in self.page_threads(project, &ACTIVE, 100, 5, true).await? {
-                if !ignored(&row) {
+                // One unreadable parent never costs the pass: the child is left to its parent then.
+                let direct = bound_child(&row)
+                    && match self.surface_of(&row).await {
+                        Ok(v) => v == Some(true),
+                        Err(e) => {
+                            log_failure(&e);
+                            false
+                        }
+                    };
+                if !ignored(&row, direct) {
                     active.insert(row["threadId"].as_str().unwrap().to_owned(), (project.clone(), row.clone()));
                 }
                 listed.push(row);
             }
             for row in self.page_threads(project, &TERMINAL, 20, 1, false).await? {
-                if !ignored(&row) {
+                if !ignored(&row, false) {
                     recent.push((project.clone(), row.clone()));
                 }
                 listed.push(row);
@@ -432,29 +477,32 @@ impl Workers {
             .take(MAX_WAITS)
             .collect())
     }
-    /// Bug note 2026-10-30T21-56-20 (the user: "any thread running for Heimdall gets its job island without a separate
+    /// Bug note 2026-10-30T21-56-20 (Toby: "any thread running for Heimdall gets its job island without a separate
     /// call, including when an old task thread starts a new run"): every active run of a thread working for Heimdall
     /// gets the task hook once (`run_started`), however it started. Those threads are Heimdall's own tasks (a run
     /// started by T3 itself or by a send from inside T3, which Heimdall's tools never see) and the children T3's own
     /// `delegate_task` made for the relay: the climbs of 30 Oct 21:11 were such children, started by the relay calling
-    /// T3's `delegate_task` directly and later woken by sends. A thread Heimdall only sent a message into (the user's own)
+    /// T3's `delegate_task` directly and later woken by sends. A thread Heimdall only sent a message into (Toby's own)
     /// and a task's own sub-agents get none. The hook keeps an island still bound to the thread, so a live island is
     /// never doubled. Runs show here on the next pass: within 30 s, or at once when a followed run ends.
     pub(super) async fn island_runs(&self, rows: &[Value]) -> Result<()> {
         if !self.has_task_hook() {
             return Ok(());
         }
-        {
-            let db = self.db.lock().unwrap();
-            for row in rows.iter().filter(|r| r["relationshipToParent"] != "subagent") {
-                if let Some(thread) = row["threadId"].as_str() {
-                    db.execute("INSERT OR REPLACE INTO relay_parents VALUES(?,?)", params![thread, relay_title(row["title"].as_str().unwrap_or(""))])?;
-                }
-            }
+        // Toby, 14 Dec 18:10: a listed top-level thread is a relay only when it is not one of Heimdall's own tasks.
+        for row in rows.iter().filter(|r| r["relationshipToParent"] != "subagent") {
+            self.note_relay_row(row)?;
         }
         for row in rows.iter().filter(|r| ACTIVE.contains(&r["status"].as_str().unwrap_or("")) && r["archived"] != true) {
             let (Some(thread), Some(run)) = (row["threadId"].as_str(), row["latestRunId"].as_str()) else { continue };
-            if self.islanded(thread, run)? {
+            // Every active sub-agent is judged (and its verdict recorded) before any hook, also one already islanded:
+            // the app asks `worker_surface` of the islands it restores.
+            if row["relationshipToParent"] == "subagent" {
+                if let Err(e) = self.surface_of(row).await {
+                    log_failure(&e);
+                }
+            }
+            if self.job_hold(thread)?.is_some() || self.islanded(thread, run)? {
                 continue;
             }
             let title = if row["relationshipToParent"] != "subagent" && self.owns_task(thread)? {
@@ -471,39 +519,56 @@ impl Workers {
     /// The approval hook answers `delegate_task` children of Heimdall's threads (bug note 2026-11-02T14-56-51-2) by the
     /// ids recorded for it. A thread launched since this build is recorded at launch (`Client::record_threads`); each
     /// pass also records the active threads that are Heimdall's tasks or its relay, so threads started earlier are
-    /// covered while they can still delegate. Not every `owned_threads` row: a fork Heimdall made of one of the user's
+    /// covered while they can still delegate. Not every `owned_threads` row: a fork Heimdall made of one of Toby's
     /// threads is his to work in, and the hook would decline his own prompts there (fresh review, 2 Nov).
     fn record_own_threads(&self, rows: &[Value]) -> Result<()> {
         let mut own = vec![];
-        let is_relay = |row: &Value| row["creationSource"] == "mcp" && relay_title(row["title"].as_str().unwrap_or(""));
+        // Toby, 14 Dec 18:10: ownership first. A task of Heimdall's titled like a relay ("Heimdall relay audit · …")
+        // is a task here, never a relay the swap guard leaves alone.
+        let mut relays: Vec<&str> = vec![];
+        for row in rows {
+            if row["creationSource"] == "mcp" && self.relay_row(row)? {
+                relays.extend(row["threadId"].as_str());
+            }
+        }
         for row in rows.iter().filter(|r| ACTIVE.contains(&r["status"].as_str().unwrap_or(""))) {
             let Some(thread) = row["threadId"].as_str() else { continue };
-            if is_relay(row) || (row["relationshipToParent"] != "subagent" && self.owns_task(thread)?) {
+            if relays.contains(&thread) || (row["relationshipToParent"] != "subagent" && self.owns_task(thread)?) {
                 own.push(thread);
             }
         }
         self.client.record_threads(&own);
         // The relay apart too, idle or working (review 1203 #1): one more record of threads the swap guard never pauses
         // (bug note 2026-12-02T03-17-44). The guard pauses only crew and task threads, so this list only narrows it.
-        let relays: Vec<&str> = rows.iter().filter(|r| is_relay(r)).filter_map(|r| r["threadId"].as_str()).collect();
+        // Ids an older build recorded there by title for Heimdall's own tasks leave it.
+        self.client.unrecord_relays(&self.heimdall_threads()?);
         self.client.record_relays(&relays);
         Ok(())
     }
     /// Whether a thread (a T3 list row or read shell) is a T3 `delegate_task` child of one of Heimdall's relay threads.
     /// A parent not listed yet is read once and remembered.
+    /// Toby, 14 Dec 18:10: the parent's ownership decides before any cached relay verdict (`Workers::is_relay`), and
+    /// the child's verdict is recorded (`worker_surface`) before the caller runs any hook for it.
     pub(super) async fn relay_task(&self, row: &Value) -> Result<bool> {
-        let Some(parent) = row["parentThreadId"].as_str().filter(|_| delegated_child(row)) else { return Ok(false) };
-        let known: Option<bool> = self.db.lock().unwrap().query_row("SELECT relay FROM relay_parents WHERE thread=?", [parent], |r| r.get(0)).optional()?;
-        if let Some(relay) = known {
-            return Ok(relay);
+        // A watch (Toby's own thread Heimdall sent into) proven top level is direct for its result and chat, never a
+        // relay's job: it gets no job island here (`Workers::note_watch`).
+        if let Some(t) = row["threadId"].as_str() {
+            if self.note_watch(t, row)? == Some(true) {
+                return Ok(false);
+            }
         }
-        let relay = if self.owns_task(parent)? {
-            false
-        } else {
-            let t = self.client.call("t3_thread_read", json!({"threadId":parent,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
-            t["thread"]["parentThreadId"].is_null() && relay_title(t["thread"]["title"].as_str().unwrap_or(""))
-        };
-        self.db.lock().unwrap().execute("INSERT OR REPLACE INTO relay_parents VALUES(?,?)", params![parent, relay])?;
+        let Some(parent) = row["parentThreadId"].as_str().filter(|_| delegated_child(row)) else { return Ok(false) };
+        let thread = row["threadId"].as_str();
+        // Heimdall's own thread is islanded as its task, never a second time as the relay's child.
+        if let Some(t) = thread {
+            if self.owns(t)? {
+                return Ok(false);
+            }
+        }
+        let relay = self.is_relay(parent).await?;
+        if let Some(t) = thread {
+            self.record_surface(t, Some(parent), relay)?;
+        }
         Ok(relay)
     }
     /// The wake line for a finished run on a thread Heimdall started, or None when it wakes nothing: a run of any
@@ -594,7 +659,8 @@ impl Workers {
             return Ok(format!("- '{name}'{yours} asks [thread {thread}, request {id}]:\n{}", crate::text::question(&q)));
         }
         let asks = approval.and_then(|a| a.text.as_deref()).map(|t| format!(" It asks: {t}")).unwrap_or_default();
-        Ok(format!("- '{name}'{yours} waits for an approval in T3; only {} can give it there [thread {thread}].{asks}", agent::identity::user()))
+        let open = crate::text::approval_in_t3(thread, crate::threads::app_link(row).as_deref());
+        Ok(format!("- '{name}'{yours} waits for an approval in T3 [thread {thread}].{asks} {open}"))
     }
     /// Queue lines and send one message when the last T3 wake is at least `WAKE_GAP_MS` old.
     fn deliver_lines(&self, lines: Vec<Line>, now: u64, permit: &DeliveryPermit) -> Result<()> {
@@ -650,10 +716,10 @@ impl Workers {
             text.push_str(&format!("\n- and {} more; see t3_thread_list", pending.len() - WAKE_LINES));
         }
         let pending: Vec<(String, String)> = if deferred { pending.into_iter().take(take).collect() } else { pending };
-        // Bug note 2026-11-21T20-25-31: no closing "Tell the user only…NO_REPLY" line; the prompt says it once.
+        // Bug note 2026-11-21T20-25-31: no closing "Tell Toby only…NO_REPLY" line; the prompt says it once.
         // Deterministic from the lines it carries, so a retry of the same batch is one outbox row. A batch that
         // carries a question or approval says so in its id: the agent harness classifies notices by id
-        // (agent::notice::NoticeKind::classify), and a question waits for the user after a start where a finished run
+        // (agent::notice::NoticeKind::classify), and a question waits for Toby after a start where a finished run
         // only becomes context.
         let keys: Vec<&str> = pending.iter().map(|(k, _)| k.as_str()).collect();
         let asks = keys.iter().any(|k| k.contains(":attention:"));

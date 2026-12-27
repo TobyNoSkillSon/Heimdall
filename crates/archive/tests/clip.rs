@@ -86,7 +86,7 @@ fn archive(root: &Path) {
     // The call app was exact digital silence throughout.
     db.execute("INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,wall_ns) VALUES(?1,'process:call',0,48000,2,192000,'zero',0,?2)", params![seg, WALL as i64]).unwrap();
     db.execute(
-        "INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(?1,'u1',0,'mic','Test Mic','User',1400000000,2200000000,'hello there',?2)",
+        "INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(?1,'u1',0,'mic','Test Mic','Toby',1400000000,2200000000,'hello there',?2)",
         params![session, r#"[{"text":"hello","start_ns":1400000000,"end_ns":1700000000},{"text":"there","start_ns":1750000000,"end_ns":2100000000}]"#],
     )
     .unwrap();
@@ -134,7 +134,7 @@ fn a_window_becomes_one_movie_with_a_track_per_source_and_subtitles() {
     assert_eq!(labels, ["Mic: Test Mic", "App: Player"], "{report:#?}");
     assert_eq!(report.silent, ["Call: Discord"]);
     assert!(report.audio[0].stored.contains_key("native 48000 Hz lossless"), "{:?}", report.audio[0].stored);
-    assert!(report.audio[1].stored.keys().any(|k| k.starts_with("FLAC") || k.starts_with("Opus")), "{:?}", report.audio[1].stored);
+    assert!(report.audio[1].stored.contains_key("native 48000 Hz lossless"), "{:?}", report.audio[1].stored);
     assert!(report.audio[0].max_offset_us <= 4000);
     assert_eq!((report.audio[1].rate, report.audio[1].channels), (48_000, 2));
 
@@ -146,6 +146,9 @@ fn a_window_becomes_one_movie_with_a_track_per_source_and_subtitles() {
     assert!((peak - 48_000).abs() <= 10, "click at {peak}");
     // The cold app track sounds from clip 0.5 s to 2.5 s and is silent outside.
     let app = audio::pcm_from_bytes(&std::fs::read(reference.join("track-2.f32")).unwrap()).unwrap();
+    let original = (0..96_000).flat_map(|i| [0.3f32 * ((i as f32) * 0.03).sin(); 2]);
+    assert!(app[48_000..240_000].iter().map(|x| x.to_bits()).eq(original.map(f32::to_bits)),
+        "packed stereo samples must reach the muxer unchanged before playback encoding");
     let rms = |a: f64, b: f64| {
         let s = &app[(a * 96_000.) as usize..(b * 96_000.) as usize];
         (s.iter().map(|x| (x * x) as f64).sum::<f64>() / s.len() as f64).sqrt()
@@ -169,7 +172,7 @@ fn a_window_becomes_one_movie_with_a_track_per_source_and_subtitles() {
     assert_eq!((report.video.width, report.video.height), (64, 32));
 
     let srt = std::fs::read_to_string(out.with_extension("srt")).unwrap();
-    assert!(srt.contains("00:00:00,900 --> ") && srt.contains("User: hello there"), "{srt}");
+    assert!(srt.contains("00:00:00,900 --> ") && srt.contains("Toby: hello there"), "{srt}");
     assert!(report.subtitles_embedded);
     assert_eq!(handlers(&std::fs::read(&out).unwrap()), ["vide", "soun", "soun", "sbtl"]);
     assert!(report.text().contains("Audio track 2: App: Player"));

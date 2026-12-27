@@ -1,4 +1,4 @@
-//! The viewer island resizes like a window (bug note 2026-11-07T01-40-23, the user: "this island I cannot resize it, which
+//! The viewer island resizes like a window (bug note 2026-11-07T01-40-23, Toby: "this island I cannot resize it, which
 //! is a problem"): a drag on its edges or corners moves those edges, the content reflows to the new size, and the size
 //! is kept for that file (`viewer-size.json`, beside the zoom's memory) for the next time it opens. Pure maths here;
 //! the controller (`mac::island`) drives it.
@@ -74,7 +74,7 @@ pub fn resize(start: Rect, edges: Edges, dx: f64, dy: f64, min: Size, bounds: Re
     Rect::new(l.round(), b.round(), (r - l).round(), (t - b).round())
 }
 
-// ---- page's own size (13 Nov, the user on a job-ad-beside-CV page at 920 pt: "look how small that is") ----
+// ---- page's own size (13 Nov, Toby on a job-ad-beside-CV page at 920 pt: "look how small that is") ----
 
 /// The size an HTML page asks the viewer for, in CSS px at zoom 1 (= points): the page's own area, the web view,
 /// without the island's title row and margins. `<meta name="heimdall-viewer" content="width=1500, height=1000">`;
@@ -226,7 +226,7 @@ pub fn asked_island(natural: Size, ask: Option<PageAsk>, min: Size, room: Size) 
     }
 }
 
-/// Whether the size the user gave a file by hand still stands: always for a page that asks nothing; for one that asks,
+/// Whether the size Toby gave a file by hand still stands: always for a page that asks nothing; for one that asks,
 /// only while it asks what it asked when he dragged (a newer request is new information from the page's author;
 /// a drag made against no request, or before requests were kept, yields to one).
 pub fn hand_size_stands(kept: Option<&Kept>, ask: Option<PageAsk>) -> Option<Size> {
@@ -267,14 +267,14 @@ impl Paths {
     }
 }
 
-/// One file's kept size, and what its page asked (`PageAsk`) when the user gave it.
+/// One file's kept size, and what its page asked (`PageAsk`) when Toby gave it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Kept {
     pub size: Size,
     pub asked: Option<PageAsk>,
 }
 
-/// The size the user gave each file's viewer, newest last.
+/// The size Toby gave each file's viewer, newest last.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Memory {
     entries: Vec<(String, Kept)>,

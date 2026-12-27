@@ -1,67 +1,55 @@
-//! Proposals (`docs/one-system.md`): nothing enters Scheduled without his yes, by voice or one click.
-//! A promise with a time that Heimdall or the plan refresher wants there is drafted as a proposal, already placed
-//! where it would live; the user says yes (`plan_edit accept`) or clicks Yes, and it fills in where it sits (it keeps its
-//! id). At most one shows per list (the front); the rest queue as "+N". One nobody answers is archived 48 h after the user
-//! first saw it ("unanswered should be archived after two days and no they dont come back"): `front` is when it became
-//! the one on screen, `shown` when the islands app first drew it to him, open and visible (its `seen` response, review
-//! 2 Nov: a list left closed for two days must not lose a proposal he never saw); out of the list, into
-//! the record (`<root>/record/proposals.jsonl`), never proposed again, no badge or count.
+//! Proposals, retired. From 2 Nov to 14 Dec a promise with a time that Heimdall or the plan refresher wanted in
+//! Scheduled was drafted as a proposal card that waited in a queue for Toby's Yes (a click or `plan_edit` accept).
+//! Toby, 14 Dec 22:42: no schedule proposal cards, queued suggestions or clickable acceptance anywhere. A time worth
+//! suggesting is said in the conversation, and it is recorded only once he agrees in his own words: `plan_edit` add
+//! (list scheduled, due, quote) or `schedule_wake` with `user_asked`.
 //!
-//! Goals take no proposals (after clicking away eleven in a row: "you don't propose it, you just
-//! actually just add it when I say something"): a goal is added from his own words (`plan_edit` add with his quote),
-//! and nothing else drafts one. A Goals queue left from before is retired into the record by the sweep, once.
+//! Goals took none since 15 Nov (Toby, 20:52, after clicking away eleven in a row: "you don't propose it, you just
+//! actually just add it when I say something"); Settled never did. So nothing drafts a proposal any more: `propose`
+//! refuses every list, a queue left in a list's file goes to the record whole (outcome "retired", the sweep, once),
+//! and a click on a card drawn before that changes nothing (`responses`). Promises, goals and items already in a list
+//! are never touched here. The record (`<root>/record/proposals.jsonl`) keeps every old proposal.
 
 use super::files::Root;
-use crate::goals::ops::{self, current, write_list};
+use crate::goals::ops::{current, write_list};
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
-/// An unanswered proposal is archived this long after it first showed.
+/// An unanswered proposal was archived this long after it first showed (readers of an old queue still use it).
 pub const EXPIRE_S: i64 = 48 * 3600;
-/// The lists that take proposals: Scheduled only (Goals: none since 15 Nov).
-pub const LISTS: [&str; 1] = ["scheduled"];
 /// Why a Goals draft is refused (every writer that drafted one: the agent, the Goals job, the clean slate).
 pub const NO_GOALS: &str = "Goals take no proposals: a goal is added only when the user points at one, from their own words (plan_edit add, list goals, item, quote)";
-/// Proposals queued per list at most (older ones beyond are archived at once: nobody reads a long queue).
-pub const QUEUE: usize = 12;
-pub const TITLE_CHARS: usize = 64;
-pub const WHY_CHARS: usize = 300;
+/// Why a Scheduled draft, a voice accept or a decline is refused (14 Dec).
+pub const NO_SCHEDULED: &str = "Scheduled takes no proposals: say the time you suggest in one short line, and only once the user agrees in their own words add it (action add, list scheduled, item, due, quote: their exact words) or set schedule_wake with user_asked. Never put it on a card or button";
 
 fn s<'a>(o: &'a Map<String, Value>, k: &str) -> &'a str { o.get(k).and_then(Value::as_str).unwrap_or("") }
 
-/// A drafted item, before it is placed.
+/// A drafted item. Every draft is refused (`propose`); kept so old callers and records read the same.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Draft {
-    /// `scheduled` (any other list is refused).
     pub list: String,
-    /// Unused since Goals stopped taking proposals (15 Nov); kept so old callers and records read the same.
     pub kind: String,
     pub title: String,
-    /// The goal a step or a promise serves (a goal id), or "".
     pub goal: String,
-    /// Scheduled: when it should happen (epoch s).
     pub due: Option<i64>,
     pub icon: String,
     pub about: String,
-    /// The words behind it, shown when its title is clicked.
     pub why: String,
-    /// Who drafted it: heimdall, goals, refresher, slate.
     pub by: String,
-    /// A new goal that is open-ended (no end state; drawn with a loop, never asked "done?").
     pub ongoing: bool,
 }
 
-/// Is this proposal past its two days? Only one the user has seen can be (`shown` absent: queued, or never drawn to him).
+/// Is this proposal past its two days? Only one Toby has seen can be (`shown` absent: queued, or never drawn to him).
 pub fn expired(p: &Map<String, Value>, now: i64) -> bool {
     p.get("shown").and_then(Value::as_i64).is_some_and(|t| now - t >= EXPIRE_S)
 }
 
-/// The list's queue as objects.
+/// The list's queue as objects (an old one, until the sweep retires it).
 pub fn queue(o: &Map<String, Value>) -> Vec<Map<String, Value>> {
     o.get("proposals").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).cloned().collect()
 }
 
-/// The proposal on screen: the first one not past its two days. And how many wait behind it (the "+N").
+/// The first queued proposal not past its two days, and how many wait behind it.
 pub fn front(o: &Map<String, Value>, now: i64) -> (Option<Map<String, Value>>, usize) {
     let live: Vec<Map<String, Value>> = queue(o).into_iter().filter(|p| !expired(p, now)).collect();
     let n = live.len().saturating_sub(1);
@@ -71,7 +59,7 @@ pub fn front(o: &Map<String, Value>, now: i64) -> (Option<Map<String, Value>>, u
 pub fn record_dir(root: &Root) -> std::path::PathBuf { root.0.join("record") }
 fn record_file(root: &Root) -> std::path::PathBuf { record_dir(root).join("proposals.jsonl") }
 
-/// One line in the record: an archived or declined proposal.
+/// One line in the record: an archived, declined, stale or retired proposal.
 pub fn record(root: &Root, list: &str, p: &Map<String, Value>, outcome: &str, now: i64) -> Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(record_dir(root))?;
@@ -80,7 +68,7 @@ pub fn record(root: &Root, list: &str, p: &Map<String, Value>, outcome: &str, no
     Ok(())
 }
 
-/// Titles in the record for `list` (archived or declined): never proposed again.
+/// Titles in the record for `list`.
 pub fn recorded(root: &Root, list: &str) -> Vec<String> {
     let Ok(t) = std::fs::read_to_string(record_file(root)) else { return Vec::new() };
     t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -88,280 +76,77 @@ pub fn recorded(root: &Root, list: &str) -> Vec<String> {
         .filter_map(|v| v["proposal"]["title"].as_str().map(str::to_owned)).collect()
 }
 
-/// The same thing in other words: equal once normalised, or (both naming at least three content words) the Settled
-/// rule's 75 % shared words. A short title never swallows a longer, distinct one ("Vireo: icon" vs "Vireo: icon review").
-fn same(a: &str, b: &str) -> bool {
-    use crate::goals::settled::words;
-    ops::normalise(a) == ops::normalise(b) || (words(a).len() >= 3 && words(b).len() >= 3 && crate::goals::settled::same(a, b))
+/// The title of a proposal by its id, from the list's old queue or the record: what a click on an old card names.
+pub fn title_of(root: &Root, list: &str, id: &str) -> Option<String> {
+    if id.is_empty() { return None }
+    if let Some(p) = root.read(list).iter().flat_map(queue).find(|p| s(p, "id") == id) { return Some(s(&p, "title").to_owned()) }
+    let t = std::fs::read_to_string(record_file(root)).ok()?;
+    t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["list"] == list && v["proposal"]["id"] == id)
+        .and_then(|v| v["proposal"]["title"].as_str().map(str::to_owned))
 }
 
-/// Bug note 2026-11-01T12-48-26 ("clear these orange goals and remember I didn't want them"): what
-/// he removed from a list (`plan_edit` remove writes its `removed`) is never proposed there again, in the same words or
-/// in other words (the Settled rule; on Goals and Settled without its two-week end, a removal holds).
-pub fn removed_here(o: &Map<String, Value>, list: &str, title: &str, now: i64) -> bool {
-    // Scheduled's memory lapses after `REMOVED_DAYS`: a promise removed once may be made again (fresh review, 2 Nov);
-    // Goals' and Settled's never do ("remember I didn't want them").
-    let now = if list == "scheduled" { now } else { 0 };
-    let days = crate::goals::settled::REMOVED_DAYS * 86_400;
-    let titles = o.get("removed").and_then(Value::as_array).into_iter().flatten()
-        .filter(|r| now == 0 || r.get("at").and_then(Value::as_i64).is_none_or(|at| at == 0 || now - at <= days))
-        .filter_map(|r| r.get("title").and_then(Value::as_str).or_else(|| r.as_str()));
-    titles.into_iter().any(|t| same(t, title)) || crate::goals::settled::removed_like(o, title, "", now)
-}
-
-fn short_id(prefix: &str) -> String { format!("{prefix}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]) }
-
-/// Why this draft is refused against the list as it is, or None: it is already there (an item, a goal, a task or a
-/// queued proposal of the same words), it was archived or declined before, or it is malformed.
-fn refuse(o: &Map<String, Value>, d: &Draft, recorded: &[String], now: i64) -> Option<String> {
-    if d.list == "goals" { return Some(NO_GOALS.into()) }
-    if d.title.trim().is_empty() { return Some("no title".into()) }
-    if recorded.iter().any(|r| same(r, &d.title)) { return Some("proposed before and not taken (it stays in the record)".into()) }
-    if removed_here(o, &d.list, &d.title, now) { return Some(format!("{} removed it from this list; it does not come back", crate::islands::files::user_cap())) }
-    if queue(o).iter().any(|p| same(s(p, "title"), &d.title)) { return Some("already proposed".into()) }
+/// Why a draft is refused: always. Goals since 15 Nov, Scheduled since 14 Dec, Settled never took one.
+fn refuse(d: &Draft) -> String {
     match d.list.as_str() {
-        "scheduled" => {
-            let Some(due) = d.due else { return Some("no time, no promise: a Scheduled proposal needs due".into()) };
-            if due <= now { return Some("its time is already past".into()) }
-            if crate::islands::plan::items(o).iter().any(|i| same(s(i, "title"), &d.title)) { return Some("already in Scheduled".into()) }
-        }
-        l => return Some(format!("{l} takes no proposals (Settled fills only from proof)")),
+        "goals" => NO_GOALS.into(),
+        "scheduled" => NO_SCHEDULED.into(),
+        l => format!("{l} takes no proposals (Settled fills only from proof)"),
     }
-    None
 }
 
-/// Drafts one proposal into its list's queue (under the folder lock). The front of an empty queue shows at once
-/// (`shown` stamped). Returns the proposal's id and whether it is the one on screen now.
-pub fn propose(root: &Root, d: &Draft, now: i64) -> Result<(String, bool)> {
+/// The one door every writer that drafted a proposal went through (the agent's `plan_edit`, the plan refresher, the
+/// Goals job, the slate). It refuses every draft, so nothing queues a suggestion, whoever calls it.
+pub fn propose(_root: &Root, d: &Draft, _now: i64) -> Result<(String, bool)> {
+    bail!("{}", refuse(d))
+}
+
+/// `propose` on a list already in hand: refused the same way, and `o` is left as it was.
+pub fn push_in(_o: &mut Map<String, Value>, d: &Draft, _recorded: &[String], _now: i64) -> Result<(String, bool)> {
+    bail!("{}", refuse(d))
+}
+
+/// Takes a queue left in a list (under the caller's folder lock; the caller writes `o`): every entry goes to the
+/// record as "stale" and nothing in the list's items, goals or tasks changes. Returns the titles that left.
+pub fn prune_stale_in(root: &Root, o: &mut Map<String, Value>, list: &str, now: i64) -> Vec<String> {
+    let q = queue(o);
+    if q.is_empty() { return Vec::new() }
+    o.remove("proposals");
+    q.iter().map(|p| { let _ = record(root, list, p, "stale", now); s(p, "title").to_owned() }).collect()
+}
+
+/// A queue left in `list`'s file goes to the record whole, outcome "retired", never shown or answered; the list's
+/// promises, goals and items stay exactly as they are. Goals read through their closed copy as before (15 Nov);
+/// Scheduled only from its own file, so a closed list is never rewritten or reopened. Returns the titles that left.
+pub fn retire(root: &Root, list: &str, now: i64) -> Result<Vec<String>> {
     root.locked(|| {
-        let mut o = current(root, &d.list).unwrap_or_else(|| crate::islands::plan::fresh(&d.list));
-        let r = push(root, &mut o, d, now)?;
-        o.insert("updated".into(), json!(now));
-        write_list(root, &d.list, &o)?;
-        Ok(r)
-    })
-}
-
-/// `propose` on a list already in hand (the caller holds the folder lock and writes it).
-pub fn push(root: &Root, o: &mut Map<String, Value>, d: &Draft, now: i64) -> Result<(String, bool)> {
-    let r = push_in(o, d, &recorded(root, &d.list), now)?;
-    trim(root, o, &d.list, now);
-    Ok(r)
-}
-
-/// `push` without the record at hand: `recorded` is the record's titles for this list (the Goals job passes them in
-/// its evidence). The queue is trimmed by the next sweep.
-pub fn push_in(o: &mut Map<String, Value>, d: &Draft, recorded: &[String], now: i64) -> Result<(String, bool)> {
-    if let Some(why) = refuse(o, d, recorded, now) { bail!("{why}") }
-    let id = short_id("s");
-    let mut p = json!({"id": id, "title": ops::cap(&d.title, TITLE_CHARS), "by": if d.by.is_empty() { "heimdall" } else { d.by.as_str() }, "proposed": now});
-    if !d.why.trim().is_empty() { p["why"] = json!(ops::cap(&d.why, WHY_CHARS)) }
-    if !d.goal.is_empty() { p["goal"] = json!(d.goal) }
-    if let Some(due) = d.due { p["due"] = json!(due) }
-    if let Some(i) = ops::symbol(&d.icon) { p["icon"] = json!(i) }
-    let shown_now = front(o, now).0.is_none();
-    if shown_now { p["front"] = json!(now) }
-    arr(o, "proposals").push(p);
-    Ok((id, shown_now))
-}
-
-/// A long queue: the oldest unseen ones beyond `QUEUE` go to the record (never the one on screen).
-fn trim(root: &Root, o: &mut Map<String, Value>, list: &str, now: i64) -> bool {
-    let q = arr(o, "proposals");
-    let mut any = false;
-    while q.len() > QUEUE {
-        let k = q.iter().position(|p| p.get("front").is_none()).unwrap_or(1).max(1);
-        let gone = q.remove(k);
-        if let Some(g) = gone.as_object() { let _ = record(root, list, g, "archived", now); }
-        any = true;
-    }
-    any
-}
-
-/// How the user said yes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Yes { Click, Voice(String) }
-
-impl Yes {
-    fn to_value(&self, now: i64) -> Value {
-        match self {
-            Yes::Click => json!({"by": "click", "at": now}),
-            Yes::Voice(q) if q.trim().is_empty() => json!({"by": "voice", "at": now}),
-            Yes::Voice(q) => json!({"by": "voice", "at": now, "quote": ops::cap(q, 200)}),
-        }
-    }
-}
-
-/// Finds a queued proposal by id, exact title or a unique title fragment, in `list` or (None) either list.
-pub fn find(root: &Root, list: Option<&str>, reference: &str) -> Option<(&'static str, Map<String, Value>)> {
-    let r = reference.trim().to_lowercase();
-    let mut hits = Vec::new();
-    for l in LISTS.into_iter().filter(|l| list.is_none_or(|x| x == *l)) {
-        let Some(o) = root.read(l) else { continue };
-        for p in queue(&o) {
-            if s(&p, "id") == reference || s(&p, "title").to_lowercase() == r { return Some((l, p)) }
-            if !r.is_empty() && s(&p, "title").to_lowercase().contains(&r) { hits.push((l, p)) }
-        }
-    }
-    if hits.len() == 1 { hits.pop() } else { None }
-}
-
-/// The user's yes: the proposal fills in where it sits, same id: a promise joins Scheduled at its time (`due` replaces it when he named another: "move it to
-/// Thursday"). Returns the title and the list.
-pub fn accept(root: &Root, list: Option<&str>, reference: &str, yes: Yes, due: Option<i64>, now: i64) -> Result<(String, &'static str, Option<Map<String, Value>>)> {
-    let (l, _) = find(root, list, reference).ok_or_else(|| anyhow::anyhow!("no proposal {reference:?} (plan_edit show lists them)"))?;
-    root.locked(|| {
-        let mut o = current(root, l).unwrap_or_else(|| crate::islands::plan::fresh(l));
-        let q = o.get_mut("proposals").and_then(Value::as_array_mut).ok_or_else(|| anyhow::anyhow!("no proposals in {l}"))?;
-        let r = reference.trim().to_lowercase();
-        let k = q.iter().position(|p| p["id"] == reference || p["title"].as_str().is_some_and(|t| t.to_lowercase() == r))
-            .or_else(|| q.iter().position(|p| p["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&r))))
-            .ok_or_else(|| anyhow::anyhow!("no proposal {reference:?}"))?;
-        let p = q.remove(k).as_object().cloned().unwrap_or_default();
-        let title = s(&p, "title").to_owned();
-        let yes = yes.to_value(now);
-        let due = due.or_else(|| p.get("due").and_then(Value::as_i64)).ok_or_else(|| anyhow::anyhow!("no time"))?;
-        let mut item = json!({"id": s(&p, "id"), "title": title, "done": false, "due": due, "yes": yes});
-        for k in ["goal", "icon", "why"] { if let Some(v) = p.get(k) { item[k] = v.clone() } }
-        arr(&mut o, "items").push(item);
-        let next = stamp_front(&mut o, now).and_then(|_| front(&o, now).0);
-        o.insert("updated".into(), json!(now));
-        write_list(root, l, &o)?;
-        Ok((title, l, next))
-    })
-}
-
-/// The user's no: the proposal goes to the record and is never proposed again. Returns its title.
-pub fn decline(root: &Root, list: Option<&str>, reference: &str, now: i64) -> Result<(String, &'static str, Option<Map<String, Value>>)> {
-    let (l, p) = find(root, list, reference).ok_or_else(|| anyhow::anyhow!("no proposal {reference:?} (plan_edit show lists them)"))?;
-    let id = s(&p, "id").to_owned();
-    let next = root.locked(|| {
-        let mut o = current(root, l).unwrap_or_else(|| crate::islands::plan::fresh(l));
-        arr(&mut o, "proposals").retain(|x| x["id"] != id.as_str());
-        let next = stamp_front(&mut o, now).and_then(|_| front(&o, now).0);
-        record(root, l, &p, "declined", now)?;
-        write_list(root, l, &o)?;
-        Ok(next)
-    })?;
-    Ok((s(&p, "title").to_owned(), l, next))
-}
-
-fn arr<'a>(o: &'a mut Map<String, Value>, k: &str) -> &'a mut Vec<Value> {
-    if !o.get(k).is_some_and(Value::is_array) { o.insert(k.into(), json!([])); }
-    o.get_mut(k).and_then(Value::as_array_mut).unwrap()
-}
-
-/// The new front, if it was not the front before, is from now (Heimdall hears of it). Returns its title when stamped.
-fn stamp_front(o: &mut Map<String, Value>, now: i64) -> Option<String> {
-    let q = o.get_mut("proposals").and_then(Value::as_array_mut)?;
-    let p = q.iter_mut().filter_map(Value::as_object_mut).find(|p| !expired(p, now))?;
-    if p.contains_key("front") { return None }
-    p.insert("front".into(), json!(now));
-    Some(s(p, "title").to_owned())
-}
-
-/// The islands app drew this proposal to the user (its list open and on screen): its two days start now. Once.
-pub fn seen(root: &Root, list: &str, id: &str, now: i64) -> Result<bool> {
-    root.locked(|| {
-        let Some(mut o) = root.read(list) else { return Ok(false) };
-        let Some(p) = o.get_mut("proposals").and_then(Value::as_array_mut).and_then(|q| q.iter_mut().filter_map(Value::as_object_mut).find(|p| s(p, "id") == id)) else { return Ok(false) };
-        if p.contains_key("shown") { return Ok(false) }
-        p.insert("shown".into(), json!(now));
-        write_list(root, list, &o)?;
-        Ok(true)
-    })
-}
-
-/// What one sweep did on a list.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Swept { pub archived: Vec<String>, pub shown: Option<Map<String, Value>>, pub stale: Vec<String> }
-
-/// The two-day rule, on both lists (under the folder lock): every proposal past 48 h since it showed goes to the
-/// record, and the next one shows from now. Writes only what changed. Returns per list what moved.
-pub fn sweep(root: &Root, now: i64) -> Result<Vec<(&'static str, Swept)>> {
-    let mut out = Vec::new();
-    let retired = retire_goals(root, now)?;
-    if !retired.is_empty() { out.push(("goals", Swept { stale: retired, ..Swept::default() })) }
-    for l in LISTS {
-        let r = root.locked(|| {
-            let Some(mut o) = root.read(l) else { return Ok(Swept::default()) };
-            let mut w = Swept::default();
-            let before = o.clone();
-            let gone: Vec<Map<String, Value>> = queue(&o).into_iter().filter(|p| expired(p, now)).collect();
-            if !gone.is_empty() {
-                arr(&mut o, "proposals").retain(|p| !p.as_object().is_some_and(|p| expired(p, now)));
-                for g in &gone { record(root, l, g, "archived", now)?; w.archived.push(s(g, "title").to_owned()) }
-            }
-            w.stale = prune_stale_in(root, &mut o, l, now);
-            trim(root, &mut o, l, now);
-            if stamp_front(&mut o, now).is_some() { w.shown = front(&o, now).0 }
-            if o != before { write_list(root, l, &o)?; }
-            Ok(w)
-        })?;
-        if r != Swept::default() { out.push((l, r)) }
-    }
-    Ok(out)
-}
-
-/// Goals take no proposals since 15 Nov: a queue left in `goals.json` (or its closed copy) goes to the record whole,
-/// outcome "retired", never shown or answered; the goals themselves are untouched. Returns the titles that left.
-pub fn retire_goals(root: &Root, now: i64) -> Result<Vec<String>> {
-    root.locked(|| {
-        let Some(mut o) = current(root, "goals") else { return Ok(Vec::new()) };
+        let found = if list == "goals" { current(root, list) } else { root.read(list) };
+        let Some(mut o) = found else { return Ok(Vec::new()) };
         let q = queue(&o);
         if q.is_empty() { return Ok(Vec::new()) }
-        for p in &q { record(root, "goals", p, "retired", now)? }
+        for p in &q { record(root, list, p, "retired", now)? }
         o.remove("proposals");
-        write_list(root, "goals", &o)?;
+        write_list(root, list, &o)?;
         Ok(q.iter().map(|p| s(p, "title").to_owned()).collect())
     })
 }
 
-// ---- stale proposals (bug note 2026-11-06T11-42-43, item 4) ----
+/// What one sweep retired on a list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Swept { pub retired: Vec<String> }
 
-/// The proposal as the draft it came from.
-fn draft_of(list: &str, p: &Map<String, Value>) -> Draft {
-    Draft { list: list.into(), kind: s(p, "kind").into(), title: s(p, "title").into(), goal: s(p, "goal").into(),
-            due: p.get("due").and_then(Value::as_i64), ..Draft::default() }
-}
-
-/// Proposals that no longer fit their list leave the queue for the record ("stale"), so no Yes shows for dropped
-/// work: one that would be refused if drafted now (a promise whose time has passed, or already in the list). The user's yes on one would
-/// fill in work nobody wants. Call holding the folder lock; the caller writes `o`. Returns the titles that left.
-pub fn prune_stale_in(root: &Root, o: &mut Map<String, Value>, list: &str, now: i64) -> Vec<String> {
-    let q = queue(o);
-    if q.is_empty() { return Vec::new() }
-    let mut stale = Vec::new();
-    let mut keep: Vec<Map<String, Value>> = Vec::new();
-    for (k, p) in q.iter().enumerate() {
-        // Judged against the list with the other proposals still waiting (but never against itself).
-        let others: Vec<Value> = keep.iter().cloned().chain(q[k + 1..].iter().cloned()).map(Value::Object).collect();
-        let saved = o.insert("proposals".into(), Value::Array(others));
-        let why = refuse(o, &draft_of(list, p), &[], now);
-        if let Some(v) = saved { o.insert("proposals".into(), v); }
-        match why {
-            Some(_) => stale.push(p.clone()),
-            None => keep.push(p.clone()),
-        }
+/// The sweep (`guarantee::run`): an old queue in Goals or Scheduled is retired into the record. Writes only a list
+/// that held one. Returns per list what left.
+pub fn sweep(root: &Root, now: i64) -> Result<Vec<(&'static str, Swept)>> {
+    let mut out = Vec::new();
+    for l in ["goals", "scheduled"] {
+        let retired = retire(root, l, now)?;
+        if !retired.is_empty() { out.push((l, Swept { retired })) }
     }
-    if stale.is_empty() { return Vec::new() }
-    o.insert("proposals".into(), Value::Array(keep.into_iter().map(Value::Object).collect()));
-    stale.iter().map(|p| { let _ = record(root, list, p, "stale", now); s(p, "title").to_owned() }).collect()
+    Ok(out)
 }
 
-// ---- end stale proposals ----
-
-/// The line Heimdall hears when a proposal comes on screen that it did not draft this turn: say it in one short line
-/// and take the user's answer.
-pub fn notice(list: &str, p: &Map<String, Value>) -> String {
-    let what: String = p.get("due").and_then(Value::as_i64).and_then(|d| chrono::DateTime::from_timestamp(d, 0))
-        .map_or("a promise".into(), |d| format!("a promise for {}", d.with_timezone(&chrono::Local).format("%a %d %b %H:%M")));
-    let why = s(p, "why");
-    format!("Proposed in {} ({what}): '{}' [{}]{}. It waits for {}'s yes: say it in one short line when it fits; their yes is plan_edit accept, their no plan_edit decline. Unanswered, it is archived in two days.",
-        crate::islands::plan::list_title(list), s(p, "title"), s(p, "id"), if why.is_empty() { String::new() } else { format!(", from: {why}") }, crate::islands::files::user())
-}
-
-/// `plan_edit show`'s lines for a list's proposals: the one on screen, then the queue.
+/// `plan_edit show`'s lines for an old queue still in a list (empty once the sweep has run).
 pub fn text(o: &Map<String, Value>, now: i64) -> String {
     let (f, _) = front(o, now);
     let mut out = String::new();
@@ -393,7 +178,7 @@ mod tests {
     fn goal(title: &str) -> Draft { Draft { list: "goals".into(), kind: "goal".into(), title: title.into(), icon: "briefcase".into(), by: "heimdall".into(), ..Draft::default() } }
     fn promise(title: &str, due: i64) -> Draft { Draft { list: "scheduled".into(), title: title.into(), due: Some(due), by: "heimdall".into(), ..Draft::default() } }
 
-    /// ("you don't propose it, you just actually just add it when I say something"): nobody can
+    /// Toby, 15 Nov 20:52 ("you don't propose it, you just actually just add it when I say something"): nobody can
     /// draft a Goals proposal (a goal or a step, from the agent, the Goals job or the slate), and a queue left from
     /// before is retired into the record by the sweep, once, the goals untouched.
     #[test]
@@ -402,107 +187,69 @@ mod tests {
         r.put("goals", json!({"preset": "todo", "list": "goals", "items": [],
             "goals": [{"id": "g-job", "title": "Get a job", "state": "active", "tasks": [{"id": "t1", "title": "CV sent", "state": "done"}]}],
             "proposals": [{"id": "t-1", "title": "Prepare CV drafts", "kind": "step", "goal": "g-job", "proposed": 1, "front": 1},
-                          {"id": "g-x", "title": "Learn to cook", "kind": "goal", "proposed": 2}]}).as_object().unwrap()).unwrap();
-        for d in [goal("Ship the website"), Draft { kind: "step".into(), goal: "g-job".into(), title: "Mock interview".into(), ..goal("") },
+                          {"id": "g-x", "title": "Learn Polish cooking", "kind": "goal", "proposed": 2}]}).as_object().unwrap()).unwrap();
+        for d in [goal("Ship Vireo"), Draft { kind: "step".into(), goal: "g-job".into(), title: "Mock interview".into(), ..goal("") },
                   Draft { kind: "complete".into(), goal: "g-job".into(), title: "Get a job looks done: close it?".into(), ..goal("") }] {
             assert_eq!(propose(&r, &d, 10).unwrap_err().to_string(), NO_GOALS, "{d:?}");
         }
         let out = sweep(&r, 20).unwrap();
-        assert_eq!(out, [("goals", Swept { stale: vec!["Prepare CV drafts".into(), "Learn to cook".into()], ..Swept::default() })]);
+        assert_eq!(out, [("goals", Swept { retired: vec!["Prepare CV drafts".into(), "Learn Polish cooking".into()] })]);
         let o = r.read("goals").unwrap();
         assert!(queue(&o).is_empty() && o.get("proposals").is_none());
         assert_eq!(o["goals"][0]["tasks"][0]["title"], "CV sent", "the goals and their history stay");
         let rec = std::fs::read_to_string(record_file(&r)).unwrap();
         assert_eq!(rec.lines().filter(|l| l.contains("\"retired\"")).count(), 2);
-        assert!(find(&r, None, "Prepare CV drafts").is_none(), "nothing to accept on Goals");
         assert!(sweep(&r, 21).unwrap().is_empty(), "once");
     }
 
+    /// Toby, 14 Dec 22:42: no schedule proposal cards, queued suggestions or clickable acceptance anywhere. Every
+    /// draft for Scheduled is refused, whoever drafts it and whatever it carries, and nothing is written.
     #[test]
-    fn one_shows_the_rest_queue_and_a_yes_fills_it_in_with_the_same_id() {
+    fn scheduled_takes_no_proposals_from_anyone() {
         let (_d, r) = root();
-        let (a, shown_a) = propose(&r, &promise("Send the invoice", 10_000), 100).unwrap();
-        let (b, shown_b) = propose(&r, &promise("Call the bank", 10_000), 101).unwrap();
-        assert!(shown_a && !shown_b);
-        let o = r.read("scheduled").unwrap();
-        let (f, more) = front(&o, 200);
-        assert_eq!(f.unwrap()["id"], a.as_str());
-        assert_eq!(more, 1);
-        assert!(plan_items_empty(&o), "nothing entered Scheduled");
-        let (t, l, next) = accept(&r, None, "Send the invoice", Yes::Voice("yes".into()), None, 300).unwrap();
-        assert_eq!((t.as_str(), l, next.map(|n| n["id"].as_str().unwrap().to_owned())), ("Send the invoice", "scheduled", Some(b.clone())));
-        let o = r.read("scheduled").unwrap();
-        assert_eq!(o["items"][0]["id"], a.as_str());
-        assert_eq!(o["items"][0]["yes"]["by"], "voice");
-        let (f, more) = front(&o, 300);
-        let f = f.unwrap();
-        assert_eq!((f["id"].as_str(), f["front"].as_i64(), f.get("shown").is_none(), more), (Some(b.as_str()), Some(300), true, 0));
-    }
-
-    #[test]
-    fn unanswered_for_two_days_it_is_archived_never_comes_back_and_the_next_shows() {
-        let (_d, r) = root();
-        let (first, _) = propose(&r, &promise("Release: check model licences", 10_000_000), 0).unwrap();
-        let (second, _) = propose(&r, &promise("Arsenal: post-release setup", 10_000_000), 1).unwrap();
-        // Never drawn to the user (the list closed for days): it does not expire.
-        assert!(sweep(&r, 10 * EXPIRE_S).unwrap().is_empty());
-        // Drawn to him at 100: two days from then, a day and 23 hours is still there.
-        assert!(seen(&r, "scheduled", &first, 100).unwrap());
-        assert!(!seen(&r, "scheduled", &first, 200).unwrap(), "once");
-        assert!(sweep(&r, 100 + EXPIRE_S - 1).unwrap().is_empty());
-        let swept = sweep(&r, 100 + EXPIRE_S).unwrap();
-        assert_eq!(swept[0].0, "scheduled");
-        assert_eq!(swept[0].1.archived, ["Release: check model licences"]);
-        assert_eq!(swept[0].1.shown.as_ref().unwrap()["id"], second.as_str());
-        let o = r.read("scheduled").unwrap();
-        assert_eq!(queue(&o).len(), 1);
-        assert!(plan_items_empty(&o), "an archived proposal never enters Scheduled");
-        // In the record, and refused if drafted again.
-        assert_eq!(recorded(&r, "scheduled"), ["Release: check model licences"]);
-        assert!(propose(&r, &promise("Release: check model licences", 10_000_000), EXPIRE_S + 1).is_err());
-        // The second one has its own two days from when he sees it.
-        assert!(sweep(&r, 5 * EXPIRE_S).unwrap().is_empty());
-    }
-
-    /// Bug note 2026-11-01T12-48-26: what the user removed from Scheduled is not proposed there again, in the same or
-    /// other words, for two weeks; a different thing still goes through.
-    #[test]
-    fn what_owner_removed_is_never_proposed_again() {
-        let d = tempfile::tempdir().unwrap();
-        let h = crate::islands::Host::new(Root(d.path().join("fi")), None);
-        h.root.ensure().unwrap();
-        let mut sc = crate::islands::plan::fresh("scheduled");
-        sc.insert("items".into(), json!([{"id": "s-1", "title": "Review the JobBoard challenge", "due": 9_000_000_000_i64}]));
-        write_list(&h.root, "scheduled", &sc).unwrap();
-        crate::islands::tools::plan_edit(&h, &json!({"action": "remove", "item": "Review the JobBoard challenge"})).unwrap();
-        assert!(propose(&h.root, &promise("Review the JobBoard challenge", 9_000_000_000), 100).unwrap_err().to_string().contains("removed"));
-        propose(&h.root, &promise("Write the Arsenal release notes", 9_000_000_000), 100).unwrap();
-        assert_eq!(queue(&h.root.read("scheduled").unwrap()).len(), 1);
-        // Scheduled's memory lapses after two weeks (a promise may be made again; fresh review, 2 Nov).
-        let later = crate::islands::tools::now_s() as i64 + (crate::goals::settled::REMOVED_DAYS + 1) * 86_400;
-        propose(&h.root, &promise("Review the JobBoard challenge", 9_000_000_000), later).unwrap();
-    }
-
-    fn plan_items_empty(o: &Map<String, Value>) -> bool { crate::islands::plan::items(o).is_empty() }
-
-    #[test]
-    fn a_no_is_recorded_and_a_promise_needs_a_future_time_and_settled_takes_none() {
-        let (_d, r) = root();
-        assert!(propose(&r, &Draft { list: "scheduled".into(), title: "Later thing".into(), ..Draft::default() }, 0).unwrap_err().to_string().contains("no time"));
-        assert!(propose(&r, &promise("Past", 5), 10).is_err());
+        for by in ["heimdall", "refresher", "goals", "slate"] {
+            let d = Draft { by: by.into(), why: "Toby said tomorrow".into(), ..promise("Release: check model licences", 9_000_000_000) };
+            assert_eq!(propose(&r, &d, 100).unwrap_err().to_string(), NO_SCHEDULED, "{by}");
+        }
+        let mut o = crate::islands::plan::fresh("scheduled");
+        let before = o.clone();
+        assert!(push_in(&mut o, &promise("Dentist", 9_000_000_000), &[], 100).is_err());
+        assert_eq!(o, before, "nothing queued in a list in hand");
         assert!(propose(&r, &Draft { list: "settled".into(), title: "Done".into(), ..Draft::default() }, 0).is_err());
-        propose(&r, &promise("Dentist", 1000), 0).unwrap();
-        decline(&r, Some("scheduled"), "Dentist", 1).unwrap();
-        assert!(queue(&r.read("scheduled").unwrap()).is_empty());
-        assert!(propose(&r, &promise("Dentist", 2000), 2).is_err());
+        assert!(r.read("scheduled").is_none() && recorded(&r, "scheduled").is_empty(), "nothing written");
+    }
+
+    /// An old Scheduled queue is retired into the record by the sweep, once; the confirmed promises beside it (a
+    /// spoken yes, a wake Toby asked for) keep every field. A closed Scheduled list is not rewritten.
+    #[test]
+    fn an_old_scheduled_queue_is_retired_and_confirmed_promises_stay() {
+        let (_d, r) = root();
+        let items = json!([
+            {"id": "s-gym", "title": "Gym", "done": false, "due": 9_000_000_000_i64, "yes": {"by": "voice", "at": 5, "quote": "put the gym at six"}},
+            {"id": "w-1", "title": "Check the build", "done": false, "due": 9_000_000_100_i64, "wake": "wake-1"}]);
+        r.put("scheduled", json!({"preset": "todo", "list": "scheduled", "items": items,
+            "proposals": [{"id": "s-a", "title": "Send the invoice", "due": 9_000_000_000_i64, "proposed": 1, "front": 1, "shown": 2},
+                          {"id": "s-b", "title": "Call the bank", "due": 9_000_000_000_i64, "proposed": 3}]}).as_object().unwrap()).unwrap();
+        let out = sweep(&r, 50).unwrap();
+        assert_eq!(out, [("scheduled", Swept { retired: vec!["Send the invoice".into(), "Call the bank".into()] })]);
+        let o = r.read("scheduled").unwrap();
+        assert!(o.get("proposals").is_none());
+        assert_eq!(o["items"], items, "confirmed promises keep every field");
+        assert_eq!(recorded(&r, "scheduled"), ["Send the invoice", "Call the bank"]);
+        assert_eq!(title_of(&r, "scheduled", "s-b").as_deref(), Some("Call the bank"), "an old card's title is still found");
+        assert!(sweep(&r, 51).unwrap().is_empty(), "once");
+        // Nothing there, nothing written: an untouched list keeps its bytes.
+        let bytes = std::fs::read(r.file("scheduled")).unwrap();
+        assert!(sweep(&r, 52).unwrap().is_empty());
+        assert_eq!(std::fs::read(r.file("scheduled")).unwrap(), bytes);
     }
 
     #[test]
-    fn a_promise_moved_by_voice_takes_the_new_time() {
+    fn prune_takes_an_old_queue_into_the_record_and_leaves_the_goals() {
         let (_d, r) = root();
-        propose(&r, &promise("Release: check model licences", 1000), 0).unwrap();
-        accept(&r, Some("scheduled"), "licences", Yes::Voice("move it to Thursday".into()), Some(5000), 1).unwrap();
-        let o = r.read("scheduled").unwrap();
-        assert_eq!(o["items"][0]["due"], 5000);
+        let mut o = json!({"goals": [{"id": "g", "title": "Ship"}], "proposals": [{"id": "t-1", "title": "Old step"}]}).as_object().unwrap().clone();
+        assert_eq!(prune_stale_in(&r, &mut o, "goals", 7), ["Old step"]);
+        assert!(o.get("proposals").is_none() && o["goals"][0]["title"] == "Ship");
+        assert!(prune_stale_in(&r, &mut o, "goals", 8).is_empty());
     }
 }

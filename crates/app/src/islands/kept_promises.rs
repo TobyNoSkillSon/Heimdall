@@ -1,13 +1,13 @@
-//! Promises kept by delivered work (bug note 2026-11-17T17-24-39). "Waiting on the user: Missed" listed promises that
+//! Promises kept by delivered work (bug note 2026-11-17T17-24-39). "Waiting on Toby: Missed" listed promises that
 //! were in fact finished (the Arsenal cleanup night of 15 Nov, the Fluid Speech Pro test of 14 Nov): a Scheduled
-//! promise without a wake settled only by the user's click, and nothing marked it kept when the night job's result came.
+//! promise without a wake settled only by Toby's click, and nothing marked it kept when the night job's result came.
 //!
 //! A task's result, once delivered, becomes a Settled `shipped` row (the Goals job reads every delivered result and
 //! writes it there, dated, with its proof). So the sweep (`guarantee::run`, every minute, and once at `install`) looks
 //! for each Scheduled promise whose time has passed, unticked and not a wake's, a shipped row of the same work dated
 //! after the promise was made and no earlier than `BEFORE_DUE_S` before its time. Such a promise is kept: it leaves
 //! Scheduled (the row in Settled is the record) and so never shows as missed. A wake's item settles with its wake
-//! (`wake_items`); a promise with no matching row still waits on the user's Done or Drop.
+//! (`wake_items`); a promise with no matching row still waits on Toby's Done or Drop.
 
 use super::files::Root;
 use super::plan;
@@ -17,39 +17,7 @@ use serde_json::{Map, Value};
 /// Work settled this long before a promise's time can still be what kept it (a night job started early).
 pub const BEFORE_DUE_S: i64 = 12 * 3600;
 
-/// Words that say when, not what: "Arsenal: cleanup night like Heimdall's" is kept by "Arsenal cleanup merged".
-const WHEN: [&str; 12] = ["tonight", "night", "today", "tomorrow", "morning", "evening", "later", "like", "s", "week", "weekly", "next"];
-
 fn s<'a>(o: &'a Map<String, Value>, k: &str) -> &'a str { o.get(k).and_then(Value::as_str).unwrap_or("") }
-
-/// A title's content words without the words of time and bare numbers, split at the first colon into the project
-/// prefix and the body (no colon: no prefix).
-fn parts(t: &str) -> (Vec<String>, Vec<String>) {
-    let keep = |x: &str| -> Vec<String> {
-        crate::goals::settled::words(x).into_iter()
-            .filter(|w| !WHEN.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()))
-            .collect()
-    };
-    match t.split_once(':') {
-        Some((p, b)) if p.chars().count() <= 32 => (keep(p), keep(b)),
-        _ => (Vec::new(), keep(t)),
-    }
-}
-
-/// The shipped row's title tells the promised work done: the project named (a word of the prefix in the row), half
-/// the body's words in it, and two words shared in all; with no prefix, 60 % of the body and two words.
-pub fn fulfils(promise: &str, row: &str) -> bool {
-    let (prefix, body) = parts(promise);
-    let row_words = { let (a, b) = parts(row); let mut w = a; w.extend(b); w };
-    let has = |w: &String| row_words.contains(w);
-    let body_shared = body.iter().filter(|w| has(w)).count();
-    if body.is_empty() { return false }
-    if prefix.is_empty() {
-        return body_shared >= 2 && body_shared as f64 >= 0.6 * body.len() as f64;
-    }
-    let prefix_shared = prefix.iter().filter(|w| has(w)).count();
-    prefix_shared >= 1 && body_shared >= 1 && body_shared * 2 >= body.len() && prefix_shared + body_shared >= 2
-}
 
 /// The past-due open promises (not a wake's) that a shipped Settled row shows kept, with that row's title.
 pub fn kept(scheduled: &Map<String, Value>, settled: &Map<String, Value>, now: i64) -> Vec<(String, String, String)> {
@@ -62,7 +30,16 @@ pub fn kept(scheduled: &Map<String, Value>, settled: &Map<String, Value>, now: i
         let from = made.max(due - BEFORE_DUE_S);
         let found = rows.iter().find(|r| {
             let at = r.get("at").and_then(Value::as_f64).map_or(0, |a| a as i64);
-            s(r, "kind") == "shipped" && at >= from && at <= now && fulfils(s(&i, "title"), s(r, "title"))
+            s(r, "kind") == "shipped" && at >= from && at <= now && !s(&i, "id").is_empty()
+                && s(r, "scheduled_id") == s(&i, "id")
+                && r.get("proof").is_some_and(|p| {
+                    let Some(value)=p["value"].as_str() else {return false};
+                    match p["kind"].as_str() {
+                        Some("file")=>super::kept_report::file_of(value).is_some(),
+                        Some("commit")=>crate::goals::proof::commit_exists(value),
+                        _=>false,
+                    }
+                })
         });
         if let Some(r) = found { out.push((s(&i, "id").to_owned(), s(&i, "title").to_owned(), s(r, "title").to_owned())) }
     }
@@ -101,7 +78,7 @@ mod tests {
              "due": 1794693600, "yes": {"at": 1794671863, "by": "voice", "quote": "Should be scheduled then."}},
             {"id": "tonight-s-gpu-chain-decider-v7-taste-run", "title": "Tonight's GPU chain: Decider v7, taste runs, Kokoro, Klein speed", "done": false,
              "due": 1794693600, "yes": {"at": 1794671864, "by": "voice", "quote": "Should be scheduled then."}},
-            {"id": "shadow-owner-deep-research-report-on-digi", "title": "Shadow User: deep research report on digital twins", "done": false,
+            {"id": "shadow-toby-deep-research-report-on-digi", "title": "Shadow Toby: deep research report on digital twins", "done": false,
              "due": 1794812400, "yes": {"at": 1794770627, "by": "voice", "quote": "run a deep, deep research in the night"}},
             {"id": "apps-weekly-release-of-heimdall-arsenal", "title": "Apps: weekly release of Heimdall, Arsenal and Vella prepared", "done": false,
              "due": 1795251600, "yes": {"at": 1794746228, "by": "voice", "quote": "every single week"}},
@@ -109,15 +86,15 @@ mod tests {
              "wake": "wake-397ae5", "yes": {"at": 1795051192, "by": "voice", "quote": "notify me if the quotas"}}]}));
         let settled = o(json!({"id": "settled", "list": "settled", "items": [
             {"title": "Decider v7 training started, memory ceiling raised", "kind": "shipped", "at": 1794688781},
-            {"title": "Fluid Speech Pro compared: no gain over Vella default", "kind": "shipped", "at": 1794711014},
+            {"scheduled_id":"vella-test-fluid-speech-pro-against-the","proof":{"kind":"file","value":concat!(env!("CARGO_MANIFEST_DIR"),"/Cargo.toml")}, "title": "Fluid Speech Pro compared: no gain over Vella default", "kind": "shipped", "at": 1794711014},
             {"title": "Kokoro stopped cleanly at 55% for resume", "kind": "shipped", "at": 1794730146},
-            {"title": "Shadow User data report delivered", "kind": "shipped", "at": 1794754555},
+            {"title": "Shadow Toby data report delivered", "kind": "shipped", "at": 1794754555},
             {"title": "Tonight's training chain runs in order, GPU one job at a time", "kind": "decided", "at": 1794773952},
             {"title": "Kokoro Jarvis fine-tune finished, val loss 0.342", "kind": "shipped", "at": 1794779771},
-            {"title": "Arsenal cleanup merged, 2,657 tests pass", "kind": "shipped", "at": 1794781933},
-            {"title": "Shadow User v0 trained past crash", "kind": "shipped", "at": 1794783044},
+            {"scheduled_id":"arsenal-cleanup-night-like-heimdall-s","proof":{"kind":"file","value":concat!(env!("CARGO_MANIFEST_DIR"),"/Cargo.toml")}, "title": "Arsenal cleanup merged, 2,657 tests pass", "kind": "shipped", "at": 1794781933},
+            {"title": "Shadow Toby v0 trained past crash", "kind": "shipped", "at": 1794783044},
             {"title": "Arsenal: session slots free within half a second", "kind": "shipped", "at": 1794826136},
-            {"title": "Shadow User: clean v3 report, 28% reason", "kind": "shipped", "at": 1795003005},
+            {"title": "Shadow Toby: clean v3 report, 28% reason", "kind": "shipped", "at": 1795003005},
             {"title": "Twin: corpus sized, v4 plan written", "kind": "shipped", "at": 1794950438}]}));
         (sched, settled)
     }
@@ -138,18 +115,18 @@ mod tests {
         assert_eq!(gone.len(), 2);
         assert_eq!(gone[0], ("Arsenal: cleanup night like Heimdall's".to_owned(), "Arsenal cleanup merged, 2,657 tests pass".to_owned()));
         let left: Vec<String> = plan::items(&r.read("scheduled").unwrap()).into_iter().map(|i| i["id"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(left, ["tonight-s-gpu-chain-decider-v7-taste-run", "shadow-owner-deep-research-report-on-digi",
+        assert_eq!(left, ["tonight-s-gpu-chain-decider-v7-taste-run", "shadow-toby-deep-research-report-on-digi",
                           "apps-weekly-release-of-heimdall-arsenal", "quota-watch-second-claude-account-20"]);
         let (waiting, _) = super::super::guarantee::compute(&r.all(), now);
         let missed: Vec<&str> = waiting.iter().filter_map(|w| w["id"].as_str()).collect();
-        assert_eq!(missed, ["missed:tonight-s-gpu-chain-decider-v7-taste-run", "missed:shadow-owner-deep-research-report-on-digi"]);
+        assert_eq!(missed, ["missed:tonight-s-gpu-chain-decider-v7-taste-run", "missed:shadow-toby-deep-research-report-on-digi"]);
         assert!(settle(&r, now).unwrap().is_empty(), "once");
     }
 
     #[test]
     fn work_done_before_the_promise_or_long_before_its_time_does_not_keep_it() {
         let sched = o(json!({"items": [{"id": "p", "title": "Arsenal: cleanup night", "due": 1_000_000, "yes": {"at": 990_000}}]}));
-        let row = |at: i64| o(json!({"items": [{"title": "Arsenal cleanup merged", "kind": "shipped", "at": at}]}));
+        let row = |at: i64| o(json!({"items": [{"scheduled_id":"p","proof":{"kind":"file","value":concat!(env!("CARGO_MANIFEST_DIR"),"/Cargo.toml")}, "title": "Arsenal cleanup merged", "kind": "shipped", "at": at}]}));
         assert!(kept(&sched, &row(985_000), 1_100_000).is_empty(), "before the promise was made");
         assert_eq!(kept(&sched, &row(995_000), 1_100_000).len(), 1);
         assert!(kept(&sched, &row(995_000), 999_000).is_empty(), "not yet due: the promise waits for its time");
@@ -158,12 +135,21 @@ mod tests {
     }
 
     #[test]
-    fn the_project_and_the_work_must_both_match() {
-        assert!(fulfils("Vella: test Fluid Speech Pro against the default, tonight", "Fluid Speech Pro compared: no gain over Vella default"));
-        assert!(!fulfils("Arsenal: cleanup night", "Heimdall cleanup merged"), "another project");
-        assert!(!fulfils("Shadow User: deep research report on digital twins", "Shadow User v0 trained past crash"), "the project alone");
-        assert!(!fulfils("Apps: pay Apple's $99 developer fee for notarisation", "Arsenal: session slots free within half a second"));
-        assert!(fulfils("Decider v7 report written", "Decider v7 report written and sent"));
-        assert!(!fulfils("Decider v7 report", "Kokoro v7 trained"));
+    fn a_missing_file_or_unverified_commit_leaves_the_promise_open() {
+        let (scheduled,mut settled)=real();
+        for row in settled["items"].as_array_mut().unwrap() {
+            if row["scheduled_id"]=="arsenal-cleanup-night-like-heimdall-s" {row["proof"]=json!({"kind":"commit","value":"invalid"});}
+            else {row["proof"]=json!({"kind":"file","value":"/nonexistent/fixture"});}
+        }
+        assert!(kept(&scheduled,&settled,1795053639).is_empty());
+    }
+    #[test]
+    fn a_matching_title_or_an_unproved_claim_cannot_close_a_promise() {
+        let (scheduled, mut settled) = real();
+        for row in settled["items"].as_array_mut().unwrap() {
+            if row["scheduled_id"] == "arsenal-cleanup-night-like-heimdall-s" { row["proof"] = Value::Null; }
+            else { row["scheduled_id"] = Value::Null; }
+        }
+        assert!(kept(&scheduled, &settled, 1795053639).is_empty());
     }
 }

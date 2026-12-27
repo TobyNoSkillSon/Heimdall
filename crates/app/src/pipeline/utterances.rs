@@ -6,6 +6,36 @@ pub(super) fn late_screenshot_caption(words: &str, said_ms: u64) -> String {
     format!("Screenshot for \"{words}\" ({})", agent::clock::local_hms(said_ms))
 }
 
+fn command_voice_allowed(identified: bool, voice: Option<heimdall_voice::MicVoice>, playback: bool) -> bool {
+    use heimdall_voice::MicVoice;
+    !playback && match voice {
+        Some(MicVoice::Owner) => true,
+        Some(MicVoice::Heimdall | MicVoice::Unknown) => false,
+        Some(MicVoice::Unverified) | None => !identified,
+    }
+}
+
+#[test]
+fn dec14_self_voice_scores_never_authorize_enrolled_screen_commands() {
+    // Archived scores only. In particular 19:44:34 misses the self threshold
+    // and must still abstain even without a playback reference.
+    use heimdall_voice::{mic_verdict, MicVoice, Scores};
+    for (user, own, expected) in [
+        (0.21232617, 0.7698841, MicVoice::Heimdall),
+        (0.17369619, 0.68243325, MicVoice::Heimdall),
+        (0.17222202, 0.6767812, MicVoice::Heimdall),
+        (0.5460852, 0.38935217, MicVoice::Unverified),
+        (0.20450561, 0.818134, MicVoice::Heimdall),
+    ] {
+        let scores = Scores { user: Some(user), heimdall: Some(("self".into(), own)), room: None };
+        for reliable in [true, false] {
+            let voice = mic_verdict(&scores, reliable, false);
+            assert_eq!(voice, expected);
+            assert!(!command_voice_allowed(true, Some(voice), false));
+        }
+    }
+}
+
 impl Pipeline {
     pub(super) fn listen(&mut self, e: ListenEvent) -> Result<()> {
         let (source, ns) = match &e {
@@ -65,6 +95,9 @@ impl Pipeline {
                 serde_json::to_value(&e)?,
             )?;
         }
+        // Reserve before early admission can clear the Smart Turn wait.
+        let mic_decision = (matches!(&e, ListenEvent::FinalUtterance { .. }) && self.user_source(source))
+            .then(|| self.tools.speech_policy.mic_decision());
         let _explicit_hold=if matches!(e,ListenEvent::FinalUtterance {..}) {Some(self.inference()?.hold())}else{None};
         // Latency map (lab/latency): the conductor received this final.
         if let ListenEvent::FinalUtterance { source, end_ns, forced, .. } = &e { if !self.replay { crate::latency::received(source, *end_ns, *forced); } }
@@ -96,11 +129,13 @@ impl Pipeline {
                     self.island_hold_voice(&source, true, host_time_ns);
                     // Whether this onset waits for the speaker check before it can skip a reply (bridge/hold.rs; bug
                     // note 2026-11-07T04-31-47): his primary microphone, with a check able to run.
-                    self.tools.owner.verify(&source, self.primary_mic(&source) && self.voice_check_ready());
+                    self.tools.toby.verify(&source, self.primary_mic(&source) && self.voice_check_ready());
                     self.tools.voice(&source, true);
                 }
                 self.barge_speech_start(&source, host_time_ns)?;
                 if !self.active.contains_key(&source) {
+                    // A new utterance: whatever the last one's capture still asked of the encoder is given up (mic_voice.rs).
+                    self.mic_voice_roll_end(&source);
                     let id = self.early_ids.remove(&(source.clone(),host_time_ns)).unwrap_or_else(||{let id=self.next_id;self.next_id+=1;id});
                     self.active.insert(
                         source,
@@ -143,16 +178,13 @@ impl Pipeline {
                 self.segments += 1;
                 self.index.note("transcript_segment",&source,start_ns,&serde_json::json!({"utterance_id":self.active[&source].id,"end_ns":end_ns,"words":words}))?;
                 let u = self.active.get_mut(&source).unwrap();
-                u.prefix.extend(words);
+                u.prefix.extend_from_slice(&words);
                 let discard = u.prefix.len().saturating_sub(4096);
                 u.prefix.drain(..discard);
+                // Its committed words' pieces are checked while the microphone still holds them (mic_voice.rs rolling).
+                if self.voice_judged(&source) { self.mic_voice_roll(&source); }
                 let all = self.active[&source].prefix.clone();
-                if let Some(track) = self.track_for(&source, start_ns, end_ns)? {
-                    let text = listen::Transcript::from_words(all.clone()).text;
-                    self.discord[&source]
-                        .actor
-                        .send(crate::speakers_runtime::Work::Observe(track, text))?;
-                }
+                self.observe_owned(&source,&words)?;
                 self.commands(&source, &all, false)?;
                 self.window_commands(&source, &all, end_ns)?;
                 self.line(&source, &all, false, None);
@@ -178,28 +210,30 @@ impl Pipeline {
                 let _inference_hold=self.inference()?.hold();
                 self.ensure_utterance(&source, start_ns);
                 let mut all = self.active[&source].prefix.clone();
-                all.extend(words);
+                all.extend_from_slice(&words);
                 // Dictated to Vella (at least half of it): archived and given as context, never a wake. His words outside
                 // dictation that name Heimdall, say "send it" or follow up still wake as always (pipeline/vella.rs).
                 let dictated = self.vella_dictated(&source, &all, start_ns, end_ns) && !self.vella_undictated_wakes(&source, &all, end_ns);
-                self.commands(&source, &all, true)?;
-                if self.command_inflight.get(&source).copied().unwrap_or(0)>0 {
-                    self.command_deferred.entry(source).or_default().push_back(retry_event);
-                    return Ok(());
-                }
                 // An app's words, kept to recognise them on his microphone (pipeline/playback.rs).
                 self.note_app_speech(&source, &all);
-                let track = self.track_for(&source, start_ns, end_ns)?;
-                // speech-policy (night 3): an utterance on the user's microphone lying wholly inside the wake sound's
+                // A window roll may leave another speaker in the committed prefix.
+                let (track, neutral_named) = if self.sources.get(&source).is_some_and(speech_split::discord_audio) {
+                    match self.discord_handoff(&source, &all, None)? {
+                        speech_split::Handoff::Owned(track) => (Some(track), None),
+                        speech_split::Handoff::Neutral { named } => (None, Some(named)),
+                        speech_split::Handoff::Pending => (None, None),
+                    }
+                } else {
+                    (self.track_for(&source, start_ns, end_ns)?, None)
+                };
+                let neutral = neutral_named.is_some();
+                // speech-policy (night 3): an utterance on Toby's microphone lying wholly inside the wake sound's
                 // window is the sound itself: Heimdall's, archived only (bridge/speech_policy.rs).
                 let wake_sound = self.heard_own_sound(&source, &all, start_ns, end_ns);
                 // Echo guard (23 Oct): Heimdall's reply echoed through speakers is its own voice (above); his words over
                 // it stay his, without the echo words (pipeline/echo_guard.rs).
                 let echo = self.echo_verdict(&source, &all).filter(|v| v.any());
                 let utterance_id = format!("{}:{}", self.session.file_name().unwrap().to_string_lossy(), self.active[&source].id);
-                if let Some(v) = &echo {
-                    self.record_echo(&source, &utterance_id, &all, v);
-                }
                 // Whose voice it is (mic_voice.rs): his microphone is his only in his voice; Heimdall's own voice is
                 // archived only, like its echo; another voice is "Unknown". Over Heimdall's echo, only his kept words
                 // are judged.
@@ -236,6 +270,23 @@ impl Pipeline {
                 }
                 // ---- end echo ----
                 let own_voice = (voice == Some(heimdall_voice::MicVoice::Heimdall) && !playback) || own_echo;
+                // A fixed screen command can expose pixels even when no agent send follows.
+                // Gate before command inference, using this entire final (including rolled
+                // words). Never authorize from a tentative cue or an earlier line id.
+                if self.primary_mic(&source) && !command_voice_allowed(
+                    self.voice_identity_on(), voice, wake_sound || own_voice || playback || echo.is_some(),
+                ) {
+                    self.reject_voice_commands(&source, &utterance_id, end_ns)?;
+                } else {
+                    self.commands(&source, &all, true)?;
+                    if self.command_inflight.get(&source).copied().unwrap_or(0)>0 {
+                        self.command_deferred.entry(source).or_default().push_back(retry_event);
+                        return Ok(());
+                    }
+                }
+                if let Some(v) = &echo {
+                    self.record_echo(&source, &utterance_id, &all, v);
+                }
                 // ---- hands (re-review R1): the whole line as heard, before any echo word is left out ----
                 #[cfg(feature = "t3native")]
                 {
@@ -264,6 +315,18 @@ impl Pipeline {
                     Some(h) => { let quote = listen::Transcript::from_words(all.clone()).text; self.room_voice(&source, &utterance_id, h, &quote, end_ns) }
                     None => None,
                 };
+                // A final that says the line is not his (another voice, Heimdall's own, playback, its echo, a span
+                // not his) undoes an early send's verification of it first (mic_label.rs `final_doubts_early_verdict`):
+                // label, authority, Loki and a phone copy's verdict follow the final.
+                self.final_doubts_early_verdict(&utterance_id, heard.as_ref(), wake_sound || playback || own_echo);
+                // A line on his microphone that is not his (another voice, a listened guest, playback, Heimdall's own
+                // voice or its echo, the wake sound) never holds or takes a notch drop (pipeline/drops.rs `not_his`).
+                if self.user_source(&source) && (wake_sound || unknown) { self.drops.not_his(&source, end_ns); }
+                // Live bug 14 Dec (mic_label.rs): once his print has identified him, a line on his judged microphone
+                // shows as his only when a check verified it (this final's verdict, or an early send's). Otherwise it is
+                // "Unknown" (or a listened guest's name) only when a check called it someone else's (`unknown` above),
+                // and "Unverified" when none did: no verdict is never shown as another person.
+                let shown_his = self.shows_as_toby(&source, voice == Some(heimdall_voice::MicVoice::Owner) || self.voice_verified(&utterance_id));
                 let speaker = track
                     .as_ref()
                     .map(|t| {
@@ -278,9 +341,11 @@ impl Pipeline {
                         } else if unknown {
                             room.clone().unwrap_or_else(|| "Unknown".into())
                         } else if self.user_source(&source) {
-                            "User".into()
+                            if shown_his { "User".into() } else { super::mic_label::UNVERIFIED.into() }
                         } else if self.own_audio(&source) {
                             "Heimdall".into()
+                        } else if neutral {
+                            "Unknown".into()
                         } else if self.is_call(&source) {
                             "Speaker ?".into()
                         } else {
@@ -288,12 +353,10 @@ impl Pipeline {
                         }
                     });
                 let text = listen::Transcript::from_words(all.clone()).text;
-                if let Some(t) = &track {
-                    self.discord[&source]
-                        .actor
-                        .send(crate::speakers_runtime::Work::Observe(t.clone(), text.clone()))?;
-                }
+                self.observe_owned(&source,&words)?;
                 let u = self.active.remove(&source).unwrap();
+                // Settled: its capture's checks are given up (mic_voice.rs rolling).
+                self.mic_voice_roll_end(&source);
                 let label = self
                     .sources
                     .get(&source)
@@ -334,8 +397,20 @@ impl Pipeline {
                     segments,
                     is_final: true,
                 };
-                if let Some(d)=self.discord.get(&source) {
-                    let runs=self.call_word_runs(&all,&source,d.origin);
+                // Keep one archive row, one decision and one authority verdict. Only
+                // the transcript renders independently checked parts of a mixed mic.
+                let mic_runs = heard.as_ref().filter(|_| {
+                    !playback && !wake_sound && !own_echo && room.is_none() && !shown_his
+                        && self.print_identified() && self.voice_identity_on()
+                        && !self.app_audible(u.start, end_ns)
+                        && self.tools.speech_policy.played_around(u.start, end_ns).is_empty()
+                }).and_then(|h| h.display_runs(&all));
+                let probe = mic_runs.is_none() && !playback && !wake_sound && !own_echo && !dictated
+                    && room.is_none() && !neutral && self.print_identified() && self.voice_identity_on()
+                    && !self.app_audible(u.start,end_ns)
+                    && self.tools.speech_policy.played_around(u.start,end_ns).is_empty();
+                if let Some(runs) = self.discord.get(&source)
+                    .map(|d| self.call_word_runs(&all, &source, d.origin)).or(mic_runs) {
                     let mut lines:Vec<_>=runs.iter().map(|r|ui::TranscriptLine {id:u.id,label:Some(ui::Label {source:self.sources.get(&source).map_or_else(||display_name_from_id(&source),display_name),speaker:r.speaker.clone()}),segments:vec![ui::Segment::Words(r.text())],is_final:true}).collect();
                     if let Some(line)=lines.last_mut(){line.segments.extend(u.notes.iter().map(|s|ui::Segment::Note(s.trim_matches(['[',']']).into())));}
                     self.ui(ui::UiUpdate::TranscriptRuns {id:u.id,lines});
@@ -343,7 +418,7 @@ impl Pipeline {
                     self.ui(ui::UiUpdate::Transcript(line.clone()));
                 }
                 self.labels.insert(u.id, (line, track.clone()));
-                if track.is_none() {
+                if track.is_none() && !neutral {
                     if let Some(d) = self.discord.get_mut(&source) {
                         d.unlabelled
                             .push((u.id, u.start, end_ns, text.clone(), speaker.clone()));
@@ -395,14 +470,21 @@ impl Pipeline {
                     self.note_line("Archival and agent delivery stopped below disk floor; live transcript continues");
                     return Ok(());
                 }
+                if probe && audio_error.is_none() {
+                    if let Err(e) = self.probe_mic(&source,u.id,end_ns,&all,&audio) {
+                        eprintln!("mic speaker display unavailable: {e:#}");
+                    }
+                }
                 let mut turn = decide::Turn {
                     id: observation.id.clone(),
                     role: if self.own_audio(&source) || wake_sound {
                         decide::Role::Agent
                     } else if unknown {
                         decide::Role::Other("Unknown".into())
+                    } else if self.user_source(&source) && shown_his {
+                        decide::Role::Toby
                     } else if self.user_source(&source) {
-                        decide::Role::Owner
+                        decide::Role::Other(super::mic_label::UNVERIFIED.into())
                     } else {
                         decide::Role::Other(speaker)
                     },
@@ -445,24 +527,25 @@ impl Pipeline {
                     return Ok(());
                 }
                 if self.is_call(&source) && !text.trim().is_empty() {
-                    // speech-policy (night 3): the user is in a conversation (bridge/speech_policy.rs). Night 1115: only a
+                    // speech-policy (night 3): Toby is in a conversation (bridge/speech_policy.rs). Night 1115: only a
                     // live one, a person he named or one he talks with; a stream or video in a call app is not.
-                    let named = track.as_ref().and_then(|t| self.speaker_names.get(t)).is_some_and(|n| !n.starts_with("Speaker ") && n != "Unknown");
+                    let named = neutral_named.unwrap_or(false) || track.as_ref().and_then(|t| self.speaker_names.get(t)).is_some_and(|n| !n.starts_with("Speaker ") && n != "Unknown");
                     if self.tools.speech_policy.call_line(end_ns, named) { self.persona_call_started(); }
                     if decide::send::farewell(&text) { self.call_goodbye(end_ns); }
                 }
                 self.call_final(u.id,&source,u.start,end_ns,&all,&u.notes);
                 self.project_call(&source)?;
-                // A person in the room the user listens to counts like him for waking (room_voice.rs).
+                // A person in the room Toby listens to counts like him for waking (room_voice.rs).
                 let room_guest = room.as_ref().filter(|n| unknown && self.listened.lock().unwrap().contains(*n)).cloned();
                 // Night 1130: a verdict another check already gave this line (the Mac's on its phone copy, when the early
                 // send took it to phone_wins.rs) is never turned back into his by this final.
                 let judged_not_his = matches!(self.line_voice(&observation.id), Some(mic_voice::Line::Unknown | mic_voice::Line::Guest(_)));
                 if (voice.is_some() || playback) && !judged_not_his { self.note_line_voice(&observation.id, match room_guest { Some(name) => mic_voice::Line::Guest(name), None if unknown => mic_voice::Line::Unknown, None => mic_voice::Line::Owner }); }
                 if voice == Some(heimdall_voice::MicVoice::Owner) && !playback && !judged_not_his { self.note_verified(&observation.id); }
-                let final_ = AgentFinal { audio_error, observation, source:source.clone(), start:u.start, end:end_ns, words:all, notes:u.notes, images:u.images, turn, audio_spans, forced, end_of_turn_probability };
+                let final_ = AgentFinal { mic_decision, audio_error, observation, source:source.clone(), start:u.start, end:end_ns, words:all, notes:u.notes, images:u.images, turn, audio_spans, forced, end_of_turn_probability };
                 // Setup's last step is a phrase the user says (setup_phrase.rs): their own microphone, their voice.
-                if matches!(final_.turn.role, decide::Role::Owner) { self.setup_phrase_line(&final_.observation.text, &final_.turn.audio.samples); }
+                // His microphone's line whatever its label (mic_label.rs): Setup's phrase comes before any verdict counts.
+                if self.user_source(&source) && !unknown && !wake_sound && !self.own_audio(&source) { self.setup_phrase_line(&final_.observation.text, &final_.turn.audio.samples); }
                 // "write …" (pipeline/write_command.rs): his words go at the caret now, by the app; the agent gets the line
                 // as context only. Never inside Vella dictation, and never a line already sent early.
                 // Loki (pipeline/loki.rs): a line Loki takes (he is on air, or it switches to or from him) is routed
@@ -477,7 +560,7 @@ impl Pipeline {
                         return self.write_at_caret(final_, command);
                     }
                 }
-                if self.is_call(&source) && track.is_none() {
+                if self.is_call(&source) && track.is_none() && !neutral {
                     // Never pass a mixed, undiarized call stream as if it belonged to a named speaker.
                     let status = if self.awaiting_speaker.len() < 64 { "awaiting_diarization" } else { "diarization_backlog_full" };
                     let record = serde_json::json!({"status":status,"given_to_agent":false,"would_wake":false});
@@ -512,7 +595,7 @@ impl Pipeline {
                                 }
                             }
                         }
-                    } else if dictated && loki_on {#[cfg(not(feature = "public"))] self.loki_dictated(final_)?;} else if dictated {self.give_dictated(final_)?;} else {self.give_to_agent(final_)?;}
+                    } else if dictated && loki_on {#[cfg(not(feature = "public"))] self.loki_dictated(final_)?;} else if dictated {self.give_dictated(final_)?;} else {self.admit_or_park(final_)?;}
                 }
             }
         }
@@ -532,6 +615,12 @@ impl Pipeline {
             return Ok(());
         };
         if !self.user_source(source) {
+            return Ok(());
+        }
+        // A queued final can be missing its committed prefix until earlier
+        // commands drain. Once identity is active only the normal final may
+        // dispatch, after the complete speaker, echo and playback checks.
+        if self.voice_identity_on() {
             return Ok(());
         }
         let queued_start = self.command_deferred.get(source).and_then(|events| {
@@ -629,13 +718,19 @@ impl Pipeline {
                 return Ok(());
             }
             // ---- echo (night 1127): the Mac's own output heard back never sends early; its final labels it. ----
-            if self.line_is_playback(source, &utterance, &heard_words, Some(voice)).is_some() {
+            if (voice != heimdall_voice::MicVoice::Owner && self.playback_on_mic(source, &heard_words))
+                || self.line_is_playback(source, &utterance, &heard_words, Some(voice)).is_some() {
                 return Ok(());
             }
             verified = voice == heimdall_voice::MicVoice::Owner;
             if !verified && self.voice_identity_on() {
                 return Ok(());
             }
+        }
+        // A notch drop still being screened that this line's turn would take, or a final of his parked: the line waits
+        // for its final, which parks until the drop is written (pipeline/drops.rs `admit_or_park`).
+        if self.drop_holds_early_send(source, *end_ns) {
+            return Ok(());
         }
         self.ensure_utterance(source, *start_ns);
         let existing = &self.active[source];
@@ -695,6 +790,7 @@ impl Pipeline {
             },
         };
         let final_ = AgentFinal {
+            mic_decision: self.user_source(source).then(|| self.tools.speech_policy.mic_decision()),
             audio_error,
             observation,
             source: source.clone(),
@@ -705,7 +801,7 @@ impl Pipeline {
             images,
             turn: decide::Turn {
                 id: id.clone(),
-                role: decide::Role::Owner,
+                role: decide::Role::Toby,
                 transcript: split.map_or(text, |s| s.marked),
                 audio: decide::AudioClip::new(audio)?,
             },
@@ -729,7 +825,7 @@ impl Pipeline {
         #[cfg(not(test))]
         crate::persona::conductor()
     }
-    /// A line that goes to a persona in persona mode: the user's own (his microphones and his phone, `his_mic_line`), whether
+    /// A line that goes to a persona in persona mode: Toby's own (his microphones and his phone, `his_mic_line`), whether
     /// or not his voice print verified it (night 1130: kept so, measured: a quarter of his lines get no verdict; an
     /// unverified line still never ends persona mode or picks on a card, `admit_agent_final`). Bug note 2026-11-25T07-26-34: a line of his with no verdict (the encoder late,
     /// a capture gap, a short line) went on to the decider and woke the agent, and the persona never heard it. Another
@@ -739,7 +835,7 @@ impl Pipeline {
     pub(super) fn persona_line(&self, source: &str, id: &str) -> bool {
         self.his_mic_line(source, id) && !self.own_audio(source)
     }
-    /// Persona mode is on: nothing wakes Heimdall's agent, neither the decider nor a name in a line that is not his (the user,
+    /// Persona mode is on: nothing wakes Heimdall's agent, neither the decider nor a name in a line that is not his (Toby,
     /// 25 Nov 07:39: "The decider only decides when to send it, send it or not."). His return ends the mode first.
     pub(super) fn persona_on(&self) -> bool {
         #[cfg(not(feature = "public"))]
@@ -773,7 +869,12 @@ impl Pipeline {
             .get_mut(source)
             .and_then(|q| q.pop_front())
         {
-            self.listen(e)?;
+            // The drops saw this event when it first came (`drop_listen` runs before a command check defers it): its
+            // replay starts no speech of its own there (pipeline/drops.rs `DropHold::replaying`).
+            let was = std::mem::replace(&mut self.drops.replaying, true);
+            let replayed = self.listen(e);
+            self.drops.replaying = was;
+            replayed?;
             if self.command_inflight.get(source).copied().unwrap_or(0) > 0 {
                 break;
             }
@@ -793,23 +894,34 @@ impl Pipeline {
         // ---- end ----
         // night1110 phone-core (bug note 2026-11-09T07-09-44): while a phone turn is pressed or in flight, the Mac
         // microphone's speech is archived only: it never reaches the decider or the agent, so the Mac hearing what
-        // The user says into the phone cannot wake on it, ack it or take the turn from it (remote.rs). The phone's own live
+        // Toby says into the phone cannot wake on it, ack it or take the turn from it (remote.rs). The phone's own live
         // microphone is the phone (phone_mic.rs): never gated by its own turn.
         let gated = self.user_source(&final_.source) && !self.phone_source(&final_.source) && crate::remote::phone_holds_mic();
         // ---- night 1128 phone mic wins (lane E, pipeline/phone_wins.rs): while the phone's open stream hears him, a
         // Mac final waits for the phone's copy, which wins; a phone final settles the Mac finals it repeats. ----
-        let Some(final_) = self.phone_wins_take(final_, gated)? else { return Ok((None, 0)) };
+        let Some(mut final_) = self.phone_wins_take(final_, gated)? else { return Ok((None, 0)) };
         // ---- end night 1128 phone mic wins ----
-        // Phone listen (phone_listen.rs): the user's "not now" closes Heimdall's window on the phone at once, on whichever
+        // Its label follows the voice verdict it has now (mic_label.rs): the Mac's copy may have settled a phone line's.
+        self.settle_mic_label(&mut final_)?;
+        // Phone listen (phone_listen.rs): Toby's "not now" closes Heimdall's window on the phone at once, on whichever
         // of his microphones heard it first (before `heard_twice` drops the other copy)
-        if self.owner_line(&final_.source, &final_.observation.id) { crate::phone_listen::heard_on_phone(&final_.observation.text); }
+        if self.toby_line(&final_.source, &final_.observation.id) { crate::phone_listen::heard_on_phone(&final_.observation.text); }
         // One utterance heard on two microphones reaches the decider and the agent once (`heard_twice`). A gated Mac
         // final is remembered there for the Mac's other microphones, but the phone's own line never matches it.
         if self.archive_heard_twice(&final_, gated)? {
             return Ok((None, 0));
         }
-        if gated {
-            let mut record = serde_json::json!({"status":"archive_only","reason":"phone_turn","given_to_agent":false,"would_wake":false});
+        // A reply returning over a call is still our own audio. Reject whole echoes before
+        // Observe and send_context, including unnamed and disabled tracks. Keep mixed speech.
+        let call_echo = !gated && !self.user_source(&final_.source) && self.is_call(&final_.source)
+            && self.call_echo(&final_.words).is_some_and(|v| v.own());
+        if gated || call_echo {
+            if call_echo {
+                self.index.evidence.event("guest_wake_held", &final_.source, std::slice::from_ref(&final_.observation.id),
+                    final_.end, serde_json::json!({"speaker":final_.observation.speaker,"reason":"heimdalls_echo"}))?;
+            }
+            let reason = if gated { "phone_turn" } else { "heimdalls_echo" };
+            let mut record = serde_json::json!({"status":"archive_only","reason":reason,"given_to_agent":false,"would_wake":false});
             if let Some(e) = &final_.audio_error { record["audio_error"] = serde_json::json!(e); }
             self.decisions += 1; // A completed disposition, without inference.
             self.index.record(&final_.observation, &final_.source, final_.start, final_.end, &final_.words, &final_.notes, &record)?;
@@ -820,7 +932,7 @@ impl Pipeline {
         // its choices, and nothing else, are the pick; no decider and no agent is needed.
         #[cfg(feature = "relay-only")]
         // Night 1130 (voice identity): only his verified voice answers a card in his name.
-        if final_.images.is_empty() && self.attachment_batch.is_empty() && self.owner_line(&final_.source, &final_.observation.id) && !self.own_audio(&final_.source) && (self.tools.emergency.spoken(&final_.observation.text) || persona_card_spoken(&final_.observation.text)) {
+        if final_.images.is_empty() && self.attachment_batch.is_empty() && self.toby_line(&final_.source, &final_.observation.id) && !self.own_audio(&final_.source) && (self.tools.emergency.spoken(&final_.observation.text) || persona_card_spoken(&final_.observation.text)) {
             let record = serde_json::json!({"status":"relay_choice","given_to_agent":false,"would_wake":false});
             self.decisions += 1;
             self.index.record(&final_.observation, &final_.source, final_.start, final_.end, &final_.words, &final_.notes, &record)?;
@@ -828,7 +940,7 @@ impl Pipeline {
             return Ok((None, 0));
         }
         // ---- persona agents (23 Nov, personal edition; persona/mod.rs) ----
-        // In persona mode the user's own turns go straight to the persona's session: no decider, no agent, so none of
+        // In persona mode Toby's own turns go straight to the persona's session: no decider, no agent, so none of
         // Heimdall's rules reach it. Every line of his reaches the persona (`persona_line`, night 26 Nov), never call
         // audio, another voice, playback or Heimdall's own audio. Any line of his that names Heimdall ends the mode here,
         // before the persona sees it, and then goes on to Heimdall as always.
@@ -838,13 +950,13 @@ impl Pipeline {
                 let text = &final_.observation.text;
                 // Night 1130 (voice identity): a line his print did not verify never ends persona mode; a return in it
                 // is context only (it goes on below, where nothing wakes while the mode is on).
-                let unverified_return = !self.owner_line(&final_.source, &final_.observation.id) && c.would_return(text, decide::send::addressed_by_name(text));
+                let unverified_return = !self.toby_line(&final_.source, &final_.observation.id) && c.would_return(text, decide::send::addressed_by_name(text));
                 if !unverified_return && c.route(text, decide::send::addressed_by_name(text)) == crate::persona::Route::Persona {
                     // How long ago his speech ended, for the persona's timing lines (23 Nov, speed).
                     let ago = std::time::Duration::from_nanos(capture::host_now_ns().saturating_sub(final_.end));
                     // night1130 review 1130 #6: a line with no verdict reaches him, but never cuts him off.
-                    let heard = c.hear_voice(text, Some(ago), self.owner_line(&final_.source, &final_.observation.id));
-                    // His words were heard and sent: the same wake sound and send arrow as a turn to Heimdall (the user,
+                    let heard = c.hear_voice(text, Some(ago), self.toby_line(&final_.source, &final_.observation.id));
+                    // His words were heard and sent: the same wake sound and send arrow as a turn to Heimdall (Toby,
                     // 23 Nov 19:52: "I was just sitting in silence hoping it was sent to them"), and his line in the
                     // notch's persona panel at once.
                     if heard { self.persona_sent(); }
@@ -867,6 +979,7 @@ impl Pipeline {
             return Ok((None, 0));
         }
         let AgentFinal {
+            mic_decision,
             audio_error,
             observation,
             source,
@@ -891,8 +1004,11 @@ impl Pipeline {
         if let Some(runs)=self.call_final_runs(&observation.id,&all,&source) {
             (observation.speaker,observation.text)=speech_split::context_text(&runs);
         }
-        // What the user dropped onto the notch while saying this (or just before he started) is part of this turn: his
-        // words, then the drop's lines, its images attached, one wake (`drops.rs`).
+        // What Toby dropped onto the notch while saying this (or just before he started) is part of this turn: his
+        // words, then the drop's lines, its images attached, one wake (`drops.rs`). Only the drops bound to this
+        // utterance (its source and its final's end, on the capture clock) come with it: never a drop made during
+        // newer speech, nor one made once this final was in. The early send, the phone's winning copy and a final a
+        // command check held back all arrive here once, so each drop joins once.
         let mut images = images;
         // Only his spoken words count for `listen_to`, never the drop's lines (a guest's "listen to Vim" he dragged in).
         let spoken = observation.text.clone();
@@ -902,19 +1018,30 @@ impl Pipeline {
             Some(split) => { let t = listen::Transcript::from_words(split.kept.clone()).text; (t.clone(), Some(t), Some(split.kept)) }
             None => (spoken, None, None),
         };
-        // A drop is his own hands' act: it joins any line of his microphones that no check called someone else's (night
-        // 1130 kept it so; the drop, not the voice, makes the wake).
-        let joined = if self.his_mic_line(&source, &observation.id) && !self.own_audio(&source) { self.drops.take_for_turn() } else { vec![] };
-        for m in &joined {
+        // A drop is his own hands' act: it joins any line of his microphones that no check called someone else's when he
+        // dropped it as the line was said (night 1130 kept it so; the drop, not the voice, makes the wake); a drop made
+        // before the line began, or after it stopped, joins only a line his print verified. A line called someone
+        // else's holds none (drops.rs `take_for_turn`, `not_his`).
+        let his = self.his_mic_line(&source, &observation.id) && !self.own_audio(&source);
+        if !his && self.user_source(&source) { self.drops.not_his(&source, end_ns); }
+        let joined = if his {
+            let verified = self.toby_line(&source, &observation.id);
+            self.drops.take_for_turn(&source, end_ns, verified)
+        } else { vec![] };
+        for t in &joined {
+            let m = &t.message;
             observation.text.push('\n');
             observation.text.push_str(&m.with_speech());
             images.extend(m.images.iter().cloned());
-            self.index.evidence.event("notch_drop_delivery", "notch", std::slice::from_ref(&observation.id), end_ns, serde_json::json!({"label":m.label,"lines":m.lines,"images":m.images.len(),"joined":true}))?;
+            // Its record never costs the drop: a failure to write it is noted, not returned.
+            if let Err(e) = self.index.evidence.event("notch_drop_delivery", "notch", std::slice::from_ref(&observation.id), end_ns, serde_json::json!({"label":m.label,"lines":m.lines,"images":m.images.len(),"joined":true})) {
+                eprintln!("notch drop: its joined record was not written: {e:#}");
+            }
         }
-        // Listening to guests (listen_to.rs): a guest the user listens to who addresses Heimdall by name wakes it; the
+        // Listening to guests (listen_to.rs): a guest Toby listens to who addresses Heimdall by name wakes it; the
         // agent's copy marks their lines. d1's conversation keeps the plain labels it learned on.
         let guest = self.guest_address(&source, &observation, &all);
-        // A listened guest's own line counts like his ("if I say 'listen to Alex', Alex should be
+        // A listened guest's own line counts like his (Toby, 30 Oct 03:13: "if I say 'listen to Kanan', Kanan should be
         // treated like me"): their mention of the name, "send it" and d1's verdict follow his rules for a call.
         if let Some(name) = self.listened_line(&source, &observation, &all) {
             self.note_line_voice(&observation.id, mic_voice::Line::Guest(name));
@@ -922,21 +1049,19 @@ impl Pipeline {
         let mut for_agent = observation.clone();
         self.mark_listened(&mut for_agent);
         if self.agent.is_none() {
-            self.agent = Some(AgentRuntime::start(
-                self.settings.clone(),
-                self.data.clone(),
-                self.session.clone(),
-                self.tools.clone(),
-                self.ui,
-            )?);
+            match AgentRuntime::start(self.settings.clone(), self.data.clone(), self.session.clone(), self.tools.clone(), self.ui) {
+                Ok(agent) => self.agent = Some(agent),
+                // The agent never had these words: the drops they took go alone instead, once (drops.rs `restore`).
+                Err(e) => {
+                    self.drops.restore(joined);
+                    return Err(e);
+                }
+            }
         }
-        // The suggester's window of talk (suggest.rs): the user's own finished line may start a pass.
-        let owner = self.owner_line(&source, &observation.id) && !self.own_audio(&source);
-        self.suggest_heard(&observation.speaker, &observation.text, owner);
-        self.agent
-            .as_ref()
-            .unwrap()
-            .send(Command::Observe(for_agent.clone()))?;
+        if let Err(e) = self.agent.as_ref().unwrap().send(Command::Observe(for_agent.clone())) {
+            self.drops.restore(joined);
+            return Err(e);
+        }
         let mut routing = serde_json::json!({"schema":1,"given_to_agent":true,"policy":"microphone_or_call","observation":for_agent,"audio_spans":audio_spans});
         if let Some(g) = &guest { routing["listened_guest"] = serde_json::json!(g); }
         self.index.evidence.event("agent_context_routing", &source, std::slice::from_ref(&observation.id), end_ns, routing)?;
@@ -944,7 +1069,7 @@ impl Pipeline {
         // and settled final answers. Keep full pending text for delivery.
         self.tools.speech_status();
         // Cards on screen, read before the conversation lock (bridge/questions.rs).
-        let card = if self.owner_line(&source, &observation.id) { self.tools.card_state(start, end_ns) } else { crate::bridge::questions::CardState::None };
+        let card = if self.toby_line(&source, &observation.id) { self.tools.card_state(start, end_ns) } else { crate::bridge::questions::CardState::None };
         let (snapshot, heard_trigger) = {
             let mut context = self.tools.send_context.lock().unwrap();
             // The start lets a wake tell speech that began before a card click from speech after it (bridge/questions.rs).
@@ -956,9 +1081,11 @@ impl Pipeline {
                 end_ns,
                 observed,
             );
-            let trigger = decide::send::explicit_trigger(
+            let trigger = decide::send::final_trigger_for(
+                &decide::names::current(),
                 trigger_text.as_deref().unwrap_or(&observation.text),
-                self.like_owner(&source, &observation.id),
+                self.decider_eligible(&source, &observation.id),
+                self.voice_verified(&observation.id) && self.toby_line(&source, &observation.id),
                 end_ns,
                 context.finished_ns,
             );
@@ -969,14 +1096,14 @@ impl Pipeline {
             let trigger = guest.as_ref().map(|_| decide::send::Trigger::Guest).or(trigger);
             // 13 Nov (streaming is the phone's only way to talk): his first line on a live stream he started with a
             // press is for Heimdall, as a push-to-talk press is, however short (phone_mic.rs `take_press_line`).
-            let trigger = if self.phone_source(&source) && self.owner_line(&source, &observation.id) && crate::phone_mic::take_press_line() {
+            let trigger = if self.phone_source(&source) && self.toby_line(&source, &observation.id) && crate::phone_mic::take_press_line() {
                 Some(decide::send::Trigger::PhonePress)
             } else { trigger };
             self.tools.persist_send_context(&context)?;
             (context.snapshot(), trigger)
         };
-        // His microphone's words, by source (never a label that reads "the user"), for `listen_to` (listen_to.rs).
-        if self.owner_line(&source, &observation.id) { self.owner_heard(snapshot.through, &spoken); }
+        // His microphone's words, by source (never a label that reads "Toby"), for `listen_to` (listen_to.rs).
+        if self.toby_line(&source, &observation.id) { self.toby_heard(snapshot.through, &spoken); }
         // His goodbye in a call ends it too ("See ya, sir", 29 Oct 22:27), and so does his "I'm off the call" or "you can
         // talk to me now" (bug 2026-11-04T17-48-24).
         // ---- address ends the call (lane S, night 1113) ----
@@ -988,15 +1115,15 @@ impl Pipeline {
         let addressed = decide::send::addressed_by_name(&observation.text);
         let addressed_alone = || addressed
             && self.tools.speech_policy.address_ends_call(start, capture::host_now_ns(), decide::send::says_back(&observation.text));
-        if self.owner_line(&source, &observation.id) && self.in_call_at(end_ns) {
+        if self.toby_line(&source, &observation.id) && self.in_call_at(end_ns) {
             if decide::send::farewell(&observation.text) || decide::send::off_call(&observation.text) || addressed_alone() {
                 self.call_goodbye(end_ns);
             } else if !addressed {
-                self.tools.speech_policy.owner_call_line(end_ns);
+                self.tools.speech_policy.toby_call_line(end_ns);
             }
         }
         // ---- end address ends the call ----
-        // Night 1115 ("Whenever I'm saying something, it should receive in the same way. You
+        // Night 1115 (Toby 14 Nov 19:03: "Whenever I'm saying something, it should receive in the same way. You
         // shouldn't be less reactive because we are on the call."): his name and "send it" wake at once in a call too,
         // with no wait for d1's verdict (the old `call_trigger_waits`).
         // A drop with his words is for Heimdall, in a call or not.
@@ -1007,7 +1134,7 @@ impl Pipeline {
         // with no ack or sound of its own: at once when it wakes by itself (his name, "send it", a drop), else once d1
         // has judged it send or wait (`complete_send`); a line d1 calls not_for_heimdall is kept as before.
         // A call that began after the turn opened ends its steering (review 7 Dec): in a call the old behaviour stays.
-        let steering = turn_open && self.owner_line(&source, &observation.id) && !self.own_audio(&source) && !self.persona_on()
+        let steering = turn_open && self.toby_line(&source, &observation.id) && !self.own_audio(&source) && !self.persona_on()
             && !self.in_call_at(end_ns);
         // ---- end ----
         self.pending_text = self
@@ -1049,18 +1176,18 @@ impl Pipeline {
             // His name or "send it" is for Heimdall, so it may close a card; the follow-up window alone is not
             // (bridge/questions.rs).
             let for_heimdall = explicit.is_some_and(crate::bridge::questions::for_heimdall);
-            let speaker = if self.owner_line(&source, &observation.id) { agent::Speaker::Owner } else { agent::Speaker::Other };
+            let speaker = if self.toby_line(&source, &observation.id) { agent::Speaker::Toby } else { agent::Speaker::Other };
             let before = self.dispatched_through;
             let ack = if steering {
                 // ---- night1206 silentsend ---- its wake drops no line waiting for the turn's end (bridge/hold.rs).
-                self.tools.owner.mark_steer(snapshot.through);
+                self.tools.toby.mark_steer(snapshot.through);
                 super::ack::AckPlan::Silent(super::silent_send::TURN_STEER)
             } else {
                 self.ack_plan_for(None, trigger_text.as_deref().unwrap_or(&observation.text))
             };
             self.dispatch_pending(&source, &observation.text, snapshot.through, &observation.id, speaker, permit.clone(), for_heimdall, ack)?;
-            // The user's own words may be answered aloud on a call: `dispatch_pending` (night 1115).
-            // A listened guest addressed Heimdall by name: it may answer them aloud during the call, as it may the user.
+            // Toby's own words may be answered aloud on a call: `dispatch_pending` (night 1115).
+            // A listened guest addressed Heimdall by name: it may answer them aloud during the call, as it may Toby.
             if self.dispatched_through > before && explicit == Some(decide::send::Trigger::Guest) {
                 self.tools.speech_policy.addressed_wake();
             }
@@ -1076,6 +1203,7 @@ impl Pipeline {
         // Preserve the original archive text while the model gets any routed suffix.
         let job = send_worker::PendingSend {
             final_: AgentFinal {
+                mic_decision,
                 audio_error,
                 observation: archive_observation,
                 source: source.clone(),
@@ -1096,6 +1224,14 @@ impl Pipeline {
             admitted: Instant::now(),
             steers: steering && explicit.is_none(), // night1206 silentsend
         };
+        // Preserve the host's explicit wake (including a listened run in a mixed call)
+        // and ordinary context. Never fit, queue or score an ineligible final.
+        if !self.decider_eligible(&source, &observation.id) {
+            self.finish_send(job, None, None, None, false)?;
+            self.context.push_back(turn);
+            while self.context.len() > 20 { self.context.pop_front(); }
+            return Ok((permit, snapshot.through));
+        }
         #[cfg(test)]
         let injected = (|| -> Option<send_worker::Answer> {
             if !injected_send {

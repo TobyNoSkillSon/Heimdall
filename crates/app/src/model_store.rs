@@ -1,6 +1,5 @@
 //! First-run model downloads (public edition; docs/models.md, "First-run downloads"). The public app bundles only the
-//! small models; Parakeet, the speaker models, the decider at the precision chosen in Setup, EmbeddingGemma 2 and the
-//! memory-search reranker (Qwen3-Reranker-0.6B) come
+//! small models; Parakeet, the speaker models, the decider at the precision chosen in Setup and optional EmbeddingGemma 2 come
 //! from their official Hugging Face repositories at pinned revisions (`model_downloads.lock.json`, written by
 //! `scripts/downloads_lock.py`) into `<data>/models`.
 //!
@@ -71,9 +70,10 @@ impl Lock {
     }
 }
 
-/// The decider's group at a precision: "decider-4bit".
-pub fn decider_group(p: decide::precision::Precision) -> String {
-    format!("decider-{}", p.key())
+/// V13 Step 3,600 INT8 W8A8 is the single public decider (no legacy precision alternatives).
+pub const PUBLIC_DECIDER: &str = "decider-v13";
+pub fn decider_group(_: decide::precision::Precision) -> String {
+    PUBLIC_DECIDER.into()
 }
 
 /// What listening needs before it starts: Parakeet, the speaker models and the decider at `p`.
@@ -82,12 +82,10 @@ pub fn listening_groups(p: decide::precision::Precision) -> Vec<String> {
 }
 
 /// Everything the public edition downloads for a precision, in the order it downloads: listening first (Parakeet,
-/// the speakers, the decider), then the separator and memory search (the embedding model, then its reranker).
+/// the speakers, the decider), then the separator. Archive meaning search is opt-in.
 pub fn first_run_groups(p: decide::precision::Precision) -> Vec<String> {
     let mut groups = listening_groups(p);
     groups.push(NIGHT.into());
-    groups.push(EMBEDDING.into());
-    groups.push(RERANKER.into());
     groups
 }
 
@@ -113,7 +111,7 @@ fn link_level(bundled: &Path, models: &Path, prefix: &str, downloads: &[&str]) -
             continue;
         }
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-        let shared = downloads.iter().any(|d| d.starts_with(&format!("{rel}/")) || *d == rel);
+        let shared = rel == "decide" || downloads.iter().any(|d| d.starts_with(&format!("{rel}/")) || *d == rel);
         let target = models.join(&rel);
         if shared && entry.file_type()?.is_dir() {
             if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -223,10 +221,10 @@ pub struct Options {
     pub parallel: usize,
 }
 
-/// ---- night1206 install (bug note 2026-12-06T13-26-58 point 5) ---- Groups that download at once: morgen, 6 Dec, "you
-/// should do parallel downloading". Three, so Parakeet, the speakers and the decider (what listening waits for) all
+/// ---- night1206 install (bug note 2026-12-06T13-26-58 point 5) ---- Groups that download at once: fosta, 6 Dec, "you
+/// should do parallel downloading". Four, so Parakeet, the speakers, the decider and separation all
 /// start at once, and a slow or failing group never holds the others back.
-pub const PARALLEL: usize = 3;
+pub const PARALLEL: usize = 4;
 
 impl Default for Options {
     fn default() -> Self {
@@ -250,7 +248,7 @@ pub fn mirror(value: Option<String>) -> Option<String> {
 }
 
 impl Options {
-    /// Morgan item 8 (3 Dec): every download is HTTPS, redirects included. Only a test mirror the VM names
+    /// Foster item 8 (3 Dec): every download is HTTPS, redirects included. Only a test mirror the VM names
     /// (`MIRROR_ENV`) may be plain HTTP, and every file is still checked against its SHA-256.
     pub fn https_only(&self) -> bool {
         self.origin.is_none()
@@ -511,7 +509,7 @@ impl Downloads {
                 let Some(group) = self.lock.group(id) else { continue };
                 let done = is_done(&self.models, group);
                 if let Some(row) = inner.rows.iter_mut().find(|r| &r.id == id) {
-                    if matches!(row.state, State::Failed(_)) {
+                    if matches!(row.state, State::Failed(_)) || (id == EMBEDDING && row.state == State::Done && !done) {
                         row.state = if done { State::Done } else { State::Waiting };
                     }
                     continue;
@@ -666,7 +664,7 @@ impl Downloads {
 
     /// One download thread: the group it was given, then the next waiting one, until none is left (or Quit).
     fn work(self: Arc<Self>, first: String) {
-        // HTTPS only, a redirect to plain HTTP included (Morgan item 8); a test mirror may be HTTP.
+        // HTTPS only, a redirect to plain HTTP included (Foster item 8); a test mirror may be HTTP.
         let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(self.options.request_timeout).https_only(self.options.https_only()).build();
         let mut next = Some(first);
         loop {

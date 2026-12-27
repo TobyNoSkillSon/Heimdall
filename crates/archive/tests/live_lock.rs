@@ -43,7 +43,7 @@ fn hold_lock(root: &Path) -> Held {
 
 fn upsert(db: &rusqlite::Connection, sid: i64, id: &str, text: &str) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,0,'mic','User',0,1,?3,'[]')",
+        "INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,0,'mic','Toby',0,1,?3,'[]')",
         params![sid, id, text],
     )?;
     timeline::utterance(db, sid, id)
@@ -306,5 +306,72 @@ fn a_slow_writer_step_is_named_by_the_code_that_handed_it_over() -> Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(queue.holder().is_none(), "nothing holds the writer once the job is done");
+    Ok(())
+}
+
+#[test]
+fn log_retirement_wait_includes_pack_contention() -> Result<()> {
+    check_pack_wait(false, false)
+}
+
+#[test]
+fn observation_wait_includes_pack_contention() -> Result<()> {
+    check_pack_wait(true, false)
+}
+
+#[test]
+fn observation_forgotten_during_pack_wait_never_writes_its_body() -> Result<()> {
+    check_pack_wait(true, true)
+}
+
+fn check_pack_wait(observation: bool, forget: bool) -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let session = t.path().join("session-retire");
+    let _journal = Journal::open(&session)?;
+    let queue = live::Queue::shared(t.path())?;
+    let pack = store::month(heimdall_archive::wall_ns());
+    store::with_pack(t.path(), &pack, |db| {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let (send, receive) = mpsc::channel();
+        let other = session.clone();
+        let caller = std::thread::spawn(move || {
+            let result = if observation {
+                store::archive_observation(&other, "retired", b"synthetic", 200)
+            } else {
+                store::archive_log(&other, "retired", b"synthetic")
+            };
+            let _ = send.send(result);
+        });
+        let result = receive.recv_timeout(live::COMMIT_WAIT + Duration::from_secs(2));
+        let separate = queue.call_within(live::COMMIT_WAIT, move |index| {
+            if forget {
+                index.execute("INSERT INTO forgotten_ranges(start_wall_ns,end_wall_ns,kinds,asked_by,asked_wall_ns,counts) VALUES(200000000,201000000,?,'fixture',1,'{}')", [r#"["all"]"#])?;
+            }
+            Ok(index.execute("INSERT INTO sessions(name,started_wall_ns) VALUES('session-unrelated',0)", [])?)
+        });
+        // Outlast the pack connection's own busy timeout, including on retry.
+        let premature = queue.settle(store::BUSY + Duration::from_millis(250));
+        db.execute_batch("ROLLBACK")?;
+        assert_eq!(separate?, 1);
+        assert!(!premature, "the held log was still outstanding");
+        caller.join().unwrap();
+        let error = result?.unwrap_err();
+        assert!(live::busy(&error).is_some(), "{error}");
+        Ok(())
+    })?;
+    assert!(queue.settle(Duration::from_secs(30)));
+    if forget {
+        assert!(!store::has(t.path(), &pack, &store::log_key(&heimdall_archive::hash(b"synthetic")))?);
+        assert!(store::logs(&session)?.is_empty());
+        return Ok(());
+    }
+    assert_eq!(store::read_log(&session, "retired")?, b"synthetic");
+    if observation {
+        store::archive_observation(&session, "retired", b"synthetic", 200)?;
+    } else {
+        store::archive_log(&session, "retired", b"synthetic")?;
+    }
+    let db = store::open(t.path())?;
+    assert_eq!(db.query_row("SELECT count(*) FROM logs WHERE name='retired'", [], |r| r.get::<_, i64>(0))?, 1);
     Ok(())
 }

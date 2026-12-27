@@ -20,7 +20,7 @@
 //! picker): published here beside the model (`publish_efforts`), read at each call (`effort_for`) in place of the job's
 //! default effort. A model without one runs each job's own.
 //!
-//! A task may run its own model instead (`Settings::task_models`, Background Tasks ▸ a task's Model):
+//! A task may run its own model instead (`Settings::task_models`, Background Tasks ▸ a task's Model): Toby, 30 Oct
 //! 03:37, the island agent on Claude Haiku 5.5 through T3 on the second Claude Code account (`ui::ISLANDS_DEFAULT`, the
 //! personal edition's default) while Background Tasks ▸ Model keeps driving the other jobs. Such a task reads
 //! `task_endpoint(task)`: no credential means no call, and a spent or unavailable pick moves to the next backend of
@@ -59,7 +59,7 @@ impl BackgroundModel {
     /// plausible id. "t3:" alone names `ui::T3_DEFAULT_INSTANCE`.
     pub fn from_ui(provider: &str, id: &str) -> Option<BackgroundModel> {
         if let Some(instance) = ui::t3_instance(provider) {
-            let ok = crate::background_call::t3::choice_ok(instance) && id.len() <= 256 && !id.trim().is_empty();
+            let ok = crate::background_call::t3::menu_model_ok(instance, id) && id.len() <= 256 && !id.trim().is_empty();
             return ok.then(|| BackgroundModel { provider: format!("{}{instance}", ui::T3_PROVIDER_PREFIX), id: id.into() });
         }
         let known = provider == ui::LOCAL_ENGINE || agent::provider::provider(provider).is_some();
@@ -68,7 +68,7 @@ impl BackgroundModel {
     }
 }
 
-/// API means API everywhere (Morgan item 6, 3 Dec): an API model chosen for the agent (Setup's provider tile, a first
+/// API means API everywhere (Foster item 6, 3 Dec): an API model chosen for the agent (Setup's provider tile, a first
 /// key, a custom OpenAI-compatible endpoint, the menu's pick) while no background model is chosen yet (the public
 /// edition's blank start) runs the background jobs too, so they are never left on "No model". A background model
 /// already chosen is never changed. Returns whether it changed `next`.
@@ -128,7 +128,7 @@ impl TaskModel {
     fn model(&self) -> BackgroundModel { BackgroundModel { provider: self.provider.clone(), id: self.id.clone() } }
 }
 
-/// Whether `task`'s job reads its own model (`task_endpoint`): every task ("each with its own model
+/// Whether `task`'s job reads its own model (`task_endpoint`): every task (Toby, 30 Oct 07:37: "each with its own model
 /// pick"); a new task decides here (no wildcard), and the menu action and the settings tool refuse a model for one that
 /// does not. Deep search is not a task: it runs on Background Tasks ▸ Model.
 pub fn reads_own_model(task: Task) -> bool {
@@ -137,7 +137,7 @@ pub fn reads_own_model(task: Task) -> bool {
 
 /// Whether `task` runs a tool loop (the suggester's searches), which never goes to a T3 instance
 /// (`background_call::t3::NoToolsOnT3`). ---- t3native ---- Heimdall T3 runs Suggestions on T3 as two stateless calls
-/// with its searches between them (`suggester::t3`), so there it is a task like the others; the personal
+/// with its searches between them (`suggester::t3`, Toby 21 Nov), so there it is a task like the others; the personal
 /// edition keeps it on its API or local model.
 pub fn tool_task(task: Task) -> bool {
     if crate::edition::RELAY_ONLY { return false; }
@@ -149,13 +149,13 @@ pub fn task_accepts(task: Task, m: &BackgroundModel) -> bool {
     !(tool_task(task) && ui::t3_instance(&m.provider).is_some())
 }
 
-/// The edition's task models before the user picks any: the personal edition's island agent and Goals on
+/// The edition's task models before Toby picks any: the personal edition's island agent and Goals on
 /// `ui::ISLANDS_DEFAULT` (Claude Haiku 5.5 through T3 on the subscription: Goals' rolling session is cached there, the
 /// path its climb measured, 31 Oct; the shared model may be one that caches this workload poorly); the public edition
 /// none (every task on Background Tasks ▸ Model).
 pub fn default_task_models() -> Vec<TaskModel> {
     if crate::edition::PUBLIC { return vec![] }
-    [Task::Islands, Task::Goals].into_iter().map(goals_default_for).collect()
+    [Task::Islands].into_iter().map(goals_default_for).collect()
 }
 
 /// The personal edition's default model entry for `task` (`ui::ISLANDS_DEFAULT`).
@@ -216,10 +216,12 @@ pub fn publish_tasks(models: &[TaskModel]) {
     write(p);
 }
 
-/// The model `task` runs: its own when the user gave it one (the edition's default before the first settings load), else
+/// The model `task` runs: its own when Toby gave it one (the edition's default before the first settings load), else
 /// Background Tasks ▸ Model.
 pub fn task_model(task: Task) -> BackgroundModel {
     let p = read().unwrap_or_default();
+    // A shared account restriction also covers previously saved task overrides.
+    if crate::background_fallback::restricted(&p.model) { return p.model; }
     let tasks = p.tasks.clone().unwrap_or_else(default_task_models);
     tasks.iter().find(|m| m.task == task.key()).map(TaskModel::model).unwrap_or(p.model)
 }
@@ -228,11 +230,11 @@ pub fn task_model(task: Task) -> BackgroundModel {
 /// that one is spent or unavailable, the backend `background_fallback::route` moves it to (no switch mid-call: a job
 /// resolves its endpoint right before each call). The model's thinking level applies as for any model
 /// (`background_call::with_effort` reads the endpoint's model). Nothing usable: no credential, no call.
-pub fn task_endpoint(task: Task) -> crate::plan_refresher::Endpoint {
+pub fn task_endpoint(task: Task) -> crate::background_call::Endpoint {
     crate::background_fallback::route(Some(task), task_model(task), tool_task(task))
 }
 
-/// The user allowed the fallback's paid step, the Anthropic API key (`Settings::background_fallback_paid`, off by default).
+/// Toby allowed the fallback's paid step, the Anthropic API key (`Settings::background_fallback_paid`, off by default).
 pub fn fallback_paid() -> bool { read().is_some_and(|p| p.paid) }
 /// The paid-fallback switch changed (every settings change publishes it).
 pub fn publish_fallback_paid(on: bool) {
@@ -266,7 +268,7 @@ pub fn publish_efforts(efforts: &[BackgroundEffort]) {
     write(p);
 }
 
-/// The level the user picked for `model` on `provider` (an endpoint's provider id and model), if any.
+/// The level Toby picked for `model` on `provider` (an endpoint's provider id and model), if any.
 pub fn effort_for(provider: &str, model: &str) -> Option<String> {
     read()?.efforts.into_iter().find(|e| same_model(&e.provider, &e.id, provider, model)).map(|e| e.level).filter(|l| !l.is_empty())
 }
@@ -276,8 +278,12 @@ pub fn current() -> BackgroundModel {
     read().unwrap_or_default().model
 }
 
-/// Whether the user left `task` on in Background Tasks (all are, before the first settings load).
+/// Whether Toby left `task` on in Background Tasks (all active tasks are on before the first settings load).
+/// Retired periodic LLM tasks (`Plan`, `Goals`, `Suggestions`) always return `false`.
 pub fn enabled(task: Task) -> bool {
+    if matches!(task, Task::Plan | Task::Goals | Task::Suggestions) {
+        return false;
+    }
     !read().is_some_and(|p| p.off.contains(&task))
 }
 
@@ -285,7 +291,7 @@ pub fn enabled(task: Task) -> bool {
 /// provider, the same resolution as `tool_endpoint`. Not a task, so no fallback and no sign (review 30 Oct): while that
 /// provider is spent its calls stop at the gate. No credential: no call. The tasks read `task_endpoint`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn endpoint() -> crate::plan_refresher::Endpoint { endpoint_for(current()) }
+pub fn endpoint() -> crate::background_call::Endpoint { endpoint_for(current()) }
 
 /// Background Tasks ▸ Model's endpoint for deep search and the background probe (not tasks: no fallback, no sign; the
 /// tasks read `task_endpoint`). Deep search runs an in-app
@@ -305,19 +311,22 @@ pub fn endpoint() -> crate::plan_refresher::Endpoint { endpoint_for(current()) }
 /// model's catalog entry and the ChatGPT token come from the app's provider hub (`set_hub`); without it (tests, lab)
 /// the provider's defaults and the environment's key apply. Blocking (the ChatGPT token may be refreshed): call it
 /// from a thread outside the async runtime.
-pub fn tool_endpoint() -> crate::plan_refresher::Endpoint {
+pub fn tool_endpoint() -> crate::background_call::Endpoint {
     endpoint_for(current())
 }
 
 /// `tool_endpoint` for a model that is not the published choice (the compaction fallback's other subscriptions and the
 /// built-in engine, bug note 2026-10-28T19-41-00): the same resolution, the same rule that no credential means no call.
-pub fn endpoint_for(m: BackgroundModel) -> crate::plan_refresher::Endpoint {
+pub fn endpoint_for(m: BackgroundModel) -> crate::background_call::Endpoint {
+    if crate::background_fallback::restricted(&m) {
+        return crate::background_call::t3::endpoint(&m.provider, &m.id);
+    }
     // Nothing chosen: no endpoint and no key, so no call.
-    if m.is_none() { return crate::plan_refresher::Endpoint { timeout: crate::background_call::TIMEOUT, ..Default::default() }; }
+    if m.is_none() { return crate::background_call::Endpoint { timeout: crate::background_call::TIMEOUT, ..Default::default() }; }
     // A T3 instance: the app's T3 client, no key (no client: no call).
     if ui::t3_instance(&m.provider).is_some() { return crate::background_call::t3::endpoint(&m.provider, &m.id); }
     if m.provider == agent::provider::ANTHROPIC {
-        return crate::plan_refresher::Endpoint { model: Some(m.id), ..crate::plan_refresher::Endpoint::anthropic() };
+        return crate::background_call::Endpoint { model: Some(m.id), ..crate::background_call::Endpoint::anthropic() };
     }
     let hub = hub();
     let entry = hub.as_ref().and_then(|h| h.api_model(&m.provider, &m.id));
@@ -337,10 +346,10 @@ pub fn endpoint_for(m: BackgroundModel) -> crate::plan_refresher::Endpoint {
 /// Everything here is read from the provider's catalog entry (`agent::provider::PROVIDERS`), so a new provider such as
 /// a metered "OpenAI API" (Responses at OpenAI's own API base, a pasted key) needs only its entry: a provider whose
 /// OpenAI base is OpenAI's own API speaks Responses unless its model's entry names another format.
-fn resolve(m: &BackgroundModel, p: Option<&'static agent::provider::ProviderInfo>, entry: Option<&agent::provider::ApiModel>, key: Option<String>, saved_base: Option<String>) -> crate::plan_refresher::Endpoint {
+fn resolve(m: &BackgroundModel, p: Option<&'static agent::provider::ProviderInfo>, entry: Option<&agent::provider::ApiModel>, key: Option<String>, saved_base: Option<String>) -> crate::background_call::Endpoint {
     use crate::background_call::Wire;
     use agent::provider::Api;
-    let mut e = crate::plan_refresher::Endpoint { timeout: crate::background_call::TIMEOUT, model: Some(m.id.clone()), ..Default::default() };
+    let mut e = crate::background_call::Endpoint { timeout: crate::background_call::TIMEOUT, model: Some(m.id.clone()), ..Default::default() };
     let Some(p) = p else {
         // The built-in engine, the one choice that is not a provider.
         e.provider = ui::LOCAL_ENGINE;
@@ -372,9 +381,9 @@ fn resolve(m: &BackgroundModel, p: Option<&'static agent::provider::ProviderInfo
 
 /// `tool_endpoint` with a credential the caller already holds (`background_probe`: the stored ChatGPT session's token,
 /// whose length no key check bounds), without the hub.
-pub fn endpoint_with_key(key: String) -> crate::plan_refresher::Endpoint {
+pub fn endpoint_with_key(key: String) -> crate::background_call::Endpoint {
     let m = current();
-    if m.is_none() { return crate::plan_refresher::Endpoint { timeout: crate::background_call::TIMEOUT, ..Default::default() }; }
+    if m.is_none() { return crate::background_call::Endpoint { timeout: crate::background_call::TIMEOUT, ..Default::default() }; }
     if ui::t3_instance(&m.provider).is_some() { return crate::background_call::t3::endpoint(&m.provider, &m.id); }
     let p = agent::provider::provider(&m.provider);
     resolve(&m, p, None, Some(key), p.and_then(agent::provider::base_url))
@@ -423,7 +432,6 @@ mod tests {
         publish(&BackgroundModel { provider: "anthropic".into(), id: "claude-sonnet-5-5".into() }, &["voice_names".into(), "someday".into()]);
         assert!(enabled(Task::Islands));
         assert!(!enabled(Task::VoiceNames));
-        assert_eq!(crate::plan_refresher::request_body("p")["model"], "claude-sonnet-5-5");
         assert_eq!(crate::voice_namer::request_body("p")["model"], "claude-sonnet-5-5");
         publish(&BackgroundModel::default(), &[]);
         assert!(Task::ALL.into_iter().all(enabled));
@@ -439,7 +447,7 @@ mod tests {
         let entry = |p: &str, id: &str, api: Api, base: Option<&str>| ApiModel { provider: p.into(), id: id.into(), name: id.into(), api, context: 200_000,
             max_output: 64_000, images: false, reasoning: true, cost: None, context_budget: None, thinking: None, base_url: base.map(str::to_owned), efforts: vec![] };
         let k = || Some("sk-test".to_owned());
-        let at = |e: crate::plan_refresher::Endpoint| (e.wire, e.base, e.key, e.model, e.provider);
+        let at = |e: crate::background_call::Endpoint| (e.wire, e.base, e.key, e.model, e.provider);
         // Sign in with ChatGPT: Responses on OpenAI's API, the keeper's token.
         assert_eq!(at(resolve(&bm("openai", "gpt-6.1-sol"), agent::provider::provider("openai"), None, Some("access-1".into()), None)),
             (Wire::Responses, "https://api.openai.com/v1".into(), Some("access-1".into()), Some("gpt-6.1-sol".into()), "openai"));
@@ -503,7 +511,7 @@ mod tests {
         assert!(BackgroundModel::from_ui("nowhere", "x").is_none());
         assert!(BackgroundModel::from_ui("anthropic", " ").is_none());
     }
-    /// the island agent runs its own model (Claude Haiku 5.5 through T3 on Claude code 2 by
+    /// Toby, 30 Oct 03:37: the island agent runs its own model (Claude Haiku 5.5 through T3 on Claude code 2 by
     /// default) while his shared Background Tasks ▸ Model (Luna) drives every other job; its thinking level applies;
     /// without a T3 connection, or with the instance's plan spent, it makes no call and never falls back to Luna.
     #[test]
@@ -514,7 +522,7 @@ mod tests {
         // Before the first settings load: the edition's default.
         let islands = task_endpoint(Task::Islands);
         if crate::edition::PUBLIC { assert_eq!(islands.model.as_deref(), Some("gpt-6-luna")); }
-        else { assert_eq!((islands.provider, islands.model.as_deref()), ("t3:claudeAgent_2", Some("claude-haiku-5-5"))); }
+        else { assert_eq!((islands.provider, islands.model.as_deref()), ("t3:claudeAgent_claude_code_2", Some("claude-haiku-5-5"))); }
         publish_tasks(&default_task_models());
         assert_eq!(task_endpoint(Task::Plan).model.as_deref(), Some("gpt-6-luna"), "the other jobs keep the shared model");
         assert_eq!(task_endpoint(Task::DayTimeline).provider, endpoint().provider);
@@ -552,14 +560,12 @@ mod tests {
         publish_tasks(&default_task_models());
     }
     #[test]
-    fn suggestions_is_the_users_switch_in_every_edition() {
-        // Suggestions runs in Heimdall T3 too (`suggester::t3`), on its switch like everywhere else.
+    fn retired_background_tasks_stay_disabled_while_active_tasks_run() {
         publish(&BackgroundModel::default(), &[]);
-        assert!(enabled(Task::Suggestions));
-        assert_eq!(tool_task(Task::Suggestions), !crate::edition::RELAY_ONLY, "a tool loop off T3 only outside Heimdall T3");
-        assert!(enabled(Task::Islands));
-        publish(&BackgroundModel::default(), &[Task::Suggestions.key().to_owned()]);
-        assert!(!enabled(Task::Suggestions));
+        assert!(!enabled(Task::Suggestions) && !enabled(Task::Plan) && !enabled(Task::Goals));
+        assert!(enabled(Task::Islands) && enabled(Task::DayTimeline) && enabled(Task::VoiceNames));
+        publish(&BackgroundModel::default(), &[Task::VoiceNames.key().to_owned()]);
+        assert!(!enabled(Task::VoiceNames));
         publish(&BackgroundModel::default(), &[]);
     }
     /// Review 30 Oct: per-task models were saved but only Islands read one. Every task's job reads `task_endpoint` with
@@ -569,7 +575,7 @@ mod tests {
         let src = |f: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(f)).unwrap();
         // Up to the file's test module (`mod tests`), not its first `#[cfg(test)]` item.
         let shipping = |f: &str| { let s = src(f); s.find("#[cfg(test)]\nmod tests").or_else(|| s.find("#[cfg(test)]\n#[path")).map_or(s.clone(), |at| s[..at].to_owned()) };
-        for (file, task) in [("day_timeline.rs", "Task::DayTimeline"), ("pipeline/voice_names.rs", "Task::VoiceNames"), ("island_agent.rs", "Task::Islands"), ("pipeline/suggest.rs", "Task::Suggestions"), ("goals/mod.rs", "Task::Goals")] {
+        for (file, task) in [("day_timeline.rs", "Task::DayTimeline"), ("pipeline/voice_names.rs", "Task::VoiceNames"), ("island_agent.rs", "Task::Islands")] {
             let s = shipping(file);
             assert!(s.contains(&format!("task_endpoint(crate::background_model::{task})")), "{file} reads {task}'s own model");
             assert!(!s.contains("background_model::endpoint()"), "{file} reads the shared model");

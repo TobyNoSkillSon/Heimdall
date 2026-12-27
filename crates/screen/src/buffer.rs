@@ -93,6 +93,54 @@ pub struct FrameSet {
     pub missing_displays: Vec<u32>,
     pub errors: Vec<String>,
 }
+/// Operation counters for offline regression fixtures (relaxed atomics; zero I/O or lock overhead).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferCounters {
+    pub detector_clones: u64,
+    pub idle_rotation_decodes: u64,
+    pub idle_rotation_reencodes: u64,
+    pub idle_rotation_carryovers: u64,
+    pub idle_rotation_rgb_roundtrips: u64,
+    pub gap_writes: u64,
+}
+impl BufferCounters {
+    pub fn delta(self, before: Self) -> Self {
+        Self {
+            detector_clones: self.detector_clones.saturating_sub(before.detector_clones),
+            idle_rotation_decodes: self.idle_rotation_decodes.saturating_sub(before.idle_rotation_decodes),
+            idle_rotation_reencodes: self.idle_rotation_reencodes.saturating_sub(before.idle_rotation_reencodes),
+            idle_rotation_carryovers: self.idle_rotation_carryovers.saturating_sub(before.idle_rotation_carryovers),
+            idle_rotation_rgb_roundtrips: self.idle_rotation_rgb_roundtrips.saturating_sub(before.idle_rotation_rgb_roundtrips),
+            gap_writes: self.gap_writes.saturating_sub(before.gap_writes),
+        }
+    }
+}
+mod buffer_metrics {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static DETECTOR_CLONES: AtomicU64 = AtomicU64::new(0);
+    pub static IDLE_ROTATION_DECODES: AtomicU64 = AtomicU64::new(0);
+    pub static IDLE_ROTATION_REENCODES: AtomicU64 = AtomicU64::new(0);
+    pub static IDLE_ROTATION_CARRYOVERS: AtomicU64 = AtomicU64::new(0);
+    pub static IDLE_ROTATION_RGB_ROUNDTRIPS: AtomicU64 = AtomicU64::new(0);
+    pub static GAP_WRITES: AtomicU64 = AtomicU64::new(0);
+    #[inline]
+    pub fn bump(c: &AtomicU64) { c.fetch_add(1, Ordering::Relaxed); }
+    #[inline]
+    pub fn get(c: &AtomicU64) -> u64 { c.load(Ordering::Relaxed) }
+}
+#[doc(hidden)]
+pub fn buffer_counters() -> BufferCounters {
+    BufferCounters {
+        detector_clones: buffer_metrics::get(&buffer_metrics::DETECTOR_CLONES),
+        idle_rotation_decodes: buffer_metrics::get(&buffer_metrics::IDLE_ROTATION_DECODES),
+        idle_rotation_reencodes: buffer_metrics::get(&buffer_metrics::IDLE_ROTATION_REENCODES),
+        idle_rotation_carryovers: buffer_metrics::get(&buffer_metrics::IDLE_ROTATION_CARRYOVERS),
+        idle_rotation_rgb_roundtrips: buffer_metrics::get(&buffer_metrics::IDLE_ROTATION_RGB_ROUNDTRIPS),
+        gap_writes: buffer_metrics::get(&buffer_metrics::GAP_WRITES),
+    }
+}
+
 /// A display waiting for a busy archive tries to begin its epoch again after this long even if the writer has not
 /// reached its last begin yet (a writer that dropped it would otherwise hold the display off for good).
 pub const ARCHIVE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -108,6 +156,10 @@ struct Epoch {
     forgotten: u64,
     #[cfg(target_os = "macos")]
     encoder: Option<video::native::Encoder>,
+    /// Full codec format stored in `video_segments.format`, used to verify a lazy encoder started after an idle
+    /// keyframe carry-over produces matching `hvcc` and parameter sets.
+    #[cfg(target_os = "macos")]
+    format: video::Format,
 }
 /// One frame's pixels on their way into the archive: packed RGB (replays, tests, an idle segment's first frame
 /// re-read from the archive) or the screen's own 4:2:0 buffer.
@@ -134,6 +186,22 @@ impl Pixels<'_> {
             }
         }
     }
+    /// Hardware HEVC for frames 1..N of an open epoch whose `Format` is already stored.
+    #[cfg(target_os = "macos")]
+    fn encode_sample(&self, encoder: &mut video::native::Encoder, ns: u64, end: u64) -> Result<video::Sample> {
+        match self {
+            Pixels::Rgb(rgb) => encoder.encode_420_sample(
+                rgb,
+                video::native::is_420(video::native::SCREEN_PIXEL_FORMAT) == Some(true),
+                ns,
+                end,
+            ),
+            Pixels::Native(pixel) => {
+                video::native::untag(pixel);
+                encoder.encode_pixels_sample(pixel, ns, end)
+            }
+        }
+    }
     fn observe(&self, detector: &mut Detector, ns: u64, width: u32, height: u32, context: ScreenContext) -> Result<Option<Observation>> {
         match self {
             Pixels::Rgb(rgb) => detector.observe(ns, width, height, rgb, context),
@@ -143,7 +211,7 @@ impl Pixels<'_> {
                     return Ok(None);
                 }
                 let points = video::native::Yuv420Points::lock(pixel)?;
-                detector.observe_sampled(ns, width, height, &|x, y| points.rgb(x, y), context)
+                detector.observe_points(ns, width, height, |x, y| points.rgb(x, y), context)
             }
         }
     }
@@ -183,9 +251,8 @@ pub struct ScreenBuffer {
     /// Displays whose epoch could not begin because the archive was busy, with the begin the writer still has to
     /// reach: their frames wait (dropped, the stream kept) until it has (bug note 2026-11-02T15-58-15).
     archive_wait: BTreeMap<u32, (heimdall_archive::live::Busy, std::time::Instant)>,
-    /// Keeps the store's writer running while the buffer lives (frames open a writer each; without a handle that
-    /// outlives them the writer thread would start and stop with every frame).
-    _recorder: Option<video::Writer>,
+    /// Reused archive writer for this buffer (created once in `create`, never re-opened per frame/idle callback).
+    recorder: Option<Arc<video::Writer>>,
 }
 #[derive(Clone)]
 pub(crate) struct FrameRef {
@@ -368,12 +435,19 @@ impl ScreenBuffer {
             capture_generation: 0,
             invalidation_generation: 0,
             archive_wait: BTreeMap::new(),
-            _recorder: None,
+            recorder: None,
         }
     }
     /// True for `idle`'s placeholder, which has no store.
     pub fn is_idle(&self) -> bool {
         self.session.as_os_str().is_empty()
+    }
+    /// The archive session this buffer records into (a replay fixture's is in its own temporary store, kept while the
+    /// buffer lives). Fixtures read a closed recording straight from the store through it: `select` and `history` pin
+    /// only open epochs, so once a display is finished, hidden or guarded they serve nothing.
+    #[doc(hidden)]
+    pub fn session_path(&self) -> &std::path::Path {
+        &self.session
     }
     pub fn lab(config: ScreenConfig) -> Result<Self> {
         let temporary = Arc::new(tempfile::tempdir()?);
@@ -407,14 +481,24 @@ impl ScreenBuffer {
             capture_generation: 0,
             invalidation_generation: 0,
             archive_wait: BTreeMap::new(),
-            _recorder: Some(writer),
+            recorder: Some(Arc::new(writer)),
         })
+    }
+    fn writer(&self) -> Result<Arc<video::Writer>> {
+        self.recorder
+            .as_ref()
+            .map(Arc::clone)
+            .context("archive session name")
     }
     pub fn set_write_guard(&mut self, guard: Arc<dyn Fn(usize) -> bool + Send + Sync>) {
         self.guard = Some(guard);
     }
     fn close_epochs(&mut self) -> Result<()> {
-        let writer = video::Writer::open(&self.session)?;
+        if self.epochs.is_empty() {
+            self.detectors.clear();
+            return Ok(());
+        }
+        let writer = self.writer()?;
         for (_, epoch) in std::mem::take(&mut self.epochs) {
             writer.close(epoch.id)?;
         }
@@ -423,8 +507,9 @@ impl ScreenBuffer {
     }
     pub fn set_displays(&mut self, displays: Vec<DisplayInfo>) {
         if !self.displays.is_empty() {
-            if let Ok(writer) = video::Writer::open(&self.session) {
+            if let Ok(writer) = self.writer() {
                 for id in self.displays.keys() {
+                    buffer_metrics::bump(&buffer_metrics::GAP_WRITES);
                     if let Err(e) =
                         writer.gap(*id, capture::host_now_ns(), "capture generation ended")
                     {
@@ -441,11 +526,18 @@ impl ScreenBuffer {
         self.displays = displays.into_iter().map(|d| (d.id, d)).collect();
     }
     pub fn finish(&mut self, reason: &str) -> Result<()> {
-        let writer = video::Writer::open(&self.session)?;
+        if self.displays.is_empty() && self.epochs.is_empty() {
+            return Ok(());
+        }
+        let writer = self.writer()?;
         for id in self.displays.keys() {
+            buffer_metrics::bump(&buffer_metrics::GAP_WRITES);
             writer.gap(*id, capture::host_now_ns(), reason)?;
         }
-        self.close_epochs()
+        self.close_epochs()?;
+        self.capture_generation += 1;
+        self.displays.clear();
+        Ok(())
     }
     pub fn reconfigure(&mut self, config: ScreenConfig, _now: u64) -> Result<()> {
         config.validate()?;
@@ -521,11 +613,12 @@ impl ScreenBuffer {
         if !self.archive_ready(id) {
             return Ok(());
         }
-        let writer = video::Writer::open(&self.session)?;
+        let writer = self.writer()?;
         // Read before the epoch's first row: a forget after this makes the next frame start another epoch.
-        let forgotten = self.forget_generation();
-        let new = self.epochs.get(&id).is_none_or(|e| {
-            ns - e.start >= video::SEGMENT_NS
+        let forgotten = writer.forget_generation();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut new = self.epochs.get(&id).is_none_or(|e| {
+            ns.saturating_sub(e.start) >= video::SEGMENT_NS
                 || e.width != width
                 || e.height != height
                 || e.fps != self.config.fps
@@ -534,7 +627,7 @@ impl ScreenBuffer {
         });
         if new {
             if let Some(e) = self.epochs.remove(&id) {
-                writer.close_at(e.id,ns)?;
+                writer.close_at(e.id, ns)?;
             }
         }
         #[cfg(target_os = "macos")]
@@ -553,6 +646,7 @@ impl ScreenBuffer {
                     Ok(sid) => sid,
                     Err(e) => return self.archive_busy(id, e),
                 };
+                let format_copy = f.clone();
                 self.epochs.insert(
                     id,
                     Epoch {
@@ -560,23 +654,83 @@ impl ScreenBuffer {
                         start: ns,
                         last: ns,
                         end: ns,
-                        width: width,
-                        height: height,
+                        width,
+                        height,
                         fps: self.config.fps,
                         forgotten,
                         encoder: Some(encoder),
+                        format: format_copy,
                     },
                 );
-                (f, s)
+                (Some(f), s)
             } else {
-                pixels.encode(self.epochs.get_mut(&id).unwrap().encoder.as_mut().unwrap(), ns, ns + coverage)?
+                let has_encoder = self.epochs.get(&id).unwrap().encoder.is_some();
+                if has_encoder {
+                    let s = pixels.encode_sample(
+                        self.epochs.get_mut(&id).unwrap().encoder.as_mut().unwrap(),
+                        ns,
+                        ns + coverage,
+                    )?;
+                    (None, s)
+                } else {
+                    // Lazy encoder after an idle keyframe carry-over: first encoded frame is a keyframe.
+                    let mut encoder =
+                        video::native::Encoder::new(width, height, self.config.fps, 0.8)?;
+                    let (f, s) = pixels.encode(&mut encoder, ns, ns + coverage)?;
+                    let matches = self
+                        .epochs
+                        .get(&id)
+                        .is_some_and(|e| e.format == f);
+                    if matches {
+                        self.epochs.get_mut(&id).unwrap().encoder = Some(encoder);
+                        (None, s)
+                    } else {
+                        // Defensive fallback if codec parameters ever differed: start a new epoch cleanly.
+                        if let Some(e) = self.epochs.remove(&id) {
+                            writer.close_at(e.id, ns)?;
+                        }
+                        let sid = match writer.begin(
+                            &geometry(&display),
+                            &f,
+                            ns,
+                            heimdall_archive::wall_ns(),
+                            self.config.fps,
+                        ) {
+                            Ok(sid) => sid,
+                            Err(e) => return self.archive_busy(id, e),
+                        };
+                        let format_copy = f.clone();
+                        self.epochs.insert(
+                            id,
+                            Epoch {
+                                id: sid,
+                                start: ns,
+                                last: ns,
+                                end: ns,
+                                width,
+                                height,
+                                fps: self.config.fps,
+                                forgotten,
+                                encoder: Some(encoder),
+                                format: format_copy,
+                            },
+                        );
+                        new = true;
+                        (Some(f), s)
+                    }
+                }
             }
         } else {
-            synthetic(&pixels.rgb_frame(&display, ns, width, height)?, coverage)?
+            let (f, s) = synthetic(&pixels.rgb_frame(&display, ns, width, height)?, coverage)?;
+            (Some(f), s)
         };
         #[cfg(not(target_os = "macos"))]
-        let (format, sample) = synthetic(&pixels.rgb_frame(&display, ns, width, height)?, coverage)?;
+        let (format, sample) = {
+            let (f, s) = synthetic(&pixels.rgb_frame(&display, ns, width, height)?, coverage)?;
+            (Some(f), s)
+        };
         if !self.epochs.contains_key(&id) {
+            let format = format.context("missing video format")?;
             let sid = match writer.begin(
                 &geometry(&display),
                 &format,
@@ -594,31 +748,65 @@ impl ScreenBuffer {
                     start: ns,
                     last: ns,
                     end: ns,
-                    width: width,
-                    height: height,
+                    width,
+                    height,
                     fps: self.config.fps,
                     forgotten,
                     #[cfg(target_os = "macos")]
                     encoder: None,
+                    #[cfg(target_os = "macos")]
+                    format,
                 },
             );
         }
-        let context = self.screen_context(id, ns);
-        let mut detector = self.detectors.get(&id).cloned().unwrap_or_default();
-        let mut observation = pixels.observe(&mut detector, ns, width, height, context.clone())?;
-        if new && observation.is_none() { observation = Some(Observation {context, change: heimdall_archive::timeline::ScreenChange::Unchanged}); }
+        let due = self.detectors.get(&id).is_none_or(|d| d.due(ns));
+        let (staged_detector, observation) = if due {
+            let context = self.screen_context(id, ns);
+            let mut detector = match self.detectors.get(&id) {
+                Some(d) => {
+                    buffer_metrics::bump(&buffer_metrics::DETECTOR_CLONES);
+                    d.clone()
+                }
+                None => Detector::default(),
+            };
+            let mut observation = pixels.observe(&mut detector, ns, width, height, context.clone())?;
+            if new && observation.is_none() {
+                observation = Some(Observation {
+                    context,
+                    change: heimdall_archive::timeline::ScreenChange::Unchanged,
+                });
+            }
+            (Some(detector), observation)
+        } else if new {
+            let context = self
+                .detectors
+                .get(&id)
+                .map(|d| d.context().clone())
+                .unwrap_or_default();
+            (
+                None,
+                Some(Observation {
+                    context,
+                    change: heimdall_archive::timeline::ScreenChange::Unchanged,
+                }),
+            )
+        } else {
+            (None, None)
+        };
         let (epoch_id, began) = self.epochs.get(&id).map(|e| (e.id, e.forgotten)).unwrap();
         if let Err(e) = writer.append_screen(epoch_id, &sample, observation.as_ref()) {
             // A forget closed this epoch between the check above and the write: the frame goes, and the next one
             // starts a new epoch. Any other failure is the stream's, as before.
-            if began != self.forget_generation() {
+            if began != writer.forget_generation() {
                 self.epochs.remove(&id);
                 self.detectors.remove(&id);
                 return Ok(());
             }
             return Err(e);
         }
-        self.detectors.insert(id, detector);
+        if let Some(detector) = staged_detector {
+            self.detectors.insert(id, detector);
+        }
         let epoch = self.epochs.get_mut(&id).unwrap();
         epoch.end = ns + coverage;
         epoch.last = ns;
@@ -628,7 +816,10 @@ impl ScreenBuffer {
     }
     /// This store's forget generation (`video::forget_generation`).
     fn forget_generation(&self) -> u64 {
-        store::locate(&self.session).map_or(0, |(root, _)| video::forget_generation(&root))
+        match &self.recorder {
+            Some(writer) => writer.forget_generation(),
+            None => store::locate(&self.session).map_or(0, |(root, _)| video::forget_generation(&root)),
+        }
     }
     /// False while `id`'s epoch waits for a busy archive: its frame is dropped and the stream kept. The wait ends when
     /// the writer has reached the begin it gave up on, or after `ARCHIVE_RETRY` (one more try).
@@ -652,6 +843,10 @@ impl ScreenBuffer {
         self.archive_wait.insert(id, (busy.clone(), std::time::Instant::now()));
         Ok(())
     }
+    #[doc(hidden)]
+    pub fn repeat_idle_fixture(&mut self, id: u32, ns: u64) -> Result<()> {
+        self.repeat_idle(id, ns)
+    }
     pub(crate) fn repeat_idle(&mut self, id: u32, ns: u64) -> Result<()> {
         // An epoch a forget closed takes no more coverage; the next changed frame starts a new one.
         let forgotten = self.forget_generation();
@@ -660,38 +855,222 @@ impl ScreenBuffer {
             self.detectors.remove(&id);
             return Ok(());
         }
-        if let Some(e) = self.epochs.get(&id) {
-            if ns.saturating_sub(e.start) >= video::SEGMENT_NS {
-                let prior = e.last;
-                if let Some(mut frame) = self
-                    .select(prior, ns)
-                    .frames
-                    .into_iter()
-                    .find(|f| f.display.id == id)
-                {
-                    frame.host_time_ns = ns;
-                    return self.push(frame);
-                }
-            }
+        let Some((e_id, e_start, e_last, e_width, e_height)) = self
+            .epochs
+            .get(&id)
+            .map(|e| (e.id, e.start, e.last, e.width, e.height))
+        else {
+            return Ok(());
+        };
+        if ns < e_last {
+            return Ok(());
         }
         let period = 1_000_000_000 / self.config.fps as u64;
         // SCK callback timestamps vary around cadence. Cover at most half a period
         // of jitter, equally for live tails, in-segment samples and rotation.
         let coverage = period + period / 2;
-        // An SCK idle callback explicitly confirms unchanged pixels. It may extend
-        // coverage; lock/sleep/error paths retire epochs before accepting callbacks.
-        let context = self.screen_context(id, ns);
-        let mut detector = self.detectors.get(&id).cloned();
-        let observation = detector.as_mut().and_then(|d|d.idle(ns, context));
-        if let Some(e) = self.epochs.get_mut(&id) {
-            if ns >= e.last {
-                video::Writer::open(&self.session)?.extend_screen_at(e.id, ns + coverage, observation.as_ref(),Some(ns))?;
-                e.end = ns + coverage;
-                e.last = ns;
-                if let Some(detector) = detector { self.detectors.insert(id, detector); }
-                self.newest.insert(id, ns);
+        if ns.saturating_sub(e_start) >= video::SEGMENT_NS {
+            // Read only display `id` from the archive (never decode other displays on multi-display setups). A read
+            // or decode that fails extends the epoch instead, as a frame missing from the buffer always did: the
+            // idle callback never fails, so the stream and its coverage are kept.
+            let last = video::at(&self.session, id, e_last).unwrap_or_else(|e| {
+                eprintln!("Screen: display {id}'s idle epoch not rotated (its last frame unread: {e:#}); its coverage is extended");
+                None
+            });
+            if let Some((seg, samples)) = last {
+                if let Some(last_sample) = samples.last() {
+                    let can_carry = last_sample.key
+                        && seg.format.width == e_width
+                        && seg.format.height == e_height
+                        && seg.fps == self.config.fps
+                        && self.native == !seg.format.parameters.is_empty();
+                    if can_carry {
+                        if let Some(display) = self.displays.get(&id).cloned() {
+                            return self.rotate_idle_keyframe(
+                                display,
+                                ns,
+                                coverage,
+                                forgotten,
+                                seg.format,
+                                last_sample.data.clone(),
+                            );
+                        }
+                    }
+                    // Non-keyframe last sample (e.g., a P-frame before idle): decode only display `id`.
+                    if let Some(display) = self.displays.get(&id).cloned() {
+                        buffer_metrics::bump(&buffer_metrics::IDLE_ROTATION_DECODES);
+                        #[cfg(target_os = "macos")]
+                        if self.native
+                            && !seg.format.parameters.is_empty()
+                            && seg.format.width % 2 == 0
+                            && seg.format.height % 2 == 0
+                        {
+                            let decoded = (|| {
+                                fault_420(0)?;
+                                let mut decoder = video::native::Decoder::new_420(&seg.format)?;
+                                let last = samples.len().checked_sub(1).context("empty recording")?;
+                                for (i, sample) in samples[..last].iter().enumerate() {
+                                    fault_420(i + 1)?;
+                                    decoder.advance(sample)?;
+                                }
+                                fault_420(last + 1)?;
+                                decoder.decode_pixel_buffer(&samples[last])
+                            })();
+                            match decoded {
+                                Ok(pixel) => {
+                                    buffer_metrics::bump(&buffer_metrics::IDLE_ROTATION_REENCODES);
+                                    return self.push_native(display, ns, &pixel);
+                                }
+                                // A 4:2:0 decode that fails (no such output, or refused midway) costs neither the rotation
+                                // nor the stream: the last frame is decoded the way that worked before it, below. Nothing
+                                // was written yet, so nothing is written twice.
+                                Err(e) => {
+                                    #[cfg(test)]
+                                    TEST_IDLE_420_FALLBACKS.with(|n| n.set(n.get() + 1));
+                                    eprintln!("Screen: display {id}'s last frame not decoded in 4:2:0 ({e:#}); decoded as before");
+                                }
+                            }
+                        }
+                        buffer_metrics::bump(&buffer_metrics::IDLE_ROTATION_RGB_ROUNDTRIPS);
+                        match decode_last_sample(&seg, &samples).and_then(|rgb| Frame::new(display, ns, seg.format.width, seg.format.height, rgb)) {
+                            Ok(frame) => {
+                                buffer_metrics::bump(&buffer_metrics::IDLE_ROTATION_REENCODES);
+                                return self.push(frame);
+                            }
+                            Err(e) => eprintln!("Screen: display {id}'s idle epoch not rotated (its last frame undecoded: {e:#}); its coverage is extended"),
+                        }
+                    }
+                }
             }
         }
+        // An SCK idle callback explicitly confirms unchanged pixels. It may extend
+        // coverage; lock/sleep/error paths retire epochs before accepting callbacks.
+        let due = self.detectors.get(&id).is_some_and(|d| d.due(ns));
+        let (staged_detector, observation) = if due {
+            let context = self.screen_context(id, ns);
+            let mut detector = self.detectors.get(&id).map(|d| {
+                buffer_metrics::bump(&buffer_metrics::DETECTOR_CLONES);
+                d.clone()
+            });
+            let observation = detector.as_mut().and_then(|d| d.idle(ns, context));
+            (detector, observation)
+        } else {
+            (None, None)
+        };
+        let writer = self.writer()?;
+        writer.extend_screen_at(e_id, ns + coverage, observation.as_ref(), Some(ns))?;
+        if let Some(e) = self.epochs.get_mut(&id) {
+            e.end = ns + coverage;
+            e.last = ns;
+        }
+        if let Some(detector) = staged_detector {
+            self.detectors.insert(id, detector);
+        }
+        self.newest.insert(id, ns);
+        Ok(())
+    }
+    /// Rotates an idle display's 60 s epoch by carrying its standalone keyframe directly into the new epoch
+    /// without decoding, RGB/YUV conversion, or lossy re-encoding.
+    fn rotate_idle_keyframe(
+        &mut self,
+        display: DisplayInfo,
+        ns: u64,
+        coverage: u64,
+        forgotten: u64,
+        format: video::Format,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let (width, height) = (format.width, format.height);
+        if self.guard.as_ref().is_some_and(|g| !g(width as usize * height as usize * 3)) {
+            self.close_epochs()?;
+            anyhow::bail!("screen recording below disk floor");
+        }
+        let id = display.id;
+        if self.newest.get(&id).is_some_and(|latest| ns <= *latest) {
+            return Ok(());
+        }
+        if !self.archive_ready(id) {
+            return Ok(());
+        }
+        let writer = self.writer()?;
+        if let Some(old) = self.epochs.remove(&id) {
+            writer.close_at(old.id, ns)?;
+        }
+        let sid = match writer.begin(
+            &geometry(&display),
+            &format,
+            ns,
+            heimdall_archive::wall_ns(),
+            self.config.fps,
+        ) {
+            Ok(sid) => sid,
+            Err(e) => return self.archive_busy(id, e),
+        };
+        let sample = video::Sample {
+            host_ns: ns,
+            end_ns: ns + coverage,
+            key: true,
+            data,
+        };
+        let due = self.detectors.get(&id).is_some_and(|d| d.due(ns));
+        let (staged_detector, observation) = if due {
+            let context = self.screen_context(id, ns);
+            let mut detector = self.detectors.get(&id).map(|d| {
+                buffer_metrics::bump(&buffer_metrics::DETECTOR_CLONES);
+                d.clone()
+            });
+            let obs = detector
+                .as_mut()
+                .and_then(|d| d.idle(ns, context.clone()))
+                .unwrap_or(Observation {
+                    context,
+                    change: heimdall_archive::timeline::ScreenChange::Unchanged,
+                });
+            (detector, Some(obs))
+        } else {
+            let context = self
+                .detectors
+                .get(&id)
+                .map(|d| d.context().clone())
+                .unwrap_or_default();
+            (
+                None,
+                Some(Observation {
+                    context,
+                    change: heimdall_archive::timeline::ScreenChange::Unchanged,
+                }),
+            )
+        };
+        if let Err(e) = writer.append_screen(sid, &sample, observation.as_ref()) {
+            if forgotten != writer.forget_generation() {
+                self.detectors.remove(&id);
+                return Ok(());
+            }
+            return Err(e);
+        }
+        buffer_metrics::bump(&buffer_metrics::IDLE_ROTATION_CARRYOVERS);
+        if let Some(detector) = staged_detector {
+            self.detectors.insert(id, detector);
+        }
+        self.epochs.insert(
+            id,
+            Epoch {
+                id: sid,
+                start: ns,
+                last: ns,
+                end: ns + coverage,
+                width,
+                height,
+                fps: self.config.fps,
+                forgotten,
+                #[cfg(target_os = "macos")]
+                encoder: None,
+                #[cfg(target_os = "macos")]
+                format,
+            },
+        );
+        self.newest.insert(id, ns);
+        self.displays.insert(id, display);
         Ok(())
     }
     fn screen_context(&self, id:u32, ns:u64)->ScreenContext {
@@ -763,9 +1142,9 @@ impl ScreenBuffer {
         self.invalidation_generation += 1;
         self.detectors.remove(&id);
         if let Some(e) = self.epochs.remove(&id) {
-            let writer = video::Writer::open(&self.session);
-            if let Ok(w) = writer {
+            if let Ok(w) = self.writer() {
                 let _ = w.close(e.id);
+                buffer_metrics::bump(&buffer_metrics::GAP_WRITES);
                 let _ = w.gap(id, capture::host_now_ns(), "display unavailable");
             }
         }
@@ -811,6 +1190,41 @@ impl Drop for ScreenBuffer {
             let _ = self.close_epochs();
         }
     }
+}
+/// Tests only: an idle rotation's 4:2:0 decode fails at `step` (0: creating its decoder; n: its n-th sample).
+#[cfg(all(test, target_os = "macos"))]
+thread_local!(static TEST_FAIL_420_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) });
+/// Tests only: idle rotations that fell back from 4:2:0 to the RGB decode.
+#[cfg(all(test, target_os = "macos"))]
+thread_local!(static TEST_IDLE_420_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(target_os = "macos")]
+fn fault_420(step: usize) -> Result<()> {
+    #[cfg(test)]
+    if TEST_FAIL_420_AT.with(|f| f.get()) == Some(step) {
+        anyhow::bail!("test: no 4:2:0 output at step {step}");
+    }
+    let _ = step;
+    Ok(())
+}
+fn decode_last_sample(segment: &video::Segment, samples: &[video::Sample]) -> Result<Vec<u8>> {
+    if segment.format.parameters.is_empty() {
+        return image_decode(&samples.last().context("empty recording")?.data);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut decoder = video::native::Decoder::new(&segment.format)?;
+        let mut rgb = Vec::new();
+        for (i, sample) in samples.iter().enumerate() {
+            if i + 1 == samples.len() {
+                rgb = decoder.decode(sample)?;
+            } else {
+                decoder.advance(sample)?;
+            }
+        }
+        Ok(rgb)
+    }
+    #[cfg(not(target_os = "macos"))]
+    anyhow::bail!("HEVC frame decoding requires macOS")
 }
 fn geometry(d: &DisplayInfo) -> video::Geometry {
     video::Geometry {
@@ -1039,6 +1453,33 @@ mod tests {
         assert!(!segments[0].closed && segments[0].start_ns == 400_000_000);
         assert_eq!(b.frame_count(), 1);
     }
+    /// A pause (the screen locked, the Mac asleep) ends the capture generation once (macos.rs): one gap per display,
+    /// with its reason, every epoch closed. The pause's later ticks and the old path's second `set_displays(vec![])`
+    /// write nothing more (before 15 Dec each pause wrote a second "capture generation ended" gap per display, and
+    /// every tick while paused opened the archive's writer again).
+    #[test]
+    fn a_pause_writes_one_gap_per_display_and_a_held_pause_writes_none() {
+        let mut b = ScreenBuffer::new(Default::default()).unwrap();
+        let (root, name) = store::locate(&b.session).unwrap();
+        b.set_displays(vec![frame(1, 0, 8).display, frame(2, 0, 8).display]);
+        b.push(frame(1, 0, 8)).unwrap();
+        b.push(frame(2, 0, 9)).unwrap();
+        for _ in 0..3 {
+            b.finish("screen locked").unwrap();
+        }
+        b.set_displays(vec![]);
+        assert_eq!(b.display_count(), 0);
+        let session = store::find_session(&store::read_index(&root).unwrap(), &name).unwrap().unwrap();
+        assert!(heimdall_archive::live::Queue::shared(&root).unwrap().settle(std::time::Duration::from_secs(30)));
+        let segments = video::segments(&root, session).unwrap();
+        assert_eq!(segments.len(), 2);
+        assert!(segments.iter().all(|s| s.closed), "every epoch closed");
+        let db = store::read_index(&root).unwrap();
+        let gaps: Vec<(u32, String)> = db.prepare("SELECT display,reason FROM video_gaps WHERE session=?1 ORDER BY display,host_ns").unwrap()
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(gaps, vec![(1, "screen locked".to_owned()), (2, "screen locked".to_owned())]);
+    }
     #[test]
     fn idle_coverage_is_durable_without_duplicate_blobs_and_segments_rotate() {
         let mut b = ScreenBuffer::new(Default::default()).unwrap();
@@ -1163,5 +1604,46 @@ mod tests {
         let blue = px(80, 90);
         // The last frame's red (130; the one before had 90), with the decoder's usual shift on saturated colour.
         assert!(blue[0] > 110 && blue[2] > 180, "last frame's colour {blue:?}");
+    }
+
+    /// Capture correctness (15 Dec, after the 4:2:0 idle rotation): an idle epoch whose last frame is a P-frame rotates
+    /// by decoding that frame in 4:2:0. A decode that fails there, at its decoder, midway or at the last frame, still
+    /// rotates the epoch, through the RGB decode that worked before it: one new epoch, never two, with its pixels.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_idle_rotation_whose_420_decode_fails_still_rotates_through_rgb() {
+        const S: u64 = 1_000_000_000;
+        const MS: u64 = 1_000_000;
+        // None: the 4:2:0 decode; 0: its decoder; 2: the second frame's advance; 3: the last frame's decode.
+        for fault in [None, Some(0), Some(2), Some(3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut b = ScreenBuffer::recording(ScreenConfig { fps: 5, ..Default::default() }, dir.path().join("session-idle-420")).unwrap();
+            let d = DisplayInfo { id: 1, x: 0., y: 0., width: 256, height: 144 };
+            b.set_displays(vec![d.clone()]);
+            // Slightly changing frames, so the encoder's frames after the first are P-frames, not scene cuts.
+            for (i, v) in [186u8, 188, 190].into_iter().enumerate() {
+                b.push(Frame::new(d.clone(), i as u64 * 200 * MS, 128, 72, vec![v; 128 * 72 * 3]).unwrap()).unwrap();
+            }
+            let (_, recorded) = video::at(&b.session, 1, 400 * MS).unwrap().unwrap();
+            assert_eq!(recorded.len(), 3, "{fault:?}");
+            assert!(!recorded.last().unwrap().key, "{fault:?}: the fixture needs a P-frame last (no carry-over)");
+            TEST_FAIL_420_AT.with(|f| f.set(fault));
+            TEST_IDLE_420_FALLBACKS.with(|n| n.set(0));
+            b.repeat_idle(1, 30 * S).unwrap();
+            b.repeat_idle(1, 60 * S + 400 * MS).unwrap();
+            TEST_FAIL_420_AT.with(|f| f.set(None));
+            assert_eq!(TEST_IDLE_420_FALLBACKS.with(|n| n.get()), fault.is_some() as usize, "{fault:?}");
+            b.finish("fixture done").unwrap();
+            let (root, name) = store::locate(&b.session).unwrap();
+            video::visible(&root);
+            let db = store::read_index(&root).unwrap();
+            let session = store::find_session(&db, &name).unwrap().unwrap();
+            let segments = video::segments(&root, session).unwrap();
+            assert_eq!(segments.iter().map(|s| s.start_ns).collect::<Vec<_>>(), vec![0, 60 * S + 400 * MS], "{fault:?}: rotated once");
+            let rotated = segments.last().unwrap();
+            let image = video::Frames::default().rgb(&root, session, rotated.id, 60 * S + 400 * MS, &mut || true).unwrap();
+            let px = image.get_pixel(64, 36).0;
+            assert!(px.iter().all(|c| *c > 160), "{fault:?}: the rotated epoch shows the last frame: {px:?}");
+        }
     }
 }

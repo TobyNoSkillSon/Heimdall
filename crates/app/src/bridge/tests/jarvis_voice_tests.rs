@@ -1,4 +1,4 @@
-//! Bug note 2026-10-30T18-42-08 and with Listening off he heard "a default voice", not Jarvis.
+//! Bug note 2026-10-30T18-42-08 and Toby, 31 Oct 23:4x: with Listening off he heard "a default voice", not Jarvis.
 //! Opt-in (loads the 27 GB Drama 3 sidecar; about 90 s; never plays a sound):
 //!
 //! `HEIMDALL_JARVIS_LIVE=1 cargo test -p app --bin heimdall jarvis_voice -- --ignored --nocapture`
@@ -12,7 +12,7 @@
 use super::speech::LazySynth;
 use crate::speech_voice::{Route, Voices};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicU16, Arc, Mutex};
+use std::sync::{atomic::AtomicU16, Arc};
 
 const LINE: &str = "Two ads close tomorrow: interLAN in Poznań and 7Technology in Warsaw. Tick the ones you want on the page and press Done.";
 const JARVIS_MIN: f32 = 0.55;
@@ -68,9 +68,9 @@ fn jarvis_voice_with_listening_off_is_really_jarvis() {
     let drama3 = speak::drama3::Service::new(models.join("drama3"));
     crate::drama3_verify::install(&drama3, models.join("parakeet-ultra")).unwrap();
     let voices = Arc::new(Voices::new(&models));
-    assert_eq!(voices.route(), Route::Jarvis, "User's choice: Jarvis");
+    assert_eq!(voices.route(), Route::Jarvis, "Toby's choice: Jarvis");
     let mut synth = LazySynth {
-        drama3: Some(drama3.clone()), session, models: models.join("supertonic-3"), model: Arc::new(Mutex::new(None)), backend: String::new(),
+        drama3: Some(drama3.clone()), session,
         record: None, speed: Arc::new(AtomicU16::new(100)), sample: None, voices: Some(voices.clone()),
     };
     let mut net = speakers::embedding::ReDimNet::load(&models.join("speakers/ReDimNet2B6.onnx")).unwrap();
@@ -115,7 +115,7 @@ efficient. The full test suite ran once, and nothing failed that does not also f
 for now.";
 
 /// Install 1 Nov (Rust engine the default): the installed bundle's engine says a long reply as the app streams it, and
-/// playback at the user's speed is simulated from each packet's arrival: which engine loaded, first audio, every gap.
+/// playback at Toby's speed is simulated from each packet's arrival: which engine loaded, first audio, every gap.
 /// `HEIMDALL_JARVIS_LIVE=1 HEIMDALL_JARVIS_OUT=<dir> cargo test -p app --bin heimdall jarvis_long -- --ignored --nocapture`
 #[test]
 #[ignore = "loads Jarvis (27 GB); opt-in with HEIMDALL_JARVIS_LIVE=1"]

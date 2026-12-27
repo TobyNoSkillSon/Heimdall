@@ -1,13 +1,13 @@
 //! ---- islands1204 ---- What a task's Claude session is really doing, from T3's own provider event log.
 //!
-//! "We should never have islands disappearing, or tasks not notifying you when they finish."
-//! A delegated task was closed twice while it worked. Its Claude session ran background readers;
+//! Toby, 4 Dec 19:17: "We should never have islands disappearing, or tasks not notifying you when they finish."
+//! The Konin task (mcp:ac208002, 4 Dec) was closed twice while it worked. Its Claude session ran background readers;
 //! when the last two finished a moment apart, the Claude Agent SDK answered the first notification with a `result`
 //! ("One reader, batch 4, is still running.") and at once began another turn for the second one. T3 ended its run
 //! about ten seconds after that `result` and opened none for the turn that followed, so T3 showed the thread
 //! completed with nothing pending while the agent kept working. Heimdall delivered the progress line as the task's
 //! result, archived the thread (which closes the session: `query.close` 30 s later), and the island left a minute
-//! after; the turn's real end (the last check, then the report written) was cut off or never told.
+//! after; the turn's real end (the shortlist checked, at 19:06 the report written) was cut off or never told.
 //!
 //! T3 writes every SDK message of a Claude thread to `<T3 data>/logs/provider/events.<thread>.log`, one line each:
 //! `[<time>] NTIVE: {"provider":"claudeAgent",…,"event":{"direction":…,"payload":{…}}}`. Read-only, the tail only.
@@ -43,7 +43,7 @@ pub struct Session {
     /// When the current turn began (the first event after the last `result`), while `busy`.
     pub busy_since: Option<u64>,
     /// When the session was closed while a turn was under way, if nothing started and no `result` came since: T3 closes a Claude session about 30 s after it ends the run, so a turn it opened no run for is cut off
-    /// there (seen twice in one task; the archive was not the cause). Heimdall resumes such a task.
+    /// there (the Konin task at 17:09:41 and 19:06:48; the archive was not the cause). Heimdall resumes such a task.
     pub cut: Option<u64>,
 }
 
@@ -86,7 +86,7 @@ pub fn read(t3_data: &Path, thread: &str) -> Option<Session> {
     Some(parse(body))
 }
 
-/// The time at the start of a log line (`[2026-11-02T18:05:44.769Z] …`), in ms since the epoch.
+/// The time at the start of a log line (`[2026-12-04T18:05:44.769Z] …`), in ms since the epoch.
 fn line_ms(line: &str) -> Option<u64> {
     let stamp = line.strip_prefix('[')?.split(']').next()?;
     chrono::DateTime::parse_from_rfc3339(stamp).ok().map(|t| t.timestamp_millis().max(0) as u64)
@@ -163,70 +163,70 @@ mod tests {
     fn line(at: &str, dir: &str, payload: &str) -> String {
         format!("[{at}] NTIVE: {{\"provider\":\"claudeAgent\",\"kind\":\"protocol\",\"event\":{{\"direction\":\"{dir}\",\"stage\":\"decoded\",\"payload\":{payload}}}}}\n")
     }
-    /// A task's log as recorded: the `result` "Waiting on the last one", then the SDK's next
+    /// The Konin task's log at 19:05–19:06 local, 4 Dec: the `result` "Waiting on the last one", then the SDK's next
     /// turn (init, requesting, a command, the agent's words) with no `result` yet. T3 showed it completed.
-    fn cut_turn_tail() -> String {
+    fn konin_tail() -> String {
         [
-            line("2026-11-02T18:05:43.661Z", "incoming", r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#),
-            line("2026-11-02T18:05:44.764Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Three of the four label batches are done. Waiting on the last one."}]},"parent_tool_use_id":null}"#),
-            line("2026-11-02T18:05:44.769Z", "incoming", r#"{"type":"result","subtype":"success","result":"Three of the four label batches are done. Waiting on the last one."}"#),
-            line("2026-11-02T18:05:44.776Z", "incoming", r#"{"type":"system","subtype":"init"}"#),
-            line("2026-11-02T18:05:44.777Z", "incoming", r#"{"type":"system","subtype":"status","status":"requesting"}"#),
-            line("2026-11-02T18:05:53.434Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]},"parent_tool_use_id":null}"#),
-            line("2026-11-02T18:06:06.910Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Then writing the report spec."}]},"parent_tool_use_id":null}"#),
+            line("2026-12-04T18:05:43.661Z", "incoming", r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#),
+            line("2026-12-04T18:05:44.764Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Three of the four label batches are done. Waiting on the last one."}]},"parent_tool_use_id":null}"#),
+            line("2026-12-04T18:05:44.769Z", "incoming", r#"{"type":"result","subtype":"success","result":"Three of the four label batches are done. Waiting on the last one."}"#),
+            line("2026-12-04T18:05:44.776Z", "incoming", r#"{"type":"system","subtype":"init"}"#),
+            line("2026-12-04T18:05:44.777Z", "incoming", r#"{"type":"system","subtype":"status","status":"requesting"}"#),
+            line("2026-12-04T18:05:53.434Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]},"parent_tool_use_id":null}"#),
+            line("2026-12-04T18:06:06.910Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Then writing the report spec."}]},"parent_tool_use_id":null}"#),
         ]
         .concat()
     }
     fn ms(at: &str) -> u64 { line_ms(&format!("[{at}]")).unwrap() }
-    fn log_closed(log: &str) -> String { format!("{log}{}", line("2026-11-02T16:01:19.202Z", "outgoing", r#"{"type":"query.close"}"#)) }
+    fn log_closed(log: &str) -> String { format!("{log}{}", line("2026-12-04T16:01:19.202Z", "outgoing", r#"{"type":"query.close"}"#)) }
 
     /// Islands1204: the turn after a `result` is a live turn, whatever T3 shows; its later `result` is the reply.
     #[test]
     fn a_turn_after_the_last_result_is_live() {
-        let s = parse(&cut_turn_tail());
+        let s = parse(&konin_tail());
         assert!(s.busy && !s.closed, "{s:?}");
-        assert_eq!(s.busy_since, Some(ms("2026-11-02T18:05:44.776Z")));
-        assert!(s.live(ms("2026-11-02T18:06:17.477Z")), "live when T3 ended its run");
-        assert!(!s.live(ms("2026-11-02T18:06:06.910Z") + LIVE_MS), "not for good");
+        assert_eq!(s.busy_since, Some(ms("2026-12-04T18:05:44.776Z")));
+        assert!(s.live(ms("2026-12-04T18:06:17.477Z")), "live when T3 ended its run");
+        assert!(!s.live(ms("2026-12-04T18:06:06.910Z") + LIVE_MS), "not for good");
         // The turn ends with its own result: no longer live, and its words are the reply T3 never recorded.
-        let done = cut_turn_tail() + &line("2026-11-02T18:06:50.000Z", "incoming", r#"{"type":"result","subtype":"success","result":"The report is at reports/atlas-2026-12-04.html."}"#);
+        let done = konin_tail() + &line("2026-12-04T18:06:50.000Z", "incoming", r#"{"type":"result","subtype":"success","result":"The report is at reports/konin-2026-12-04.html."}"#);
         let s = parse(&done);
-        assert!(!s.busy && !s.live(ms("2026-11-02T18:06:51Z")), "{s:?}");
-        assert_eq!(s.result_after(ms("2026-11-02T18:06:17.477Z")), Some("The report is at reports/atlas-2026-12-04.html."));
-        assert_eq!(s.result_after(ms("2026-11-02T18:07:00Z")), None);
+        assert!(!s.busy && !s.live(ms("2026-12-04T18:06:51Z")), "{s:?}");
+        assert_eq!(s.result_after(ms("2026-12-04T18:06:17.477Z")), Some("The report is at reports/konin-2026-12-04.html."));
+        assert_eq!(s.result_after(ms("2026-12-04T18:07:00Z")), None);
     }
 
     /// A genuine final: the `result`, then only Heimdall's archive closing the session. Not live, nothing after it.
     #[test]
     fn a_final_result_then_close_is_not_live() {
         let log = [
-            line("2026-11-02T16:00:43.602Z", "incoming", r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"OK"}]},"parent_tool_use_id":null}"#),
-            line("2026-11-02T16:00:48.422Z", "incoming", r#"{"type":"result","subtype":"success","result":"I found 384 log files."}"#),
+            line("2026-12-04T16:00:43.602Z", "incoming", r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"OK"}]},"parent_tool_use_id":null}"#),
+            line("2026-12-04T16:00:48.422Z", "incoming", r#"{"type":"result","subtype":"success","result":"I found 384 job offers."}"#),
         ]
         .concat();
         let s = parse(&log);
-        assert!(!s.busy && !s.live(ms("2026-11-02T16:00:49Z")), "{s:?}");
+        assert!(!s.busy && !s.live(ms("2026-12-04T16:00:49Z")), "{s:?}");
         let s = parse(&log_closed(&log));
-        assert!(s.closed && !s.live(ms("2026-11-02T16:01:20Z")));
+        assert!(s.closed && !s.live(ms("2026-12-04T16:01:20Z")));
         assert_eq!(parse(&log_closed(&log)).cut, None, "a close after the final result cuts nothing");
         // A turn cut off by the close is not live, and it says when it was cut.
-        let cut = cut_turn_tail() + &line("2026-11-02T18:06:48.223Z", "outgoing", r#"{"type":"query.close"}"#);
+        let cut = konin_tail() + &line("2026-12-04T18:06:48.223Z", "outgoing", r#"{"type":"query.close"}"#);
         let s = parse(&cut);
-        assert!(!s.live(ms("2026-11-02T18:06:49Z")) && s.cut == Some(ms("2026-11-02T18:06:48.223Z")), "{s:?}");
+        assert!(!s.live(ms("2026-12-04T18:06:49Z")) && s.cut == Some(ms("2026-12-04T18:06:48.223Z")), "{s:?}");
         // A result logged just after the close: nothing was cut.
-        let late = cut_turn_tail() + &line("2026-11-02T18:06:48.223Z", "outgoing", r#"{"type":"query.close"}"#)
-            + &line("2026-11-02T18:06:48.300Z", "incoming", r#"{"type":"result","subtype":"success","result":"Done."}"#);
+        let late = konin_tail() + &line("2026-12-04T18:06:48.223Z", "outgoing", r#"{"type":"query.close"}"#)
+            + &line("2026-12-04T18:06:48.300Z", "incoming", r#"{"type":"result","subtype":"success","result":"Done."}"#);
         assert_eq!(parse(&late).cut, None);
         // Background commands alone (a waiter, a server) are no cut and no live work.
         let waiter = [
-            line("2026-11-02T10:00:00Z", "incoming", r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"wait for the phone"}]}"#),
-            line("2026-11-02T10:00:05Z", "incoming", r#"{"type":"result","subtype":"success","result":"Switch Developer Mode on."}"#),
-            line("2026-11-02T10:00:35Z", "outgoing", r#"{"type":"query.close"}"#),
+            line("2026-12-04T10:00:00Z", "incoming", r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"wait for the phone"}]}"#),
+            line("2026-12-04T10:00:05Z", "incoming", r#"{"type":"result","subtype":"success","result":"Switch Developer Mode on."}"#),
+            line("2026-12-04T10:00:35Z", "outgoing", r#"{"type":"query.close"}"#),
         ].concat();
         let s = parse(&waiter);
-        assert!(s.cut.is_none() && s.background == 0 && !s.live(ms("2026-11-02T10:00:06Z")), "{s:?}");
+        assert!(s.cut.is_none() && s.background == 0 && !s.live(ms("2026-12-04T10:00:06Z")), "{s:?}");
         // Resumed: a new prompt clears it.
-        let resumed = cut + &line("2026-11-02T18:07:30.000Z", "outgoing", r#"{"type":"prompt.offer"}"#);
+        let resumed = cut + &line("2026-12-04T18:07:30.000Z", "outgoing", r#"{"type":"prompt.offer"}"#);
         assert_eq!(parse(&resumed).cut, None);
     }
 
@@ -235,15 +235,15 @@ mod tests {
     #[test]
     fn background_tasks_and_sub_agents() {
         let log = [
-            line("2026-11-02T16:05:32.000Z", "incoming", r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent","description":"Read Atlas batch 04"},{"task_id":"b1","task_type":"local_bash","description":"preview server"}]}"#),
-            line("2026-11-02T16:06:21.965Z", "incoming", r#"{"type":"result","subtype":"success","result":"The readers are still working."}"#),
-            line("2026-11-02T16:06:30.000Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"reading"}]},"parent_tool_use_id":"toolu_1"}"#),
+            line("2026-12-04T16:05:32.000Z", "incoming", r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent","description":"Read Konin batch 04"},{"task_id":"b1","task_type":"local_bash","description":"preview server"}]}"#),
+            line("2026-12-04T16:06:21.965Z", "incoming", r#"{"type":"result","subtype":"success","result":"The readers are still working."}"#),
+            line("2026-12-04T16:06:30.000Z", "incoming", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"reading"}]},"parent_tool_use_id":"toolu_1"}"#),
         ]
         .concat();
         let s = parse(&log);
-        assert!(!s.busy && s.background == 1 && s.live(ms("2026-11-02T16:07:00Z")), "{s:?}");
-        let s = parse(&(log.clone() + &line("2026-11-02T16:08:00.000Z", "incoming", r#"{"type":"system","subtype":"init"}"#)
-            + &line("2026-11-02T16:08:00.010Z", "incoming", r#"{"type":"result","subtype":"success","result":""}"#)));
+        assert!(!s.busy && s.background == 1 && s.live(ms("2026-12-04T16:07:00Z")), "{s:?}");
+        let s = parse(&(log.clone() + &line("2026-12-04T16:08:00.000Z", "incoming", r#"{"type":"system","subtype":"init"}"#)
+            + &line("2026-12-04T16:08:00.010Z", "incoming", r#"{"type":"result","subtype":"success","result":""}"#)));
         assert_eq!(s.result.as_ref().map(|r| r.1.as_str()), Some("The readers are still working."));
     }
 
@@ -253,9 +253,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs/provider");
         std::fs::create_dir_all(&logs).unwrap();
-        std::fs::write(logs.join("events.mcp-5e1f00aa-1162.log"), cut_turn_tail()).unwrap();
+        std::fs::write(logs.join("events.mcp-ac208002-1162.log"), konin_tail()).unwrap();
         std::fs::write(logs.join("events.thread-delegated-task-command-3amcp-3abf58-3adel-a77.log"), "").unwrap();
-        assert!(read(dir.path(), "mcp:5e1f00aa-1162").is_some_and(|s| s.busy));
+        assert!(read(dir.path(), "mcp:ac208002-1162").is_some_and(|s| s.busy));
         assert!(log_path(dir.path(), "thread:delegated-task-command%3Amcp%3Abf58%3Adel-a77").is_some());
         assert!(read(dir.path(), "mcp:gone").is_none());
     }

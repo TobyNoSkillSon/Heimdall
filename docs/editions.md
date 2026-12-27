@@ -17,7 +17,7 @@ Code: `crates/app/src/edition.rs` (`edition::PUBLIC`, `NAME`, `BUNDLE_ID`, `VERS
 | Output | `dist/public/Heimdall Alpha.app` | `dist/Heimdall.app` |
 | Name, bundle ID | Heimdall Alpha, `com.tobynoskillson.heimdall` (`heimdall_home::PUBLIC_ID`) | Heimdall, `dev.heimdall.app` (`heimdall_home::PERSONAL_ID`) |
 | Cargo | `--no-default-features --features app/public,app/relay-only` (from 0.2; `bundle.sh --legacy-agent` drops `relay-only`) | default features (`friends`): plain `cargo build`, `cargo test` |
-| Built-in voice | Phonon S only | Drama 3 (default), Supertonic, Phonon S |
+| Built-in voice | Phonon S only | Drama 3 (default), Phonon S |
 | Models | small ones bundled; the rest download on first run ([models.md](models.md)) | all bundled |
 | Python | none | the Drama 3 voice runtime |
 | Info.plist `HeimdallEdition` | `public` | `personal` |
@@ -55,7 +55,7 @@ Code: `crates/app/src/edition.rs` (`edition::PUBLIC`, `NAME`, `BUNDLE_ID`, `VERS
 | Area | Public edition | Where |
 |---|---|---|
 | Voice | Phonon S. A saved Drama 3 or Supertonic choice speaks with Phonon S; the voice-bank fill does not start | `crates/app/src/speech_voice.rs`, `voice_bank.rs` |
-| Speaking menu | Drama 3 only where its model is installed; Supertonic only while it is the saved choice | `crates/ui/src/mac/speaking_menu.rs` |
+| Speaking menu | Drama 3 only where its model is installed | `crates/ui/src/mac/speaking_menu.rs` |
 | Turn detection | the stock Smart Turn on the CPU (`turn_backend` default `cpu`) | `crates/app/src/settings.rs` |
 | Agent prompt, task prompt and compaction text | the general text, as in the personal edition | `crates/agent/prompt/` |
 | Islands planner prompt | the public version | `crates/app/prompt/public/` |

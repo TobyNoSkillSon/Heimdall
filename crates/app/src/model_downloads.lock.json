@@ -146,110 +146,50 @@
    ]
   },
   {
-   "id": "decider-4bit",
+   "id": "decider-v13",
    "title": "Decider",
    "files": [
     {
-     "path": "decide/d1/d1-2B-heimdall-v8-4bit/config.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/int4/config.json",
-     "sha256": "ca5deabb4f3412e37ccd7181f4852f3f15d3accb211813295d30ea75016c0da0",
-     "bytes": 2661
+     "path": "decide/d1/mmbert-heimdall-v13/calibration.json",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/calibration.json",
+     "sha256": "59d2de9cb9228d73f5c2edd71c816e703a555a2aca3bcff008be24b3b42ebf0f",
+     "bytes": 134
     },
     {
-     "path": "decide/d1/d1-2B-heimdall-v8-4bit/tokenizer.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/tokenizer.json",
-     "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
-     "bytes": 17908258
+     "path": "decide/d1/mmbert-heimdall-v13/config.json",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/config.json",
+     "sha256": "47b40fd2e1df8299426dd5f4bb18c28f028cfafcb51b73645f83e596d187eb37",
+     "bytes": 1188
     },
     {
-     "path": "decide/d1/d1-2B-heimdall-v8-4bit/tokenizer_config.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/tokenizer_config.json",
-     "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
-     "bytes": 623
+     "path": "decide/d1/mmbert-heimdall-v13/layout.json",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/layout.json",
+     "sha256": "6a77f2c40d6bbb39dac5cc5b1d5af68f3498bebc9e512eaca512d67b79a91f87",
+     "bytes": 48241
     },
     {
-     "path": "decide/d1/d1-2B-heimdall-v8-4bit/calibration.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/int4/calibration.json",
-     "sha256": "d640a36a259af38e8089fc14934f40ec2797710aab8193b177ccbe56a8f7e591",
-     "bytes": 5364
+     "path": "decide/d1/mmbert-heimdall-v13/manifest.json",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/manifest.json",
+     "sha256": "694a65816d95757e6350f76a6eb975a6ade58181db8f40b70d6fcc476ad28cf2",
+     "bytes": 565
     },
     {
-     "path": "decide/d1/d1-2B-heimdall-v8-4bit/model.safetensors",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/int4/model.safetensors",
-     "sha256": "745bef936b66a9e56903acb7815a135291f59c6bbd3e2f9915efb606c9e7d40a",
-     "bytes": 1349902795
-    }
-   ]
-  },
-  {
-   "id": "decider-8bit",
-   "title": "Decider",
-   "files": [
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6-8bit/config.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/int8/config.json",
-     "sha256": "22aa15d8386bc8f2ca1fcfe12b3ee3b28d9a6dc9fdf3001d9eed3e2b3db2a2e4",
-     "bytes": 2661
+     "path": "decide/d1/mmbert-heimdall-v13/tokenizer.json",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/tokenizer.json",
+     "sha256": "197d4cc5406ee12cc50c8b5511f2393cc32d9db321545979ce041c1199178356",
+     "bytes": 17525329
     },
     {
-     "path": "decide/d1/d1-2B-heimdall-v6-8bit/tokenizer.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/tokenizer.json",
-     "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
-     "bytes": 17908258
+     "path": "decide/d1/mmbert-heimdall-v13/emb.bin",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/emb.bin",
+     "sha256": "503fbda4355a25d94329a4fa4fbcf2abd108c31a341c83007452e02b2f9b5c1a",
+     "bytes": 197120016
     },
     {
-     "path": "decide/d1/d1-2B-heimdall-v6-8bit/tokenizer_config.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/tokenizer_config.json",
-     "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
-     "bytes": 623
-    },
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6-8bit/calibration.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/int8/calibration.json",
-     "sha256": "aa77df5c2b83a3fc29b43ddde357ff058786c7ba4b712ac518ca1d5e9b7f7f3b",
-     "bytes": 5145
-    },
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6-8bit/model.safetensors",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/int8/model.safetensors",
-     "sha256": "a43d2e9582c864ec54cc89fa1fb181d2886a84ce585abac2597ccb76e7ddd830",
-     "bytes": 2083038047
-    }
-   ]
-  },
-  {
-   "id": "decider-16bit",
-   "title": "Decider",
-   "files": [
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6/config.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/bf16/config.json",
-     "sha256": "22761e88c77970e5c34b6b0ea49dbbffcfdb1be344b6e1e838fdf0b06b0c3083",
-     "bytes": 2519
-    },
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6/tokenizer.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/tokenizer.json",
-     "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
-     "bytes": 17908258
-    },
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6/tokenizer_config.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/tokenizer_config.json",
-     "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
-     "bytes": 623
-    },
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6/calibration.json",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/bf16/calibration.json",
-     "sha256": "aa77df5c2b83a3fc29b43ddde357ff058786c7ba4b712ac518ca1d5e9b7f7f3b",
-     "bytes": 5145
-    },
-    {
-     "path": "decide/d1/d1-2B-heimdall-v6/model.safetensors",
-     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/bf16/model.safetensors",
-     "sha256": "fbce75a24aea002795e9714cf3a45e0689cf10da1675453dde1ec231f9ba3449",
-     "bytes": 3457633625
+     "path": "decide/d1/mmbert-heimdall-v13/trunk.bin",
+     "url": "https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/trunk.bin",
+     "sha256": "047d1cdd4f3e4eec512362f9cbf4d60cfd9af17743f20c3a32b7f7e5cf3936ba",
+     "bytes": 120493256
     }
    ]
   },
@@ -346,36 +286,6 @@
      "url": "https://huggingface.co/google/embeddinggemma-2/resolve/914f7f89142e33e77833254d9c9b90c3cef7303b/model.safetensors",
      "sha256": "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
      "bytes": 1488915288
-    }
-   ]
-  },
-  {
-   "id": "reranker",
-   "title": "Qwen3-Reranker-0.6B",
-   "files": [
-    {
-     "path": "qwen3-reranker-0.6b/config.json",
-     "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/config.json",
-     "sha256": "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0",
-     "bytes": 727
-    },
-    {
-     "path": "qwen3-reranker-0.6b/tokenizer.json",
-     "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/tokenizer.json",
-     "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
-     "bytes": 11422654
-    },
-    {
-     "path": "qwen3-reranker-0.6b/tokenizer_config.json",
-     "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/tokenizer_config.json",
-     "sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
-     "bytes": 9706
-    },
-    {
-     "path": "qwen3-reranker-0.6b/model.safetensors",
-     "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/model.safetensors",
-     "sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b",
-     "bytes": 1191588280
     }
    ]
   }

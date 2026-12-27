@@ -1,25 +1,27 @@
 //! Echo guard (night 23 Oct; bug notes 22 Oct 23:26 and 23:40): through speakers the microphone hears Heimdall's own
-//! replies, not only its acks. On build 996f5e3 a reply came back as "Mic · the user", cut Heimdall off as a barge-in and
+//! replies, not only its acks. On build 996f5e3 a reply came back as "Mic · Toby", cut Heimdall off as a barge-in and
 //! woke the agent with its own words; each echo then played a new ack, which echoed too (the 23:40 loop).
 //!
 //! Apple's echo cancellation removes most of it while Heimdall speaks on speakers (capture's `set_echo_cancellation`,
-//! driven by `bridge::echo_cancel`). This is the backup layer the user asked for (22 Oct 23:28): the words on his
+//! driven by `bridge::echo_cancel`). This is the backup layer Toby asked for (22 Oct 23:28): the words on his
 //! microphone are compared with the text Heimdall was playing at that moment, fuzzily, because the echo comes back
 //! misheard ("a quick ack" as "a quick act", "set off a wake" as "set off away").
 //!
 //! - Only what played through speakers counts (`SpeechPolicy::played`, sentence by sentence as the speaker starts it,
 //!   with the route read then). Through headphones and AirPods nothing is ever dropped.
 //! - Only words heard while that sentence sounded, from `LEAD_NS` before its start to `TAIL_NS` after its end, can be
-//!   echo; the user repeating Heimdall later is his.
+//!   echo; Toby repeating Heimdall later is his.
 //! - The heard words are aligned with the played words (a local alignment that allows misheard, missing and extra
-//!   words). Matched and misheard words are echo; two or more extra words in a row are the user talking over it. A word
+//!   words). Matched and misheard words are echo; two or more extra words in a row are Toby talking over it. A word
 //!   misheard as two (the name heard as two short words) or two run together match too (23 Oct 17:34, 17:35).
-//! - Each played word is echoed at most once: the user repeating what Heimdall just said is his (23 Oct 17:35:35).
+//! - Each played word is echoed at most once: Toby repeating what Heimdall just said is his (23 Oct 17:35:35).
 //! - One or two words must match exactly, and his control words ("stop", "wait", the name) are echo only inside a
 //!   longer run, or as a sentence's first word heard right as it began (23 Oct 17:36:19).
-//! - A heard word must come within 1.5 s of when its played word sounded: the user answering "Push it." is his.
+//! - A heard word must come within 1.5 s of when its played word sounded: Toby answering "Push it." is his.
 //! - An utterance that keeps fewer than two words of his is Heimdall's own voice: archived only, never a turn, a
 //!   decision or a wake. Otherwise the echo words are left out of what is sent (and of command matching).
+//! - Heimdall's voice on the phone's speaker beside the Mac is compared the same way, on Mac microphones only, once
+//!   the phone confirmed it played there (remote/phone_echo.rs, fix1214): the Mac has no copy of that sound.
 use listen::Word;
 
 /// A sentence Heimdall played through speakers, host clock. `end_ns` is `u64::MAX` while it still plays.
@@ -35,13 +37,13 @@ pub(crate) const LEAD_NS: u64 = 500_000_000;
 /// How long after its last sample a sentence may still be on the microphone: output and input latency, the room's
 /// tail, and Parakeet's late word ends.
 pub(crate) const TAIL_NS: u64 = 1_200_000_000;
-/// The fewest of the user's own words an utterance over Heimdall's echo needs to stay his (the barge-in's rule too).
-pub(crate) const OWNER_WORDS: usize = 2;
+/// The fewest of Toby's own words an utterance over Heimdall's echo needs to stay his (the barge-in's rule too).
+pub(crate) const TOBY_WORDS: usize = 2;
 /// The slowest pace a sentence still playing may have, at any speed (Jarvis at natural speed: about 2.9 words a second).
 const WORD_NS: u64 = 350_000_000;
-/// The fastest, at any speed: Jarvis at the user's 160% spoke 190-210 ms a word on 30 Oct 03:08 (archive, Heimdall's own
+/// The fastest, at any speed: Jarvis at Toby's 160% spoke 190-210 ms a word on 30 Oct 03:08 (archive, Heimdall's own
 /// playback tap). A sentence still playing has no end yet, so its k-th word sounded somewhere between two paces; one
-/// fixed pace of 350 ms put the second half of each sentence past `TIME_SLACK_NS` and kept it as the user's (bug note
+/// fixed pace of 350 ms put the second half of each sentence past `TIME_SLACK_NS` and kept it as Toby's (bug note
 /// 2026-10-30T03-08-53: "me whenever you like." and "the speakers won't wake me …" woke the agent).
 const FAST_WORD_NS: u64 = 150_000_000;
 /// A word at natural speed (`judge_paced`): 2.9-3.1 words a second; at 160% that is the measured 190-210 ms.
@@ -53,9 +55,9 @@ const PACE_SPREAD: f32 = 0.35;
 const TIME_SLACK_NS: u64 = 1_500_000_000;
 /// A sentence's first word sounds at its known start, not an estimate: heard within this of it (Parakeet dates a
 /// word up to ~430 ms early; the echo comes 0.1–0.3 s late), it is the echo, even one of his control words (23 Oct
-/// 17:36:19: the opening "Yes" of a Heimdall sentence came back as the user's "Yes." and woke the agent).
+/// 17:36:19: the opening "Yes" of a Heimdall sentence came back as Toby's "Yes." and woke the agent).
 const FIRST_WORD_NS: u64 = 600_000_000;
-/// The user's control words: never echo on a match of fewer than three words.
+/// Toby's control words: never echo on a match of fewer than three words.
 const CONTROL: &[&str] = &["stop", "wait", "no", "yes", "cancel", "heimdall", "hey", "hold", "pause", "quiet"];
 /// A control word, or the configured name (Personalise).
 fn control(w: &str) -> bool {
@@ -104,9 +106,9 @@ impl Verdict {
     pub(crate) fn any(&self) -> bool {
         self.echo.iter().any(|e| *e)
     }
-    /// Heimdall's own voice: some echo, and fewer than `OWNER_WORDS` words left for the user.
+    /// Heimdall's own voice: some echo, and fewer than `TOBY_WORDS` words left for Toby.
     pub(crate) fn own(&self) -> bool {
-        self.any() && self.echo.iter().filter(|e| !**e).count() < OWNER_WORDS
+        self.any() && self.echo.iter().filter(|e| !**e).count() < TOBY_WORDS
     }
     /// The words that are not echo.
     pub(crate) fn kept(&self, words: &[Word]) -> Vec<Word> {
@@ -120,7 +122,7 @@ pub(crate) fn judge(heard: &[Word], played: &[Played]) -> Option<Verdict> {
     judge_paced(heard, played, None)
 }
 /// `judge` with Heimdall's voice speed known (percent of natural / 100): a sentence still playing is paced from it,
-/// within `PACE_SPREAD`, so the user repeating its words a few seconds later stays his (review 30 Oct). Unknown speed:
+/// within `PACE_SPREAD`, so Toby repeating its words a few seconds later stays his (review 30 Oct). Unknown speed:
 /// any pace from `FAST_WORD_NS` to `WORD_NS`.
 pub(crate) fn judge_paced(heard: &[Word], played: &[Played], speed: Option<f32>) -> Option<Verdict> {
     let (fast, slow) = match speed.filter(|s| s.is_finite() && *s >= 0.5 && *s <= 3.) {
@@ -136,7 +138,7 @@ pub(crate) fn judge_paced(heard: &[Word], played: &[Played], speed: Option<f32>)
     sentences.sort_by_key(|p| p.start_ns);
     let reference = sentences.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ");
     // Played words with the moment each was about to sound: spread evenly over its sentence (an open sentence between
-    // the fastest and the slowest speaking pace), so a word the user says a few seconds after Heimdall said it ("Should I
+    // the fastest and the slowest speaking pace), so a word Toby says a few seconds after Heimdall said it ("Should I
     // push it?" "Push it.") is not its echo (review 23 Oct).
     let mut r: Vec<Token> = vec![];
     for p in &sentences {
@@ -158,7 +160,7 @@ pub(crate) fn judge_paced(heard: &[Word], played: &[Played], speed: Option<f32>)
     let candidates = h.iter().filter(|t| t.eligible).count();
     let c = Compare { exact: candidates <= 2, last: h.len().saturating_sub(1) };
     // The weakest stretch that counts: a short utterance wholly matching ("Okay."), else about three words in a row,
-    // so a word or two the user shares with the reply ("the", "it is") are never cut from his sentence.
+    // so a word or two Toby shares with the reply ("the", "it is") are never cut from his sentence.
     let need = candidates.clamp(1, 3) as i32 * NEAR;
     for _ in 0..4 {
         let Some(found) = align(&h, &taken, &r, &c) else { break };
@@ -167,10 +169,10 @@ pub(crate) fn judge_paced(heard: &[Word], played: &[Played], speed: Option<f32>)
             break;
         }
         // Inside the aligned stretch: matched and misheard words are echo, and so is a single extra word; two or
-        // more extra words in a row are the user's.
+        // more extra words in a row are Toby's.
         let mut run: Vec<usize> = vec![];
         let flush = |run: &mut Vec<usize>, echo: &mut Vec<bool>| {
-            if run.len() < OWNER_WORDS {
+            if run.len() < TOBY_WORDS {
                 for &i in run.iter() {
                     echo[i] = true;
                 }
@@ -202,8 +204,8 @@ pub(crate) fn judge_paced(heard: &[Word], played: &[Played], speed: Option<f32>)
         for t in taken.iter_mut().take(found.h_end).skip(found.h_start) {
             *t = true;
         }
-        // Heimdall said each word once: a stretch it echoed is used up, so the user repeating it right after is his (23 Oct
-        // 17:35:35: the user answering a question by repeating its last words lost both copies to the one played phrase).
+        // Heimdall said each word once: a stretch it echoed is used up, so Toby repeating it right after is his (23 Oct
+        // 17:35:35: Toby answering a question by repeating its last words lost both copies to the one played phrase).
         for t in r.iter_mut().take(found.r_end).skip(found.r_start) {
             t.eligible = false;
         }
@@ -224,14 +226,21 @@ pub(crate) fn judge_paced(heard: &[Word], played: &[Played], speed: Option<f32>)
 }
 
 impl super::Pipeline {
-    /// The echo guard's verdict on words from the user's microphone (`None`: not his microphone, no words, or nothing
+    /// The echo guard's verdict on words from Toby's microphone (`None`: not his microphone, no words, or nothing
     /// played through speakers around them).
     pub(super) fn echo_verdict(&self, source: &str, words: &[Word]) -> Option<Verdict> {
         let (first, last) = (words.first()?, words.last()?);
         if !self.user_source(source) {
             return None;
         }
-        let played = self.tools.speech_policy.played_around(first.start_ns, last.end_ns);
+        #[allow(unused_mut)] // Only the phone build appends remote playback.
+        let mut played = self.tools.speech_policy.played_around(first.start_ns, last.end_ns);
+        // fix1214 phone echo: on a Mac microphone, Heimdall's voice on the phone's own speaker too, as the phone
+        // confirmed it (remote/phone_echo.rs). Never on the phone's microphone (the phone's own echo is its own).
+        #[cfg(feature = "phone")]
+        if !self.phone_source(source) {
+            played.extend(crate::remote::phone_echo::played_around(first.start_ns, last.end_ns));
+        }
         if played.is_empty() {
             return None;
         }
@@ -554,7 +563,7 @@ mod tests {
     }
     /// The recorded 23:40 words and playback times (lab/echo-guard/incidents, host ns): the ack "Let me check." played
     /// 27.464–28.413 s and Parakeet dated its echo's last word to 29.083 s, 70 ms past the old 600 ms ack tail; "Wait,
-    /// no, you can hear me?" over the "Okay." ack (47.721–48.237 s) was really the user. ("La dice.", the next "Let me
+    /// no, you can hear me?" over the "Okay." ack (47.721–48.237 s) was really Toby. ("La dice.", the next "Let me
     /// check." garbled, is the ack's own-sound span's: `replay_of_the_recorded_incidents`.)
     #[test]
     fn the_recorded_23_40_words_and_times() {
@@ -566,7 +575,7 @@ mod tests {
         let okay = [played("Okay.", b + 47_720_828_375, b + 48_237_047_583)];
         let heard = [w("Wait,", 47_867_393_250, 48_251_393_250), w("no,", 48_251_393_250, 48_315_393_250), w("you", 48_315_393_250, 48_475_393_250),
             w("can", 48_475_393_250, 48_555_393_250), w("hear", 48_715_393_250, 49_115_393_250), w("me?", 49_115_393_250, 49_755_393_250)];
-        assert!(!judge(&heard, &okay).unwrap().any(), "User over an ack is his");
+        assert!(!judge(&heard, &okay).unwrap().any(), "Toby over an ack is his");
     }
     /// The 23:26 barge-in's last window (the one the decider stopped): two misheard words ("away", "was") broke the
     /// old own-voice rule; aligned with what played they are echo.
@@ -580,9 +589,9 @@ mod tests {
         let heard = said("Then my answer neither should come back to me as you talking, or set off away. One thing was.", 12 * S, 300_000_000);
         assert!(judge(&heard, &spans).unwrap().own());
     }
-    /// The user talking over the echo keeps his words; the echo words are left out of what is sent.
+    /// Toby talking over the echo keeps his words; the echo words are left out of what is sent.
     #[test]
-    fn owners_words_over_the_echo_stay_his() {
+    fn tobys_words_over_the_echo_stay_his() {
         let spans = [played("The build failed because the linker could not find the Metal library.", 10 * S, 14 * S)];
         let heard = said("the linker could not hey wait use the other branch find the metal library", 11 * S, 200_000_000);
         let v = judge(&heard, &spans).unwrap();
@@ -594,7 +603,7 @@ mod tests {
         assert!(!v.own());
         assert_eq!(text(&v.kept(&heard)), "stop stop listen to me");
     }
-    /// A few common words the user shares with what Heimdall says are not cut from his sentence.
+    /// A few common words Toby shares with what Heimdall says are not cut from his sentence.
     #[test]
     fn shared_common_words_are_not_echo() {
         let spans = [played("It is ready, and the island shows it.", 10 * S, 13 * S)];
@@ -605,10 +614,10 @@ mod tests {
         assert!(!judge(&said("wait", 11 * S, 300_000_000), &spans).unwrap().any());
         assert!(!judge(&said("wait no", 11 * S, 300_000_000), &spans).unwrap().any());
     }
-    /// Only words heard while the sentence sounded (and its tail) can be its echo: the user repeating Heimdall a little
+    /// Only words heard while the sentence sounded (and its tail) can be its echo: Toby repeating Heimdall a little
     /// later is his.
     #[test]
-    fn words_outside_the_played_window_are_always_owners() {
+    fn words_outside_the_played_window_are_always_tobys() {
         let spans = [played("Let me check.", 50 * S, 51 * S)];
         assert_eq!(judge(&said("Let me check.", 53 * S, 300_000_000), &spans), None);
         assert_eq!(judge(&said("Let me check.", 48 * S, 300_000_000), &spans), None, "before it began");
@@ -626,7 +635,7 @@ mod tests {
     /// Replay of both recorded incidents (22 Oct 23:25–23:26 and 23:39–23:41, build 996f5e3, MacBook speakers, Shure
     /// MV7i): Parakeet's words on the microphone that night, against what Heimdall played, timed by its own process
     /// tap and worded as it was really said (`echo_guard_incidents.json`, from lab/echo-guard/incidents). Every echo is
-    /// Heimdall's; every line of the user's stays whole.
+    /// Heimdall's; every line of Toby's stays whole.
     #[test]
     fn replay_of_the_recorded_incidents() {
         #[derive(serde::Deserialize)]
@@ -658,12 +667,12 @@ mod tests {
             }
         }
     }
-    /// Review 23 Oct, finding 2: Heimdall says "On it." (0.9 s) through speakers; 0.2 s after it ends the user says
+    /// Review 23 Oct, finding 2: Heimdall says "On it." (0.9 s) through speakers; 0.2 s after it ends Toby says
     /// "No, wait" (0.6 s), inside the ack's tail. Words that begin after the ack's last sample are his, whatever the
     /// tail; its echo, begun while it sounded, is Heimdall's up to the end of the tail; a late echo of its own words is
     /// the text guard's.
     #[test]
-    fn a_quick_reply_after_an_ack_is_owners_and_its_echo_is_not() {
+    fn a_quick_reply_after_an_ack_is_tobys_and_its_echo_is_not() {
         use crate::voice_bank::{ACK_LEAD, ACK_TAIL};
         let policy = crate::bridge::speech_policy::SpeechPolicy::default();
         let (start, end) = (10 * S, 10 * S + 900_000_000);
@@ -678,12 +687,12 @@ mod tests {
         // A late echo of its last word, begun after it: the text guard's.
         let late = said("it", end + 100_000_000, 250_000_000);
         assert!(!policy.cue_covers(late[0].start_ns, late[0].end_ns));
-        assert!(judge(&late, &ledger).is_some_and(|v| v.own()), "the late echo became User's");
+        assert!(judge(&late, &ledger).is_some_and(|v| v.own()), "the late echo became Toby's");
     }
     /// Review 23 Oct: a lone word one letter off a played word is his ("wait" is not "want"), his control words
     /// stay his on a short match, and an answer said after the question has sounded is his ("Push it.").
     #[test]
-    fn short_words_control_words_and_answers_stay_owners() {
+    fn short_words_control_words_and_answers_stay_tobys() {
         let spans = [played("I want to stop the old build and start the new one.", 10 * S, 13 * S)];
         assert!(!judge(&said("wait", 11 * S, 300_000_000), &spans).unwrap().any());
         assert!(!judge(&said("stop", 11 * S, 300_000_000), &spans).unwrap().any(), "his stop over a sentence saying stop");
@@ -699,14 +708,14 @@ mod tests {
     /// - A whole reply came back with Heimdall's name heard as two short words; the old guard kept those two words
     ///   and the agent woke.
     /// - Echo windows with two words run together cut Heimdall off as barge-ins.
-    /// - the user answered a question by repeating its last words; the first copy (heard while Heimdall still said them)
+    /// - Toby answered a question by repeating its last words; the first copy (heard while Heimdall still said them)
     ///   is the echo, his repeat was lost.
-    /// - A sentence's opening "Yes" came back alone as the user's "Yes." and woke the agent.
+    /// - A sentence's opening "Yes" came back alone as Toby's "Yes." and woke the agent.
     #[test]
     fn replay_of_the_23_oct_live_test() {
         assert_eq!(replay(include_str!("echo_guard_incidents_synthetic.json")), (14, 23));
     }
-    /// The same replay on the real recording of that test, kept outside the repo (it holds the user's own words). Opt in:
+    /// The same replay on the real recording of that test, kept outside the repo (it holds Toby's own words). Opt in:
     /// HEIMDALL_ECHO_INCIDENTS_1023=<path to echo_guard_incidents_1023.json>; skipped when unset or absent.
     #[test]
     fn replay_of_the_real_23_oct_recording_when_present() {
@@ -737,7 +746,7 @@ mod tests {
             let v = judge(&heard, &played);
             match line.expect.as_str() {
                 "own" => assert!(v.as_ref().is_some_and(|v| v.own()), "{}: {:?}", line.text, v.map(|v| text(&v.kept(&heard)))),
-                "owner" => assert!(v.as_ref().is_none_or(|v| !v.any()), "{} lost words: {:?}", line.text, v.map(|v| text(&v.kept(&heard)))),
+                "toby" => assert!(v.as_ref().is_none_or(|v| !v.any()), "{} lost words: {:?}", line.text, v.map(|v| text(&v.kept(&heard)))),
                 _ => {
                     let v = v.expect("compared");
                     assert!(!v.own(), "{}", line.text);
@@ -749,7 +758,7 @@ mod tests {
         (f.mic.len(), f.barge.len())
     }
     /// Heimdall's own name inside its reply, misheard or not, is its echo, and so the name never wakes it (23 Oct
-    /// 17:34:44). The user saying the name over a sentence without it stays his.
+    /// 17:34:44). Toby saying the name over a sentence without it stays his.
     #[test]
     fn heimdalls_name_inside_its_reply_is_its_echo() {
         let spans = [played("Interrupt me any time in the middle by saying \"Heimdall, stop\".", 10 * S, 13 * S)];
@@ -761,7 +770,7 @@ mod tests {
         assert!(!judge(&said("Heimdall, stop.", 12 * S, 300_000_000), &spans).unwrap().any());
         // "Hey Heimdall" run together is not a misheard name.
         assert_eq!(name("heyheimdall", false), MISHEARD);
-        // The user calling it over a sentence that does not say it.
+        // Toby calling it over a sentence that does not say it.
         let other = [played("The build finished and the island shows it.", 10 * S, 13 * S)];
         assert!(!judge(&said("Heimdall, stop.", 11 * S, 300_000_000), &other).unwrap().any());
         assert_eq!(name("haymdoll", false), NEAR);
@@ -778,7 +787,7 @@ mod tests {
         let v = judge(&heard, &spans).unwrap();
         assert!(v.echo.iter().all(|e| *e), "{:?}", text(&v.kept(&heard)));
     }
-    /// Each played word is echoed once: the user repeating it right after is his (23 Oct 17:35:35; sentences invented).
+    /// Each played word is echoed once: Toby repeating it right after is his (23 Oct 17:35:35; sentences invented).
     #[test]
     fn a_played_phrase_is_echoed_once_and_his_repeat_stays_his() {
         let spans = [played("The filter ships switched off today.", 20 * S, 21 * S + 340_000_000), played("Shall I restart it now?", 21 * S + 340_000_000, 22 * S + 800_000_000)];
@@ -815,7 +824,7 @@ mod tests {
     /// Bug note 2026-10-30T03-08-53, on the archive's own timings (mic words as Parakeet dated them; sentence starts
     /// from Heimdall's playback tap, ms after 510346 s host time): Jarvis at 160% through the MacBook speakers, each
     /// final judged while its sentence still played. The guard kept "me whenever you like." and "the speakers won't wake
-    /// me or count as you, …" as the user's and the second woke the agent. Every word is Heimdall's echo.
+    /// me or count as you, …" as Toby's and the second woke the agent. Every word is Heimdall's echo.
     #[test]
     fn the_03_08_echo_at_160_percent_is_heimdalls_to_the_last_word() {
         const B: u64 = 510_346 * S;
@@ -844,7 +853,7 @@ mod tests {
         // At natural speed the same open sentence still matches (the slow end of the range).
         let slow = said("I'll keep talking for a bit, so interrupt me whenever you like.", 10 * S + 100_000_000, 340_000_000);
         assert!(judge(&slow, &[played("I'll keep talking for a bit, so interrupt me whenever you like.", 10 * S, u64::MAX)]).unwrap().own());
-        // The user repeating its words seconds after it said them is still his.
+        // Toby repeating its words seconds after it said them is still his.
         let late = said("interrupt me whenever you like", 18 * S, 250_000_000);
         assert!(!judge(&late, &[played("I'll keep talking for a bit, so interrupt me whenever you like.", 10 * S, u64::MAX)]).unwrap().any());
         // With the speed known (160%), the same echo is caught, and a repeat four seconds after it was said is his.
@@ -853,6 +862,82 @@ mod tests {
         let repeat = said("interrupt me whenever you like", 15 * S + 500_000_000, 250_000_000);
         assert!(!judge_paced(&repeat, &open, Some(1.6)).unwrap().any(), "his repeat at 160%");
         assert!(judge_paced(&said("I'll keep talking for a bit, so interrupt me whenever you like.", 10 * S + 50_000_000, 300_000_000), &open, Some(1.0)).unwrap().own());
+    }
+    /// fix1214 phone echo through the real pipeline (remote/phone_echo.rs): the phone's reply on its speaker, heard by
+    /// the Mac microphone, is Heimdall's own voice (archived only, no decision, no wake); his words after it stay his
+    /// in the archive; the phone's own microphone and a call app's audio are never compared with it.
+    mod phone_echo_through_the_pipeline {
+        use crate::pipeline::plumbing_tests::{rig, turn, Detect};
+        use crate::pipeline::{AudioRing, Pipeline};
+        use crate::remote::phone_echo::{with_ledger, Ledger};
+        use listen::{ListenEvent, Word};
+        const S: u64 = 1_000_000_000;
+        const MS: u64 = 1_000_000;
+        const TURN: &str = "8f3c2a10-1111";
+        const REPLY: &str = "Done, the new build is on the island now and the tests passed, so you can open it whenever you like later today.";
+
+        fn count(a: &Pipeline, kind: &str) -> usize {
+            a.index.evidence.records().unwrap().iter().filter(|r| r.kind == kind).count()
+        }
+        /// The reply's words as the Shure heard them from `start`.
+        fn echo(start: u64) -> Vec<Word> {
+            REPLY.split_whitespace().enumerate()
+                .map(|(i, t)| Word { text: t.into(), start_ns: start + i as u64 * 250 * MS, end_ns: start + i as u64 * 250 * MS + 230 * MS, confidence: 0.9 })
+                .collect()
+        }
+        /// The phone rendered the reply for `TURN` and played it on its speaker from `at` to its end.
+        fn phone_played(at: u64) {
+            with_ledger(|l| {
+                l.sent(TURN, REPLY, 5_900 * MS, at - 800 * MS);
+                l.started(Some(TURN), "speaker", Some(at), at + 150 * MS);
+                l.ended(Some(TURN), Some(at + 5_900 * MS), at + 6 * S);
+            });
+        }
+        fn final_line(a: &mut Pipeline, mic: &str, words: Vec<Word>) -> Vec<serde_json::Value> {
+            let (onset, end) = (words[0].start_ns, words.last().unwrap().end_ns);
+            let text = listen::Transcript::from_words(words.clone()).text;
+            a.audio.insert(mic.to_owned(), AudioRing { start: onset - S, samples: vec![0.01; ((end + 2 * S - onset) / 62500) as usize].into() });
+            a.listen(ListenEvent::SpeechStart { source: mic.to_owned(), host_time_ns: onset }).unwrap();
+            a.listen(ListenEvent::SpeechEnd { source: mic.to_owned(), host_time_ns: end }).unwrap();
+            a.listen(ListenEvent::FinalUtterance { source: mic.to_owned(), text, start_ns: onset, end_ns: end, words, forced: false, end_of_turn_probability: 0.7 }).unwrap();
+            a.agent.as_ref().unwrap().barrier().unwrap();
+            a.index.utterances_between(onset, end + S).unwrap()
+        }
+
+        #[test]
+        fn the_phones_reply_on_the_mac_microphone_wakes_nothing_and_his_words_after_it_stay() {
+            with_ledger(|l| *l = Ledger::default());
+            let (_t, mut a, mic) = rig(true);
+            let now = capture::host_now_ns();
+            turn(&mut a, &mic, now - 120 * S, "I was thinking about the build", Detect::Final, 0, Some(0.), 0, |_| {});
+            a.agent.as_ref().unwrap().barrier().unwrap();
+            let (wakes, decided) = (count(&a, "agent_wake"), count(&a, "send_decision"));
+            // The echo alone.
+            let at = now - 40 * S;
+            phone_played(at);
+            let heard = echo(at + 200 * MS);
+            // Only a Mac microphone is compared with the phone's speaker.
+            let discord = a.sources.keys().find(|k| k.as_str() != mic).cloned().unwrap();
+            assert!(a.echo_verdict(&discord, &heard).is_none(), "a call app's audio");
+            assert!(a.echo_verdict("phone:test-stream", &heard).is_none(), "the phone's own microphone");
+            assert!(a.echo_verdict(&mic, &heard).is_some_and(|v| v.own()));
+            a.hooks.send.push_back(0.99);
+            let rows = final_line(&mut a, &mic, heard);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!((rows[0]["speaker"].as_str(), rows[0]["decision"]["status"].as_str()), (Some("Heimdall"), Some("archive_only")), "{}", rows[0]);
+            assert_eq!((count(&a, "send_decision"), count(&a, "agent_wake")), (decided, wakes), "the echo reached the decider or woke the agent");
+            assert_eq!(a.hooks.send.pop_front(), Some(0.99));
+            // The echo, then his words a moment after it, the end of the reply repeated among them: his words alone.
+            let at = now - 20 * S;
+            phone_played(at);
+            let mut words = echo(at + 200 * MS);
+            let his = "open it whenever you like but first check the logs";
+            words.extend(crate::pipeline::plumbing_tests::timed(his, at + 8_232 * MS));
+            let rows = final_line(&mut a, &mic, words);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["text"].as_str(), Some(his), "{}", rows[0]);
+            with_ledger(|l| *l = Ledger::default());
+        }
     }
     #[test]
     fn near_words_match() {

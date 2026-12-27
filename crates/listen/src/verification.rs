@@ -205,14 +205,33 @@ impl VerificationWorker {
                         {
                             Err(reason.into())
                         } else {
-                            pool(|| model.transcribe(&request.samples, 0))
-                                .map(|transcript| VerifiedTranscript {
-                                    transcript,
-                                    queue_ms: started.duration_since(request.queued).as_secs_f64()
-                                        * 1000.,
-                                    decode_ms: started.elapsed().as_secs_f64() * 1000.,
-                                })
-                                .map_err(|e| format!("{e:#}"))
+                            let cancel_flag = request.cancelled.clone();
+                            let deadline = request.deadline;
+                            let timeout = deadline.saturating_duration_since(started);
+                            let cancelled = move || {
+                                cancel_flag.load(Ordering::Acquire) || Instant::now() >= deadline
+                            };
+                            let runtime = crate::engine_pkg::LiveEngineRuntime;
+                            pool(|| {
+                                crate::engine_pkg::transcribe_with_runtime(
+                                    &runtime,
+                                    model.as_mut(),
+                                    &request.samples,
+                                    0,
+                                    crate::engine_pkg::TranscriptionMode::Side,
+                                    false,
+                                    timeout,
+                                    &cancelled,
+                                    &mut |_| {},
+                                )
+                            })
+                            .map(|outcome| VerifiedTranscript {
+                                transcript: outcome.transcript,
+                                queue_ms: started.duration_since(request.queued).as_secs_f64()
+                                    * 1000.,
+                                decode_ms: started.elapsed().as_secs_f64() * 1000.,
+                            })
+                            .map_err(|e| format!("{e:#}"))
                         };
                         state = owner.state.lock().unwrap();
                         state.busy = false;

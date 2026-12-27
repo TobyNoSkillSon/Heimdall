@@ -6,7 +6,7 @@ fn input() -> DecisionInput {
         is_final: true,
         current: Turn {
             id: "one".into(),
-            role: Role::Owner,
+            role: Role::Toby,
             transcript: "Please open the first link.".into(),
             audio: AudioClip::new(vec![0.; 8000]).unwrap(),
         },
@@ -121,7 +121,7 @@ fn long_history_keeps_current_first_and_context_newest_first() {
     i.context.iter_mut().for_each(|t| t.transcript.truncate(40));
     let state = i.fit_text(|s| Ok(s.len() / 3)).unwrap()["state"].as_str().unwrap().to_owned();
     assert!(state.contains("history-19") && state.contains("history-0 "), "short history fits whole: {state}");
-    assert_eq!(req["questions"]["command_check"]["instructions"], "Did User, right now, ask Heimdall to look at his screen?");
+    assert_eq!(req["questions"]["command_check"]["instructions"], "Did the user, right now, ask Heimdall to look at their screen?");
 }
 
 #[test]

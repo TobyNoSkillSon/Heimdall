@@ -1,4 +1,4 @@
-//! Drawing on the screen, both ways (see `crate::drawing`): the user's drawing mode (`overlay`; its keys, Send and light
+//! Drawing on the screen, both ways (see `crate::drawing`): Toby's drawing mode (`overlay`; its keys, Send and light
 //! are the island's) and Heimdall's pointing (`point`, faded by the island's frame), with the stroke routine (`ink`),
 //! the global keys' Carbon layer (`hotkey`), the system profile (`system`), the agent's app switch (`look`) and the in-process self-check
 //! (`check`), and the still it holds over an open menu (`still`).

@@ -1,4 +1,4 @@
-//! The decider switches Ego Lite's tab itself (bug note 2026-11-07T04-49-37: "switch to the office hardware
+//! The decider switches Ego Lite's tab itself (bug note 2026-11-07T04-49-37, Toby: "switch to the office hardware
 //! map", "show me the map"), with no agent turn. Only for a decider that reads tabs (`DeciderModel::reads_tabs`, none
 //! shipped yet): for every other one the browser is never read and the wake request is unchanged.
 //!
@@ -119,7 +119,7 @@ mod tests {
         }
     }
     fn fake(gone: bool) -> Fake {
-        let tabs = [("t1", "Inbox - Gmail", "https://mail.google.com/"), ("t2", "Office hardware - Google Maps", "https://www.google.com/maps/@48.85,2.35"), ("t3", "PR #812 | GitHub", "https://github.com/x/y/pull/812")];
+        let tabs = [("t1", "Inbox - Gmail", "https://mail.google.com/"), ("t2", "Office hardware - Google Maps", "https://www.google.com/maps/@52.4,16.9"), ("t3", "PR #812 | GitHub", "https://github.com/x/y/pull/812")];
         Fake {
             list: Some(TabList { window_id: "w".into(), active: 1, tabs: tabs.iter().map(|(i, t, u)| Tab { id: (*i).into(), title: (*t).into(), url: (*u).into() }).collect() }),
             reads: Cell::new(0),
@@ -129,7 +129,7 @@ mod tests {
     }
     fn wake(choice: Choice) -> Result<(Fitted, Prediction)> {
         let mut c = decide::send::Conversation::default();
-        c.append("Ada", "switch to the office hardware map", true);
+        c.append("User", "switch to the office hardware map", true);
         let fitted = c.snapshot().fit(|t| Ok(t.len() / 3))?;
         Ok((fitted, Prediction { choice, probabilities: Default::default(), input_tokens: 0, output: json!({}), ack: None }))
     }

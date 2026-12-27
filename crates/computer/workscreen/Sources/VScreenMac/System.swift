@@ -1,5 +1,5 @@
 // The system side: a virtual display ("the work screen"), the target window and its Space, capture,
-// Accessibility targets, input posted to one process, and a guard that watches the user's own cursor, front app
+// Accessibility targets, input posted to one process, and a guard that watches Toby's own cursor, front app
 // and Space.
 import AppKit
 import ApplicationServices
@@ -126,7 +126,7 @@ public final class Holder {
     }
 }
 
-// MARK: - Spaces and the user's state
+// MARK: - Spaces and Toby's state
 
 public enum Spaces {
     static let cid = SLSMainConnectionID()
@@ -151,8 +151,8 @@ public enum Spaces {
     }
 }
 
-/// What the user is looking at and holding: compared before and after every action.
-public struct OwnerState: Equatable {
+/// What Toby is looking at and holding: compared before and after every action.
+public struct TobyState: Equatable {
     public var cursor: CGPoint
     public var frontPid: pid_t
     public var frontName: String
@@ -165,7 +165,23 @@ public struct OwnerState: Equatable {
         return (pid, NSRunningApplication(processIdentifier: pid)?.localizedName ?? "?")
     }
 
-    public static func now(ignoring pid: pid_t?, workScreen: CGRect?) -> OwnerState {
+    public static func protectedFront(_ expected: pid_t) -> Bool {
+        let (pid, name) = liveFront()
+        guard pid > 0, pid == expected,
+              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String: Any]] else { return true }
+        let frames = info.compactMap { row -> CGRect? in
+            guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any] else { return nil }
+            return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        }
+        let exePath = NSRunningApplication(processIdentifier: pid)?.executableURL?.path
+        return WindowRecovery.protectedFront(name: name, frames: frames, main: CGDisplayBounds(CGMainDisplayID()),
+                                             executablePath: exePath)
+            || liveFront().0 != expected
+    }
+
+    public static func now(ignoring pid: pid_t?, workScreen: CGRect?) -> TobyState {
         let (frontPid, frontName) = liveFront()
         let mainUUID = Spaces.uuid(of: CGMainDisplayID()) ?? ""
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -178,12 +194,12 @@ public struct OwnerState: Equatable {
             if let ws = workScreen, ws.intersects(r) { continue }
             wins.append("\(w[kCGWindowNumber as String] ?? 0)@\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width))x\(Int(r.height))")
         }
-        return OwnerState(cursor: CGEvent(source: nil)?.location ?? .zero, frontPid: frontPid,
+        return TobyState(cursor: CGEvent(source: nil)?.location ?? .zero, frontPid: frontPid,
                          frontName: frontName, mainSpace: Spaces.current()[mainUUID] ?? 0, windows: wins.sorted())
     }
 
-    /// Empty when nothing of the user's changed; otherwise what did.
-    public func differences(to b: OwnerState) -> [String] {
+    /// Empty when nothing of Toby's changed; otherwise what did.
+    public func differences(to b: TobyState) -> [String] {
         var out: [String] = []
         if hypot(cursor.x - b.cursor.x, cursor.y - b.cursor.y) > 0.5 { out.append("pointer moved \(Int(cursor.x)),\(Int(cursor.y)) → \(Int(b.cursor.x)),\(Int(b.cursor.y))") }
         if frontPid != b.frontPid { out.append("front app \(frontName) → \(b.frontName)") }
@@ -241,7 +257,7 @@ public enum Apps {
         let candidates = ["/Applications/\(name).app", "/System/Applications/\(name).app", NSHomeDirectory() + "/Applications/\(name).app"]
         guard let path = candidates.first(where: { fm.fileExists(atPath: $0) }) else { throw VError("no app called \(name)") }
         let cfg = NSWorkspace.OpenConfiguration()
-        cfg.activates = false          // never take the user's focus
+        cfg.activates = false          // never take Toby's focus
         cfg.addsToRecentItems = false
         let sem = DispatchSemaphore(value: 0)
         var launched: NSRunningApplication?
@@ -323,10 +339,13 @@ public enum AX {
     public static func set(_ e: AXUIElement, _ key: String, _ value: CFTypeRef) -> Bool {
         AXUIElementSetAttributeValue(e, key as CFString, value) == .success
     }
-    public static func setFrame(_ e: AXUIElement, _ r: CGRect) {
+    public static func setFrame(_ e: AXUIElement, _ r: CGRect, restoring: Bool = false) {
         var p = r.origin, s = r.size
+        guard restoring || !Session.admission.stopping else { return }
         if let pv = AXValueCreate(.cgPoint, &p) { set(e, "AXPosition", pv) }
+        guard restoring || !Session.admission.stopping else { return }
         if let sv = AXValueCreate(.cgSize, &s) { set(e, "AXSize", sv) }
+        guard restoring || !Session.admission.stopping else { return }
         if let pv = AXValueCreate(.cgPoint, &p) { set(e, "AXPosition", pv) }   // again: a size change can nudge it
     }
     static func point(_ v: CFTypeRef?) -> CGPoint? {
@@ -349,8 +368,16 @@ public enum AX {
     static let keys = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue",
                        "AXPosition", "AXSize", "AXChildren", "AXEnabled"] as CFArray
 
-    /// Every named control in the window, in window points.
-    public static func targets(window: AXUIElement, origin: CGPoint, size: CGSize, budget: Int = 6000, seconds: Double = 3) -> [Target] {
+    struct Element: Equatable {
+        let ax: AXUIElement
+        static func == (lhs: Element, rhs: Element) -> Bool { CFEqual(lhs.ax, rhs.ax) }
+    }
+
+    /// Keep the underlying elements alongside the raw targets for the pre-input check.
+    static func inputState(_ w: AppWindow, frame: CGRect, budget: Int = 6000, seconds: Double = 3) -> InputState<Element> {
+        var verified = true
+        let window = w.ax, origin = frame.origin
+        var elements: [Element] = []
         var out: [Target] = []
         var count = 0
         let deadline = Date().addingTimeInterval(seconds)
@@ -360,10 +387,10 @@ public enum AX {
         @discardableResult
         func walk(_ e: AXUIElement, _ depth: Int) -> String {
             count += 1
-            if count > budget || depth > 80 || Date() > deadline { return "" }
+            if count > budget || depth > 80 || Date() > deadline { verified = false; return "" }
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(e, keys, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
-                  let vals = raw as? [Any] else { return "" }
+                  let vals = raw as? [Any], vals.count == 10 else { verified = false; return "" }
             func s(_ i: Int) -> String? { vals[i] as? String }
             let role = s(0) ?? "", sub = s(1)
             let kids = (vals[8] as? [AXUIElement]) ?? []
@@ -391,18 +418,30 @@ public enum AX {
             if label.isEmpty { label = childText }
             let frame = CGRect(x: p.x - origin.x, y: p.y - origin.y, width: sz.width, height: sz.height)
             let value: String? = (kind == "field" || kind == "checkbox" || kind == "radio" || kind == "tab") ? valueStr : nil   // never a password's
+            elements.append(Element(ax: e))
             out.append(Target(kind: kind, label: label, frame: frame, value: value))
             return kind == "row" || kind == "item" ? childText : (label.isEmpty ? childText : label)
         }
         walk(window, 0)
-        return Targets.build(out, window: size)
+        let title = w.title
+        let app = AXUIElementCreateApplication(w.pid)
+        var raw: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, "AXFocusedUIElement" as CFString, &raw)
+        let focused: Element?
+        if result == .noValue {
+            focused = nil
+        } else if result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            focused = Element(ax: raw as! AXUIElement)
+        } else {
+            verified = false
+            focused = nil
+        }
+        return InputState(frame: frame, title: title, targets: out, elements: elements,
+                          focus: focused.flatMap { focusInfo($0.ax) }, focusedElement: focused, verified: verified)
     }
 
-    /// The focused element, if it is a control in this app (a password field's text is never read).
-    public static func focusInfo(pid: pid_t) -> Focus? {
-        let app = AXUIElementCreateApplication(pid)
-        guard let f = copy(app, "AXFocusedUIElement"), CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
-        let e = f as! AXUIElement
+    /// A password field's text is never read.
+    private static func focusInfo(_ e: AXUIElement) -> Focus? {
         let role = string(e, "AXRole") ?? ""
         guard let kind = Labels.kind(role: role, subrole: string(e, "AXSubrole")) else { return nil }
         let label = [string(e, "AXTitle"), string(e, "AXDescription"), string(e, "AXPlaceholderValue")].compactMap { $0 }.first { !$0.isEmpty } ?? ""
@@ -418,7 +457,7 @@ public enum Capture {
     public static func window(_ wid: CGWindowID) -> CGImage? {
         var id = wid
         let opts: UInt32 = (1 << 11) | (1 << 9)   // ignore the global clip shape | nominal resolution
-        guard let arr = SLSHWCaptureWindowList(SLSMainConnectionID(), &id, 1, opts) as? [CGImage] else { return nil }
+        guard !Session.admission.stopping, let arr = SLSHWCaptureWindowList(SLSMainConnectionID(), &id, 1, opts) as? [CGImage] else { return nil }
         return arr.first
     }
 
@@ -471,9 +510,10 @@ public enum Input {
     /// `sky` posts through SkyLight's SLEventPostToPid (what Cua found Chromium accepts); `cg` through the public
     /// CGEventPostToPid. Both go to the one process; neither moves the pointer.
     public static var poster = ProcessInfo.processInfo.environment["VSC_POST"] ?? "sky"
-    static let source = CGEventSource(stateID: .privateState)   // never mixes in the user's held modifiers
+    static let source = CGEventSource(stateID: .privateState)   // never mixes in Toby's held modifiers
 
     static func post(_ e: CGEvent, _ pid: pid_t) {
+        guard !Session.admission.stopping else { return }
         if poster == "cg" { e.postToPid(pid) } else { SLEventPostToPid(pid, e) }
     }
 
@@ -520,7 +560,7 @@ public enum Input {
 
     /// How the window is told it may take a click without its app coming to the front:
     /// `records` makes it the app's key window through the window server (yabai's make-key-window records, without
-    /// the set-front-process call that would take the user's keyboard); `appkit` tells the app it was activated;
+    /// the set-front-process call that would take Toby's keyboard); `appkit` tells the app it was activated;
     /// `both`; `none`.
     public static var primer = ProcessInfo.processInfo.environment["VSC_PRIMER"] ?? "appkit"
 
@@ -534,6 +574,7 @@ public enum Input {
                     bytes[0x04] = 0xf8; bytes[0x08] = kind; bytes[0x3a] = 0x10
                     withUnsafeBytes(of: &wid) { w in for i in 0..<4 { bytes[0x3c + i] = w[i] } }
                     for i in 0x20..<0x30 { bytes[i] = 0xff }
+                    guard !Session.admission.stopping else { return }
                     _ = SLPSPostEventRecordTo(&psn, &bytes)
                 }
             }
@@ -550,6 +591,7 @@ public enum Input {
         if let m = mouse(.mouseMoved, at: global, window: window, frame: frame, clicks: 0) { post(m, pid) }
         usleep(30_000)
         for n in 1...max(1, count) {
+            guard !Session.admission.stopping else { return }
             let (d, u): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
             if let e = mouse(d, at: global, window: window, frame: frame, clicks: n, button: right ? .right : .left) { post(e, pid) }
             usleep(40_000)
@@ -566,6 +608,7 @@ public enum Input {
         let units = Array(clean.utf16)
         var i = 0
         while i < units.count {
+            guard !Session.admission.stopping else { return }
             // one character (or surrogate pair) per key event: Chromium reads only the first of a longer string
             var n = 1
             if UTF16.isLeadSurrogate(units[i]), i + 1 < units.count { n = 2 }
@@ -594,6 +637,7 @@ public enum Input {
     public static func scroll(pid: pid_t, window: CGWindowID, frame: CGRect, at global: CGPoint, lines: Int32) {
         if let m = mouse(.mouseMoved, at: global, window: window, frame: frame, clicks: 0) { post(m, pid) }
         for _ in 0..<abs(lines) {
+            guard !Session.admission.stopping else { return }
             guard let e = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: lines > 0 ? 1 : -1, wheel2: 0, wheel3: 0) else { continue }
             e.location = global
             e.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(window))

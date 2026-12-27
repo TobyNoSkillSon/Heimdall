@@ -77,7 +77,7 @@ impl Index {
     ) -> Result<()> {
         // Loki's switching line is kept as text nowhere (`unkeep`).
         if UNKEPT.lock().unwrap().iter().any(|i| i == &o.id) { return Ok(()); }
-        // Loki's private mode (loki/mod.rs): while Loki is on air the user's lines (and Loki's own heard back) go to his
+        // Loki's private mode (loki/mod.rs): while Loki is on air Toby's lines (and Loki's own heard back) go to his
         // archive; a line of app audio or a call's guest stays in the main one (`seal::private_source`).
         #[cfg(not(feature = "public"))]
         if heimdall_archive::seal::diverts(&self.root) && heimdall_archive::seal::private_source(source_id) {
@@ -113,6 +113,44 @@ impl Index {
         };
         self.queue.write(move |db| {
             heimdall_archive::timeline::transaction(db, || {
+                // A revised timestamp cannot turn a forgotten id into a new
+                // observation, including the split-child path below.
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM forgotten_lines WHERE session=? AND id=?)",
+                    params![session,o.id], |r| r.get::<_, bool>(0))? { return Ok(()) }
+                let wall=(o.timestamp_ms as u64).saturating_mul(1_000_000);
+                let from=wall.saturating_sub(end.saturating_sub(start));
+                if heimdall_archive::forget::input_overlap(db,from,if end>start {wall}else{wall.saturating_add(1)})? {
+                    db.execute("INSERT OR IGNORE INTO forgotten_lines VALUES(?,?)",params![session,o.id])?;
+                    // An in-flight recognizer may have heard both sides of the
+                    // cut. Never publish its original text, notes or decision.
+                    let tokens:Vec<listen::Word>=serde_json::from_str(&words)?;
+                    let mut groups:Vec<Vec<listen::Word>>=vec![];
+                    for word in tokens {
+                        if word.start_ns<start || word.end_ns<word.start_ns || word.end_ns>end {continue}
+                        let a=wall.saturating_sub(end-word.start_ns);
+                        let b=wall.saturating_sub(end-word.end_ns).max(a.saturating_add(1));
+                        if heimdall_archive::forget::input_overlap(db,a,b)? {continue}
+                        let split=match groups.last().and_then(|g|g.first()) {
+                            Some(first)=>heimdall_archive::forget::input_overlap(db,wall.saturating_sub(end-first.start_ns),b)?,
+                            None=>true,
+                        };
+                        if split {groups.push(vec![])}
+                        groups.last_mut().unwrap().push(word);
+                    }
+                    for group in groups {
+                        let x=group[0].start_ns;
+                        let y=group.last().unwrap().end_ns;
+                        let child=format!("{}:late:{x}",o.id);
+                        let text=group.iter().map(|w|w.text.as_str()).collect::<Vec<_>>().join(" ");
+                        let at=wall.saturating_sub(end-y)/1_000_000;
+                        if db.execute("INSERT OR IGNORE INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?,?,?,?,?,?,?,?,?,?,'[]','{}')",
+                            params![session,child,at as i64,source_id,o.source,o.speaker,x as i64,y as i64,text,serde_json::to_string(&group)?])?>0 {
+                            heimdall_archive::timeline::utterance(db,session,&child)?;
+                            heimdall_archive::timeline::utterance_language(db,session,&child,&o.language)?;
+                        }
+                    }
+                    return Ok(())
+                }
                 let projected:Option<String>=db.query_row("SELECT decision FROM utterances WHERE id=?1 AND session=?2",params![o.id,session],|r|r.get(0)).optional()?;
                 if projected.as_ref().and_then(|s|serde_json::from_str::<Value>(s).ok()).is_some_and(|v|v["transcript_revision"].as_u64().is_some()) {
                     // A late decision owns disposition, not the recovered transcript.
@@ -124,8 +162,7 @@ impl Index {
                     db.query_row("SELECT decision FROM utterances WHERE id=?1 AND session=?2",params![o.id,session],|r|r.get::<_,String>(0)).optional()?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?
                 }else{None};
                 let decision=existing.as_ref().unwrap_or(&decision);
-                heimdall_archive::records::insert_event(db, &root, journal, &binding)?;
-                db.execute(
+                let inserted = db.execute(
                     "INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?12,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![
                         o.id,
@@ -142,6 +179,8 @@ impl Index {
                         session
                     ],
                 )?;
+                if inserted == 0 { return Ok(()) }
+                heimdall_archive::records::insert_event(db, &root, journal, &binding)?;
                 heimdall_archive::timeline::utterance_language(db, session, &o.id, &o.language)
             })
         })?;
@@ -192,6 +231,8 @@ impl Index {
             heimdall_archive::timeline::transaction(db, || {
                 let row:Option<(i64,i64,String,String,String)>=db.query_row("SELECT wall_ms,end_ns,source,notes,decision FROM utterances WHERE session=?1 AND id=?2",params![session,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
                 let Some((wall,parent_end,label,notes,decision))=row else {return Ok(())};
+                // Corrections carry the full original, including children no longer projected.
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM forgotten_lines WHERE session=?1 AND (id=?2 OR instr(id,?2||':speech:')=1))",params![session,id],|r|r.get::<_,bool>(0))? { return Ok(()) }
                 seen.store(true, std::sync::atomic::Ordering::Release);
                 let language: String = db.query_row("SELECT value FROM chunk_tags WHERE chunk_id=?1 AND key='language'", [format!("{session}:text:utterance:{id}")], |r| r.get(0)).optional()?.unwrap_or_default();
                 let mut decision:Value=serde_json::from_str(&decision)?;decision["transcript_revision"]=json!(revision);
@@ -241,7 +282,7 @@ impl Index {
         Ok(())
     }
     // ---- night1206 chatmisc ----
-    /// Bug note 2026-12-06T21-17-22: the final `id` reached the agent although its decision kept it (the user's wake key,
+    /// Bug note 2026-12-06T21-17-22: the final `id` reached the agent although its decision kept it (Toby's wake key,
     /// ⌃⌘\, pushed it through): `carried` (`by`, e.g. `wake_key`) is merged into its decision, and kept when the
     /// decision lands later (`set_decision`), so the chat shows the line as his turn (`chat_history::utterances`).
     pub fn carried(&self, id:&str, by:&str) -> Result<()> {
@@ -511,10 +552,21 @@ impl Drop for CancelSearch {
 }
 /// Load (or build) the memory-search vector copy (the v2 index's; the old index's copy is never loaded again) on a
 /// background thread shortly after start, so the first search does not wait for it. Logs what it did and what it holds.
+/// Public edition only. On Toby's personal and T3 builds a speculative full load or build at start is background
+/// indexing work outside the sleep gate (Toby, 14 Dec 20:52; docs/personal/indexing-sleep.md), so nothing starts here:
+/// the first search loads or builds the copy on demand, exactly as a search does after a forget.
 pub fn warm_vector_copy(root: PathBuf) {
-    let _ = std::thread::Builder::new().name("heimdall-vector-copy".into()).spawn(move || {
+    let _ = start_warm(root, crate::edition::PUBLIC, std::time::Duration::from_secs(20));
+}
+/// `warm_vector_copy`'s decision and thread: `None` (no thread, nothing read) unless `public`.
+fn start_warm(root: PathBuf, public: bool, delay: std::time::Duration) -> Option<std::thread::JoinHandle<()>> {
+    if !public {
+        eprintln!("memory search: vector copy not loaded ahead (background indexing waits for confirmed sleep); the first search loads it");
+        return None;
+    }
+    std::thread::Builder::new().name("heimdall-vector-copy".into()).spawn(move || {
         let _ = heimdall_night::gate::background_thread();
-        std::thread::sleep(std::time::Duration::from_secs(20));
+        std::thread::sleep(delay);
         let index = root.join(heimdall_archive::store::INDEX);
         if !index.is_file() { return; }
         let m = heimdall_archive::embedding::model();
@@ -523,7 +575,7 @@ pub fn warm_vector_copy(root: PathBuf) {
             Ok(line) => eprintln!("memory search: {line}"),
             Err(e) => eprintln!("memory search: vector copy not loaded ahead ({e:#}); the first search loads it"),
         }
-    });
+    }).ok()
 }
 /// Rerank the first `n` worded hits with `service`; every failure keeps the embedding order. Returns the rows and the
 /// log's second half.
@@ -617,6 +669,12 @@ impl agent::mcp::TranscriptSearch for ArchiveSearch {
 impl ArchiveSearch {
     async fn timeline_at(&self, mut query:Value, permit:&agent::delivery::DeliveryPermit)->Result<Value>{
         if query.get("vector").is_some() {
+            if query["vector"]["query"].is_string() && !crate::embeddings::available() {
+                let mut page = literal_fallback(self.root.clone(), query, permit).await?;
+                page["notice"] = json!(crate::embeddings::KEYWORD_ONLY);
+                page["search_mode"] = json!("keyword_only");
+                return Ok(page);
+            }
             // 100 candidates: merging the rows of one moment frees slots for the next distinct moments. With the
             // reranker on, enough more that about `rerank::candidates()` of them have words.
             let n=heimdall_archive::rerank::candidates();
@@ -661,6 +719,7 @@ impl ArchiveSearch {
             if let Some(vector)=query.vector.as_ref().filter(|v|v.get("query").is_some()) {
                 ensure!(vector.as_object().is_some_and(|o|o.len()==1),"semantic vector accepts only query");
                 let text=vector["query"].as_str().ok_or_else(||anyhow::anyhow!("vector query must be text"))?;
+                ensure!(crate::embeddings::available(), "Keyword search only");
                 query_text=Some(text.to_owned());
                 let values=embeddings.query(text,&mut || !cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire) && permit.check().is_ok())?;
                 query.vector=Some(serde_json::to_value(values)?);
@@ -670,7 +729,7 @@ impl ArchiveSearch {
               ensure!(!cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire), "archive search cancelled");
               permit.check()?; *active=Some(c.get_interrupt_handle()); }
             install_search_cancellation(&c,cancellation.clone(),permit.clone())?;
-            // Meaning search reads the v2 index alone ("we are keeping the new way, so we can get rid of
+            // Meaning search reads the v2 index alone (Toby, 9 Dec 01:18: "we are keeping the new way, so we can get rid of
             // the old indexes"): embedding search, then the reranker over the worded list. Literal word search below.
             if query.vector.is_some() {
                 let rows=Self::v2_rows(&c,&query,query_text.as_deref(),
@@ -768,6 +827,50 @@ impl ArchiveSearch {
 }
 
 #[cfg(test)]
+mod warm_tests {
+    use super::*;
+    use std::time::Duration;
+    /// Every file under `dir` with its length and modification time.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            if m.is_dir() { out.extend(snapshot(&e.path())); } else { out.push((e.path(), m.len(), m.modified().unwrap())); }
+        }
+        out.sort();
+        out
+    }
+    fn archive_with_index() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a database: a load that ran would fail and say so, but it must not even look.
+        std::fs::write(dir.path().join(heimdall_archive::store::INDEX), b"not sqlite").unwrap();
+        dir
+    }
+    #[test]
+    fn personal_and_t3_builds_start_no_speculative_vector_copy() {
+        let dir = archive_with_index();
+        let before = snapshot(dir.path());
+        assert!(start_warm(dir.path().to_path_buf(), false, Duration::ZERO).is_none());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(snapshot(dir.path()), before, "nothing in the archive was read into a side file or changed");
+    }
+    #[test]
+    fn this_build_follows_its_edition() {
+        // `cargo test` builds the personal edition: the app-start call must not start the thread.
+        assert_eq!(crate::edition::PUBLIC, cfg!(feature = "public"));
+        let dir = archive_with_index();
+        assert_eq!(start_warm(dir.path().to_path_buf(), crate::edition::PUBLIC, Duration::ZERO).is_some(), crate::edition::PUBLIC);
+    }
+    #[test]
+    fn public_build_still_warms_ahead() {
+        // No index: the thread starts, finds nothing and ends without building anything.
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_warm(dir.path().to_path_buf(), true, Duration::ZERO).expect("the public edition starts its warm thread");
+        handle.join().unwrap();
+        assert!(snapshot(dir.path()).is_empty());
+    }
+}
+#[cfg(test)]
 mod search_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -821,7 +924,7 @@ mod search_tests {
         };
         // The old index: two utterances before T_cut with old embeddings, closer to the question than the v2 line's
         // neighbours. Search never reads them.
-        for (i, (id, text, c)) in [("1:text:utterance:old-a", "the budget for next year", 0.82f32), ("1:text:utterance:old-b", "lunch plans with Morgan", 0.78)].into_iter().enumerate() {
+        for (i, (id, text, c)) in [("1:text:utterance:old-a", "the budget for next year", 0.82f32), ("1:text:utterance:old-b", "lunch plans with Foster", 0.78)].into_iter().enumerate() {
             let wall = (t_cut - (i as u64 + 2) * 600 * S) as i64;
             db.execute("INSERT INTO timeline_chunks VALUES(?1,1,'text','utterance','mic',0,1,?2,?2,?3,'{}','h')", params![id, wall, text])?;
             let v = put(&at(c, id))?;
@@ -834,7 +937,7 @@ mod search_tests {
             anchor: Some(anchor), title: title.map(str::to_owned), presence_rule: None, words_missing: false, state: "closed".into(), embed_key: id.into(),
         };
         let words = json!([{"text":"the"},{"text":"budget"},{"text":"spreadsheet"},{"text":"is"},{"text":"done"}]).to_string();
-        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,'u1',?1,'mic','mic','User',0,1,'the budget spreadsheet is done',?2)", params![(wall / 1_000_000) as i64, words])?;
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,'u1',?1,'mic','mic','Toby',0,1,'the budget spreadsheet is done',?2)", params![(wall / 1_000_000) as i64, words])?;
         let rows = [
             (item(Kind::LineText, "line:1:a", "mic", wall, Some(wall + 3 * S), json!({"session":1,"utterance":"u1","first_word":0,"end_word":5}).to_string(), None), 0.9f32),
             (item(Kind::ScreenSpan, "span:1:a", "display:1", wall - 60 * S, Some(wall + 60 * S), json!({"segment":1,"host_ns":0,"display":1,"app":"com.apple.Safari","window_id":3}).to_string(), Some("Budget sheet")), 0.4),
@@ -855,7 +958,7 @@ mod search_tests {
         let dark = search.timeline(query.clone(), &permit).await?;
         let lists: Vec<&str> = dark["hits"].as_array().unwrap().iter().map(|h| h["list"].as_str().expect("every hit names its list")).collect();
         assert_eq!(lists, ["worded", "screen", "sound"], "{dark}");
-        assert!(!dark.to_string().contains("the budget for next year") && !dark.to_string().contains("Morgan"), "{dark}");
+        assert!(!dark.to_string().contains("the budget for next year") && !dark.to_string().contains("Foster"), "{dark}");
         // With T_cut: the same.
         state::set(&db, state::T_CUT, &t_cut.to_string())?;
         let page = search.timeline(query.clone(), &permit).await?;
@@ -867,12 +970,12 @@ mod search_tests {
         for h in hits {
             assert!(h["h"].as_str().is_some_and(|h| h.starts_with('h')) && h["label"].is_string() && h["start"].is_string() && h["end"].is_string() && h["similarity"].is_number(), "{h}");
         }
-        assert_eq!((hits[0]["label"].as_str(), hits[0]["text"].as_str()), (Some("Mic · User"), Some("the budget spreadsheet is done")), "{page}");
+        assert_eq!((hits[0]["label"].as_str(), hits[0]["text"].as_str()), (Some("Mic · Toby"), Some("the budget spreadsheet is done")), "{page}");
         assert!(hits[0]["screen"].as_str().is_some_and(|s| s.contains("Budget sheet")), "a worded hit names the screen under it: {page}");
         assert!(!page.to_string().contains("the budget for next year"), "the old index is never read: {page}");
         assert!(hits[1]["lines"][0].as_str().is_some_and(|l| l.contains("budget spreadsheet")), "a screen names its lines: {page}");
         let plain = agent::plain::timeline(&page, &chrono::Utc);
-        assert!(plain.contains("screen") && plain.contains("said: User: the budget spreadsheet is done"), "{plain}");
+        assert!(plain.contains("screen") && plain.contains("said: Toby: the budget spreadsheet is done"), "{plain}");
         // A v2 handle opens its detail.
         let detail = search.timeline(json!({"id":hits[0]["h"]}), &permit).await?;
         assert_eq!((detail["search_mode"].as_str(), detail["hits"][0]["text"].as_str()), (Some("detail"), Some("the budget spreadsheet is done")), "{detail}");
@@ -933,11 +1036,11 @@ mod live_lock_tests {
         let mut slowest = Duration::ZERO;
         let mut timed = |f: &mut dyn FnMut() -> Result<()>| -> Result<()> { let at = Instant::now(); f()?; slowest = slowest.max(at.elapsed()); Ok(()) };
         let all = words("hey heimdall open the notes", 1_000_000_000);
-        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_000, source: "Mic".into(), speaker: "User".into(), language: "en".into(), text: "hey heimdall open the notes".into() };
+        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_000, source: "Mic".into(), speaker: "Toby".into(), language: "en".into(), text: "hey heimdall open the notes".into() };
         timed(&mut || index.record(&o, "mic", 1_000_000_000, 2_500_000_000, &all, &[], &json!({"status":"pending_decision"})))?;
         timed(&mut || index.decision("s:1", &json!({"status":"sent"})))?;
         let runs = vec![
-            crate::pipeline::speech_split::Run { speaker: "User".into(), track: None, words: all[..2].to_vec() },
+            crate::pipeline::speech_split::Run { speaker: "Toby".into(), track: None, words: all[..2].to_vec() },
             crate::pipeline::speech_split::Run { speaker: "Anna".into(), track: None, words: all[2..].to_vec() },
         ];
         timed(&mut || { assert!(index.revise_transcript("s:1", "mic", 1, &all, &runs, false)?, "the final counts as archived"); Ok(()) })?;
@@ -952,10 +1055,53 @@ mod live_lock_tests {
         Ok(index.evidence.records()?.into_iter().map(|r| r.kind).filter(|k| k != "timeline_settings").collect())
     }
 
+    #[test]
+    fn replay_with_shifted_timestamp_never_rebinds_forgotten_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("archive");
+        std::fs::create_dir_all(&root)?;
+        let status = Arc::new(Mutex::new(None));
+        let index = Index::open(&root.join("session-replay"), 0, status.clone())?;
+        let db = heimdall_archive::store::open(&root)?;
+        db.execute("INSERT INTO forgotten_lines VALUES(?, 'lost')", [index.session])?;
+        drop(db);
+        for id in ["lost", "kept"] {
+            let o = agent::protocol::Observation { id:id.into(), timestamp_ms:9000, source:"Mic".into(),
+                speaker:"fixture".into(), language:"en".into(), text:id.into() };
+            index.record(&o, "mic", 8_000_000_000, 9_000_000_000, &words(id, 8_000_000_000), &[], &json!({}))?;
+        }
+        assert!(index.settle_for_test());
+        assert!(status.lock().unwrap().is_none());
+        drop(index);
+        let db = heimdall_archive::store::open(&root)?;
+        assert_eq!(db.query_row("SELECT group_concat(id) FROM utterances", [], |r| r.get::<_, String>(0))?, "kept");
+        assert_eq!(db.query_row("SELECT group_concat(utterance_ids) FROM evidence WHERE kind='utterance_binding'", [], |r| r.get::<_, String>(0))?, r#"["kept"]"#);
+        Ok(())
+    }
+
     /// Bug note 2026-12-07T22-33-56 (7 Dec: "To" archived with a 601 s span, a Polish line with 40,036 s): an onset left
     /// open with no words of its own is kept by the next final, which then starts long before its words. Its row is
     /// clamped to its speech, so its moments (one per window it covers) are those of its words, not of every window
     /// back to the stale onset; the binding still names the listen onset and records the clamp.
+    #[test]
+    fn delayed_final_retains_both_sides_without_republishing_the_original() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().join("archive");
+        std::fs::create_dir_all(&root)?;
+        let index=Index::open(&root.join("session-late"),0,Arc::new(Mutex::new(None)))?;
+        use heimdall_archive::forget::{run,Request,Kind};
+        run(&root,&Request::new(1_300_000_000,1_600_000_000,&[Kind::All],"fixture")?,true)?;
+        let all=words("before secret after",1_000_000_000);
+        let o=agent::protocol::Observation{id:"late".into(),timestamp_ms:1850,source:"Mic".into(),speaker:"fixture".into(),language:"en".into(),text:"before secret after".into()};
+        index.record(&o,"mic",1_000_000_000,1_850_000_000,&all,&["secret".into()],&json!({"note":"secret"}))?;
+        assert!(index.settle_for_test());
+        drop(index);
+        let db=heimdall_archive::store::open(&root)?;
+        let rows=db.prepare("SELECT text,words,notes,decision FROM utterances ORDER BY start_ns")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.iter().map(|r|r.0.as_str()).collect::<Vec<_>>(),["before","after"]);
+        assert!(!format!("{rows:?}").contains("secret"));
+        Ok(())
+    }
     #[test]
     fn a_final_with_a_stale_onset_is_archived_with_its_speech_span() -> Result<()> {
         const S: u64 = 1_000_000_000;
@@ -964,7 +1110,7 @@ mod live_lock_tests {
         let index = Index::open(&dir.path().join("archive/session-span"), 0, Arc::new(Mutex::new(None)))?;
         // The onset an hour before the words; the words 3600.0–3601.15 s; the final ends 3601.5 s.
         let all = words("to jest test", 3_600 * S);
-        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_800_000_000, source: "Mic".into(), speaker: "User".into(), language: "pl".into(), text: "to jest test".into() };
+        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_800_000_000, source: "Mic".into(), speaker: "Toby".into(), language: "pl".into(), text: "to jest test".into() };
         index.record(&o, "mic", S, 3_601 * S + 500_000_000, &all, &[], &json!({"status":"pending_decision"}))?;
         index.decision("s:1", &json!({"status":"sent"}))?;
         assert!(index.settle_for_test());
@@ -990,21 +1136,21 @@ mod live_lock_tests {
         let index = Index::open(&dir.path().join("archive/session-split"), 0, Arc::new(Mutex::new(None)))?;
         // Five words from 1.0 s, the last ends 2.45 s; the final ends 2.5 s, said at wall 1_000_000 ms.
         let all = words("hey heimdall open the notes", 1_000_000_000);
-        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_000_000, source: "Mic".into(), speaker: "User".into(), language: "en".into(), text: "hey heimdall open the notes".into() };
+        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_000_000, source: "Mic".into(), speaker: "Toby".into(), language: "en".into(), text: "hey heimdall open the notes".into() };
         index.record(&o, "mic", 1_000_000_000, 2_500_000_000, &all, &[], &json!({"status":"sent"}))?;
         let runs = vec![
-            crate::pipeline::speech_split::Run { speaker: "User".into(), track: None, words: all[..2].to_vec() },
+            crate::pipeline::speech_split::Run { speaker: "Toby".into(), track: None, words: all[..2].to_vec() },
             crate::pipeline::speech_split::Run { speaker: "Anna".into(), track: None, words: all[2..].to_vec() },
         ];
         assert!(index.revise_transcript("s:1", "mic", 1, &all, &runs, false)?);
         let walls: Vec<i64> = index.utterances_between(0, u64::MAX / 2)?.iter().map(|r| r["wall_ms"].as_i64().unwrap()).collect();
-        // The user's run ends 1.55 s (0.95 s before the final's end), Anna's 2.45 s (0.05 s before).
+        // Toby's run ends 1.55 s (0.95 s before the final's end), Anna's 2.45 s (0.05 s before).
         assert_eq!(walls, [999_050, 999_950]);
         let chunks: Vec<(String, i64, i64)> = index.db.prepare("SELECT id,start_wall_ns,end_wall_ns FROM timeline_chunks WHERE kind='text' AND role='utterance' ORDER BY start_wall_ns")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         assert_eq!(chunks.len(), 2, "{chunks:?}");
         assert!(chunks[0].0.ends_with(":s:1") && chunks[1].0.ends_with(":s:1:speech:1"), "speaking order kept: {chunks:?}");
-        assert_eq!((chunks[0].1, chunks[0].2), (999_050_000_000 - 550_000_000, 999_050_000_000), "User 1.0-1.55 s");
+        assert_eq!((chunks[0].1, chunks[0].2), (999_050_000_000 - 550_000_000, 999_050_000_000), "Toby 1.0-1.55 s");
         assert_eq!((chunks[1].1, chunks[1].2), (999_950_000_000 - 850_000_000, 999_950_000_000), "Anna 1.6-2.45 s");
         // A second revision of the same final keeps the same times.
         assert!(index.revise_transcript("s:1", "mic", 2, &all, &runs, false)?);

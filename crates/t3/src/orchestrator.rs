@@ -7,7 +7,7 @@
 //!
 //! Safety: Heimdall may act on any thread. Destructive operations (deleting a project or a scheduled task,
 //! changing environment settings, and interrupting, restarting, archiving or editing the queue of a thread
-//! Heimdall did not start) need the user's answer to an exact `ask` question first, used once.
+//! Heimdall did not start) need Toby's answer to an exact `ask` question first, used once.
 //! Archiving alone may cover a named set of his threads on one card (`archive_batch`).
 use super::client::bounded_text;
 use super::workers::Workers;
@@ -74,16 +74,16 @@ fn first_sentence(text: &str) -> String {
 }
 
 /// Destructive T3 tools without a dedicated question: they act on someone's thread or work in ways that are hard to
-/// undo (answering for the user, merging, handing off a worktree).
+/// undo (answering for Toby, merging, handing off a worktree).
 const DESTRUCTIVE: &[(&str, &str)] = &[
     ("t3_pending_request_respond", "Answer a pending question in T3 thread {}?"),
     ("t3_thread_merge_back", "Merge T3 thread {} back?"),
     ("t3_worktree_handoff", "Hand off the worktree of T3 thread {}?"),
 ];
-/// Tools T3 marks destructive that only add to a thread (a message, a pin, a fork, a new thread): the user asked for full
+/// Tools T3 marks destructive that only add to a thread (a message, a pin, a fork, a new thread): Toby asked for full
 /// use of his threads (18 Oct), so these stay free; their harmful form (a restart) has a named rule above.
 const ADDITIVE: &[&str] = &["t3_thread_send", "t3_thread_organize", "t3_thread_fork", "t3_thread_launch"];
-/// Reversible, local calls that never ask, whatever T3's annotations say ("you cannot archive my
+/// Reversible, local calls that never ask, whatever T3's annotations say (Toby, 22 Nov 20:51: "you cannot archive my
 /// threads in T3 Code like I need to click on the screen … you don't need this kind of like a check"; lab/gates-1123.md):
 /// archiving (unarchive undoes it; `ADDITIVE` above), a thread's model settings, the queue's order and T3's own
 /// environment settings. His request, relayed by the agent, is enough. Except his custom instructions
@@ -94,7 +94,7 @@ fn destructive(tool: &Value, op: &str) -> bool {
     tool["annotations"]["destructiveHint"] == true && !ADDITIVE.contains(&op) && !READS.contains(&op) && !FREE.contains(&op)
 }
 
-/// Which operations need the user's confirmation, and whether only on threads Heimdall did not start. Named rules first;
+/// Which operations need Toby's confirmation, and whether only on threads Heimdall did not start. Named rules first;
 /// then the listed destructive tools and any other tool T3 marks destructive, on a thread Heimdall did not start (a
 /// listed tool without a thread argument always asks).
 fn guarded(entry: &Value, args: &Value) -> Option<(String, Target, bool)> {
@@ -327,7 +327,7 @@ fn matches_type(t: &str, v: &Value) -> bool {
 }
 
 /// One of Heimdall's relay threads by its T3 shell: launched over MCP (Heimdall is T3's MCP client), top level, with a
-/// relay title (`observer::RELAY_TITLES`, the same rule as the observer's thread record). A thread the user made and named
+/// relay title (`observer::RELAY_TITLES`, the same rule as the observer's thread record). A thread Toby made and named
 /// so in T3's window is created in the web client, not over MCP, and stays his.
 fn relay_shell(t: &Value) -> bool {
     t["creationSource"] == "mcp" && t["parentThreadId"].is_null() && crate::observer::relay_title(t["title"].as_str().unwrap_or(""))
@@ -360,7 +360,7 @@ pub fn render(envelope: &Value) -> String {
 
 impl Workers {
     /// Whether Heimdall started this thread: a task (`delegate_task`, or launched or forked through `t3_call`). A
-    /// thread it only sent a message into stays the user's for every confirmation rule.
+    /// thread it only sent a message into stays Toby's for every confirmation rule.
     pub(super) fn owns(&self, thread: &str) -> Result<bool> {
         Ok(self.db.lock().unwrap().query_row(
             "SELECT EXISTS(SELECT 1 FROM workers WHERE thread=?1 AND kind='task') OR EXISTS(SELECT 1 FROM owned_threads WHERE thread=?1)",
@@ -369,16 +369,16 @@ impl Workers {
         )?)
     }
     /// Whether a thread is Heimdall's own in every relay session, for the confirmation rules (bug notes
-    /// 2026-11-03T22-29-14, 22-29-20: the user clicked once per leftover relay thread to archive it, "you don't need this
+    /// 2026-11-03T22-29-14, 22-29-20: Toby clicked once per leftover relay thread to archive it, "you don't need this
     /// click"): a task or launch (`owns`), a thread the T3 client recorded as Heimdall's (`Client::recorded_thread`: the
     /// relay threads and tasks it launched, and the relay and task threads each pass saw active), or a T3
     /// `delegate_task` child of one of those, at any depth. The identity is Heimdall's, not the
     /// current relay thread's. A relay thread from before the record is recognised by its shell (`relay_shell`).
-    /// Threads Heimdall only sent a message into, and the user's own, still ask.
+    /// Threads Heimdall only sent a message into, and Toby's own, still ask.
     pub(super) fn heimdall_s(&self, thread: &str) -> Result<bool> {
         let mut id = thread.to_owned();
         for _ in 0..8 {
-            // Not `relay_parents`: the observer fills it by title alone, so a thread the user named "Heimdall relay …" in
+            // Not `relay_parents`: the observer fills it by title alone, so a thread Toby named "Heimdall relay …" in
             // T3's window would pass (fresh review, 4 Nov).
             if self.owns(&id)? || self.client.recorded_thread(&id) {
                 return Ok(true);
@@ -408,7 +408,7 @@ impl Workers {
                 // `threadId` is the source, `targetThreadId` the thread merged into).
                 let target_owned = match (operation(tool, args).as_str(), args["targetThreadId"].as_str()) {
                     ("t3_thread_merge_back", Some(target)) => self.heimdall_s(target)?,
-                    // No target: T3 picks the related thread, which may be the user's, so it asks (fresh review, 2 Nov).
+                    // No target: T3 picks the related thread, which may be Toby's, so it asks (fresh review, 2 Nov).
                     ("t3_thread_merge_back", None) => false,
                     _ => true,
                 };
@@ -442,7 +442,7 @@ impl Workers {
     fn verify_confirmation(&self, id: &str, question: &str) -> Result<()> {
         let consumed: bool = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM consumed_confirms WHERE id=?)", [id], |r| r.get(0))?;
         ensure!(!consumed, "CONFIRM_USED: that click already approved an earlier call, and each approves one call; ask again with this call's question");
-        // Only the user's click counts: a spoken answer reaches this as the agent's own words (ask_close), which must
+        // Only Toby's click counts: a spoken answer reaches this as the agent's own words (ask_close), which must
         // never approve a destructive call.
         let (asked, answer) = match self.actions.ask_click(id)? {
             Some(clicked) => clicked,
@@ -478,7 +478,8 @@ impl Workers {
         let mut deadline = Duration::from_secs(30);
         if name == "t3_thread_wait" {
             // Heimdall wakes on completion; a wait never holds a turn for long.
-            let ms = args["timeoutMs"].as_f64().unwrap_or(55_000.0).clamp(0.0, 55_000.0);
+            let max = crate::workers::WAIT_MAX_MS as f64;
+            let ms = args["timeoutMs"].as_f64().unwrap_or(max).clamp(1.0, max);
             args["timeoutMs"] = json!(ms as u64);
             deadline = Duration::from_secs(65);
         }
@@ -527,7 +528,7 @@ impl Workers {
             None => None,
             Some(question) => match a["confirm"].as_str() {
                 None => {
-                    // Only a click approves it, so the user's voice does not close this card (night-ask, 20 Oct).
+                    // Only a click approves it, so Toby's voice does not close this card (night-ask, 20 Oct).
                     self.actions.require_click(&question);
                     let user = agent::identity::user();
                     bail!(
@@ -568,7 +569,7 @@ impl Workers {
                 let text = format!("Thread {} is already {}d; nothing to do.", args["threadId"].as_str().unwrap_or("?"), args["action"].as_str().unwrap_or(""));
                 // Its record follows as if the call had gone through (an archive ends following a task).
                 self.effects(&operation(&name, &args), &args, &Value::Null)?;
-                // Review 1111 S5: the user's click approved this call; it is spent here as on any other path.
+                // Review 1111 S5: Toby's click approved this call; it is spent here as on any other path.
                 if let Some(id) = &confirm {
                     self.db.lock().unwrap().execute("INSERT OR IGNORE INTO consumed_confirms VALUES(?)", [id])?;
                 }
@@ -592,14 +593,23 @@ impl Workers {
         let result = envelope.get("structuredContent").cloned().unwrap_or(Value::Null);
         crate::journal_triggers::fire(&name, &args, &result); // relay-only: a send or launch (the agent's, the crew's)
         let mut note = self.effects(&operation(&name, &args), &args, &result)?;
-        // New work for a task whose island the user cleared: its run shows on an island again, so it is not archived.
+        // Integrated review, 15 Dec: a turn of its own that a Report Refresh message started (the app's
+        // `islands::refresh`, known by its operation id, never by the message's words; a crewmate's exact delivery of
+        // one too, `refresh_send`) is the refresh's work, never the task's new result to say (`told_refresh_mark`). A steer into a running turn marks nothing: that turn's own
+        // result stays the task's.
+        if let ("t3_thread_send", Some(thread), Some(run)) = (name.as_str(), args["threadId"].as_str(), result["runId"].as_str()) {
+            if result["delivery"] != "steered" && self.refresh_send(op)? {
+                self.told_refresh_mark(thread, run)?;
+            }
+        }
+        // New work for a task whose island Toby cleared: its run shows on an island again, so it is not archived.
         if let ("t3_thread_send", Some(thread)) = (name.as_str(), args["threadId"].as_str()) {
             self.db.lock().unwrap().execute("DELETE FROM cleared WHERE thread=?", [thread])?;
         }
         if let (Some((cursor, title, row)), Some(thread), Some(run)) = (watch_from, args["threadId"].as_str(), result["runId"].as_str()) {
             self.watch_run(thread, run, result["status"].as_str().unwrap_or("running"), cursor, title.as_deref())?;
-            // Bug note 2026-10-30T21-56-20: the three climbs the user saw run without islands were T3 `delegate_task`
-            // children of the relay, each woken by a send here; a send into a thread that is not one of them (the user's
+            // Bug note 2026-10-30T21-56-20: the three climbs Toby saw run without islands were T3 `delegate_task`
+            // children of the relay, each woken by a send here; a send into a thread that is not one of them (Toby's
             // own) still gets none.
             if self.relay_task(&row).await.unwrap_or(false) {
                 let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Task".into());
@@ -624,7 +634,7 @@ impl Workers {
     // run just finished) and any send into an archived thread. Steers failed 20 times in two weeks, each retried by the
     // relay with `auto`; three of them said "unarchiving it failed too … not archived", because the archived matcher
     // took the steer refusal for an archive. Now a steer with no turn to steer starts one (what `auto` does), and an
-    // archived Heimdall thread is unarchived and gets the message as a new turn. The user's archived threads keep T3's
+    // archived Heimdall thread is unarchived and gets the message as a new turn. Toby's archived threads keep T3's
     // refusal.
     async fn land(&self, args: &Value, refused: anyhow::Error, deadline: Duration, permit: &DeliveryPermit) -> Result<Value> {
         let text = refused.to_string();
@@ -632,7 +642,7 @@ impl Workers {
             return self.resend_archived(args, refused, deadline, permit).await;
         }
         if idle_refusal(&text) {
-            // Review 1111 S4: only Heimdall's own threads get the steer as a new turn; a thread of the user's keeps T3's
+            // Review 1111 S4: only Heimdall's own threads get the steer as a new turn; a thread of Toby's keeps T3's
             // refusal, saying how to start a turn there on purpose.
             if !args["threadId"].as_str().map(|t| self.heimdall_s(t)).transpose()?.unwrap_or(false) {
                 return Err(anyhow::anyhow!("{text} Nothing was sent: this is a thread of {user}'s with no running turn to steer. Starting a turn in their own thread needs their say-so: ask {user} first, then send with mode auto.", user = agent::identity::user()));
@@ -644,17 +654,17 @@ impl Workers {
     }
     // ---- end lane S ----
     // ---- Night 8 Nov log sweep, finding 1: a message for an archived Heimdall worker still reaches it. ----
-    // The relay archives a finished task with task_cancel, and the user's words or island click for it often follow
+    // The relay archives a finished task with task_cancel, and Toby's words or island click for it often follow
     // seconds later ("Try int8 once", 8 Nov 02:08:50); T3 refuses a send into an archived thread
     // (`thread_not_sendable`). For Heimdall's own threads the send unarchives the thread and goes out once more, so
-    // the click lands in the thread that holds its context; the user's threads keep T3's refusal.
+    // the click lands in the thread that holds its context; Toby's threads keep T3's refusal.
     async fn resend_archived(&self, args: &Value, refused: anyhow::Error, deadline: Duration, permit: &DeliveryPermit) -> Result<Value> {
         let Some(thread) = args["threadId"].as_str() else { return Err(refused) };
         if !self.heimdall_s(thread)? {
             return Err(refused);
         }
         permit.check()?;
-        // Lane S: a thread unarchived meanwhile (by the user, or a send racing this one) is fine; the message still goes.
+        // Lane S: a thread unarchived meanwhile (by Toby, or a send racing this one) is fine; the message still goes.
         match self.client.call("t3_thread_organize", json!({"threadId":thread,"action":"unarchive"})).await {
             Err(e) if !e.to_string().contains("is not archived") => return Err(refused.context(format!("unarchiving it failed too: {e:#}"))),
             _ => {}
@@ -715,12 +725,29 @@ impl Workers {
                 if let (Some(thread), Some(run)) = (args["threadId"].as_str(), result["runId"].as_str()) {
                     // Heimdall's own message: if T3 drops this run before it starts, the thread reads cancelled.
                     self.sent_run(thread, run)?;
-                    let task = self.db.lock().unwrap().execute(
-                        "UPDATE workers SET run=?,status=?,archived=0 WHERE thread=? AND kind='task'",
-                        params![run, result["status"].as_str().unwrap_or("running"), thread],
-                    )? > 0;
+                    // Bug note 2026-12-15T00-44-34 (review): a held turn this send supersedes is carried before the
+                    // followed run moves on. Else, when the answer is short and ends before the next pass, that pass
+                    // already follows the new run, never sees the held one superseded, and its reply is lost. One lock,
+                    // one transaction: no pass reads the run moved without the carry. Owned tasks only (a watched
+                    // thread's turns are Toby's own); a steer into the followed run carries nothing (`run IS NOT`), and
+                    // released, told or pending turns are skipped by `carry_superseded`. Only the held turn, as the
+                    // pass's own supersede does: the followed run's untold ending is still the pass's to report.
+                    let task = {
+                        let db = self.db.lock().unwrap();
+                        let tx = db.unchecked_transaction()?;
+                        let owned = tx.query_row("SELECT EXISTS(SELECT 1 FROM workers WHERE thread=? AND kind='task')", [thread], |r| r.get::<_, bool>(0))?;
+                        if owned {
+                            super::workers::carry_superseded(&tx, thread, Some(run), false)?;
+                        }
+                        let moved = tx.execute(
+                            "UPDATE workers SET run=?,status=?,archived=0 WHERE thread=? AND kind='task'",
+                            params![run, result["status"].as_str().unwrap_or("running"), thread],
+                        )? > 0;
+                        tx.commit()?;
+                        moved
+                    };
                     // The run a send starts gets its job island again (bugs 2026-10-28T19-22-44, 18-55-56): a done
-                    // island leaves once the user saw it and its binding goes, so a woken task ran without one. The hook
+                    // island leaves once Toby saw it and its binding goes, so a woken task ran without one. The hook
                     // keeps an island still bound to the thread.
                     if task {
                         let title: Option<String> = self.db.lock().unwrap().query_row("SELECT title FROM workers WHERE thread=?", [thread], |r| r.get(0))?;
@@ -768,16 +795,16 @@ impl Workers {
 }
 
 // ---- Batch archive (bug note 2026-11-13T18-04-30) ----
-// The user asked to clean up his T3 threads, and the guard wanted one card per thread. Archiving keeps a thread's history
+// Toby asked to clean up his T3 threads, and the guard wanted one card per thread. Archiving keeps a thread's history
 // and is undone by unarchive, so a named set archives in one call: `t3_call {tool: t3_thread_organize, args: {action:
-// archive}, threads: [ids]}`. Since 23 Nov no card at all ("you cannot archive my threads in T3 Code
+// archive}, threads: [ids]}`. Since 23 Nov no card at all (Toby, 22 Nov 20:51: "you cannot archive my threads in T3 Code
 // like I need to click on the screen so that you can archive them … you don't need this kind of like a check"): his
 // request, relayed by the agent, is enough. lab/gates-1123.md lists every gate removed and kept.
 /// The most threads one batch archives.
 pub const BATCH_MAX: usize = 100;
 
 impl Workers {
-    /// `t3_call` with `threads`: archive every listed thread, Heimdall's own and the user's alike.
+    /// `t3_call` with `threads`: archive every listed thread, Heimdall's own and Toby's alike.
     async fn archive_batch(&self, a: &Value, tool: &Value, op: &str, permit: &DeliveryPermit) -> Result<String> {
         let name = tool["name"].as_str().unwrap_or("");
         let args = a.get("args").cloned().unwrap_or_else(|| json!({}));

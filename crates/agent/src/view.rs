@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(c[0].id, a[0].id);
         assert!(c.iter().all(|e| e.finished));
     }
-    /// Audit 27 Oct, F4: Heimdall's own abort for the user's new words reached the window as "OpenAI Responses stream ended
+    /// Audit 27 Oct, F4: Heimdall's own abort for Toby's new words reached the window as "OpenAI Responses stream ended
     /// before a terminal response event", a failure. It is a stop, live and from history, on every provider; a real
     /// provider error still reads as one.
     #[test]
@@ -826,16 +826,16 @@ mod transcript_compatibility_tests {
         assert!(typed.starts_with(&format!("[Heimdall delivery: m]\n{}\n", crate::clock::now_line(at))), "{typed}");
         assert_eq!(super::typed_text(&typed), Some("hello there"));
         assert_eq!(super::clean(&typed), "[Heimdall typed message]\nhello there");
-        let wake = crate::harness::marked_prompt("d", "Transcript:\n[19:22:01 Mic · User] hello\n\nOwner's wake instruction:\nAnswer", at);
+        let wake = crate::harness::marked_prompt("d", "Transcript:\n[19:22:01 Mic · User] hello\n\nUser's wake instruction:\nAnswer", at);
         let shown = super::message_text(&serde_json::json!([{"type":"text","text":wake}]));
-        assert_eq!(shown, "[Heimdall delivery: d]\nTranscript:\n[19:22:01 Mic · User] hello\n\nOwner's wake instruction:\nAnswer");
+        assert_eq!(shown, "[Heimdall delivery: d]\nTranscript:\n[19:22:01 Mic · User] hello\n\nUser's wake instruction:\nAnswer");
         // Messages from before the date line read as before.
         assert_eq!(super::typed_text("[Heimdall delivery: m]\n[Heimdall typed message]\nhi"), Some("hi"));
     }
 }
 
 /// A failed turn's text: a provider's key, size or usage-limit error in words, else Pi's own message.
-/// The row for a failed or stopped request. An aborted request is always Heimdall's own abort (the user's words steering
+/// The row for a failed or stopped request. An aborted request is always Heimdall's own abort (Toby's words steering
 /// the turn, his Stop, Agent off: nobody else drives Pi), never a provider failure, whatever text the provider's client
 /// gave it: Pi's OpenAI client calls a steer abort "OpenAI Responses stream ended before a terminal response event"
 /// (audit 27 Oct, F4: four of them on 26-27 Oct, each within 100 ms of a wake, shown as "Turn failed").

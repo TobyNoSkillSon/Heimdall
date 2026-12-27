@@ -9,14 +9,12 @@
 
 pub mod app;
 pub mod confirm;
-// The Crew island.
-pub mod crew;
 pub mod draw;
 pub mod filewatch;
 pub mod glance;
-pub mod goals;
 pub mod html;
 pub mod island;
+pub mod job_controls;
 pub mod lists;
 pub mod look;
 pub mod marks;
@@ -27,7 +25,6 @@ pub mod parts;
 pub mod provider;
 pub mod scheduled;
 pub mod steps;
-pub mod settled;
 pub mod share;
 pub mod store;
 pub mod streams;
@@ -41,6 +38,8 @@ pub mod world;
 // Lab harnesses (audit ISL-2, 14 Nov): built only with `--features lab`.
 #[cfg(feature = "lab")]
 pub mod flicktest;
+#[cfg(feature = "lab")]
+pub mod job_stop_render;
 #[cfg(feature = "lab")]
 pub mod lane_render;
 #[cfg(feature = "lab")]
@@ -89,9 +88,10 @@ pub fn terminate() -> ! {
 
 /// One table for every lab mode (audit ISL-19): the flag, and whether the app runs offscreen for it. Lab modes rewrite
 /// or clear the data folder (`clear_folder`, removed island files, the zoom memory). They run only on a lab folder named
-/// by FLOATING_ISLANDS_DIR, never on the user's real one (review 23 Oct, finding 15: `--render-lane` had no guard; ISL-8, 14
+/// by FLOATING_ISLANDS_DIR, never on Toby's real one (review 23 Oct, finding 15: `--render-lane` had no guard; ISL-8, 14
 /// Nov: the viewer harnesses checked only `is_err`, and an empty value is the real folder).
-const LAB_MODES: [(&str, bool); 13] = [
+const LAB_MODES: [(&str, bool); 15] = [
+    ("--viewer-read-probe", true),
     ("--offscreen", true),
     ("--share-check", true),
     // night1203 islands (bug note 2026-12-02T11-09-23): the handle clicked through the window's hit test.
@@ -101,6 +101,7 @@ const LAB_MODES: [(&str, bool); 13] = [
     ("--selftest", false),
     ("--flicktest", false),
     ("--render", true),
+    ("--render-job-stop", true),
     ("--render-lane", true),
     ("--render-toggle", true),
     ("--record-toggle", false),
@@ -134,8 +135,41 @@ fn lab_dir_set(v: Option<&std::ffi::OsStr>) -> bool {
     v.is_some_and(|d| !d.is_empty())
 }
 
+/// Bug note 2026-12-10T01-47-50: an agent ran `FloatingIslands --help` to read its options. The flag meant nothing,
+/// so a second helper started on Toby's screen over the real one, on the default folder (islands left there since
+/// 21 Nov: a ghost job island and second Scheduled and Settled lists). Asked for help, it prints this and exits.
+const USAGE: &str = "FloatingIslands [--max-hours N (0: no limit)] [--parent-pid PID] [--offscreen]
+Heimdall starts it (FLOATING_ISLANDS_DIR names its folder). Started by hand, it draws islands on the screen:
+lab runs set FLOATING_ISLANDS_DIR to a lab folder and pass --offscreen. Write islands with the `islands` command.";
+
+/// Every flag the app or a lab harness reads; positional values (a harness's folders) follow their flag.
+const FLAGS: [&str; 3] = ["--max-hours", "--parent-pid", "--viewer-shots"];
+
+/// What the arguments ask instead of running the app: `Ok` with the usage for `--help` or `-h`, `Err` naming a flag
+/// nothing reads (refused, never run as the plain app). AppKit's own `-NS…`, `-Apple…` and the old `-psn_…` pass.
+fn not_a_run(args: &[String]) -> Option<Result<&'static str, &str>> {
+    let known = |a: &str| FLAGS.contains(&a) || LAB_MODES.iter().any(|(m, _)| *m == a) || RETIRED.contains(&a);
+    let appkit = |a: &str| ["-NS", "-Apple", "-psn_"].iter().any(|p| a.starts_with(p));
+    let rest = args.iter().skip(1).map(String::as_str);
+    if rest.clone().any(|a| a == "--help" || a == "-h") {
+        return Some(Ok(USAGE));
+    }
+    rest.into_iter().find(|a| a.starts_with('-') && a.parse::<f64>().is_err() && !known(a) && !appkit(a)).map(Err)
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
+    match not_a_run(&args) {
+        Some(Ok(usage)) => {
+            println!("{usage}");
+            std::process::exit(0);
+        }
+        Some(Err(flag)) => {
+            eprintln!("FloatingIslands: unknown option {flag}; nothing started\n{USAGE}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
     if let Some(mode) = args.iter().find(|a| RETIRED.contains(&a.as_str())) {
         println!("{}: retired on 14 Nov (no lab ran it)", mode.trim_start_matches('-'));
         std::process::exit(2);
@@ -147,6 +181,13 @@ pub fn main() {
     if let Some(mode) = refused_lab_mode(&args, lab_dir_set(std::env::var_os("FLOATING_ISLANDS_DIR").as_deref())) {
         println!("{}: refusing to run without FLOATING_ISLANDS_DIR (it rewrites the data folder)", mode.trim_start_matches('-'));
         std::process::exit(2);
+    }
+    if args.iter().any(|a| LAB_MODES.iter().any(|(m, _)| m == a) || a == "--viewer-shots") {
+        let names = std::process::Command::new("/bin/ps").args(["-axo", "comm="]).output();
+        if !names.is_ok_and(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).lines().any(game_process)) {
+            eprintln!("Island checks deferred because a game may be active.");
+            std::process::exit(1);
+        }
     }
     let mtm = MainThreadMarker::new().expect("FloatingIslands runs on the main thread");
     #[cfg(feature = "lab")]
@@ -166,12 +207,13 @@ pub fn main() {
     keep(sys::Source::signal(libc::SIGTERM, || terminate()));
 
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let offscreen=args.iter().any(|a| LAB_MODES.iter().any(|(m,off)| *off && m==a));
+    app.setActivationPolicy(if offscreen {NSApplicationActivationPolicy::Prohibited}else{NSApplicationActivationPolicy::Accessory});
     // Shared copies of viewer pages (`model/share.rs`) older than a day go.
     crate::model::share::sweep(&Paths::shares(), crate::model::share::KEEP);
-    // `--offscreen` and the offscreen lab modes (lab cost runs, 3 Nov: test islands must never cover the user's screen): the
+    // `--offscreen` and the offscreen lab modes (lab cost runs, 3 Nov: test islands must never cover Toby's screen): the
     // app runs whole, every island built and drawn into its layers, but no window is ever ordered in.
-    if args.iter().any(|a| LAB_MODES.iter().any(|(m, offscreen)| *offscreen && m == a)) {
+    if offscreen {
         island::OFFSCREEN.with(|o| o.set(true));
     }
     let controller = app::App::install();
@@ -211,7 +253,7 @@ mod lab {
             viewer_shots::run_viewer_shots(&args[i + 1], &args[i + 2]);
         }
         if let Some(i) = at("--viewer-read-probe", 1) {
-            // What a local page may read (bug note 2026-11-19T13-05-15): clips in sibling Work folders.
+            // What a local page may read (bug note 2026-11-19T13-05-15): clips in sibling Vault folders.
             NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
             viewer_read_probe::run(&args[i + 1]);
         }
@@ -236,6 +278,9 @@ mod lab {
         }
         if let Some(out) = arg("--render", 1) {
             render::run(out);
+        }
+        if let Some(out) = arg("--render-job-stop", 1) {
+            job_stop_render::run(out);
         }
         if let Some(out) = arg("--render-toggle", 1) {
             toggle_render::run(out);
@@ -266,7 +311,24 @@ mod lab {
 
 #[cfg(test)]
 mod tests {
-    use super::{lab_dir_set, missing_harness, refused_lab_mode, LAB_MODES};
+    use super::{lab_dir_set, missing_harness, not_a_run, refused_lab_mode, LAB_MODES, USAGE};
+
+    /// Bug note 2026-12-10T01-47-50: `--help` started a second helper on Toby's screen.
+    #[test]
+    fn help_and_unknown_flags_never_start_the_app() {
+        let args = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "--help"])), Some(Ok(USAGE)));
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "-h"])), Some(Ok(USAGE)));
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "--version"])), Some(Err("--version")));
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "--parent-pid", "42", "--max-hours", "0"])), None, "Heimdall's own launch");
+        assert_eq!(not_a_run(&args(&["FloatingIslands"])), None);
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "--max-hours", "-1"])), None, "a negative number is a value");
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "-NSDocumentRevisionsDebugMode", "YES"])), None);
+        for (mode, _) in LAB_MODES {
+            assert_eq!(not_a_run(&args(&["FloatingIslands", mode, "/tmp/out"])), None, "{mode}");
+        }
+        assert_eq!(not_a_run(&args(&["FloatingIslands", "--viewer-shots", "/tmp/o", "f"])), None);
+    }
 
     #[test]
     fn an_empty_lab_folder_is_no_lab_folder() {
@@ -278,7 +340,7 @@ mod tests {
     #[test]
     fn lab_modes_refuse_without_a_lab_folder() {
         let args = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
-        for mode in ["--offscreen", "--share-check", "--render-lane", "--render-toggle", "--record-toggle", "--render", "--flicktest", "--selftest", "--streams-check", "--viewer-pinch-shots"] {
+        for mode in ["--viewer-read-probe", "--offscreen", "--share-check", "--render-lane", "--render-toggle", "--record-toggle", "--render", "--flicktest", "--selftest", "--streams-check", "--viewer-pinch-shots"] {
             assert_eq!(refused_lab_mode(&args(&["FloatingIslands", mode, "/tmp/out"]), false), Some(mode));
             assert_eq!(refused_lab_mode(&args(&["FloatingIslands", mode, "/tmp/out"]), true), None, "{mode} with a lab folder");
         }
@@ -304,11 +366,8 @@ mod tests {
     /// neighbours. They share one process here; every case still runs, and a failure names its case.
     #[test]
     fn appkit_renders() {
-        let cases: [(&str, fn()); 9] = [
-            ("mac::crew::tests::crew_rows_say_what_each_is_on_and_the_idle_rest_on_the_bench", super::crew::tests::crew_rows_say_what_each_is_on_and_the_idle_rest_on_the_bench),
-            ("mac::goals::tests::goals_draw_name_momentum_steps_and_status", super::goals::tests::goals_draw_name_momentum_steps_and_status),
-            ("mac::goals::tests::an_ongoing_goal_draws_a_loop_a_long_name_wraps_twice_and_none_is_the_empty_sign", super::goals::tests::an_ongoing_goal_draws_a_loop_a_long_name_wraps_twice_and_none_is_the_empty_sign),
-            ("mac::settled::tests::today_shows_four_rows_with_their_proof_then_earlier", super::settled::tests::today_shows_four_rows_with_their_proof_then_earlier),
+        let cases: [(&str, fn()); 5] = [
+            // Crew, Goals, and Settled mac renderers retired (left dock is Schedule + Today).
             ("mac::scheduled::tests::scheduled_draws_the_week_and_rows_by_time_and_no_done_line", super::scheduled::tests::scheduled_draws_the_week_and_rows_by_time_and_no_done_line),
             ("mac::scheduled::tests::a_missed_promise_is_asked_once_and_many_rows_fold", super::scheduled::tests::a_missed_promise_is_asked_once_and_many_rows_fold),
             ("mac::draw::tests::thumbnail_of_bad_files_is_none", super::draw::tests::thumbnail_of_bad_files_is_none),
@@ -317,5 +376,38 @@ mod tests {
         ];
         let failed: Vec<&str> = cases.iter().filter(|(_, case)| std::panic::catch_unwind(case).is_err()).map(|(name, _)| *name).collect();
         assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+}
+
+fn game_process(name:&str)->bool {
+    let path=name.trim().to_ascii_lowercase().replace('\\',"/");
+    // Steam installs native games here as well as Wine executables.
+    let exe = path.rsplit('/').next().unwrap_or_default();
+    (path.contains("/steamapps/common/") && !exe.ends_with(".log"))
+        || matches!(exe, "democracy4.exe" | "democracy 4.exe" | "democracy 4" | "democracy4"
+            | "sikarugir" | "wine" | "wine64" | "wine64-preloader" | "wine-preloader")
+}
+
+#[test]
+fn game_guard_handles_wrapper_names_and_non_steam_paths() {
+    for name in ["Sikarugir", "/opt/bin/wine64-preloader", "Democracy 4", r"C:\Games\Democracy 4.exe"] {
+        assert!(game_process(name), "{name}");
+    }
+    for name in ["steam.exe", "steamwebhelper.exe", "Democracy4.exe.log", "/steamapps/common/game/game.exe.log"] {
+        assert!(!game_process(name), "{name}");
+    }
+}
+
+#[test]
+fn game_guard_covers_plain_wine_but_not_wineserver_or_steam() {
+    // The installed wrapper runs plain wine with no preloader.
+    for name in ["wine", "Wine", "wine64", "/Applications/Sikarugir.app/Contents/SharedSupport/wine/bin/wine",
+                 "/usr/local/bin/wine64 ", r"C:\windows\wine64", "/opt/bin/wine-preloader"] {
+        assert!(game_process(name), "{name}");
+    }
+    for name in ["wineserver", "/opt/wine/bin/wineserver", "wine64-server", "winecfg", "wine.log", "wine64.log",
+                 "Steam", "steam_osx", "/Applications/Steam.app/Contents/MacOS/steam_osx", "steamwebhelper",
+                 "/opt/wine/bin/wine-helper", "notwine", "wine64-preloader.log"] {
+        assert!(!game_process(name), "{name}");
     }
 }

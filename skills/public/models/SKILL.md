@@ -1,6 +1,6 @@
 ---
 name: models
-description: Choose a task or sub-agent model and reasoning effort, respect provider plans and subscription limits, customise routing, and check local models. Use before delegating any task, when access fails, or when local AI models are needed.
+description: Use to choose task/sub-agent models and effort, respect provider/subscription limits, customize routing, and check local models before delegating.
 metadata:
   class: public
 ---
@@ -47,7 +47,7 @@ Model and effort go inside `target`, with the selected provider instance, in the
 Always pass `target` yourself: left out, `delegate_task` falls back to one built-in model, which this user may not
 have.
 
-Use the access the user set up; never move to metered API billing they did not choose. Respect the plan's actual remaining allowance. If subscription
+Use subscription access, with no metered API fallback. Respect the plan's actual remaining allowance. If subscription
 access or quota fails, report the block; continue independent work only on a subscription the user already
 authorised, when no explicit model request prevents it. Never silently switch to metered APIs or another provider,
 buy credits, or enable billing. Report any provider/model change.
@@ -57,7 +57,11 @@ task's safety, install, GPU or memory limits.
 
 ## Local models
 
-One heavy GPU job at a time; check free memory before a model load.
+Include this precision rule explicitly in every local-model brief, even when a default task prompt also carries it:
+big models keep their own
+precision and check against BF16 tolerances; no FP32 beyond weights of a few MB, and no converting quantized weights
+up to BF16. One heavy GPU job at a time; check free memory and swap before a model load, and stop a job that makes
+swap grow. Routing does not relax these.
 
 ## Customisation
 

@@ -1,7 +1,9 @@
 // heimdall-workscreen: the work screens for Heimdall's `computer` tool (docs/workscreen.md). Heimdall starts it on
 // demand as its own child and speaks JSON lines over stdin/stdout.
 //
-// A request: {"id":"r7","session":"discord","args":["click","12"]} (or a bare array, for the session "main").
+// Input requires the observation UUID from the last successful look:
+// {"id":"r7","session":"discord","observation":"<UUID>","args":["click","12"]}.
+// A bare array selects "main" and carries no observation.
 // A reply:   {"id":"r7","session":"discord", ...Reply.json}.
 // Each session holds one app's window on its own work screen (a virtual display) and has its own serial queue, so
 // sessions run at the same time and one session's requests run in order. A request waits its turn; {"cancel":"r7"}
@@ -86,7 +88,8 @@ final class Hub {
         return e
     }
 
-    func submit(id: String, key: String, args: [String]) {
+    func submit(id: String, key: String, args: [String], observation: UUID? = nil) {
+        guard !Session.admission.stopping else { return }
         lastUse = Date()
         let e = entry(key)
         lock.lock(); waiting[id] = key; lock.unlock()
@@ -96,12 +99,13 @@ final class Hub {
             let dropped = cancelled.remove(id) != nil
             lock.unlock()
             var reply: [String: Any]
+            if Session.admission.stopping { return }
             if dropped {
                 reply = ["ok": false, "text": "cancelled before it ran", "cancelled": true]
             } else if let why = Session.aborted {
                 reply = ["ok": false, "text": "ABORTED: \(why); every window is being put back and nothing more runs in this session"]
             } else {
-                reply = e.session.handle(args).json
+                reply = e.session.handle(args, observation: observation).json
             }
             if Session.aborted != nil && !self.aborting {
                 self.aborting = true
@@ -141,13 +145,15 @@ final class Hub {
         var lines: [String] = []
         let linesLock = NSLock()
         let deadline = DispatchTime.now() + seconds
-        for (key, e) in all where e.session.isOpen {
+        for (key, e) in all {
             // one after another: each waits for the previous screen's removal to settle
             group.enter()
             e.queue.async {
+                defer { group.leave() }
+                // An in-flight admission may only have acquired its window after EOF.
+                guard e.session.isOpen else { return }
                 let t = e.session.finish(force: true).text
                 linesLock.lock(); lines.append("\(key): \(t)"); linesLock.unlock()
-                group.leave()
             }
             if group.wait(timeout: deadline) == .timedOut { break }
         }
@@ -157,8 +163,11 @@ final class Hub {
     /// Sessions whose `done` waits for a typing pause: finish them when he pauses.
     func retryPending() {
         lock.lock(); let all = sessions; lock.unlock()
-        for (_, e) in all where e.session.pending {
-            e.queue.async { _ = e.session.retryPending() }
+        for (_, e) in all {
+            e.queue.async {
+                guard !Session.admission.stopping else { return }
+                _ = e.session.retryPending()
+            }
         }
     }
 }
@@ -170,6 +179,7 @@ var shuttingDown = false
 func shutdown(_ why: String) -> Never {
     shutdownOnce.lock()
     if shuttingDown { shutdownOnce.unlock(); while true { sleep(60) } }   // the first caller exits the process
+    Session.admission.shutdown()
     shuttingDown = true
     shutdownOnce.unlock()
     // Windows back one session at a time (each screen removed by the holder after the window server settles), at
@@ -213,7 +223,8 @@ Thread.detachNewThread {
         if let id = d["cancel"] as? String { send(["id": id, "ok": hub.cancel(id), "text": "cancel"]); continue }
         if d["status"] != nil { var s = hub.status; s["ok"] = true; s["id"] = d["id"] as? String ?? "status"; send(s); continue }
         guard let args = d["args"] as? [String] else { send(["ok": false, "id": d["id"] as? String ?? "", "text": "args missing"]); continue }
-        hub.submit(id: d["id"] as? String ?? "r\(n)", key: d["session"] as? String ?? "main", args: args)
+        hub.submit(id: d["id"] as? String ?? "r\(n)", key: d["session"] as? String ?? "main", args: args,
+                   observation: (d["observation"] as? String).flatMap { UUID(uuidString: $0) })
     }
     shutdown("stdin closed")
 }

@@ -1,4 +1,4 @@
-//! The islands journal ("Are we storing all of the dynamic islands' states? Do we log them?";
+//! The islands journal (Toby, 17 Nov 12:38: "Are we storing all of the dynamic islands' states? Do we log them?";
 //! `lab/islands-journal/PROPOSAL.md`, approved 12:58). Before it, an island's state lived only in its file, overwritten
 //! on every change and removed with the island; logs kept one-liners for a few weeks.
 //!
@@ -84,10 +84,12 @@ fn fnv(bytes: &[u8]) -> i64 {
     h as i64
 }
 
-/// An island without what moves with the clock: `updated`, `ended`, and the band's segment lengths.
+/// An island without what moves with the clock: `updated`, `ended`, `assistant_work_until`, `guarantee.checked`,
+/// and the band's segment lengths.
 pub fn settled_view(o: &Map<String, Value>) -> Map<String, Value> {
     let mut v = o.clone();
-    for k in ["updated", "ended"] { v.remove(k); }
+    for k in ["updated", "ended", super::assistant_work::UNTIL_KEY] { v.remove(k); }
+    if let Some(g) = v.get_mut("guarantee").and_then(Value::as_object_mut) { g.remove("checked"); }
     if let Some(parts) = v.get_mut("parts").and_then(Value::as_array_mut) {
         for p in parts.iter_mut().filter(|p| p["type"] == "band") {
             if let Some(segs) = p.get_mut("segments").and_then(Value::as_array_mut) {
@@ -135,7 +137,7 @@ impl Journal {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?; }
         let db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=16777216;")?;
         db.execute_batch(SCHEMA)?;
         Ok(Journal { db: Mutex::new(db), path: path.to_owned() })
     }
@@ -183,7 +185,7 @@ impl Journal {
         self.record(island, kind, action.as_deref(), &Value::Object(r.clone()), now)
     }
 
-    /// The user's answer on the notch card to a thread's question (one pick per question), at `now`.
+    /// Toby's answer on the notch card to a thread's question (one pick per question), at `now`.
     pub fn answer(&self, island: &str, request: &str, picks: &Value, now: f64) -> Result<()> {
         self.record(island, "answer", Some(request), &json!({"island": island, "request": request, "picks": picks}), now)
     }
@@ -275,3 +277,35 @@ pub fn cli(args: &[String], data: impl FnOnce() -> Result<PathBuf>) -> Result<St
 #[cfg(test)]
 #[path = "journal_tests.rs"]
 mod tests;
+
+impl Journal {
+    /// Only the visible status text for this continuous binding. Never return
+    /// the stored payload, question, interactions, helpers or attachments.
+    pub(crate) fn phone_updates(&self, id: &str, thread: &str, run: &str) -> Result<Vec<(u64, String)>> {
+        if run.is_empty() || thread.is_empty() { return Ok(vec![]); }
+        let history = {
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            let mut query = db.prepare("SELECT shown_at, closed_at, CASE WHEN length(payload)<=32768 THEN payload END
+                FROM states WHERE island=? ORDER BY shown_at DESC,id DESC LIMIT 128")?;
+            let rows = query.query_map([id], |r| Ok((r.get::<_,f64>(0)?,r.get::<_,Option<f64>>(1)?,r.get::<_,Option<Vec<u8>>>(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out: Vec<(u64,String)> = vec![];
+        for (shown,closed,blob) in history {
+            let Some(blob) = blob.filter(|_| closed.is_none()) else { break };
+            let Ok(bytes) = heimdall_archive::zstd::bulk::decompress(&blob, 256*1024) else { break };
+            let Ok(o) = serde_json::from_slice::<Map<String,Value>>(&bytes) else { break };
+            let field = |key| o.get(key).and_then(Value::as_str);
+            if crate::remote_jobs::thread_of(&o).as_deref()!=Some(thread)
+                || field("boundRun")!=Some(run) || field("jobThread").is_some_and(|t| t!=thread)
+                || !crate::remote_jobs::shown(&o) || super::surface::nested(&o) { break; }
+            let summary = field("summary").filter(|_| field("summaryRun")==Some(run));
+            let Some(text) = summary.or_else(|| field("stage")).map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            let at = (shown*1000.).round() as u64;
+            if let Some(last) = out.last_mut().filter(|v| v.1==text) { last.0=at; }
+            else { out.push((at,text.to_owned())); }
+        }
+        out.reverse();
+        Ok(out)
+    }
+}

@@ -801,6 +801,12 @@ func fnv1a(_ data: Data) -> String {
                 await Rerank.main(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 return
             }
+            if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--rerank-self-test" {
+                try await RerankGate.selfTest(
+                    directory: URL(fileURLWithPath: CommandLine.arguments[2]),
+                    pathName: CommandLine.arguments[3])
+                return
+            }
             // No weights, no GPU work: reads framed requests and answers what it parsed (parts, sizes, checksums), so
             // the default Rust suite can check the framing against this reader.
             if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--echo-frames" {

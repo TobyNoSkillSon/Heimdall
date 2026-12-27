@@ -1,4 +1,4 @@
-//! What a viewer does when its file changes (bug note 2026-12-01T12-45-20: "I want the islands to be
+//! What a viewer does when its file changes (Toby, 1 Dec 12:45, bug note 2026-12-01T12-45-20: "I want the islands to be
 //! by default automatically reloaded. I don't want to click a button to reload an island."; this replaces night 1116's
 //! "updated" mark). The decisions only; the viewer island acts on them (`mac/island.rs`).
 //!

@@ -1,4 +1,4 @@
-//! Bug note 2026-11-21T17-14-13: the copy button on a report island copies ONE self-contained file
+//! Bug note 2026-11-21T17-14-13 (Toby, 21 Nov): the copy button on a report island copies ONE self-contained file
 //! that opens on someone else's machine with nothing failing to load. A fixture report with every kind of sidecar a
 //! real report uses (a stylesheet with a font, an image and an `@import`; a classic script and a module with an
 //! import; JSON fetched by `fetch`, CSV read by `XMLHttpRequest`, text fetched, file names inside the JSON and CSV;
@@ -13,26 +13,10 @@ use std::path::{Path, PathBuf};
 
 use islands::model::share::{base64, left_local, shareable_in, vkey, Shared, MAX_ASSET};
 
-struct Dir(PathBuf);
-impl Dir {
-    fn new(tag: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("share-sc-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Dir(d.canonicalize().unwrap())
-    }
-    fn file(&self, name: &str, data: &[u8]) -> PathBuf {
-        let u = self.0.join(name);
-        std::fs::create_dir_all(u.parent().unwrap()).unwrap();
-        std::fs::write(&u, data).unwrap();
-        u
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod share_support;
+use share_support::{data_uri, Dir};
+
+fn dir(tag: &str) -> Dir { Dir::new("share-sc", tag) }
 
 // MARK: Real files a browser can show
 
@@ -214,13 +198,9 @@ fn fixture(d: &Dir) -> PathBuf {
     d.file("lab/report/report.html", page.as_bytes())
 }
 
-fn data_uri(mime: &str, bytes: &[u8]) -> String {
-    format!("data:{mime};base64,{}", base64(bytes))
-}
-
 #[test]
 fn a_report_with_every_kind_of_sidecar_copies_as_one_whole_file() {
-    let d = Dir::new("fixture");
+    let d = dir("fixture");
     let page = fixture(&d);
     let shares = d.0.join("shares");
     // The scope the viewer gives a Vault page: the folder above the fixture stands for the Vault, so the fixture's
@@ -288,8 +268,8 @@ fn the_checker_finds_what_a_copy_would_miss() {
 
 #[test]
 fn a_report_reading_only_its_own_folder_keeps_outside_files_out() {
-    // Outside the Vault the viewer reads only the page's folder: a `../` sibling is not something the user saw.
-    let d = Dir::new("own");
+    // Outside the Vault the viewer reads only the page's folder: a `../` sibling is not something Toby saw.
+    let d = dir("own");
     let page = fixture(&d);
     let Shared::Bundled { path, .. } = shareable_in(&page, &d.0.join("shares"), None).unwrap() else { panic!() };
     let left = left_local(&std::fs::read_to_string(path).unwrap());
@@ -300,7 +280,7 @@ fn a_report_reading_only_its_own_folder_keeps_outside_files_out() {
 /// The preload is a plain use of the JSON; the fetch that follows must still bring the picture it names.
 #[test]
 fn a_preloaded_then_fetched_json_brings_the_files_it_names() {
-    let d = Dir::new("preload");
+    let d = dir("preload");
     d.file("shot.png", &png(4, 4, [1, 2, 3]));
     d.file("d.json", br#"{"shot":"shot.png"}"#);
     let page = d.file("r.html", b"<head><link rel=preload as=fetch href=\"d.json\"></head><script>fetch('d.json')</script>");
@@ -312,7 +292,7 @@ fn a_preloaded_then_fetched_json_brings_the_files_it_names() {
 /// A Vault page may read the Vault offline; its copy leaves the Mac, so it must not carry the Vault's documents out.
 #[test]
 fn a_vault_page_cannot_carry_the_vaults_documents_out() {
-    let d = Dir::new("vault");
+    let d = dir("vault");
     d.file("Projects/X/lab/data/d.json", br#"{"beside":1}"#);
     let private = d.file("Projects/Y/private.json", b"{\"salary\":\"PRIVATE-JSON\"}");
     let shot = d.file("Projects/Y/screen.png", b"PRIVATE-SCREENSHOT");
@@ -338,7 +318,7 @@ fn a_vault_page_cannot_carry_the_vaults_documents_out() {
 /// markup loads it; the same project's picture and a shared stylesheet do.
 #[test]
 fn a_vault_page_carries_media_of_its_own_project_only() {
-    let d = Dir::new("project");
+    let d = dir("project");
     d.file("Projects/Y/screen.png", b"PRIVATE-SCREENSHOT");
     d.file("Projects/Y/voice.wav", b"PRIVATE-RECORDING");
     d.file("Projects/Y/config.js", b"const token='PRIVATE-TOKEN';");
@@ -361,7 +341,7 @@ fn a_vault_page_carries_media_of_its_own_project_only() {
 /// The 2 Nov rule holds in the page's own folder too, and a name built on the page's folder takes no neighbour along.
 #[test]
 fn nothing_hidden_and_no_neighbouring_reports_files_go_along() {
-    let d = Dir::new("hidden");
+    let d = dir("hidden");
     d.file("Reports/.cache/shot.png", b"PRIVATE-HIDDEN");
     d.file("Reports/other-report.json", b"{\"salary\":\"PRIVATE-NEIGHBOUR\"}");
     let page = d.file("Reports/r.html", b"<img src=\".cache/shot.png\"><script>const f=(n)=>fetch('./' + n);</script>");
@@ -377,8 +357,8 @@ fn nothing_hidden_and_no_neighbouring_reports_files_go_along() {
 #[test]
 fn real_reports_from_env() {
     let Ok(list) = std::env::var("FI_SHARE_REAL") else { return };
-    let d = Dir::new("real");
-    let vault = PathBuf::from(std::env::var("FI_SHARE_VAULT").unwrap_or_else(|_| "/Users/user/Vault".into()));
+    let d = dir("real");
+    let vault = PathBuf::from(std::env::var("FI_SHARE_VAULT").unwrap_or_else(|_| std::env::temp_dir().join("fi-share-workspace").to_string_lossy().into_owned()));
     for page in list.split(':').filter(|p| !p.is_empty()) {
         let page = Path::new(page);
         let s = shareable_in(page, &d.0.join("shares"), Some(&vault)).unwrap();

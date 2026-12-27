@@ -21,7 +21,7 @@ ChatGPT: the app's own template bitmap, not redrawn: cropped to the mark's bound
 
 ## Grok, Gemini and Antigravity (added 2026-12-04, pub1204/picker)
 
-"there is no logo for Grok and there is no logo for Gemini." Each mark is its owner's source vector,
+Toby, 4 Dec 09:41: "there is no logo for Grok and there is no logo for Gemini." Each mark is its owner's source vector,
 unedited, rasterised by `sources/marks.py` (exact nonzero coverage at 24 × 24 samples per pixel, cropped to the mark's
 bounds, centred on the 16-pt canvas, black on transparent, used as a template like the others). The source files are
 kept in `sources/`.
@@ -52,5 +52,9 @@ Code's own picker shows the arch there), Gemini's for Gemini models where a mode
 - **Google (Antigravity)**: the press page offers the icon in full colour, one colour and white (PNG, SVG). Its "Press
   Guidelines" did not load for an automated read. Not read.
 
-Until that check, the three marks are fine for the user's own build; the public edition should ship them only after the
+Until that check, the three marks are fine for Toby's own build; the public edition should ship them only after the
 check passes (or fall back to the `network` symbol by dropping their three arms in `menu::provider_image`).
+
+Muse Code (21 Dec 2026) — all three paths from the muse provider icon in /Applications/T3 Code (Beta).app/Contents/Resources/app.asar, viewBox 0 0 287.56 191. Monochrome menu templates generated with python3 sources/marks.py svg sources/muse-t3code.svg 14 muse.
+
+T3 Code (24 Dec 2026) — `t3code@2x.png` (64 × 64 px full-colour app icon) extracted from `/Applications/T3 Code (Beta).app/Contents/Resources/icon.icns` via `sips -s format png -z 64 64` for the Setup Wizard's Connect T3 Code step.

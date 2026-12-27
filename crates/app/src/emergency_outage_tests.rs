@@ -4,7 +4,7 @@ use crate::emergency::tests::{Lab, FakeSide};
 use std::sync::atomic::AtomicBool;
 
 const MAIN: &str = "claudeAgent";
-const TWO: &str = "claudeAgent_2";
+const TWO: &str = "claudeAgent_claude_code_2";
 const EXPIRED: &str = "Claude could not authenticate. For subscription login, run `claude auth login` and sign in again.";
 
 /// A sign-in that ends as told, or waits for its cancel.
@@ -92,7 +92,7 @@ fn this_morning_the_card_offers_codex_grok_and_antigravity_and_says_so() {
     l.until("the switch is said", |l| said(&l.side).contains("Switched to grok-a on Grok."));
     assert!(l.em.outage().is_none());
     l.until("his words go into the new thread, marked", |l| l.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-grok" && m.contains("what the fuck?") && m.contains("while you were down")));
-    assert!(!l.t3.sent.lock().unwrap().iter().any(|(t, _)| t == "thread-claudeAgent_2"), "nothing goes into the dead thread");
+    assert!(!l.t3.sent.lock().unwrap().iter().any(|(t, _)| t == "thread-claudeAgent_claude_code_2"), "nothing goes into the dead thread");
     let _ = l.stop.send(true);
 }
 
@@ -215,7 +215,7 @@ fn a_pick_that_fails_drops_out_and_the_card_is_offered_again() {
     assert!(l.em.spoken("Codex"));
     l.until("said", |l| said(&l.side).contains("Codex didn't take over."));
     l.until("archived", |l| l.t3.log.lock().unwrap().contains(&"archive:thread-codex".into()));
-    assert_eq!(l.em.covering_thread().as_deref(), Some("thread-claudeAgent_2"), "the old thread is still the relay");
+    assert_eq!(l.em.covering_thread().as_deref(), Some("thread-claudeAgent_claude_code_2"), "the old thread is still the relay");
     let card = open_card(&l);
     assert!(!card.iter().any(|c| c.starts_with("Codex")), "{card:?}");
     // A new scan: Codex's blank check passes, and it is still not offered.
@@ -496,7 +496,7 @@ fn the_lab_command_reports_each_instance_and_leaves_no_thread() {
     let out = l.rt.block_on(choices_report(l.t3.clone(), None, CHECK_LIMIT)).unwrap();
     let (results, threads) = out.split_once("\n\nCheck threads:\n").unwrap();
     let sorted = |t: &str| { let mut v: Vec<String> = t.lines().map(str::to_owned).collect(); v.sort(); v };
-    assert_eq!(sorted(results), ["antigravity failed: did not answer", "claudeAgent failed: out of quota", "claudeAgent_2 failed: sign-in failed", "codex passed", "grok failed: did not answer"]);
+    assert_eq!(sorted(results), ["antigravity failed: did not answer", "claudeAgent failed: out of quota", "claudeAgent_claude_code_2 failed: sign-in failed", "codex passed", "grok failed: did not answer"]);
     assert_eq!(sorted(threads), ["antigravity", MAIN, TWO, "codex", "grok"].map(|i| format!("{i} archived")), "also after a timeout and a launch that erred");
     // T3's narrowest mode each instance offers.
     let modes: std::collections::HashMap<String, String> = l.t3.checks.lock().unwrap().iter().map(|(t, _, m)| (t.clone(), m.clone())).collect();
@@ -515,7 +515,7 @@ fn the_lab_command_reports_each_instance_and_leaves_no_thread() {
     let into = listed.clone();
     let found = Arc::new(move |f| if let Found::Listed(s) = f { *into.lock().unwrap() = s.checks });
     let ended = BTreeMap::from([(MAIN.to_owned(), 1)]);
-    l.rt.block_on(scan(l.t3.clone(), routing::Failed::default(), em::default_order(), BTreeMap::new(), ended, CHECK_LIMIT, found));
+    l.rt.block_on(scan(l.t3.clone(), None, routing::Failed::default(), em::default_order(), BTreeMap::new(), ended, CHECK_LIMIT, found));
     assert_eq!(listed.lock().unwrap().last().unwrap().route.instance, MAIN);
     let _ = l.stop.send(true);
 }
@@ -684,5 +684,88 @@ fn slow_starts_are_waited_for_and_never_in_silence() {
     tell(&l, Some(down(1, TWO, "sign_in", "r1")));
     l.until("nothing works", |l| said(&l.side).contains("Nothing else works"));
     assert!(began.elapsed() >= CHECK_LIMIT, "only once every check had its time");
+    let _ = l.stop.send(true);
+}
+
+#[test]
+fn ultra_outage_never_probes_another_subscription() {
+    let l = Lab::new(&[]);
+    let ultra = "opencode_ultra";
+    l.t3.extra.lock().unwrap().push(account(ultra, "Ultra", "opencode", "google-ai-plan/gemini-4-neon"));
+    let failed = routing::Failed { instance: Some(ultra.into()), driver: Some("opencode".into()), ..Default::default() };
+    let ends = l.rt.block_on(scan(l.t3.clone(), Some(ultra), failed, em::default_order(), BTreeMap::new(),
+        BTreeMap::new(), CHECK_LIMIT, Arc::new(|f| if let Found::Listed(s) = f {
+            assert!(s.reached && s.checks.is_empty());
+        })));
+    assert!(ends.is_empty() && checks(&l).is_empty());
+    let _ = l.stop.send(true);
+}
+
+#[test]
+fn glimmer_2057_muse_outage_never_checks_a_cloud_substitute() {
+    let l = Lab::new(&[]);
+    let model = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+    let mut entry = account("muse", "Muse", "muse", model);
+    entry["runtimeModes"] = json!(["full-access"]);
+    entry["canRunChildTask"] = json!(true);
+    l.t3.extra.lock().unwrap().push(entry);
+    for unavailable in [true, false] {
+        let failed = routing::Failed { instance: unavailable.then(|| "muse".into()), driver: Some("muse".into()),
+            model: Some(model.into()), ..Default::default() };
+        let ends = l.rt.block_on(scan(l.t3.clone(), Some("muse"), failed, em::default_order(), BTreeMap::new(),
+            BTreeMap::new(), CHECK_LIMIT, Arc::new(move |f| if let Found::Listed(s) = f {
+                assert!(s.reached);
+                assert_eq!(s.checks.len(), usize::from(!unavailable));
+                assert!(s.checks.iter().all(|c| c.route.instance == "muse" && c.route.model == model));
+            })));
+        for (_, end) in ends { let _ = l.rt.block_on(end).unwrap(); }
+    }
+    assert_eq!(checks(&l), ["muse"]);
+    let _ = l.stop.send(true);
+}
+
+/// Bug note 2026-12-26T18-15-30: when the harness-owned relay fails with `Provider session failed to open`, Heimdall
+/// immediately notifies the user by voice + island notice + pull-down warning, rate-limits consecutive failures, and
+/// clears the streak once a turn succeeds.
+#[test]
+fn provider_session_open_failure_notifies_once_and_clears_on_recovery() {
+    let l = Lab::new(&[]);
+    l.em.test_owned.store(true, Ordering::Release);
+    *l.t3.extra.lock().unwrap() = vec![account("antigravity", "Antigravity", "antigravity", "gemini-4-neon")];
+    l.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: None, relay_account: Some("antigravity".into()) });
+    l.em.choose(true);
+    l.until("the relay acts on antigravity", |l| {
+        if l.em.state.lock().unwrap().trying.is_some() { let _ = l.call("islands_list", json!({})); }
+        l.em.phase() == Phase::Covering
+    });
+    let err = "run failed: Provider session failed to open: Failed to open antigravity provider session provider-session:provider-instance:antigravity:thread:mcp%3Aexample:fixture";
+    *l.t3.fail_text.lock().unwrap() = Some(err.into());
+    l.t3.failing.lock().unwrap().push("antigravity".into());
+
+    input(&l, "u1", "wake", "hello");
+    l.until("spoken failure notification fires", |l| !l.side.said.lock().unwrap().is_empty());
+    let spoken = said(&l.side);
+    assert!(spoken.contains("Antigravity") && spoken.contains("T3 Code"), "unexpected spoken line: {spoken}");
+    assert!(
+        l.side.cues.lock().unwrap().iter().any(|c| matches!(c, ui::HealthCue::Notice { part: ui::Part::Agent, label } if label.contains("session failed"))),
+        "expected island HealthCue::Notice for session open failure"
+    );
+    assert!(
+        l.side.notices.lock().unwrap().iter().any(|n| n.id == super::RELAY_FAIL_NOTICE_ID),
+        "expected pull-down AgentNotice with id {}",
+        super::RELAY_FAIL_NOTICE_ID
+    );
+
+    // Consecutive failures within cooldown must not spam voice notifications.
+    input(&l, "u2", "wake", "are you there");
+    l.until("second consecutive failure counted", |l| l.em.relay_fail_streak.load(Ordering::Acquire) >= 2);
+    assert_eq!(l.side.said.lock().unwrap().len(), 1, "should rate-limit repeated session-open failure notifications");
+
+    // A subsequent successful turn clears the failure streak and cooldown.
+    l.t3.failing.lock().unwrap().clear();
+    l.t3.complete.store(true, Ordering::Release);
+    input(&l, "u4", "wake", "working now");
+    l.until("streak cleared on successful turn", |l| l.em.relay_fail_streak.load(Ordering::Acquire) == 0);
+    assert_eq!(l.em.last_fail_notify_ms.load(Ordering::Acquire), 0);
     let _ = l.stop.send(true);
 }

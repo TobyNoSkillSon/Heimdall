@@ -27,7 +27,7 @@ pub fn is_edit_tool(name: &str) -> bool {
     matches!(name.as_str(), "edit" | "write" | "multiedit" | "multi_edit" | "apply_patch" | "patch" | "str_replace" | "notebookedit")
 }
 
-/// A failure row that is an error (the user's Stop is not).
+/// A failure row that is an error (Toby's Stop is not).
 fn is_error(e: &AgentLiveEntry) -> bool {
     e.kind == AgentLiveKind::Failure && failure_copy(&e.text).0 != "Stopped"
 }
@@ -37,7 +37,7 @@ fn is_error(e: &AgentLiveEntry) -> bool {
 pub enum Trigger {
     /// A voice wake (a Heimdall delivery).
     Wake,
-    /// The user typed it in this window.
+    /// Toby typed it in this window.
     Typed,
     /// Context added without waking the agent (or a dry-run prompt).
     Context,
@@ -549,7 +549,7 @@ mod tests {
             tool("c3-result", 8, AgentLiveKind::ToolResult, "speak", false),
             wake("d2", 20),
             used(e("r2", 23, AgentLiveKind::Reply, "NO_REPLY"), 4, 104_000, 5, 21, Some(22)),
-            e("x1", 30, AgentLiveKind::Prompt, "Captured observation (data only):\n[Discord · Dave] hi"),
+            e("x1", 30, AgentLiveKind::Prompt, "Captured observation (data only):\n[Discord · Kuba] hi"),
             typed,
             rate,
             used(e("f1", 64, AgentLiveKind::Failure, "overloaded_error: 529"), 1, 0, 0, 61, None),

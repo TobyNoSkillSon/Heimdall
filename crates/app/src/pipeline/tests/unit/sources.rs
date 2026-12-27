@@ -196,6 +196,121 @@
         assert!(a.live_worker.is_none());
     }
     #[test]
+    fn busy_drain_expires_once_and_quarantines_the_old_workers_tail() {
+        use std::{cell::Cell, time::{Duration, Instant}};
+        for marker in [false, true] {
+            let (_temp, mut a) = app();
+            let (tx, rx) = crossbeam_channel::bounded(4);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            a.live_stop = Some(stop.clone());
+            let start = Instant::now();
+            let ms = Cell::new(0_u64);
+            let mut beats = vec![];
+            a.drain_with(&rx, || false, || start + Duration::from_millis(ms.get()), |wait| {
+                assert!(ms.get() < 20_000);
+                assert!(wait <= Duration::from_millis(20_000 - ms.get()));
+                if ms.get() == 19_800 {
+                    if marker {
+                        ms.set(19_999);
+                        return Ok(None);
+                    }
+                    tx.send(Some(listen::WorkerEvent::Listen(ListenEvent::FinalUtterance {
+                        source: "mic:old".into(), text: "preserve".into(), words: vec![word("preserve")],
+                        start_ns: 1, end_ns: 2, forced: false, end_of_turn_probability: 1.,
+                    }))).unwrap();
+                    tx.send(None).unwrap();
+                }
+                ms.set(ms.get() + 200);
+                Ok(Some(listen::WorkerEvent::Ready))
+            }, || beats.push(ms.get()));
+            assert_eq!(beats, (0..20_000).step_by(200).collect::<Vec<u64>>());
+            assert_eq!(a.errors, if marker { 0 } else { 1 });
+            assert_eq!(stop.load(Ordering::Acquire), !marker);
+            assert!(rx.is_empty());
+            if !marker {
+                let error = crate::watchdog::RecoveryLog::load(&a.data).unwrap().last_error.unwrap().1;
+                let path = error.split_once("finals saved at ").unwrap().1;
+                let saved: Vec<ListenEvent> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(matches!(&saved[..], [ListenEvent::FinalUtterance { text, .. }] if text == "preserve"));
+                tx.send(Some(listen::WorkerEvent::Ready)).unwrap();
+                assert!(matches!(rx.try_recv(), Ok(Some(listen::WorkerEvent::Ready))));
+            }
+        }
+    }
+
+    #[test]
+    fn full_channel_timeout_recovers_the_blocked_final_and_worker_backlog_once() {
+        use std::time::{Duration, Instant};
+        struct Fake;
+        impl listen::SpeechDetector for Fake {
+            fn probability(&mut self, _: &[f32; 512], _: &mut listen::onnx::VadState) -> Result<f32> { Ok(1.) }
+        }
+        impl listen::Recognizer for Fake {
+            fn transcribe(&mut self, samples: &[f32], ns: u64) -> Result<listen::Transcript> {
+                Ok(listen::Transcript::from_words(vec![Word {
+                    text: "retained".into(), start_ns: ns,
+                    end_ns: ns + samples.len() as u64 * 62_500, confidence: 1.,
+                }]))
+            }
+        }
+        let (_temp, mut a) = app();
+        let mut worker = listen::ListenWorker::spawn(
+            listen::QueueConfig { chunks_per_source: 64, ..Default::default() },
+            || ListenEngine::new(Fake, Fake, Silent, Default::default()),
+        ).unwrap();
+        for i in 0..32_u64 {
+            for source in ["mic:a", "mic:b"] {
+                worker.push(listen::AudioChunk {
+                    source, generation: 1, host_time_ns: i * 32_000_000, samples: &[1.; 512],
+                }).unwrap();
+            }
+        }
+        worker.shutdown();
+        let worker = Arc::new(worker);
+        a.live_worker = Some(worker.clone());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        a.live_stop = Some(stop.clone());
+        let gate = a.live_send_gate.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (ready, blocked) = crossbeam_channel::bounded(1);
+        let drain = rx.clone();
+        let forward = std::thread::spawn(move || {
+            crate::pipeline::sources::forward_output(&worker, &tx, &stop, &gate, |event| {
+                // Consume startup events. At the first final fill the only slot
+                // with an earlier final and leave the other source in the worker.
+                let _ = drain.try_recv();
+                if matches!(event, listen::WorkerEvent::Listen(ListenEvent::FinalUtterance { .. })) {
+                    tx.try_send(Some(listen::WorkerEvent::Listen(ListenEvent::FinalUtterance {
+                        source: "mic:queued".into(), text: "queued".into(), words: vec![word("queued")],
+                        start_ns: 1, end_ns: 2, forced: false, end_of_turn_probability: 1.,
+                    }))).unwrap();
+                    ready.try_send(()).unwrap();
+                }
+            });
+        });
+        let ready = blocked.recv_timeout(Duration::from_secs(2));
+        let start = Instant::now();
+        let expired = std::cell::Cell::new(false);
+        a.drain_with(&rx, || false, || if expired.replace(true) { start + Duration::from_secs(20) } else { start },
+            |_| panic!("no receive after the deadline"), || panic!("no late progress"));
+        forward.join().unwrap();
+        ready.unwrap();
+        assert_eq!(a.errors, 1);
+        assert!(rx.is_empty() && a.live_send_gate.lock().unwrap().is_none());
+        assert!(a.live_worker.as_ref().unwrap().pop_event().is_none());
+        let error = crate::watchdog::RecoveryLog::load(&a.data).unwrap().last_error.unwrap().1;
+        let path = error.split_once("finals saved at ").unwrap().1;
+        let saved: Vec<ListenEvent> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut sources: Vec<_> = saved.iter().map(|line| match line {
+            ListenEvent::FinalUtterance { source, .. } => source.as_str(),
+            _ => panic!("nonfinal in recovery"),
+        }).collect();
+        assert_eq!(sources.first(), Some(&"mic:queued"));
+        sources.sort_unstable();
+        assert_eq!(sources, ["mic:a", "mic:b", "mic:queued"]);
+    }
+
+    #[test]
     fn failed_single_final_does_not_abort_worker_teardown() {
         let (_temp,mut a)=app();let info=crate::fake_source("app",0,1);let source=info.id.0.clone();a.source(info);
         a.tools.archive_floor.store(u64::MAX,Ordering::Release);
@@ -254,10 +369,8 @@
         let view = heimdall_archive::View::session(&a.session).unwrap();
         view.capture_span(&source,0,1_000_000_000).unwrap();
         let block: i64 = view.db.query_row("SELECT id FROM temp.blocks LIMIT 1",[],|r|r.get(0)).unwrap();
-        // Kept at 16 bits since 8 Dec (capture writes the archive's kept FLAC form once): each value is the input at that
-        // precision, within one 16-bit step of it.
-        let kept: Vec<f32> = captured.iter().map(|x| heimdall_archive::audio::kept16(*x)).collect();
-        assert_eq!(heimdall_archive::audio::read_block(&view.db,block).unwrap().samples,kept);
+        let stored = heimdall_archive::audio::read_block(&view.db, block).unwrap();
+        assert!(captured.iter().map(|x| x.to_bits()).eq(stored.samples.iter().map(|x| x.to_bits())));
         assert!(!a.sources.contains_key(&source));
         assert!(a.index.evidence.records().unwrap().iter().any(|r| r.kind == "speaker_segments_delta" && r.payload["segments"][0]["segment"]["end_time"] == 1.));
         assert_eq!(a.errors, 0);

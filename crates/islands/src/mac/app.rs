@@ -188,7 +188,7 @@ impl App {
         if hidden == self.hidden.replace(hidden) {
             return;
         }
-        // Shown or hidden by the user: islands up for news are simply part of the rest now (already on screen, they stay
+        // Shown or hidden by Toby: islands up for news are simply part of the rest now (already on screen, they stay
         // as they are instead of growing in again).
         let up = self.flash.borrow_mut().clear();
         for id in &up {
@@ -209,8 +209,6 @@ impl App {
         }
         if !hidden {
             self.relayout();
-            // An open list shown again: its proposal is in front of the user now.
-            for c in &all { c.tell_seen(&c.island()); }
         }
         // Night1201 viewer: the state readback's `visible` follows (after the shrink or growth has had its time).
         sys::after(0.8, || app().state_changed());
@@ -292,7 +290,7 @@ impl App {
         let up = self.flash.borrow().up();
         let mut cmds = vec![];
         for id in up {
-            // Lab renders never read the user's pointer.
+            // Lab renders never read Toby's pointer.
             let over = !super::island::offscreen() && self.ctl(&id).is_some_and(|c| c.visible_shape_rect().contains(p));
             // Pointed at while fading out: back before the clock runs.
             cmds.extend(self.flash.borrow_mut().set_hover(&id, over, now));
@@ -411,7 +409,7 @@ impl App {
         let mut st = Json::new();
         st.insert("islands".into(), Value::Object(out));
         st.insert("display".into(), Value::Object(crate::jobj! {"width": j::number(cur.w), "height": j::number(cur.h)}));
-        let _ = IslandFile::write_atomic(&st, &Paths::state());
+        let _ = write_state_file(&st, &Paths::state());
     }
 
     /// Islands Display changed: every island is laid out again on the display it names (or the pointer's).
@@ -431,7 +429,9 @@ impl App {
         let p = NSEvent::mouseLocation();
         let screens = NSScreen::screens(mtm());
         if let Some(l) = self.locked.borrow().as_deref() {
-            let names = self.screen_names.borrow();
+            // The names of these screens, read now (bug 2026-12-14T17-41-33): the list kept at the last change could
+            // be a display behind, and its index then named another screen.
+            let names = display_names(&screens);
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             if let Some(i) = DisplayLock::find(&names, l).filter(|i| *i < screens.count()) {
                 return Some(screens.objectAtIndex(i));
@@ -540,7 +540,7 @@ impl App {
 
     fn screens_changed(&self) {
         let screens = NSScreen::screens(mtm());
-        let names: Vec<String> = screens.iter().map(|s| s.localizedName().to_string()).collect();
+        let names = display_names(&screens);
         let now: Vec<(Rect, Rect, f64)> = screens.iter().map(|s| (rect_from(s.frame()), rect_from(s.visibleFrame()), s.backingScaleFactor())).collect();
         if *self.screens_seen.borrow() == now && *self.screen_names.borrow() == names {
             return;
@@ -682,7 +682,7 @@ fn touched(id: &str) -> f64 {
 impl App {
     /// Bug note 2026-11-30T09-45-54 and 09-46-45: islands nobody touched for a while leave by themselves (each with a
     /// `closed` response whose action is `aged`, so Heimdall lets go of it as of a close, and the journal tells it from
-    /// The user's), then one wall-clock timer is set for the next.
+    /// Toby's), then one wall-clock timer is set for the next.
     pub fn review_tidy(&self) {
         use crate::model::tidy;
         let now = time::now();
@@ -722,4 +722,74 @@ fn dock_order(mut cs: Vec<Rc<Ctl>>) -> Vec<Rc<Ctl>> {
         ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
     });
     cs
+}
+
+// ---- islands display (bug 2026-12-14T17-41-33) ----
+/// The screens' names as Heimdall's Islands Display lists them (`DisplayLock::names`): twin panels numbered by the
+/// panel's vendor, model and serial number (the display id last), in the screens' order.
+fn display_names(screens: &objc2_foundation::NSArray<NSScreen>) -> Vec<String> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDisplayVendorNumber(display: u32) -> u32;
+        fn CGDisplayModelNumber(display: u32) -> u32;
+        fn CGDisplaySerialNumber(display: u32) -> u32;
+    }
+    let displays: Vec<(String, (u32, u32, u32, u32))> = screens
+        .iter()
+        .map(|s| {
+            let id = s.CGDirectDisplayID();
+            // SAFETY: plain reads of a display id; an unknown id gives zeros.
+            let key = unsafe { (CGDisplayVendorNumber(id), CGDisplayModelNumber(id), CGDisplaySerialNumber(id), id) };
+            (s.localizedName().to_string(), key)
+        })
+        .collect();
+    DisplayLock::names(&displays)
+}
+// ---- end islands display ----
+
+// ---- state readback writes ----
+/// Writes `state.json` unless the file on disk already holds exactly these bytes, so a relayout that changed nothing
+/// costs no rename and no watcher event. The comparison is against the file as it is now, never a remembered copy:
+/// a deleted, truncated or hand-edited file differs and is written again. `Ok(true)` when it wrote.
+fn write_state_file(o: &Json, path: &std::path::Path) -> std::io::Result<bool> {
+    let data = IslandFile::encode(o);
+    if std::fs::read(path).is_ok_and(|on_disk| on_disk == data) {
+        return Ok(false);
+    }
+    IslandFile::write_atomic(o, path)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_writes_skip_identical_bytes_and_repair_external_changes() {
+        let dir = std::env::temp_dir().join(format!("fi-state-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut st = Json::new();
+        st.insert("islands".into(), Value::Object(Json::new()));
+        assert!(write_state_file(&st, &path).unwrap(), "a missing file is written");
+        assert_eq!(std::fs::read(&path).unwrap(), IslandFile::encode(&st));
+        let first = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!write_state_file(&st, &path).unwrap(), "identical bytes are not written again");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), first, "the file is untouched");
+        // Someone else changed it: the next write puts the real state back.
+        std::fs::write(&path, b"{\"islands\": {\"x\": {}}}").unwrap();
+        assert!(write_state_file(&st, &path).unwrap(), "an external edit is repaired");
+        assert_eq!(std::fs::read(&path).unwrap(), IslandFile::encode(&st));
+        std::fs::write(&path, b"").unwrap();
+        assert!(write_state_file(&st, &path).unwrap(), "a truncated file is repaired");
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_state_file(&st, &path).unwrap(), "a deleted file is written again");
+        // A real change is always written.
+        st.insert("display".into(), Value::Object(crate::jobj! {"width": j::number(1512.0), "height": j::number(982.0)}));
+        assert!(write_state_file(&st, &path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), IslandFile::encode(&st));
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")), "no temp file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

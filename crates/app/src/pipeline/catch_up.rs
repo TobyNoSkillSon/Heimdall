@@ -1,7 +1,7 @@
 //! The island's "catching up" (31 Oct 22:20-22:24: the archive's write lock was held for minutes, thousands of writes
 //! queued behind it, and nothing on screen said so). On the live loop's settings tick.
 //!
-//! (bug note 2026-11-03T23-08-14): "I don't want to see them... it's okay when we're catching up as
+//! Toby, 3 Nov 23:07 (bug note 2026-11-03T23-08-14): "I don't want to see them... it's okay when we're catching up as
 //! long as we are keeping up over the span of a couple of hours." A backlog that drains within minutes is routine and
 //! shows nothing, no island and no warning: the island shows only when the oldest unsaved note has waited `SHOW_AFTER`
 //! (the writer is really falling behind), or once writes were dropped (notes lost). It clears by itself once they

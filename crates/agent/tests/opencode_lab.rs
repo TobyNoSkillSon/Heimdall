@@ -26,40 +26,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod lab_support;
+use lab_support::{serve, Host, Lab, Search};
+
 const LAB_KEY: &str = "sk-lab-0123456789abcdefghijklmnop";
 
-struct Host;
-#[async_trait::async_trait]
-impl agent::mcp::ToolHost for Host {
-    fn speak(&self, _: &str, _: &str, _: &agent::delivery::DeliveryPermit) -> Result<u64> {
-        anyhow::bail!("speech unavailable in lab")
-    }
-}
-struct Search;
-#[async_trait::async_trait]
-impl agent::mcp::TranscriptSearch for Search {
-    async fn timeline(&self, _: Value, _: &agent::delivery::DeliveryPermit) -> Result<Value> {
-        // Tool results reach the model as plain lines (`plain::timeline`): the marker is a hit's text.
-        Ok(json!({"hits":[{"id":"lab-1","text":"TIMELINE_LAB_RESULT"}]}))
-    }
-}
-
 fn lab_base() -> Result<PathBuf> {
-    let base = PathBuf::from(std::env::var("HEIMDALL_OPENCODE_LAB").context("HEIMDALL_OPENCODE_LAB")?);
-    ensure!(base.is_absolute() && base.to_string_lossy().contains("/target/opencode-lab"), "isolated lab path required");
-    Ok(base)
+    lab_support::lab_base("HEIMDALL_OPENCODE_LAB", "/target/opencode-lab")
 }
 
 /// One pinned runtime for every lab case (the build cache's, or `HEIMDALL_AGENT_RUNTIME`, e.g. a candidate
 /// bundle's); each case has its own config, session and fake server.
 async fn runtime(_base: &Path) -> Result<agent::runtime::Runtime> {
     tokio::task::spawn_blocking(agent::runtime::Runtime::verified).await?
-}
-
-struct Lab {
-    config: PiConfig,
-    server: agent::mcp::McpServer,
-    gate: Arc<agent::delivery::DeliveryGate>,
 }
 
 /// How the lab session authenticates: a pasted key, or a Console sign-in (its token handed over in the
@@ -104,7 +83,7 @@ async fn lab_auth(base: &Path, case: &str, model: &ApiModel, fake: std::net::Soc
     };
     let dir = agent::runtime::configure_api(&data, model, catalog.as_ref(), &pi_auth)?;
     let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
-    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search), gate.clone()).await?;
+    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search::lab_hit()), gate.clone()).await?;
     let mut config = PiConfig::owned(&runtime, &data, dir, server.url.clone(), server.token.clone());
     config.api_model = Some(model.clone());
     config.engine = None;
@@ -164,12 +143,6 @@ async fn turn(lab: Lab, id: &str, text: &str, deadline: Duration) -> Result<(boo
     let (error, text) = result.context("lab turn deadline")??;
     stopped?;
     Ok((error, text, frames))
-}
-
-async fn serve(app: Router) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    Ok((addr, tokio::spawn(async move { let _ = axum::serve(listener, app).await; })))
 }
 
 /// Anthropic Messages streaming, as `/v1/messages` sends it.
@@ -450,12 +423,7 @@ async fn rejected_keys_and_throttles_are_named_and_bounded() -> Result<()> {
 fn receipt(base: &Path, case: &str, mut v: Value) -> Result<()> {
     v["controlled_endpoint"] = json!(true);
     v["cloud_requests"] = json!(0);
-    v["date_unix_ms"] = json!(agent::now_ms());
-    let text = serde_json::to_vec_pretty(&v)?;
-    ensure!(!String::from_utf8_lossy(&text).contains(LAB_KEY), "receipt must not contain the key");
-    agent::runtime::atomic_write(&base.join(format!("{case}-receipt.json")), &text)?;
-    println!("{case}: {v}");
-    Ok(())
+    lab_support::write_receipt(base, case, v, &[LAB_KEY])
 }
 
 /// Heimdall's production request shape ("Heimdall should have his own system prompt … Vault is
@@ -499,7 +467,7 @@ export default function(pi) {{ heimdall(pi); }}
     for (i, level) in ["medium", "low"].iter().enumerate() {
         pi.query(json!({"type":"set_thinking_level","level":level})).await?;
         let id = format!("prompt-lab-{level}");
-        pi.send(agent::protocol::message(&id, "Transcript:\n[Discord · Dave] did you push the audio fix?", &[], true, false)?).await?;
+        pi.send(agent::protocol::message(&id, "Transcript:\n[Discord · Kuba] did you push the audio fix?", &[], true, false)?).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match pi.next().await? {
@@ -553,7 +521,7 @@ fn compacted_haiku_session(path: &Path) -> Result<()> {
         json!({"type":"message","id":"a1","parentId":"u1","timestamp":ts,"message":assistant("First answer.")}),
         json!({"type":"message","id":"u2","parentId":"a1","timestamp":ts,"message":user("Second request.")}),
         json!({"type":"message","id":"a2","parentId":"u2","timestamp":ts,"message":assistant("Second answer.")}),
-        json!({"type":"compaction","id":"c1","parentId":"a2","timestamp":ts,"summary":"## Goal\n- User is testing the agent.","firstKeptEntryId":"u2","tokensBefore":75944}),
+        json!({"type":"compaction","id":"c1","parentId":"a2","timestamp":ts,"summary":"## Goal\n- Toby is testing the agent.","firstKeptEntryId":"u2","tokensBefore":75944}),
     ];
     std::fs::write(path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n")?;
     Ok(())
@@ -631,7 +599,7 @@ async fn real_endpoint_answers_after_compacting_thinking_turns() -> Result<()> {
     let pi_auth = agent::runtime::PiAuth::Console { api_key: format!("${}", agent::console::TOKEN_ENV), base_url: session.base_url.clone(), headers: session.request_headers(), models: session.models.clone() };
     let dir = agent::runtime::configure_api(&data, &model, catalog.as_ref(), &pi_auth)?;
     let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
-    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search), gate.clone()).await?;
+    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search::lab_hit()), gate.clone()).await?;
     let mut config = PiConfig::owned(&runtime, &data, dir, server.url.clone(), server.token.clone());
     config.api_model = Some(model.clone());
     config.engine = None;
@@ -676,7 +644,7 @@ async fn real_endpoint_answers_after_compacting_thinking_turns() -> Result<()> {
     let mut file = std::fs::OpenOptions::new().append(true).open(&session_path)?;
     use std::io::Write;
     writeln!(file, "{}", json!({"type":"compaction","id":"labcompact","parentId":last,"timestamp":"2026-10-18T11:50:06.850Z",
-        "summary":"## Goal\n- User asked for two products; the first was 37 times 43 = 1591.","firstKeptEntryId":kept,"tokensBefore":75944}))?;
+        "summary":"## Goal\n- Toby asked for two products; the first was 37 times 43 = 1591.","firstKeptEntryId":kept,"tokensBefore":75944}))?;
     drop(file);
     let mut pi = Pi::launch_config_permitted(config, Some(gate.permit()?))?;
     pi.state().await?;
@@ -831,7 +799,7 @@ async fn a_refused_history_is_repaired_and_the_turn_answers() -> Result<()> {
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 let tools_answered = body.to_string().contains("tool_result");
                 let refused = if case == "refuse_all" { Some("messages.1.content.0.text: lab refuses every history".to_owned()) } else { refused_block(&body) };
-                // The last message the model reads: after a rebuild it must be the user's request (night review 21 Oct).
+                // The last message the model reads: after a rebuild it must be Toby's request (night review 21 Oct).
                 let last = body["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or_default();
                 let last_text = match &last["content"] { Value::String(t) => t.clone(), c => c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n") };
                 let n = { let mut v = s.lock().unwrap(); v.push(json!({"refused":refused,"summary":body.to_string().contains("Since that summary"),"tool_result":tools_answered,
@@ -899,7 +867,7 @@ fn broken_history(path: &Path) -> Result<()> {
         json!({"type":"message","id":"r1","parentId":"a1","timestamp":ts,"message":{"role":"toolResult","toolCallId":"toolu_look","toolName":"lab_shot","isError":false,"content":[{"type":"image","data":jpeg,"mimeType":"image/png"},{"type":"text","text":"Display 1: size 1728 1117"}],"timestamp":3}}),
         json!({"type":"message","id":"a2","parentId":"r1","timestamp":ts,"message":{"role":"assistant","content":[],"api":"anthropic-messages","provider":"opencode-go","model":provider::HAIKU,"stopReason":"error",
             "errorMessage":"400 messages.2.content.0.tool_result.content.0.image.source.base64: The image was specified using the image/png media type, but the image appears to be a image/jpeg image","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":4}}),
-        json!({"type":"compaction","id":"c1","parentId":"a2","timestamp":ts,"summary":"## Goal\n- User is testing the agent.","firstKeptEntryId":"u1","tokensBefore":112652}),
+        json!({"type":"compaction","id":"c1","parentId":"a2","timestamp":ts,"summary":"## Goal\n- Toby is testing the agent.","firstKeptEntryId":"u1","tokensBefore":112652}),
     ];
     std::fs::write(path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n")?;
     Ok(())

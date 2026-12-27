@@ -39,7 +39,7 @@
         }
     }
 
-    /// "dont download them just add in setting". A saved engine-on whose precision is not here never
+    /// Toby, 28 Oct: "dont download them just add in setting". A saved engine-on whose precision is not here never
     /// starts (Splash would download it), the tile says why; Add Provider and the menu opening download nothing; the
     /// rows list every precision with its disk state and the 48 GB ceiling.
     #[test]
@@ -98,7 +98,7 @@
         a.action(ui::UiAction::SelectEngineModel(QWEN.into())).unwrap();
         assert_eq!(a.settings.engine_model, QWEN, "the installed default runs at once");
         wait_download(&mut a);
-        assert_eq!(a.settings.engine_model, QWEN, "User's later pick stands");
+        assert_eq!(a.settings.engine_model, QWEN, "Toby's later pick stands");
         assert!(downloaded(&a, "flint", "Q4_K_M"));
         // A plain download (no then_select) never switches either.
         let before = a.settings.clone();
@@ -246,7 +246,7 @@
         assert!(!downloaded(&a, QWEN, "UD-Q4_K_XL"));
     }
 
-    /// 30 Oct: the engine on with no model picked waits for the user (no model named, nothing running); a precision landing
+    /// 30 Oct: the engine on with no model picked waits for Toby (no model named, nothing running); a precision landing
     /// on disk meanwhile never loads by itself; his pick loads it and never touches the agent's model.
     #[test]
     fn engine_on_without_a_model_waits_and_a_pick_loads_it_without_touching_the_agent() {
@@ -264,7 +264,7 @@
         assert!(downloaded(&a, "flint", "Q4_K_M"), "it joins the list");
         assert!(a.engine_sent().is_some_and(|s| !s.0) && last_engine(&a).0 == ui::EngineState::Waiting, "a landing loads nothing");
         assert_eq!(a.settings.agent_model, agent);
-        // The user's pick loads it; the agent keeps its model.
+        // Toby's pick loads it; the agent keeps its model.
         a.action(ui::UiAction::LoadEngineModel { id: "flint".into(), quant: "Q4_K_M".into() }).unwrap();
         assert_eq!(a.engine_sent(), Some((true, "flint".into(), "Q4_K_M".into())));
         assert!(a.settings.engine_on && a.settings.engine_model == "flint");
@@ -294,12 +294,12 @@
         fixture::install_quant(&a.engine_models_mut().roots.clone(), &source(QWEN, &q4), DRAFT);
         a.action(ui::UiAction::SetEngine(true)).unwrap();
         a.action(ui::UiAction::RefreshApiCatalog).unwrap();
-        assert!(a.engine_sent().is_some_and(|s| !s.0), "back on disk, still nothing loads until User picks it");
+        assert!(a.engine_sent().is_some_and(|s| !s.0), "back on disk, still nothing loads until Toby picks it");
         assert_eq!(last_engine(&a).0, ui::EngineState::Waiting);
     }
 
     /// 30 Oct 01:2x: the main model back after the local stand-in is asked, never switched. The card's Yes picks it as
-    /// the user's pick in the menu would; No or another card changes nothing.
+    /// Toby's pick in the menu would; No or another card changes nothing.
     #[test]
     fn the_main_model_back_is_asked_and_only_a_yes_switches() {
         let (_t, mut a) = app();

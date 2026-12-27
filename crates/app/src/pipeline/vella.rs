@@ -1,5 +1,5 @@
 //! Dictating to Vella (docs/vella.md, Channel 1): Vella's notifications into `crate::vella::Link`, the island's Vella
-//! token, and the dictated utterance's path. While the user dictates, his microphone's words are archived as usual and
+//! token, and the dictated utterance's path. While Toby dictates, his microphone's words are archived as usual and
 //! reach the agent's context marked `[dictated to Vella]`, but never wake it: no early send, no spoken command or
 //! heard cue, no d1 decision, no name / "send it" / follow-up wake, no barge-in or talk-over stop.
 use super::*;
@@ -68,7 +68,7 @@ impl Pipeline {
         }
     }
 
-    /// Whether the user is dictating to Vella now, on this source (his microphone).
+    /// Whether Toby is dictating to Vella now, on this source (his microphone).
     pub(super) fn vella_dictating(&mut self, source: &str) -> bool {
         if !self.user_source(source) {
             return false;

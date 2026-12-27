@@ -18,7 +18,7 @@ pub(crate) fn available_memory_bytes() -> Option<u64> {
 #[path = "diagnostics_lines.rs"]
 mod lines;
 pub(crate) use lines::line;
-/// One `action:` line per action the user takes, with its source (bug note 2026-11-13T13-55-33).
+/// One `action:` line per action Toby takes, with its source (bug note 2026-11-13T13-55-33).
 pub(crate) fn action_line(source: &str, action: &ui::UiAction) {
     lines::write_action(source, &format!("{action:?}"));
 }

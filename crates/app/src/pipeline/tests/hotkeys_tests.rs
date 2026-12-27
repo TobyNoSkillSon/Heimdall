@@ -1,4 +1,4 @@
-//! 29 Oct 22:27-22:32, the user's first live evening on Decider V5, end to end through the real `Pipeline` with stubbed
+//! 29 Oct 22:27-22:32, Toby's first live evening on Decider V5, end to end through the real `Pipeline` with stubbed
 //! models: after a goodbye in the Discord call his lines to Heimdall wake again (they were held as call chatter for two
 //! minutes), and his two new keys wake Heimdall (⌃⌘\) or ask for a suggestion (⌃⌘') with a label for the decider.
 use super::plumbing_tests::{rig, turn, Detect};
@@ -26,14 +26,15 @@ fn call_line(a: &mut Pipeline, source: &str, speaker: &str, text: &str, at: u64)
     let mut final_ = a.awaiting_speaker.remove(&id).unwrap();
     final_.observation.speaker = speaker.into();
     final_.turn.role = decide::Role::Other(speaker.into());
-    a.hooks.send_probs.push_back((0.01, 0.0, 0.99));
+    // A call participant contributes context without consuming a microphone prediction.
+    assert!(!a.decider_eligible(source, &final_.observation.id));
     // Labelled with a person's name (sources.rs): a live call (night 1115).
     a.tools.speech_policy.call_line(end, true);
     a.give_to_agent(final_).unwrap();
     end
 }
 
-/// 22:27:49-22:29:24: Skyline "All right, man.", the user "… See ya, sir.", Skyline "See ya.", then the user to Heimdall 19 s
+/// 22:27:49-22:29:24: Skyline "All right, man.", Toby "… See ya, sir.", Skyline "See ya.", then Toby to Heimdall 19 s
 /// later with V5 at send 0.93. Before the fix it was `held_in_call` (the call window ran two more minutes); now the
 /// goodbye ended the call, so V5's send wakes and replies are spoken again.
 #[test]
@@ -85,11 +86,11 @@ fn the_wake_key_sends_unsent_lines_and_labels_them() {
     assert_eq!(labels(&a).len(), 1);
 }
 
-/// Bug note 2026-11-21T20-13-04: ⌃⌘\ with Wake Sound on, a decider that picks acks and the user still talking as he presses
+/// Bug note 2026-11-21T20-13-04: ⌃⌘\ with Wake Sound on, a decider that picks acks and Toby still talking as he presses
 /// it: the wake sound plays at once. Before, the key's wake took `ack_plan(None)`, `AckPlan::Later`, which held the sound
 /// for `defer_ack`'s timer, and that skipped it because he was talking: no sound and no log line.
 #[test]
-fn the_wake_key_plays_the_wake_sound_at_once_while_owner_talks() {
+fn the_wake_key_plays_the_wake_sound_at_once_while_toby_talks() {
     let (_t, mut a, mic) = rig(true);
     a.settings.speak_replies = true;
     a.hooks.decider_v3 = Some(true);
@@ -223,7 +224,7 @@ fn say(a: &Pipeline, text: &str, op: &str) -> String {
     a.tools.mcp_actions.speak(&a.tools, text, "en", op, &a.tools.agent_enabled.permit().unwrap()).unwrap()
 }
 /// The agent on, with the fake Pi's reply held until `release` (so the run is still running while it speaks), and a
-/// speech queue that plays until cut. The user's `text` was sent by V5 and woke the run.
+/// speech queue that plays until cut. Toby's `text` was sent by V5 and woke the run.
 fn speaking_rig(text: &str, probs: (f32, f32, f32)) -> (tempfile::TempDir, Pipeline, std::sync::mpsc::Receiver<()>, PathBuf) {
     let (t, mut a, mic) = rig(true);
     // Started first: a new agent process begins with no run (`run_settled`), which would forget the wake's line.
@@ -259,7 +260,7 @@ fn stop_records(a: &Pipeline) -> Vec<serde_json::Value> {
 /// Bug notes 2026-11-05T00-10-37 and 2026-11-05T02-32-17 (item 4): the island's Stop while Heimdall speaks stops the
 /// voice and labels the line V5 woke the speaking run for `not_for_heimdall` ("this moment wasn't for Heimdall").
 /// Review 5 Nov: only while speech plays (a press with nothing playing labels nothing), and once per line: a second
-/// press on the same run, even with its speech playing again after the user's typed words, adds no label.
+/// press on the same run, even with its speech playing again after Toby's typed words, adds no label.
 #[test]
 #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn the_stop_button_labels_the_line_that_woke_the_agent_not_for_heimdall() {
@@ -283,7 +284,7 @@ fn the_stop_button_labels_the_line_that_woke_the_agent_not_for_heimdall() {
     let stop = stop_records(&a).last().cloned().unwrap();
     assert_eq!((stop["speaking"].as_bool(), stop["labelled"].as_bool()), (Some(true), Some(true)));
     // His typed words reach the run (it may speak again); it speaks, he presses Stop again: still one label.
-    a.tools.speech_policy.owner_woke("Go on then.", capture::host_now_ns());
+    a.tools.speech_policy.toby_woke("Go on then.", capture::host_now_ns());
     assert!(say(&a, "As I was saying.", "stop-2").starts_with("Speech queued"));
     playing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     a.action(ui::UiAction::StopSpeaking).unwrap();
@@ -293,7 +294,8 @@ fn the_stop_button_labels_the_line_that_woke_the_agent_not_for_heimdall() {
     release(&a, &hold);
 }
 
-/// 5 Nov: Stop cuts speech, it does not cancel work. The press goes through `Tools::stop_pressed` (the voice
+
+/// Toby, 5 Nov: Stop cuts speech, it does not cancel work. The press goes through `Tools::stop_pressed` (the voice
 /// and the queue stop, one `speech_stopped` signal, the agent's turn goes on), with exactly one decider-v6 label.
 /// The full run failed here: the turn went on and its final reply was said right after the Stop. Now the rest of
 /// the run is shown on the island, unsaid.
@@ -320,7 +322,7 @@ fn the_stop_button_cuts_the_voice_once_with_one_label_and_one_signal() {
     assert_eq!(stops[0].payload["reason"], "stop_button");
     assert!(records.iter().any(|r| r.kind == "speech_held" && r.payload["event"].as_str().is_some_and(|e| e.contains("Stop"))), "the final reply was shown unsaid");
     // His next words wake a new run: its answer is said again.
-    a.tools.speech_policy.owner_woke("And now?", capture::host_now_ns());
+    a.tools.speech_policy.toby_woke("And now?", capture::host_now_ns());
     assert!(say(&a, "Now it is said.", "stop-3").starts_with("Speech queued"));
     playing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
 }
@@ -355,14 +357,14 @@ fn a_stop_with_no_decider_wake_gives_no_send_label_but_one_speak_row() {
 #[test]
 fn a_stop_on_a_persona_line_leaves_no_label() {
     let (_t, mut a, playing, hold) = speaking_rig("Just talking to myself here.", (0.05, 0.0, 0.95));
-    say(&a, "[calm] Well, that is the question.", "persona:marlowe:1");
+    say(&a, "[calm] Well, that is the question.", "persona:peterson:1");
     playing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     a.action(ui::UiAction::StopSpeaking).unwrap();
     a.tools.test_finish_speech().unwrap();
     assert!(labels(&a).is_empty(), "{:#?}", labels(&a));
     let stop = stop_records(&a).last().cloned().unwrap();
     assert_eq!((stop["persona"].as_bool(), stop["labelled"].as_bool()), (Some(true), Some(false)));
-    assert!(say(&a, "Let me put it another way.", "persona:marlowe:2").starts_with("Speech queued"), "his next line is said");
+    assert!(say(&a, "Let me put it another way.", "persona:peterson:2").starts_with("Speech queued"), "his next line is said");
     playing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     a.action(ui::UiAction::StopSpeaking).unwrap();
     a.tools.test_finish_speech().unwrap();

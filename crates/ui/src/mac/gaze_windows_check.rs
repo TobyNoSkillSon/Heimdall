@@ -1,6 +1,6 @@
 //! `heimdall-ui-demo --gaze-windows <dir>` (night 1122): the gaze dot and the calibration overlay are in the overlay
 //! space each time they are shown. A window ordered out keeps a list of Spaces that can shrink (the notch's catcher,
-//! bug note 2026-11-22T02-15-35; on 22 Nov both gaze windows were in `[4, 1058]` while the user was in 822). Alpha 0 and off every display, with the joins recorded: nothing is seen, takes the keyboard or reaches SkyLight.
+//! bug note 2026-11-22T02-15-35; on 22 Nov both gaze windows were in `[4, 1058]` while Toby was in 822). Alpha 0 and off every display, with the joins recorded: nothing is seen, takes the keyboard or reaches SkyLight.
 
 use objc2_foundation::MainThreadMarker;
 

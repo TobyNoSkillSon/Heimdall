@@ -24,17 +24,8 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default)]
-struct Store(Mutex<Option<Credential>>);
-impl CredentialStore for Store {
-    fn load(&self) -> Result<Option<Credential>> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn save(&self, c: &Credential) -> Result<()> {
-        *self.0.lock().unwrap() = Some(c.clone());
-        Ok(())
-    }
-}
+mod common;
+use common::Store;
 #[derive(Default)]
 struct Sink {
     deliveries: Mutex<Vec<(String, String)>>,
@@ -229,8 +220,7 @@ async fn mcp(State(s): State<Arc<Fake>>, headers: HeaderMap, Json(v): Json<Value
     ok(&id, result)
 }
 async fn oauth(State(s): State<Arc<Fake>>) -> Json<Value> {
-    let o = s.origin.lock().unwrap().clone();
-    Json(json!({"issuer":o,"authorization_endpoint":format!("{o}/oauth/mcp/authorize"),"token_endpoint":format!("{o}/oauth/mcp/token"),"registration_endpoint":format!("{o}/oauth/mcp/register")}))
+    common::oauth_metadata(&s.origin.lock().unwrap(), "/oauth/mcp/authorize", "/oauth/mcp/token", "/oauth/mcp/register")
 }
 async fn decision(State(s): State<Arc<Fake>>, Json(v): Json<Value>) -> Response {
     s.decisions.lock().unwrap().push(v.clone());
@@ -245,12 +235,10 @@ async fn decision(State(s): State<Arc<Fake>>, Json(v): Json<Value>) -> Response 
     Json(json!({"redirectTo":to.to_string()})).into_response()
 }
 async fn token(State(s): State<Arc<Fake>>, Form(v): Form<HashMap<String, String>>) -> Json<Value> {
-    assert_eq!(v["code"], "auth-code");
-    assert!(v["code_verifier"].len() >= 43);
-    let n = s.decisions.lock().unwrap().len();
-    let fresh = format!("fresh-token-{n}");
+    common::assert_pkce_code(&v);
+    let fresh = format!("fresh-token-{}", s.decisions.lock().unwrap().len());
     *s.token.lock().unwrap() = fresh.clone();
-    Json(json!({"access_token":fresh,"token_type":"Bearer","expires_in":30*24*60*60}))
+    common::bearer_token(&fresh)
 }
 
 struct Lab {
@@ -283,10 +271,7 @@ impl Lab {
             .route("/mcp", post(mcp))
             .route("/.well-known/t3/environment", get(|| async { Json(json!({"environmentId":"env"})) }))
             .route("/.well-known/oauth-authorization-server", get(oauth))
-            .route("/oauth/mcp/register", post(|Json(v): Json<Value>| async move {
-                assert_eq!(v["client_name"], t3::client::CLIENT_NAME);
-                Json(json!({"client_id":"client"}))
-            }))
+            .route("/oauth/mcp/register", post(|Json(v): Json<Value>| async move { common::register_response(&v) }))
             .route("/oauth/mcp/decision", post(decision))
             .route("/oauth/mcp/token", post(token))
             .with_state(s.clone());
@@ -294,11 +279,9 @@ impl Lab {
         let home = dir.path().join("t3home");
         std::fs::create_dir_all(home.join("userdata")).unwrap();
         let runtime = home.join("userdata/server-runtime.json");
-        std::fs::write(&runtime, json!({"port":origin.rsplit(':').next().unwrap().parse::<u16>().unwrap()}).to_string()).unwrap();
+        common::write_runtime(&runtime, &origin);
         let store = Arc::new(Store::default());
-        if authorized {
-            store.save(&Credential { token: "valid-token".into(), expires_ms: agent::now_ms() + 30 * 24 * 60 * 60 * 1000, environment: "env".into(), revoked: false }).unwrap();
-        }
+        if authorized { store.save(&common::credential("valid-token")).unwrap(); }
         Self { dir, s, server, store, sink: Arc::new(Sink::default()), runtime }
     }
     /// A stand-in for T3's CLI: records its arguments and prints a pairing code.
@@ -377,7 +360,7 @@ async fn pairs_automatically_through_t3s_cli_and_again_after_revocation() {
     let decision = l.s.decisions.lock().unwrap()[0].clone();
     assert_eq!(decision["decision"]["access"], "full-access");
     assert_eq!(l.store.load().unwrap().unwrap().token, "fresh-token-1");
-    // Revoked in T3 Connections: that is the user's decision, so Heimdall does not pair again by itself...
+    // Revoked in T3 Connections: that is Toby's decision, so Heimdall does not pair again by itself...
     *l.s.token.lock().unwrap() = "revoked".into();
     for _ in 0..2 {
         assert!(client.call("orchestrator_capabilities", json!({})).await.unwrap_err().to_string().starts_with("T3_AUTH_REQUIRED"));
@@ -543,7 +526,11 @@ async fn tools_listing_detail_and_validated_pass_through() {
     assert!(l.calls("t3_thread_launch").is_empty());
     // A wait never holds the turn for long.
     w.execute("t3_call", json!({"tool":"t3_thread_wait","args":{"threadId":"t1","timeoutMs":3600000}}), "op-8", &p).await.unwrap();
-    assert_eq!(l.calls("t3_thread_wait")[0]["timeoutMs"], 55000);
+    assert_eq!(l.calls("t3_thread_wait")[0]["timeoutMs"], 45000);
+    for (n, requested, expected) in [(1, 0, 1), (2, 12000, 12000), (3, 55000, 45000)] {
+        w.execute("t3_call", json!({"tool":"t3_thread_wait","args":{"threadId":"t1","timeoutMs":requested}}), &format!("op-wait-{n}"), &p).await.unwrap();
+        assert_eq!(l.calls("t3_thread_wait")[n]["timeoutMs"], expected);
+    }
 }
 
 /// Bugs 2026-10-28T19-22-44 and 18-55-56: a task whose done island had left ran again from the relay's send with no
@@ -592,7 +579,7 @@ async fn a_send_that_wakes_a_task_calls_the_task_hook_again() {
         Some("Its job island is 'task-splash'.".into())
     }));
     l.s.threads.lock().unwrap().push(thread("t-splash", "Splash menu", "completed", "r1"));
-    l.s.threads.lock().unwrap().push(thread("t-owner", "the user's own", "completed", "r1"));
+    l.s.threads.lock().unwrap().push(thread("t-toby", "Toby's own", "completed", "r1"));
     rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap()
         .execute("INSERT INTO workers(thread,run,status,provider,family,model,project,path,title,kind) VALUES('t-splash','r1','completed','','','m','p1','','Splash menu','task')", []).unwrap();
     // The relay's way (t3_call) and Heimdall's own tool.
@@ -607,14 +594,14 @@ async fn a_send_that_wakes_a_task_calls_the_task_hook_again() {
     ]);
     assert_eq!(l.db("SELECT count(*) FROM workers WHERE thread='t-splash' AND run='r2'"), 1);
     // A thread that is not Heimdall's task gets no job island from a send.
-    w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"t-owner","message":"FYI"}}), "op-3", &p).await.unwrap();
+    w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"t-toby","message":"FYI"}}), "op-3", &p).await.unwrap();
     assert_eq!(started.lock().unwrap().len(), 2);
 }
 
 /// Bug note 2026-10-30T21-56-20: the climbs of 30 Oct 21:11 were T3 `delegate_task` children of the relay thread,
 /// not Heimdall's tasks, so the relay's sends that woke them took the watched-thread path and got no island. A send
-/// into such a child calls the task hook like a task's; a native sub-agent of the relay, a T3 child of the user's own
-/// thread and the user's thread itself still get none.
+/// into such a child calls the task hook like a task's; a native sub-agent of the relay, a T3 child of Toby's own
+/// thread and Toby's thread itself still get none.
 #[tokio::test]
 async fn a_send_that_wakes_a_relay_s_t3_child_calls_the_task_hook() {
     let l = Lab::new(true).await;
@@ -638,17 +625,17 @@ async fn a_send_that_wakes_a_relay_s_t3_child_calls_the_task_hook() {
     {
         let mut threads = l.s.threads.lock().unwrap();
         threads.push(thread("relay", RELAY, "completed", "r9"));
-        threads.push(thread("t-owner", "the user's own", "completed", "r1"));
+        threads.push(thread("t-toby", "Toby's own", "completed", "r1"));
         threads.push(child(climb, "Heimdall menu: usability climb", "relay", "mcp"));
         threads.push(child("native", "Explore", "relay", "provider"));
-        threads.push(child("thread:delegated-task:owner", "User's child", "t-owner", "mcp"));
+        threads.push(child("thread:delegated-task:toby", "Toby's child", "t-toby", "mcp"));
     }
     let sent = w.execute("t3_thread_send", json!({"threadId":climb,"mode":"auto","message":"Next round"}), "op-1", &p).await.unwrap();
     assert!(sent.ends_with(" Its job island is 'task-menu'. Add details with islands_put on that id."), "{sent}");
     assert_eq!(*started.lock().unwrap(), [(climb.to_string(), "Heimdall menu: usability climb".to_string(), "Next round".to_string())]);
     // Still a watched thread (its result reaches Heimdall as before), not one of Heimdall's tasks.
     assert_eq!(l.db(&format!("SELECT count(*) FROM workers WHERE thread='{climb}' AND kind='watch'")), 1);
-    for (n, other) in ["native", "thread:delegated-task:owner", "t-owner"].iter().enumerate() {
+    for (n, other) in ["native", "thread:delegated-task:toby", "t-toby"].iter().enumerate() {
         w.execute("t3_thread_send", json!({"threadId":other,"message":"FYI"}), &format!("op-other-{n}"), &p).await.unwrap();
     }
     assert_eq!(started.lock().unwrap().len(), 1, "{:?}", started.lock().unwrap());
@@ -661,21 +648,21 @@ async fn a_send_that_wakes_a_relay_s_t3_child_calls_the_task_hook() {
 }
 
 #[tokio::test]
-async fn destructive_calls_need_owners_exact_yes_once() {
+async fn destructive_calls_need_tobys_exact_yes_once() {
     let l = Lab::new(true).await;
     let w = l.workers(l.client(false));
     let gate = Arc::new(DeliveryGate::new(true));
     let p = gate.permit().unwrap();
-    l.s.threads.lock().unwrap().push(thread("owner-thread", "User's research", "running", "r1"));
-    let call = json!({"tool":"t3_thread_interrupt","args":{"threadId":"owner-thread"}});
+    l.s.threads.lock().unwrap().push(thread("toby-thread", "Toby's research", "running", "r1"));
+    let call = json!({"tool":"t3_thread_interrupt","args":{"threadId":"toby-thread"}});
     let e = w.execute("t3_call", call.clone(), "op-1", &p).await.unwrap_err().to_string();
-    let question = "Interrupt T3 thread 'User s research'?";
+    let question = "Interrupt T3 thread 'Toby s research'?";
     assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains(&format!("{question:?}")), "{e}");
     assert!(l.calls("t3_thread_interrupt").is_empty());
     let with = |confirm: &str| { let mut c = call.clone(); c["confirm"] = json!(confirm); c };
     // Unanswered, declined, or a different question: nothing happens.
     let asked = w.actions.ask("ask-op-1", &[agent::actions::AskItem::one(question, &["Yes", "No"])], &p).unwrap();
-    // Its card is click-only: the user's voice does not close it (night-ask, 20 Oct); an ordinary question's does.
+    // Its card is click-only: Toby's voice does not close it (night-ask, 20 Oct); an ordinary question's does.
     assert!(w.actions.needs_click(&asked));
     assert!(w.execute("t3_call", with(&asked), "op-2", &p).await.unwrap_err().to_string().starts_with("CONFIRM_PENDING"));
     w.actions.answer(&asked, "No", &p).unwrap();
@@ -705,38 +692,75 @@ async fn destructive_calls_need_owners_exact_yes_once() {
     assert!(w.execute("task_status", json!({}), "op-8b", &p).await.unwrap().contains(&format!("{mine} · 'Mine' · working")), "task_status lists it");
     w.execute("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":mine}}), "op-9", &p).await.unwrap();
     w.execute("t3_call", json!({"tool":"t3_thread_organize","args":{"threadId":mine,"action":"archive"}}), "op-10", &p).await.unwrap();
-    // Archiving the user's thread is reversible and needs no click; their request is enough.
-    w.execute("t3_call", json!({"tool":"t3_thread_organize","args":{"threadId":"owner-thread","action":"pin"}}), "op-12", &p).await.unwrap();
-    w.execute("t3_call", json!({"tool":"t3_thread_organize","args":{"threadId":"owner-thread","action":"archive"}}), "op-11", &p).await.unwrap();
+    // Toby, 22 Nov 20:51: archiving his thread is reversible and needs no click; his request is enough.
+    w.execute("t3_call", json!({"tool":"t3_thread_organize","args":{"threadId":"toby-thread","action":"pin"}}), "op-12", &p).await.unwrap();
+    w.execute("t3_call", json!({"tool":"t3_thread_organize","args":{"threadId":"toby-thread","action":"archive"}}), "op-11", &p).await.unwrap();
     assert!(w.execute("t3_call", json!({"tool":"t3_thread_organize","args":{"action":"archive"}}), "op-13", &p).await.unwrap_err().to_string().contains("threadId: required"));
-    // Review of 18 Oct: answering a thread's pending question for the user, and any other tool T3 marks destructive, ask
+    // Review of 18 Oct: answering a thread's pending question for Toby, and any other tool T3 marks destructive, ask
     // on his threads and not on Heimdall's own; sending a message to his thread stays free.
     // T3 0.1.6 (bug note 2026-11-02T14-56-51-3): one tool per family with an `action`, judged per action. Answering
     // asks; listing and reading his questions do not.
-    let e = w.execute("t3_call", json!({"tool":"t3_pending_request","args":{"action":"respond","threadId":"owner-thread","requestId":"q1","answers":{}}}), "op-14", &p).await.unwrap_err().to_string();
-    assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains("Answer a pending question in T3 thread 'User s research'?"), "{e}");
-    w.execute("t3_call", json!({"tool":"t3_pending_request","args":{"action":"list","threadId":"owner-thread"}}), "op-14b", &p).await.unwrap();
-    let e = w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"merge_back","threadId":"owner-thread","targetThreadId":mine}}), "op-14c", &p).await.unwrap_err().to_string();
-    assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains("Merge T3 thread 'User s research' back?"), "{e}");
+    let e = w.execute("t3_call", json!({"tool":"t3_pending_request","args":{"action":"respond","threadId":"toby-thread","requestId":"q1","answers":{}}}), "op-14", &p).await.unwrap_err().to_string();
+    assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains("Answer a pending question in T3 thread 'Toby s research'?"), "{e}");
+    w.execute("t3_call", json!({"tool":"t3_pending_request","args":{"action":"list","threadId":"toby-thread"}}), "op-14b", &p).await.unwrap();
+    let e = w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"merge_back","threadId":"toby-thread","targetThreadId":mine}}), "op-14c", &p).await.unwrap_err().to_string();
+    assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains("Merge T3 thread 'Toby s research' back?"), "{e}");
     // Merging Heimdall's own thread into his asks too: the merge changes its target.
-    let e = w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"merge_back","threadId":mine,"targetThreadId":"owner-thread"}}), "op-14g", &p).await.unwrap_err().to_string();
+    let e = w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"merge_back","threadId":mine,"targetThreadId":"toby-thread"}}), "op-14g", &p).await.unwrap_err().to_string();
     assert!(e.starts_with("CONFIRM_REQUIRED"), "{e}");
     // With no target T3 picks the related thread, which may be his: it asks too.
     let e = w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"merge_back","threadId":mine}}), "op-14h", &p).await.unwrap_err().to_string();
     assert!(e.starts_with("CONFIRM_REQUIRED"), "{e}");
-    w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"status","threadId":"owner-thread"}}), "op-14d", &p).await.unwrap();
+    w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"status","threadId":"toby-thread"}}), "op-14d", &p).await.unwrap();
     // A fork of his thread stays free and is Heimdall's own, like a launch.
-    w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"fork","threadId":"owner-thread","title":"Forked"}}), "op-14e", &p).await.unwrap();
-    w.execute("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":"fork-of-owner-thread"}}), "op-14f", &p).await.unwrap();
-    let e = w.execute("t3_call", json!({"tool":"t3_thread_update","args":{"action":"rename","threadId":"owner-thread","title":"x"}}), "op-15", &p).await.unwrap_err().to_string();
-    assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains("Run t3_thread_update on T3 thread 'User s research'?"), "{e}");
+    w.execute("t3_call", json!({"tool":"t3_thread_transfer","args":{"action":"fork","threadId":"toby-thread","title":"Forked"}}), "op-14e", &p).await.unwrap();
+    w.execute("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":"fork-of-toby-thread"}}), "op-14f", &p).await.unwrap();
+    let e = w.execute("t3_call", json!({"tool":"t3_thread_update","args":{"action":"rename","threadId":"toby-thread","title":"x"}}), "op-15", &p).await.unwrap_err().to_string();
+    assert!(e.starts_with("CONFIRM_REQUIRED") && e.contains("Run t3_thread_update on T3 thread 'Toby s research'?"), "{e}");
     w.execute("t3_call", json!({"tool":"t3_thread_update","args":{"action":"rename","threadId":mine,"title":"x"}}), "op-16", &p).await.unwrap();
-    w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"owner-thread","message":"FYI"}}), "op-17", &p).await.unwrap();
+    w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"toby-thread","message":"FYI"}}), "op-17", &p).await.unwrap();
 }
 
-/// Bug notes 2026-11-03T22-29-14 and 22-29-20: archiving five leftover relay threads took one click of the user's each,
+/// Toby, 14 Dec 18:10 (root cause): Heimdall's task "Heimdall relay audit · Astra and Opus [heimdall:…]", top level and
+/// made over MCP like the relay, was recorded as a relay by title, for the swap guard and the approval hook alike. A
+/// `workers` task (not in `owned_threads`, as installed) is never a relay: an observer pass leaves it out of the relay
+/// record and takes out the id an older build wrote there, and the real relay stays. (The task is closed here, so the
+/// fake T3 need not serve a followed task's reads; ownership does not depend on it.)
+#[tokio::test]
+async fn a_task_titled_like_the_relay_leaves_the_relay_record() {
+    let l = Lab::new(true).await;
+    let mut relay = thread("relay-1", RELAY, "running", "r1");
+    relay["creationSource"] = json!("mcp");
+    let mut audit = thread("audit-1", &format!("{RELAY} audit · Astra and Opus [heimdall:0123abcd]"), "running", "a1");
+    audit["creationSource"] = json!("mcp");
+    l.s.threads.lock().unwrap().extend([relay, audit]);
+    let data = l.dir.path().join("data");
+    heimdall_emergency::approvals::record_relays(&data, &["relay-0", "audit-1"]).unwrap();
+    let w = l.workers(Arc::new(Client::new(l.runtime.clone(), l.store.clone()).unwrap().with_launch_record(data.clone())));
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute(
+        "INSERT INTO workers(thread,run,status,provider,family,model,project,path,title,kind,archived) VALUES('audit-1','a1','running','claudeAgent','claude','claude-opus-5-5','p1','','Heimdall relay audit · Astra and Opus','task',1)",
+        [],
+    ).unwrap();
+    assert_eq!(l.db("SELECT count(*) FROM owned_threads WHERE thread='audit-1'"), 0);
+    let gate = Arc::new(DeliveryGate::new(true));
+    let p = gate.permit().unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(w.clone().watch(gate.clone(), rx));
+    settle(&l, &w, &p).await;
+    assert!(heimdall_emergency::approvals::relay_thread(&data, "relay-1"), "the relay is recorded");
+    assert!(heimdall_emergency::approvals::relay_thread(&data, "relay-0"), "an earlier relay's line stays");
+    assert!(!heimdall_emergency::approvals::relay_thread(&data, "audit-1"), "the task left the relay record");
+    let recorded = std::fs::read_to_string(data.join(heimdall_emergency::approvals::THREADS)).unwrap_or_default();
+    assert!(recorded.lines().any(|t| t == "audit-1"), "still Heimdall's thread for the approval hook: {recorded:?}");
+    assert_eq!(w.worker_surface("audit-1").unwrap(), Some(true));
+    assert_eq!(w.worker_surface("relay-1").unwrap(), None);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+/// Bug notes 2026-11-03T22-29-14 and 22-29-20: archiving five leftover relay threads took one click of Toby's each,
 /// because only the current session's launches counted as Heimdall's. Heimdall's relay and task threads are its own in
-/// every relay session (the client's thread record, a relay's shell, their `delegate_task` children); a thread the user made
+/// every relay session (the client's thread record, a relay's shell, their `delegate_task` children); a thread Toby made
 /// in T3's window still asks, whatever its title.
 #[tokio::test]
 async fn heimdall_s_relay_and_task_threads_from_earlier_sessions_archive_without_a_card() {
@@ -750,34 +774,35 @@ async fn heimdall_s_relay_and_task_threads_from_earlier_sessions_archive_without
     let mut recorded = thread("recorded-relay", RELAY, "completed", "r3");
     recorded["creationSource"] = json!("mcp");
     let child = "thread:delegated-task:command%3Arecorded-relay%3Adelegate-task%3Asite-1";
-    let mut owner_named = thread("owner-named", &format!("{RELAY} ideas"), "completed", "r1");
-    owner_named["creationSource"] = json!("web");
-    for t in [old_relay, recorded, thread(child, "Site task", "completed", "r2"), owner_named, thread("owner-thread", "User's research", "completed", "r1")] {
+    let mut toby_named = thread("toby-named", &format!("{RELAY} ideas"), "completed", "r1");
+    toby_named["creationSource"] = json!("web");
+    for t in [old_relay, recorded, thread(child, "Site task", "completed", "r2"), toby_named, thread("toby-thread", "Toby's research", "completed", "r1")] {
         l.s.threads.lock().unwrap().push(t);
     }
     heimdall_emergency::approvals::record_threads(&data, &["recorded-relay"]).unwrap();
-    // The observer records relay parents by title alone: that never makes the user's thread Heimdall's (fresh review, 4 Nov).
-    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute("INSERT OR REPLACE INTO relay_parents VALUES('owner-named',1)", []).unwrap();
+    // The observer records relay parents by title alone: that never makes Toby's thread Heimdall's (fresh review, 4 Nov).
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute("INSERT OR REPLACE INTO relay_parents VALUES('toby-named',1)", []).unwrap();
     let archive = |id: &str| json!({"tool":"t3_thread_organize","args":{"threadId":id,"action":"archive"}});
     for (n, id) in ["old-relay", "recorded-relay", child].iter().enumerate() {
         w.execute("t3_call", archive(id), &format!("op-own-{n}"), &p).await.unwrap_or_else(|e| panic!("{id}: {e}"));
     }
     assert_eq!(l.calls("t3_thread_organize").len(), 3, "Heimdall's own threads archive with no card");
-    // The "unless yours" rules follow the same identity: interrupting it needs no card either, the user's own still asks.
+    // The "unless yours" rules follow the same identity: interrupting it needs no card either, Toby's own still asks.
     w.execute("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":"recorded-relay"}}), "op-own-int", &p).await.unwrap();
-    for (n, id) in ["owner-named", "owner-thread"].iter().enumerate() {
-        let e = w.execute("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":id}}), &format!("op-owner-int-{n}"), &p).await.unwrap_err().to_string();
+    for (n, id) in ["toby-named", "toby-thread"].iter().enumerate() {
+        let e = w.execute("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":id}}), &format!("op-toby-int-{n}"), &p).await.unwrap_err().to_string();
         assert!(e.starts_with("CONFIRM_REQUIRED"), "{id}: {e}");
     }
-    // And the user's threads archive without a click too.
-    for (n, id) in ["owner-named", "owner-thread"].iter().enumerate() {
-        w.execute("t3_call", archive(id), &format!("op-owner-{n}"), &p).await.unwrap_or_else(|e| panic!("{id}: {e}"));
+    // Toby, 22 Nov 20:51: and his threads archive without a click too.
+    for (n, id) in ["toby-named", "toby-thread"].iter().enumerate() {
+        w.execute("t3_call", archive(id), &format!("op-toby-{n}"), &p).await.unwrap_or_else(|e| panic!("{id}: {e}"));
     }
     assert_eq!(l.calls("t3_thread_organize").len(), 5);
 }
 
-/// Bug note 2026-11-13T18-04-30: the user asked to clean up 46 of their finished threads and the guard wanted one card
-/// per thread; archiving needs no such check. A named set archives in one call, the user's threads and
+/// Bug note 2026-11-13T18-04-30: Toby asked to clean up 46 of his finished threads and the guard wanted one card per
+/// thread. Toby, 22 Nov 20:51: "you cannot archive my threads in T3 Code like I need to click on the screen so that you
+/// can archive them … you don't need this kind of like a check". A named set archives in one call, his threads and
 /// Heimdall's alike, with no card; deleting and the other guarded calls take no set and still ask per target.
 #[tokio::test]
 async fn a_named_set_of_threads_archives_in_one_call_without_a_card() {
@@ -785,26 +810,26 @@ async fn a_named_set_of_threads_archives_in_one_call_without_a_card() {
     let w = l.workers(l.client(false));
     let gate = Arc::new(DeliveryGate::new(true));
     let p = gate.permit().unwrap();
-    for (id, title) in [("owner-a", "Greeting"), ("owner-b", "Resume Heimdall Project Work"), ("owner-c", "Not in the set")] {
+    for (id, title) in [("toby-a", "Greeting"), ("toby-b", "Resume Heimdall Project Work"), ("toby-c", "Not in the set")] {
         l.s.threads.lock().unwrap().push(thread(id, title, "completed", "r1"));
     }
     let launched = w.execute("t3_call", json!({"tool":"t3_thread_launch","args":{"projectId":"p1","title":"Mine","message":"go"}}), "op-launch", &p).await.unwrap();
     let mine = launched.split("Started thread ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
     let batch = |ids: &[&str]| json!({"tool":"t3_thread_organize","args":{"action":"archive"},"threads":ids});
-    let set = ["owner-a", "owner-b", mine.as_str()];
+    let set = ["toby-a", "toby-b", mine.as_str()];
     let done = w.execute("t3_call", batch(&set), "op-1", &p).await.unwrap();
     assert_eq!(done, "Archived 3 of 3 threads.");
     let archived: Vec<String> = l.calls("t3_thread_organize").iter().map(|c| c["threadId"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(archived, ["owner-a", "owner-b", mine.as_str()], "exactly the set, nothing else");
+    assert_eq!(archived, ["toby-a", "toby-b", mine.as_str()], "exactly the set, nothing else");
     // The same operation replayed answers from its record and archives nothing twice.
     assert_eq!(w.execute("t3_call", batch(&set), "op-1", &p).await.unwrap(), done);
     assert_eq!(l.calls("t3_thread_organize").len(), 3);
     // Each thread once; at least one.
-    assert!(w.execute("t3_call", batch(&["owner-c", "owner-c"]), "op-2", &p).await.unwrap_err().to_string().contains("name each thread once"));
+    assert!(w.execute("t3_call", batch(&["toby-c", "toby-c"]), "op-2", &p).await.unwrap_err().to_string().contains("name each thread once"));
     assert!(w.execute("t3_call", batch(&[]), "op-3", &p).await.unwrap_err().to_string().contains("1 to"));
     // Archive only: deleting and the other guarded calls take no set and keep their own question per target.
     for (tool, args) in [("t3_project_delete", json!({"projectId":"p1"})), ("t3_thread_interrupt", json!({})), ("t3_thread_organize", json!({"action":"pin"}))] {
-        let e = w.execute("t3_call", json!({"tool":tool,"args":args,"threads":["owner-c"]}), &format!("op-7-{tool}"), &p).await.unwrap_err().to_string();
+        let e = w.execute("t3_call", json!({"tool":tool,"args":args,"threads":["toby-c"]}), &format!("op-7-{tool}"), &p).await.unwrap_err().to_string();
         assert!(e.starts_with("INVALID_ARGUMENT: threads covers archiving only"), "{tool}: {e}");
     }
     let e = w.execute("t3_call", json!({"tool":"t3_project_delete","args":{"projectId":"p1"}}), "op-9", &p).await.unwrap_err().to_string();
@@ -820,12 +845,12 @@ async fn reversible_t3_calls_never_ask_for_a_click() {
     let w = l.workers(l.client(false));
     let gate = Arc::new(DeliveryGate::new(true));
     let p = gate.permit().unwrap();
-    l.s.threads.lock().unwrap().push(thread("owner-thread", "User's research", "completed", "r1"));
+    l.s.threads.lock().unwrap().push(thread("toby-thread", "Toby's research", "completed", "r1"));
     let listing = w.execute("t3_tools", json!({}), "op-list", &p).await.unwrap();
     assert!(!listing.contains("[archive: confirm"), "{listing}");
     for (n, (tool, args)) in [
-        ("t3_thread_configure", json!({"threadId":"owner-thread","modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}})),
-        ("t3_thread_organize", json!({"threadId":"owner-thread","action":"archive"})),
+        ("t3_thread_configure", json!({"threadId":"toby-thread","modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}})),
+        ("t3_thread_organize", json!({"threadId":"toby-thread","action":"archive"})),
     ].into_iter().enumerate() {
         if let Err(e) = w.execute("t3_call", json!({"tool":tool,"args":args}), &format!("op-{n}"), &p).await {
             assert!(!e.to_string().starts_with("CONFIRM_"), "{tool}: {e}");
@@ -833,8 +858,8 @@ async fn reversible_t3_calls_never_ask_for_a_click() {
     }
 }
 
-/// Review 23 Nov: T3 keeps no earlier copy of the user's custom instructions, so changing or clearing them still asks
-/// for their click; every other environment setting stays free (lab/gates-1123.md).
+/// Review 23 Nov: T3 keeps no earlier copy of Toby's custom instructions, so changing or clearing them still asks for his
+/// click; every other environment setting stays free (lab/gates-1123.md).
 #[tokio::test]
 async fn changing_or_clearing_his_custom_instructions_asks_and_other_environment_settings_do_not() {
     let l = Lab::new(true).await;
@@ -922,10 +947,10 @@ async fn finished_runs_of_threads_heimdall_did_not_start_wake_nothing() {
 }
 
 /// The approval hook's thread record (bug note 2026-11-02T14-56-51-2): an observer pass records Heimdall's relay
-/// threads, but not a fork Heimdall made of one of the user's threads (only in `owned_threads`): that fork is his to work
+/// threads, but not a fork Heimdall made of one of Toby's threads (only in `owned_threads`): that fork is his to work
 /// in, and the hook would decline his own prompts there (fresh review, 2 Nov).
 #[tokio::test]
-async fn the_hook_s_thread_record_keeps_relays_and_leaves_out_forks_of_owner_s_threads() {
+async fn the_hook_s_thread_record_keeps_relays_and_leaves_out_forks_of_toby_s_threads() {
     let l = Lab::new(true).await;
     let mut relay = thread("relay-1", RELAY, "running", "r1");
     relay["creationSource"] = json!("mcp");
@@ -936,7 +961,7 @@ async fn the_hook_s_thread_record_keeps_relays_and_leaves_out_forks_of_owner_s_t
     l.s.threads.lock().unwrap().push(idle);
     let data = l.dir.path().join("data");
     let w = l.workers(Arc::new(Client::new(l.runtime.clone(), l.store.clone()).unwrap().with_launch_record(data.clone())));
-    let fork = launch(&l, "Fork of User's research").await;
+    let fork = launch(&l, "Fork of Toby's research").await;
     let gate = Arc::new(DeliveryGate::new(true));
     let p = gate.permit().unwrap();
     let (stop, rx) = tokio::sync::watch::channel(false);
@@ -1149,7 +1174,8 @@ async fn question_or_approval_on_any_thread_wakes_once_per_request() {
     // The harness reads the kind from the id: a batch with a question or approval is a question.
     assert!(got[0].0.starts_with("t3:batch:attention:"), "{}", got[0].0);
     assert!(got[0].1.contains("- 'Pick region' asks [thread t-ask, request req-1]:\nRegion: Which region should I deploy to? [question q]"), "{}", got[0].1);
-    assert!(got[0].1.contains("- 'Approve deploy' waits for an approval in T3; only the user can give it there [thread t-approve]"), "{}", got[0].1);
+    // Review of fa3ed5fb3: only Toby can approve it in T3, and the relay opens the thread for him (no island button does).
+    assert!(got[0].1.contains("- 'Approve deploy' waits for an approval in T3 [thread t-approve]. Only Toby can approve it, in T3 itself, and no island button opens it: tell them and open thread t-approve in T3 Code for them."), "{}", got[0].1);
     assert!(!got[0].1.contains("(yours)"), "{}", got[0].1);
     assert!(!got[0].1.contains("NO_REPLY") && !got[0].1.ends_with('\n'), "no closing rule on a T3 update (bug note 2026-11-21T20-25-31): {}", got[0].1);
     // A new request on the same thread is a new question; the same one is not repeated.
@@ -1173,7 +1199,7 @@ async fn question_or_approval_on_any_thread_wakes_once_per_request() {
 
 /// Edition review 20 Nov (Heimdall T3, one voice): while Heimdall T3 stays quiet because the installed Heimdall listens,
 /// an approval or question wait wakes nothing here, and it is not raised again when the quiet ends (the installed
-/// Heimdall told the user). Each test runs in its own process under nextest; the flag is put back anyway.
+/// Heimdall told Toby). Each test runs in its own process under nextest; the flag is put back anyway.
 #[tokio::test]
 async fn a_quiet_heimdall_t3_is_not_woken_by_an_approval_wait() {
     let l = Lab::new(true).await;
@@ -1350,7 +1376,7 @@ async fn unconnected_revoked_or_closed_t3_wakes_no_agent_and_reports_its_state()
     let l = Lab::new(false).await;
     let client = l.client(false);
     quiet(&l, client, ConnectionState::SignInRequired, "Connect T3 · click").await;
-    // Revoked by the user in T3 Settings.
+    // Revoked by Toby in T3 Settings.
     let l = Lab::new(true).await;
     l.store.save(&Credential { token: "fake-secret".into(), expires_ms: agent::now_ms() + 30 * 24 * 60 * 60 * 1000, environment: "env".into(), revoked: true }).unwrap();
     let client = l.client(false);
@@ -1428,7 +1454,6 @@ async fn live_readonly_smoke_against_running_t3() {
 
 /// Review 1110 item 3: the install's click on Heimdall's Quit item needs a grant only Heimdall writes, as it sends a
 /// task its `GO INSTALL` (15 minutes, once). Any other message writes none; a staged build alone never unlocks the click.
-#[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
 #[tokio::test]
 async fn go_install_to_a_task_writes_the_one_quit_grant_and_nothing_else_does() {
     use heimdall_emergency::grants::{Ledger, Scope, QUIT_LIFETIME_MS};
@@ -1443,7 +1468,7 @@ async fn go_install_to_a_task_writes_the_one_quit_grant_and_nothing_else_does() 
         w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"integrator","message":m}}), &format!("op-no-{n}"), &p).await.unwrap();
     }
     assert!(!quit(agent::now_ms()), "only GO INSTALL writes the quit grant");
-    w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"integrator","message":"GO INSTALL: The user said yes."}}), "op-go", &p).await.unwrap();
+    w.execute("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"integrator","message":"GO INSTALL: Toby said yes."}}), "op-go", &p).await.unwrap();
     let now = agent::now_ms();
     assert!(quit(now), "GO INSTALL writes it");
     assert!(!quit(now + QUIT_LIFETIME_MS), "for 15 minutes only");

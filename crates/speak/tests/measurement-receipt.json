@@ -15,7 +15,7 @@
       "rtf": 0.207836187326324,
       "samples": 117748,
       "synthesis_ms": 554.927333,
-      "text": "Hello User. I am listening.",
+      "text": "Hello Toby. I am listening.",
       "wav": "/Users/user/Heimdall/crates/speak/../../models/tts-golden/en.wav"
     },
     {
@@ -27,7 +27,7 @@
       "rtf": 0.17767011083790998,
       "samples": 123271,
       "synthesis_ms": 496.634291,
-      "text": "Cze\u015b\u0107 User. S\u0142ucham ciebie.",
+      "text": "Cze\u015b\u0107 Toby. S\u0142ucham ciebie.",
       "wav": "/Users/user/Heimdall/crates/speak/../../models/tts-golden/pl.wav"
     }
   ],

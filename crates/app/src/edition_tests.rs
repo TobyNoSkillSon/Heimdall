@@ -8,23 +8,32 @@ use ui::speech_voice::{LocalVoice, SpeechVoiceAction as A};
 #[test]
 fn edition_sets_the_default_voice_and_where_a_local_choice_goes() {
     let public = super::PUBLIC;
+    let default_public = Route::PokkaMini("en-us-f".into());
     let phonon = Route::Phonon(speak::phonon::DEFAULT_PRESET.into());
     let mut c = VoiceChoice::default();
-    assert_eq!(c.route(), if public { phonon.clone() } else { Route::Jarvis });
+    assert_eq!(c.route(), if public { default_public.clone() } else { Route::Jarvis });
     assert_eq!(crate::settings::Settings::default().speech_voice.route(), c.route());
-    c.apply(&A::SetLocal(LocalVoice::Supertonic));
-    assert_eq!(c.route(), if public { phonon.clone() } else { Route::Supertonic });
+    c = serde_json::from_value(serde_json::json!({"local":"supertonic","mini":true,"phonon_preset":"Zoey"})).unwrap();
+    assert_eq!(c.route(), Route::Phonon("Edwin".into()));
+    assert!(!c.mini);
+    assert_eq!(serde_json::to_value(&c).unwrap()["local"], "phonon");
+    let api: VoiceChoice = serde_json::from_value(serde_json::json!({
+        "source":"api", "local":"supertonic", "elevenlabs_voice":{"id":"a","name":"A"}
+    })).unwrap();
+    assert_eq!(api.route(), Route::ElevenLabs("a".into()));
+    assert_eq!(api.phonon_preset, "Edwin");
+    assert!(serde_json::from_value::<VoiceChoice>(serde_json::json!({"local":"unknown"})).is_err());
     c.apply(&A::SetLocal(LocalVoice::Drama3));
-    assert_eq!(c.route(), if public { phonon.clone() } else { Route::Jarvis });
+    assert_eq!(c.route(), if public { default_public.clone() } else { Route::Jarvis });
     c.apply(&A::SetPreset("Edwin".into()));
     assert_eq!(c.route(), Route::Phonon("Edwin".into()), "a Phonon S choice is the same in both");
-    // The user's saved file (Drama 3) opened by a public build speaks, with Phonon S.
+    // Toby's saved file (Drama 3) opened by a public build speaks, with Pokka Mini (or Phonon S fallback when Pokka isn't installed).
     let saved: VoiceChoice = serde_json::from_value(serde_json::json!({"source":"local","local":"drama3","phonon_preset":"Edwin"})).unwrap();
-    assert_eq!(saved.route(), if public { Route::Phonon("Edwin".into()) } else { Route::Jarvis });
+    assert_eq!(saved.route(), if public { default_public } else { Route::Jarvis });
 }
 
 /// The public edition's Smart Turn is the stock model, which has no Metal data: it starts on the CPU instead of
-/// falling back with a "Listening using fallback" warning and a GPU retry every 30 s. The user's stays on Metal.
+/// falling back with a "Listening using fallback" warning and a GPU retry every 30 s. Toby's stays on Metal.
 #[test]
 fn edition_turn_backend_matches_the_bundled_smart_turn() {
     let s = crate::settings::Settings::default();
@@ -87,7 +96,6 @@ fn edition_identity_is_separate_for_heimdall_t3() {
         assert_eq!((heimdall_emergency::mcp::NAME, keychain::APP_BUNDLE), ("heimdall_t3", "Heimdall.app"));
         // Parity gap 1 (21 Nov): Heimdall T3 drives the phone when it is the daily Heimdall (t3native_daily.rs); no
         // bridge is configured until it has started one.
-        #[cfg(feature = "phone")]
         assert!(super::PHONE && (crate::presence::file().is_none() || std::env::var_os(crate::presence::FILE_ENV).is_some()));
         let data = std::path::Path::new("/d");
         assert_eq!(crate::islands::live::edition_dir(super::PUBLIC || super::T3_IDENTITY, data), Some(data.join("floating-islands")));
@@ -108,7 +116,7 @@ fn public_t3_defaults_name_no_account_of_the_owner() {
         assert!(!s.contains("claude_code_2"), "{s}");
         assert_eq!(default, ("claudeAgent", "t3:claudeAgent"));
     } else {
-        assert_eq!(default, ("claudeAgent_2", "t3:claudeAgent_2"), "the owner's builds are unchanged");
+        assert_eq!(default, ("claudeAgent_claude_code_2", "t3:claudeAgent_claude_code_2"), "the owner's builds are unchanged");
     }
 }
 

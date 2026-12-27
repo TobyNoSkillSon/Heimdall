@@ -89,7 +89,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
             }
             let suffix = if dark { "" } else { "-light" };
             let path = dir.join(format!("menu-{name}-section{suffix}.png"));
-            // At the menu's real width (the tiles set it), as the user meets it.
+            // At the menu's real width (the tiles set it), as Toby meets it.
             let view = super::offscreen::stacked(&section(&state.menu, mtm), super::offscreen::MENU_WIDTH, (6.0, 6.0), dark, mtm);
             let ok = super::offscreen::capture(&path, &view, dark);
             check(&path.display().to_string(), ok, "not written".into());
@@ -121,7 +121,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
             let mut state = demo_menu(mtm, |s| setup(s, RelayIndicator::Off, on));
             let target = state.target();
             let sub = super::menu::agent_model_menu(&mut state, Some(&*target), mtm);
-            // Not added, the relay has no row in Cloud, only its Add Provider row; as the agent it has one.
+            // Not added (Toby, 30 Oct 01:15), the relay has no row in Cloud, only its Add Provider row; as the agent it has one.
             check(&format!("{name}: a Cloud row only once added"), state.relay_row.is_some() == on, String::new());
             let models_on = state.api_rows.models.iter().filter(|(b, _, _)| b.state() == NSControlStateValueOn).count()
                 + state.api_rows.local.iter().filter(|b| b.state() == NSControlStateValueOn).count();
@@ -135,7 +135,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
             check(&path.display().to_string(), ok, "not written".into());
             if let Some(relay) = state.relay_row.clone() {
                 check(&format!("{name}: the relay row's check"), (relay.state() == NSControlStateValueOn) == on, String::new());
-                // the relay is named as the subscription it is.
+                // Toby, 30 Oct 01:15: the relay is named as the subscription it is.
                 let title = relay.attributedTitle().string().to_string();
                 check(&format!("{name}: the relay row reads Claude Code subscription"), title.ends_with(super::menu::RELAY_TITLE) && super::menu::RELAY_TITLE == "Claude Code subscription", title);
             }

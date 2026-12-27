@@ -1,4 +1,4 @@
-//! An open section reads as one group (bug note 2026-11-03T17-37-05, the user: "I just clicked it and I didn't even
+//! An open section reads as one group (bug note 2026-11-03T17-37-05, Toby: "I just clicked it and I didn't even
 //! realise what was opened... we can just lighten it up a little bit when it's expanded"): its header and the rows it
 //! shows sit on one gently lighter panel with rounded corners, inset like the pointer's highlight, its chevron pointing
 //! down (`controls::CheckRow::disclosure`). A folded section has none.

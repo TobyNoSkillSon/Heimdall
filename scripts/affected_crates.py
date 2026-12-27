@@ -63,8 +63,6 @@ def affected(files, by_dir, deps, reads, lab_reads):
     for f in files:
         owner = next((d for d in by_dir if f == d or f.startswith(d + "/")), None)
         if owner is None:
-            if f.startswith(("crates/ming-tts/", "crates/ming-arsenal-runner/")):
-                continue  # standalone Ming TTS for Arsenal (own workspace); no Heimdall crate or test reads it
             if f.startswith("crates/") and not f.endswith(".md"):
                 return None  # a crate outside the workspace (crates/drama-engine): its own gates, so check everything
             if f in ("BRIEF.md", "COORD.md") or f.startswith(("Assistant/", ".claude/", "research/")):

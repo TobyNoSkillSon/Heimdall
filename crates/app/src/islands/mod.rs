@@ -14,7 +14,8 @@ pub mod live;
 pub mod plan;
 pub mod proposals;
 pub mod guarantee;
-pub mod slate;
+#[cfg(test)]
+mod legacy_list_tests;
 pub mod report_link;
 pub mod responses;
 pub mod stages;
@@ -30,6 +31,7 @@ pub mod watch;
 pub mod phone_goals;
 // A job's report outlives its island (bug note 2026-11-11T12-05-15)
 pub mod kept_report;
+pub mod linger;
 // ---- end lane R ----
 // ---- islands list (bug note 2026-11-13T12-27-46): `islands_list` ----
 pub mod list;
@@ -37,16 +39,24 @@ pub mod list;
 // ---- wakes for the user's requests (bug note 2026-11-14T16-58-00): Scheduled items linked to wakes ----
 pub mod wake_items;
 // ---- end wakes for the user's requests ----
+// ---- Heimdall's own work on Scheduled (Toby, 14 Dec 22:42): `assistant_work`, read-only, never items ----
+pub mod assistant_work;
+// ---- end Heimdall's own work ----
 // ---- promises kept by delivered work (bug note 2026-11-17T17-24-39): Scheduled promises settled from Settled ----
 pub mod kept_promises;
 // ---- end promises kept by delivered work ----
-// ---- the Crew island: the crew on the left dock ----
-pub mod crew;
-// ---- end the Crew island ----
 // ---- islands truth (audit, 17 Nov): helper states read from the thread; the islands journal ----
 pub mod helpers;
 pub mod journal;
 // ---- end islands truth ----
+// ---- only direct workers (Toby, 14 Dec 18:10): nested jobs never reach Toby's islands or phone ----
+pub mod surface;
+// ---- end only direct workers ----
+// ---- report Refresh straight to its owner (15 Dec, V10 request 1797299792697018000) ----
+pub mod refresh;
+#[cfg(test)]
+mod refresh_tests;
+// ---- end report Refresh ----
 // ---- end host ----
 
 use serde_json::{Map, Value};
@@ -58,7 +68,7 @@ use std::sync::Mutex;
 pub enum IslandsEvent {
     /// Every island on disk after a change in `islands/` (id, object), sorted by id.
     Changed(Vec<(String, Map<String, Value>)>),
-    /// One of the user's clicks, after the host consumed it from `responses/` and acted on it.
+    /// One of Toby's clicks, after the host consumed it from `responses/` and acted on it.
     Response(Map<String, Value>),
 }
 
@@ -92,7 +102,9 @@ impl Class {
     }
 }
 
-pub type Deliver = Arc<dyn Fn(Class, &str) + Send + Sync>;
+/// Only a definite refusal permits another user-initiated attempt.
+pub enum Delivery { Unsent, Queued, Uncertain }
+pub type Deliver = Arc<dyn Fn(Class, &str) -> Delivery + Send + Sync>;
 
 /// Heimdall's side of the islands: the folder, thread bindings, the way lines reach the agent, and the binding
 /// loop's job queue. One per live app (`live::start`); tests build their own.
@@ -107,12 +119,15 @@ pub struct Host {
     journal: Mutex<Option<Arc<journal::Journal>>>,
     /// A journal write failed and was logged once (no line per pass).
     journal_warned: std::sync::atomic::AtomicBool,
+    /// Report Refresh straight to its owner (`refresh`): owner bindings and direct requests, in the host's own store.
+    pub refresh: Arc<refresh::Refresh>,
 }
 
 impl Host {
     pub fn new(root: files::Root, bindings: Option<std::path::PathBuf>) -> Host {
+        let refresh = Arc::new(refresh::Refresh::load(root.clone(), bindings.as_ref().map(|b| b.with_file_name(refresh::STORE))));
         Host { root, bindings: binding::Bindings::load(bindings), deliver: Mutex::new(None), t3: Mutex::new(None), seen: Mutex::new(BTreeMap::new()),
-            journal: Mutex::new(None), journal_warned: std::sync::atomic::AtomicBool::new(false) }
+            journal: Mutex::new(None), journal_warned: std::sync::atomic::AtomicBool::new(false), refresh }
     }
     pub fn set_journal(&self, j: Option<Arc<journal::Journal>>) { *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = j }
     pub fn journal(&self) -> Option<Arc<journal::Journal>> { self.journal.lock().unwrap_or_else(|e| e.into_inner()).clone() }
@@ -133,26 +148,64 @@ impl Host {
     }
     pub fn set_deliver(&self, d: Deliver) { *self.deliver.lock().unwrap_or_else(|e| e.into_inner()) = Some(d) }
     pub fn deliver(&self, class: Class, text: &str) {
+        let _ = self.dispatch(class, text);
+    }
+    fn dispatch(&self, class: Class, text: &str) -> Delivery {
         let d = self.deliver.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match d {
             Some(d) => d(class, text),
-            None => eprintln!("islands: not delivered (no agent attached): {text}"),
+            None => Delivery::Unsent,
         }
     }
     /// The island agent's inbox: every bound island's signals after each sync (`island_agent::spawn_live`).
     pub fn set_island_agent(&self, tx: Option<tokio::sync::mpsc::UnboundedSender<crate::island_agent::Snapshot>>) { self.bindings.set_agent(tx) }
     pub fn set_t3(&self, tx: Option<tokio::sync::mpsc::UnboundedSender<binding::Job>>) { *self.t3.lock().unwrap_or_else(|e| e.into_inner()) = tx }
-    pub fn t3_job(&self, job: binding::Job) {
+    pub fn try_t3_job(&self, job: binding::Job) -> bool {
         let tx = self.t3.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match tx {
-            Some(tx) if tx.send(job).is_ok() => {}
+            Some(tx) if tx.send(job).is_ok() => true,
             // The binding loop starts with the agent; bindings persist and sync at its next start.
-            _ => eprintln!("islands: thread binding loop not running; job waits for the next start"),
+            _ => {
+                eprintln!("islands: thread binding loop not running; job waits for the next start");
+                false
+            }
         }
     }
+    pub fn t3_job(&self, job: binding::Job) {
+        let _ = self.try_t3_job(job);
+    }
+    /// An island Stop, Pause or Play for the binding loop, recorded in flight while that loop's queue is open: if the
+    /// loop is replaced or Heimdall restarts first, the island's pending receipt is orphaned and fails (`sync_one`).
+    pub fn t3_control(&self, island: &str, thread: &str, action: &str, request: Option<&str>) -> bool {
+        let tx = self.t3.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tx) = tx.filter(|t| !t.is_closed()) else {
+            eprintln!("islands: thread binding loop not running; {action} on '{island}' fails so it can be retried");
+            return false;
+        };
+        let probe = tx.clone();
+        self.bindings.control_started(island, action, request, Arc::new(move || !probe.is_closed()));
+        let job = binding::Job::Control {
+            island: island.into(), thread: thread.into(), action: action.into(), request: request.map(str::to_owned),
+        };
+        if tx.send(job).is_ok() { return true }
+        self.bindings.control_ended(island, request);
+        false
+    }
     pub fn remember(&self, all: &[(String, Map<String, Value>)]) {
+        const MAX_CLOSED_SEEN: usize = 128;
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         for (id, o) in all { seen.insert(id.clone(), o.clone()); }
+        let cap = all.len().saturating_add(MAX_CLOSED_SEEN);
+        if seen.len() > cap {
+            let active: std::collections::HashSet<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
+            let mut closed: Vec<(f64, String)> = seen.iter()
+                .filter(|(id, _)| !active.contains(id.as_str()))
+                .map(|(id, o)| (o.get("updated").and_then(Value::as_f64).unwrap_or(0.0), id.clone()))
+                .collect();
+            closed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let drop_n = seen.len().saturating_sub(cap);
+            for (_, id) in closed.into_iter().take(drop_n) { seen.remove(&id); }
+        }
     }
     /// The island as on disk now, else as last seen, else (a plan list) the copy kept at its last write: a list closed
     /// before the watcher ever saw it still has its title and content (bug note 2026-10-31T15-57-16).
@@ -172,6 +225,8 @@ pub(crate) fn install(h: Arc<Host>) -> bool {
     let ok = HOST.set(h).is_ok();
     if ok {
         wake_items::drain(&root);
+        // Toby, 14 Dec 22:42: Heimdall's work from an earlier run never stays on screen; the first pass writes it anew.
+        if let Err(e) = assistant_work::clear(&root) { eprintln!("islands: Heimdall's work not cleared from Scheduled: {}", short_error(&e)) }
         // Bug note 2026-11-17T17-24-39: the done lines the old settle left go once; kept promises leave at once.
         let now = tools::now_s() as i64;
         match wake_items::clean_done_once(&root, now) {
@@ -193,6 +248,13 @@ pub fn short_error(e: &anyhow::Error) -> String {
     let first = t.lines().next().unwrap_or("").to_string();
     if first.chars().count() > 200 { first.chars().take(200).collect::<String>() + "…" } else { first }
 }
+
+/// Whether `thread` is a worker the relay manages directly (Toby, 14 Dec 18:10: only those reach his islands and
+/// phone): `Some(true)` direct, `Some(false)` nested under another worker, `None` unknown, never to be read as direct.
+/// From T3's record of ancestry (`t3::Workers::worker_surface`), no title or id guessed. Available once the agent's
+/// binding loop has started and while its T3 workers live; `None` before that, in replays, lab modes and tests, and on a
+/// failed read. For readers outside the islands (the phone's job list, notices); `surface` has the rules.
+pub(crate) fn worker_surface(thread: &str) -> Option<bool> { surface::worker_surface(thread) }
 
 pub use files::{user, user_cap};
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! The menu's Engine section ("Move all local-model management out of the agent's model
+//! The menu's Engine section (Toby, 30 Oct 01:15–01:23: "Move all local-model management out of the agent's model
 //! picker into an Engine section of its own"). Its header is a section disclosure like the others (the engine's `cpu`
 //! symbol, "Engine", the chevron) and says at its trailing edge what the engine does now, the tile's states in words:
 //! Off, Starting, Loading (a spinner, or a filling ring while Splash reports a download's percentage), Ready, Failed
@@ -61,6 +61,12 @@ pub(crate) fn picks(engine: &EngineStatus) -> Vec<PickEntry> {
         }
     }
     out
+}
+
+/// A quick-pick row's precision as the engine reports it now (`picks`), matched by model and precision: whether it is
+/// loaded and fits follow the engine, not the row's build. `None` once it is no longer listed.
+pub(crate) fn current_pick(engine: &EngineStatus, shown: &PickEntry) -> Option<PickEntry> {
+    picks(engine).into_iter().find(|e| e.id == shown.id && e.quant == shown.quant)
 }
 
 /// Whether the engine holds this precision: its model at its chosen precision, unless the engine waits for a pick.
@@ -347,6 +353,9 @@ pub(crate) fn sync(state: &super::State) {
         if tone == Tone::Waiting { p.row.set_resting(true); }
         // Not a pick (on its way, or over the memory ceiling): greyed further, whatever the tone.
         let inert = entry.is_none_or(|e| e.kind != PickKind::OnDisk || !e.fits);
+        // The ceiling can move after the rows were laid: a row that stops fitting stops taking clicks, one that now
+        // fits takes them.
+        p.item.setEnabled(!inert);
         let ink = if inert { Some(NSColor::tertiaryLabelColor()) } else { ink };
         p.row.set_tint(ink, fill);
         if let (Some(bar), Some(PickKind::Downloading(Some(done)))) = (&p.bar, entry.map(|e| &e.kind)) {
@@ -387,7 +396,7 @@ mod tests {
         }
     }
 
-    /// only the models already downloaded are listed, plus the one on its way; the loaded one is marked.
+    /// Toby, 30 Oct: only the models already downloaded are listed, plus the one on its way; the loaded one is marked.
     #[test]
     fn the_quick_pick_lists_what_is_on_this_mac_and_marks_the_loaded_one() {
         let e = engine(EngineState::Ready, "qwen");
@@ -420,6 +429,36 @@ mod tests {
         assert_eq!(reason(&engine(EngineState::Ready, "qwen")), None);
         assert_eq!(tone(&engine(EngineState::Off, "qwen")), Tone::Grey);
         assert_eq!(tone(&engine(EngineState::Waiting, "")), Tone::Waiting);
+    }
+
+    /// Review of the menu open-work fix: a click acts on what the engine reports now, never on the row as it was laid.
+    /// Another precision loaded while the menu stayed open leaves the row Toby laid as "loaded" a real load; a ceiling
+    /// that moved lets a row that now fits load and stops one that no longer fits. Neither changes the rows' shape, so
+    /// no relay lays them again: the click must look up the current entry.
+    #[test]
+    fn a_pick_acts_on_the_engine_now_not_on_the_row_as_laid() {
+        let mut e = engine(EngineState::Ready, "qwen");
+        let laid = picks(&e);
+        let q4 = laid.iter().find(|p| p.id == "qwen" && p.quant == "Q4").unwrap().clone();
+        let q8 = laid.iter().find(|p| p.id == "qwen" && p.quant == "Q8").unwrap().clone();
+        let giant = laid.iter().find(|p| p.id == "giant").unwrap().clone();
+        assert!(q4.loaded && !giant.fits);
+        // Q8 clicked in the open menu: the engine now holds qwen at Q8 (as `State::load_pick` sets it).
+        e.models[0].quant = "Q8".into();
+        e.state = EngineState::Starting;
+        assert_eq!(shape(&e, &[]), shape(&engine(EngineState::Ready, "qwen"), &[]), "no relay: the rows stay as laid");
+        let now = current_pick(&e, &q4).expect("still on this Mac");
+        assert!(!now.loaded, "Q4 is no longer the loaded one: clicking it loads it");
+        assert!(current_pick(&e, &q8).unwrap().loaded, "Q8 is");
+        // The ceiling rose past Giant: its row now loads; lowered under Qwen, Qwen's rows stop.
+        e.memory_limit_bytes = Some(128);
+        assert!(current_pick(&e, &giant).unwrap().fits);
+        e.memory_limit_bytes = Some(0);
+        assert!(!current_pick(&e, &q4).unwrap().fits);
+        // A precision deleted since: the row does nothing.
+        let qwen = e.models.iter_mut().find(|m| m.id == "qwen").unwrap();
+        qwen.quants.iter_mut().find(|q| q.quant == "Q8").unwrap().downloaded = false;
+        assert_eq!(current_pick(&e, &q8), None);
     }
 
     /// Progress alone never lays the rows again; a download ending (the precision on disk) does.

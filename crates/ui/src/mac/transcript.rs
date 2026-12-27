@@ -1,5 +1,5 @@
 //! The live transcript: one paragraph per utterance, `[Source · Speaker]` then the words, bracketed notes in Vella's
-//! blue, partial words dimmed until final. Newest at the bottom; it follows unless the user has scrolled up.
+//! blue, partial words dimmed until final. Newest at the bottom; it follows unless Toby has scrolled up.
 //! [chrome] A double-click on an unidentified "[Discord · Speaker 2]" asks who it is in a sheet and names the voice
 //! ("double-click an unidentified 'Speaker 2' to name it, which adds it as a known speaker").
 
@@ -358,7 +358,7 @@ impl TranscriptWindow {
     }
 }
 
-/// `[Discord · Dave] words [note] words` + newline, and an unidentified speaker's label span (from the line's start).
+/// `[Discord · Kuba] words [note] words` + newline, and an unidentified speaker's label span (from the line's start).
 fn render_line(line: &TranscriptLine) -> (Retained<NSAttributedString>, Option<SpeakerSpan>) {
     let out = NSMutableAttributedString::new();
     let paragraph = NSMutableParagraphStyle::new();
@@ -425,14 +425,14 @@ mod tests {
     fn only_the_diarisers_anonymous_names_are_nameable() {
         assert_eq!(unidentified_speaker("Speaker 2"), Some(2));
         assert_eq!(unidentified_speaker("Speaker 8"), Some(8));
-        for name in ["Speaker ?", "Speaker 0", "Speaker 9", "Speaker", "Dave", "speaker 2", "Speaker 2b", "User"] {
+        for name in ["Speaker ?", "Speaker 0", "Speaker 9", "Speaker", "Kuba", "speaker 2", "Speaker 2b", "Toby"] {
             assert_eq!(unidentified_speaker(name), None, "{name}");
         }
     }
     #[test]
     fn coded_voice_labels_are_nameable_too() {
         assert!(coded_voice("Speaker Fri 23 Oct 21h #3"));
-        for name in ["Speaker 2", "Speaker ?", "Dave", "Speaker #", "Speaker Fri #x", "Dave #2"] {
+        for name in ["Speaker 2", "Speaker ?", "Kuba", "Speaker #", "Speaker Fri #x", "Kuba #2"] {
             assert!(!coded_voice(name), "{name}");
         }
     }

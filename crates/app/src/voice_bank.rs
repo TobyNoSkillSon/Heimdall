@@ -1,13 +1,13 @@
 //! Heimdall's voice-bank runtime: the clip store under the archive, playing a bank clip (an instant acknowledgement)
-//! through the same single voice as agent speech, the background fill job, and recording every synthesized clip.
+//! through the same single voice as agent speech, and recording every synthesized clip.
 //!
 //! One voice at a time. Every audible Heimdall output (agent speech chunk or bank line) holds `playback`.
-//! - A bank line is skipped when agent speech is queued, synthesizing or playing, when the user is talking, when
+//! - A bank line is skipped when agent speech is queued, synthesizing or playing, when Toby is talking, when
 //!   Speaking or Heimdall is off, or when anything interrupted speech since the turn's decision began.
 //! - A bank line that has started plays to its end unless interrupted; agent speech that becomes ready in
 //!   the meantime waits for it (lines are one or two seconds) instead of overlapping.
 //! - A barge-in the decider judged, Speaking off and Listening off interrupt a line exactly like agent
-//!   speech: they all go through `Tools::interrupt`/`Tools::shutdown`, which advance `epoch`. The user
+//!   speech: they all go through `Tools::interrupt`/`Tools::shutdown`, which advance `epoch`. Toby
 //!   starting to talk does not stop a line by itself (pipeline/barge_in.rs).
 use crate::bridge::speech_gate as gate;
 use crate::bridge::Tools;
@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex, Weak,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -25,9 +25,6 @@ use voicebank::{ClipMeta, Store};
 
 /// The editable line list beside the archive: `<data>/voice-bank-lines.json`. Clips live in the archive store.
 pub const LINES_FILE: &str = "voice-bank-lines.json";
-/// The generator of the in-app fill's takes and of recorded clips: Supertonic, the lighter voice (Jarvis's bank takes
-/// come from the offline `heimdall-voicebank` tool). A new model changes this one value (and `Tools::fill_generator`).
-pub const GENERATOR: &str = voicebank::SUPERTONIC_ID;
 
 pub type OutputFactory = Box<dyn Fn() -> Box<dyn speak::AudioOutput> + Send + Sync>;
 
@@ -42,17 +39,24 @@ pub struct Bank {
     ack_playing: AtomicBool,
     /// Stops the playing acknowledgement (and only it).
     ack_stop: Arc<AtomicBool>,
-    /// An acknowledgement is waiting out the user's quiet before it plays (`play_ack_after`).
+    /// An acknowledgement is waiting out Toby's quiet before it plays (`play_ack_after`).
     ack_waiting: Arc<AtomicBool>,
     /// The acknowledgements said most recently, oldest first (the rule avoids repeating them).
     pub(crate) recent_acks: Mutex<std::collections::VecDeque<String>>,
-    recorder: Mutex<Option<mpsc::SyncSender<(ClipMeta, speak::Audio)>>>,
-    fill_started: AtomicBool,
+    recorder: Mutex<Option<mpsc::SyncSender<(ClipMeta, speak::Audio, u64, u64)>>>,
     output: Mutex<OutputFactory>,
     /// Lines handed to the output (tests count them).
     pub lines_played: AtomicU64,
+    /// Tests: a pause right after the voice goes idle, standing in for a thread descheduled there under load.
+    #[cfg(test)]
+    idle_pause_ms: AtomicU64,
 }
 impl Bank {
+    #[cfg(test)]
+    fn idle_pause(&self) {
+        let ms = self.idle_pause_ms.load(Ordering::Acquire);
+        if ms > 0 { std::thread::sleep(Duration::from_millis(ms)) }
+    }
     pub fn new(archive_root: &Path, _decide_models: &Path) -> Self {
         let data = archive_root.parent().map(Path::to_path_buf).unwrap_or_default();
         Self {
@@ -67,12 +71,13 @@ impl Bank {
             ack_waiting: Arc::new(AtomicBool::new(false)),
             recent_acks: Mutex::new(Default::default()),
             recorder: Mutex::new(None),
-            fill_started: AtomicBool::new(false),
             // Tests never touch a speaker device.
             output: Mutex::new(if cfg!(test) { Box::new(|| Box::new(Silent) as Box<dyn speak::AudioOutput>) } else {
                 Box::new(|| Box::new(speak::CoreAudioOutput) as Box<dyn speak::AudioOutput>)
             }),
             lines_played: AtomicU64::new(0),
+            #[cfg(test)]
+            idle_pause_ms: AtomicU64::new(0),
         }
     }
     /// Opened on first use: a primary-mic turn with Speaking on, a spoken clip, or the fill job.
@@ -123,7 +128,8 @@ impl Bank {
         *self.output.lock().unwrap() = factory;
     }
     /// Keeps a synthesized clip (agent speech) as training data, off the speech thread.
-    pub fn record(&self, meta: ClipMeta, audio: speak::Audio) {
+    pub fn record(&self, meta: ClipMeta, audio: speak::Audio, start:u64) {
+        let end=heimdall_archive::wall_ns().max(start+1);
         // Loki's private mode: a clip said while Loki is on air holds his words; it is not kept in the main archive.
         if heimdall_archive::seal::diverts(&self.root) { return }
         let mut recorder = self.recorder.lock().unwrap();
@@ -132,10 +138,10 @@ impl Bank {
                 Ok(s) => s,
                 Err(e) => return eprintln!("Voice bank unavailable; clip not kept: {e:#}"),
             };
-            let (tx, rx) = mpsc::sync_channel::<(ClipMeta, speak::Audio)>(64);
+            let (tx, rx) = mpsc::sync_channel::<(ClipMeta, speak::Audio, u64, u64)>(64);
             let spawned = std::thread::Builder::new().name("heimdall-voice-bank-writer".into()).spawn(move || {
-                while let Ok((meta, audio)) = rx.recv() {
-                    if let Err(e) = store.insert(&meta, &audio) {
+                while let Ok((meta, audio,start,end)) = rx.recv() {
+                    if let Err(e) = store.insert_timed(&meta, &audio,start,end) {
                         eprintln!("Voice bank write failed: {e:#}");
                     }
                 }
@@ -145,7 +151,7 @@ impl Bank {
             }
             *recorder = Some(tx);
         }
-        if recorder.as_ref().unwrap().try_send((meta, audio)).is_err() {
+        if recorder.as_ref().unwrap().try_send((meta, audio,start,end)).is_err() {
             eprintln!("Voice bank writer backlog full; clip not kept");
         }
     }
@@ -194,7 +200,7 @@ struct AckPlay {
     /// `Bank::stop_ack`.
     stop: Arc<AtomicBool>,
     /// Through speakers its echo reaches the microphone: its span is Heimdall's own sound. Through headphones it is not,
-    /// so the user's words over it stay his.
+    /// so Toby's words over it stay his.
     speakers: bool,
     /// true once its first sample is handed to the speaker; false when it was skipped or failed before.
     started: mpsc::Sender<bool>,
@@ -208,11 +214,11 @@ const ACK_POLL: Duration = Duration::from_millis(10);
 pub enum AckStart {
     /// Its first sample has reached the speaker (or the phone).
     Playing,
-    /// It waits for its moment on its own thread: its wait, and the user's turn (his pause, an unchecked onset).
+    /// It waits for its moment on its own thread: its wait, and Toby's turn (his pause, an unchecked onset).
     Waiting,
 }
 /// An instant acknowledgement played now (no wait): a bank clip like any line, which also stops when `Bank::stop_ack`
-/// is called (the user talking over it where his microphone cannot hear Heimdall), journalled as `speech_line` (line
+/// is called (Toby talking over it where his microphone cannot hear Heimdall), journalled as `speech_line` (line
 /// `ack`). While it sounds (and `ACK_TAIL` after), a microphone utterance lying wholly inside it is Heimdall's own
 /// voice. Ok(true) once it is playing; Ok(false) when it was skipped or failed before its first sample, or did not start
 /// within `ACK_START_WAIT` (then the agent is not told about it). Tests and the echo check use it; the speech gate
@@ -234,7 +240,7 @@ fn ack_now(tools: &Arc<Tools>, clip: i64, utterance: &str, speakers: bool, epoch
 }
 /// An instant acknowledgement the speech gate passed (bridge/speech_gate.rs `ack`). It plays now when nothing makes it
 /// wait. Otherwise it waits on its own thread for `delay` (Settings `ack_delay_ms` of his quiet, or a typed message's
-/// wake sound) and for the user's turn, exactly as the main voice: in his pause, or while an onset waits for the speaker
+/// wake sound) and for Toby's turn, exactly as the main voice: in his pause, or while an onset waits for the speaker
 /// check, it waits; if he is talking at its moment it is skipped (`gate::bank_blocked`, as are agent speech already
 /// going, an interruption, Speaking off). A skip while waiting is journalled once (`record`, outcome `skipped`), and
 /// `done` is called with the reason, so the wake's line is withdrawn while it is still untold and the wake sound can
@@ -245,13 +251,13 @@ pub fn play_ack_after(tools: &Arc<Tools>, clip: i64, utterance: &str, speakers: 
     if let Some(reason) = blocked(tools, epoch) {
         return Err(reason.into());
     }
-    let owner_pause = tools.owner.ack_floor() == gate::Floor::Held;
-    if delay.is_zero() && !owner_pause {
+    let toby_pause = tools.toby.ack_floor() == gate::Floor::Held;
+    if delay.is_zero() && !toby_pause {
         return ack_now(tools, clip, utterance, speakers, epoch, record).map(|()| AckStart::Playing);
     }
     let bank = &tools.voice_bank;
     // night1130 review-fixes: a reply that has not started waits behind this ack (bridge/hold.rs `link_ack`).
-    tools.owner.link_ack(bank.ack_waiting.clone());
+    tools.toby.link_ack(bank.ack_waiting.clone());
     if bank.ack_waiting.swap(true, Ordering::AcqRel) {
         return Err("ack_waiting".into());
     }
@@ -265,7 +271,7 @@ pub fn play_ack_after(tools: &Arc<Tools>, clip: i64, utterance: &str, speakers: 
         let mut reason = loop {
             if let Some(r) = blocked(&tools, epoch) { break Some(r); }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() && tools.owner.ack_floor() != gate::Floor::Held { break None; }
+            if left.is_zero() && tools.toby.ack_floor() != gate::Floor::Held { break None; }
             std::thread::sleep(if left.is_zero() { ACK_POLL } else { left.min(ACK_POLL) });
         };
         if reason.is_none() {
@@ -281,14 +287,20 @@ pub fn play_ack_after(tools: &Arc<Tools>, clip: i64, utterance: &str, speakers: 
                 Err(skip) => reason = Some(skip.reason),
             }
         }
-        waiting.store(false, Ordering::Release);
-        let Some(reason) = reason else { return done(Ok(())) };
-        done(Err(reason));
+        let Some(reason) = reason else {
+            waiting.store(false, Ordering::Release);
+            return done(Ok(()));
+        };
+        // Journalled before the wait counts as over (as `play_line`): an idle voice has its record queued.
         let mut record = record;
         record["outcome"] = json!("skipped");
         record["reason"] = json!(reason);
         record["elapsed_ms"] = json!(began.elapsed().as_secs_f64() * 1000.);
         tools.speech_gate.journal.write("heimdall:voice-bank", &utterance, record);
+        waiting.store(false, Ordering::Release);
+        #[cfg(test)]
+        tools.voice_bank.idle_pause();
+        done(Err(reason));
     });
     if spawned.is_err() {
         bank.ack_waiting.store(false, Ordering::Release);
@@ -297,13 +309,13 @@ pub fn play_ack_after(tools: &Arc<Tools>, clip: i64, utterance: &str, speakers: 
     Ok(AckStart::Waiting)
 }
 /// How early an acknowledgement's span opens: Parakeet may date the echo's first word up to a block before it
-/// arrives. The user has finished his turn by then (Smart Turn's end of turn), so it never reaches back into his words.
+/// arrives. Toby has finished his turn by then (Smart Turn's end of turn), so it never reaches back into his words.
 pub const ACK_LEAD: Duration = Duration::from_millis(300);
 /// How long after an ack's last sample the microphone may still carry it (output and input latency, the room), for
 /// words that began while it sounded. Echo guard (23 Oct): 600 ms missed the 23:40:01 echo by 70 ms and the 23:40:23
 /// one ("La dice." for "Let me check.", too misheard for the text guard) by 480 ms: Parakeet stretches a last word
 /// over the silence after it. So the same tail as the guard's (pipeline/echo_guard.rs `TAIL_NS`). Words that begin
-/// after the last sample never fall in it (`SpeechPolicy::own_sound_until`): the user's quick reply stays his.
+/// after the last sample never fall in it (`SpeechPolicy::own_sound_until`): Toby's quick reply stays his.
 pub const ACK_TAIL: Duration = Duration::from_nanos(crate::pipeline::echo_guard::TAIL_NS);
 /// Plays a line on its own thread. Err: an immediate skip, not journalled; once the thread runs, it journals the
 /// outcome once (`record`, in the speech gate's shape).
@@ -313,7 +325,7 @@ fn play_line(tools: &Arc<Tools>, clip: i64, epoch: u64, utterance: &str, ack: Op
     }
     // While the phone owns the output (a phone turn, its route), the line goes to the phone, never the Mac's speaker
     // (bug note 2026-11-08T03-36-42). Acknowledgements too, the decider's and a typed arrival's, during a phone turn
-    // as well ("using an iPhone should feel exactly as using just a different microphone on the Mac";
+    // as well (Toby, 13 Nov: "using an iPhone should feel exactly as using just a different microphone on the Mac";
     // this reverses his 8 Nov 04:24 rule that dropped them for a phone turn).
     if crate::remote::phone_owns_output() {
         return line_to_phone(tools, clip, utterance, ack, record);
@@ -338,7 +350,7 @@ fn play_line(tools: &Arc<Tools>, clip: i64, epoch: u64, utterance: &str, ack: Op
         let mut reached_output = false;
         let outcome = (|| -> Result<(&'static str, Option<&'static str>)> {
             let mut audio = bank.store()?.audio(clip)?;
-            // Lines are kept at natural speed; they play at the user's voice speed like every other sentence.
+            // Lines are kept at natural speed; they play at Toby's voice speed like every other sentence.
             audio.samples = speak::stretch::stretch(&audio.samples, tools.voice_rate());
             let Ok(_voice) = bank.playback.try_lock() else { return Ok(("skipped", Some("agent_speech"))) };
             if let Some(reason) = blocked_except_line(&tools, epoch) {
@@ -380,14 +392,10 @@ fn play_line(tools: &Arc<Tools>, clip: i64, epoch: u64, utterance: &str, ack: Op
             result?;
             Ok(match stopped(&tools, epoch) {
                 Some(reason) => ("interrupted", Some(reason)),
-                None if ack_stopped() => ("interrupted", Some("owner_talked_over")),
+                None if ack_stopped() => ("interrupted", Some("toby_talked_over")),
                 None => ("finished", None),
             })
         })();
-        bank.ack_playing.store(false, Ordering::Release);
-        bank.line_playing.store(false, Ordering::Release);
-        // An ack that never reached the speaker was not said: the wake goes without its line (and with its sound).
-        if let (Some(a), false) = (&ack, reached_output) { let _ = a.started.send(false); }
         let (outcome, reason, error) = match outcome {
             Ok((o, r)) => (o, r, None),
             Err(e) => ("failed", None, Some(format!("{e:#}"))),
@@ -400,7 +408,15 @@ fn play_line(tools: &Arc<Tools>, clip: i64, epoch: u64, utterance: &str, ack: Op
         record["clip_id"] = json!(clip);
         record["elapsed_ms"] = json!(started.elapsed().as_secs_f64()*1000.);
         if record.get("utterance_id").is_none() && !utterance.is_empty() { record["utterance_id"] = json!(utterance); }
+        // Journalled before the line counts as over: whoever sees the voice idle finds its record queued (bug note
+        // 2026-12-04T02-10-00: under load the journal was read in the moment between the two).
         tools.speech_gate.journal.write("heimdall:voice-bank", &utterance, record);
+        bank.ack_playing.store(false, Ordering::Release);
+        bank.line_playing.store(false, Ordering::Release);
+        #[cfg(test)]
+        bank.idle_pause();
+        // An ack that never reached the speaker was not said: the wake goes without its line (and with its sound).
+        if let (Some(a), false) = (&ack, reached_output) { let _ = a.started.send(false); }
     });
     if spawned.is_err() {
         tools.voice_bank.ack_playing.store(false, Ordering::Release);
@@ -409,7 +425,7 @@ fn play_line(tools: &Arc<Tools>, clip: i64, epoch: u64, utterance: &str, ack: Op
     }
     Ok(())
 }
-/// A bank line (an acknowledgement) said on the phone: its recorded audio at the user's speed, sent as `speak` with its
+/// A bank line (an acknowledgement) said on the phone: its recorded audio at Toby's speed, sent as `speak` with its
 /// words, in order with the rest of the phone's speech. Nothing sounds on the Mac, so it is no echo there. Journalled
 /// here, once (route `phone`).
 fn line_to_phone(tools: &Arc<Tools>, clip: i64, utterance: &str, ack: Option<AckPlay>, record: Value) -> std::result::Result<(), gate::Skip> {
@@ -420,7 +436,7 @@ fn line_to_phone(tools: &Arc<Tools>, clip: i64, utterance: &str, ack: Option<Ack
         audio.samples = speak::stretch::stretch(&audio.samples, tools.voice_rate());
         let text = about["text"].as_str().unwrap_or("").to_owned();
         let language = about["language"].as_str().unwrap_or("en").to_owned();
-        anyhow::ensure!(crate::remote::audio_on_phone(&text, &language, crate::remote::wav_bytes(&audio.samples, audio.sample_rate)?), "User stopped the phone's speech");
+        anyhow::ensure!(crate::remote::audio_on_phone(&text, &language, crate::remote::wav_bytes(&audio.samples, audio.sample_rate)?), "The user stopped the phone's speech");
         Ok(())
     })();
     if let Err(e) = &sent { eprintln!("voice: a line for the phone was not sent: {e:#}"); }
@@ -436,121 +452,12 @@ fn line_to_phone(tools: &Arc<Tools>, clip: i64, utterance: &str, ack: Option<Ack
 fn blocked_except_line(tools: &Tools, epoch: u64) -> Option<&'static str> {
     blocked(tools, epoch).filter(|r| *r != "line_playing")
 }
-/// What stops a line that is already playing (bridge/speech_gate.rs `bank_stopped`). The user talking does not, by itself:
+/// What stops a line that is already playing (bridge/speech_gate.rs `bank_stopped`). Toby talking does not, by itself:
 /// the barge-in decision interrupts it when he is talking to Heimdall (pipeline/barge_in.rs).
 fn stopped(tools: &Tools, epoch: u64) -> Option<&'static str> {
     gate::bank_stopped(tools, epoch)
 }
 
-/// The app's Supertonic as a bank generator: shares the loaded model with agent speech (no second copy).
-pub struct AppSupertonic {
-    pub synth: crate::bridge::LazySynth,
-    pub backend: String,
-}
-impl voicebank::Generator for AppSupertonic {
-    fn id(&self) -> String {
-        voicebank::SUPERTONIC_ID.into()
-    }
-    fn settings(&self) -> Value {
-        voicebank::supertonic_settings(&self.backend)
-    }
-    fn synthesize(&mut self, text: &str, voice: &str, cancel: &dyn Fn() -> bool) -> Result<speak::Audio> {
-        anyhow::ensure!(voice == speak::VOICE, "Supertonic speaks only {}", speak::VOICE);
-        speak::Synthesizer::synthesize(&mut self.synth, text, "en", cancel)
-    }
-}
-
-/// While the gate is closed the job checks every 30 s; it waits a minute after finishing or failing.
-const CLOSED_WAIT: Duration = Duration::from_secs(30);
-const IDLE_WAIT: Duration = Duration::from_secs(60);
-const NEXT_CLIP: Duration = Duration::from_millis(250);
-
-/// Starts the background fill once per `Tools`. It holds only a weak reference and ends with the app.
-pub fn start_fill(tools: &Arc<Tools>) {
-    if cfg!(test) {
-        return; // Tests start it explicitly with an injected power/idle probe.
-    }
-    if crate::edition::PUBLIC {
-        return; // Bank lines are Jarvis's and its generator is Supertonic: neither is in the public edition.
-    }
-    start_fill_with(tools, || heimdall_night::gate::state().ok(), CLOSED_WAIT);
-}
-pub(crate) fn start_fill_with(
-    tools: &Arc<Tools>,
-    power: impl Fn() -> Option<heimdall_night::gate::State> + Send + 'static,
-    closed_wait: Duration,
-) {
-    if tools.voice_bank.fill_started.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let weak: Weak<Tools> = Arc::downgrade(tools);
-    let spawned = std::thread::Builder::new().name("heimdall-voice-bank-fill".into()).spawn(move || {
-        if let Err(e) = heimdall_night::gate::background_thread() {
-            return eprintln!("Voice bank fill unavailable: {e:#}");
-        }
-        let mut exhausted = std::collections::BTreeSet::new();
-        loop {
-            let Some(tools) = weak.upgrade() else { return };
-            let state = power();
-            let conditions = voicebank::Conditions {
-                permit: tools.enabled.load(Ordering::Acquire),
-                on_ac: state.map(|s| s.on_ac),
-                user_idle_seconds: state.map_or(f64::NAN, |s| s.idle_seconds),
-                speech_quiet_seconds: tools.speech_quiet_seconds(),
-                heimdall_speaking: tools.agent_speech_busy() || tools.voice_bank.line_playing(),
-            };
-            let tick = if let Some(reason) = conditions.closed_by() {
-                voicebank::Tick::Closed(reason)
-            } else {
-                fill_once(&tools, conditions, &mut exhausted)
-            };
-            let wait = match &tick {
-                voicebank::Tick::Closed(_) => closed_wait,
-                voicebank::Tick::Filled { .. } | voicebank::Tick::Duplicate { .. } => NEXT_CLIP,
-                voicebank::Tick::Complete => IDLE_WAIT,
-                voicebank::Tick::Failed(e) => {
-                    eprintln!("Voice bank fill: {e}");
-                    IDLE_WAIT
-                }
-            };
-            drop(tools);
-            std::thread::sleep(wait);
-        }
-    });
-    if let Err(e) = spawned {
-        eprintln!("Voice bank fill thread failed: {e}");
-    }
-}
-fn fill_once(
-    tools: &Arc<Tools>,
-    conditions: voicebank::Conditions,
-    exhausted: &mut std::collections::BTreeSet<(String, String, String)>,
-) -> voicebank::Tick {
-    // Drama 3 bank takes are produced by the offline tool with an ASR gate.
-    // Do not silently start a full bank run on a daytime idle interval.
-    if tools.drama3.ready() { return voicebank::Tick::Closed("drama3_offline_asr_fill"); }
-    let bank = &tools.voice_bank;
-    let store = match bank.store() {
-        Ok(s) => s,
-        Err(e) => return voicebank::Tick::Failed(format!("{e:#}")),
-    };
-    let (lines, error) = bank.lines.current();
-    if let Some(e) = error {
-        eprintln!("Voice bank lines: {e}");
-    }
-    let mut generator = match tools.fill_generator() {
-        Ok(g) => g,
-        Err(e) => return voicebank::Tick::Failed(format!("{e:#}")),
-    };
-    let epoch = bank.epoch();
-    let cancel = || {
-        bank.epoch() != epoch
-            || !tools.enabled.load(Ordering::Acquire)
-            || tools.is_speaking()
-            || tools.agent_speech_busy()
-    };
-    voicebank::tick(conditions, &store, &lines, speak::VOICE, &mut generator, voicebank::TAKES, exhausted, &cancel)
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -614,6 +521,13 @@ pub(crate) mod tests {
         let audio = speak::Audio { samples: vec![0.; 10], sample_rate: 44100, first_audio_ms: 0., synthesis_ms: 0. };
         speak::AudioOutput::output(&mut out, &audio, &|| false).unwrap();
     }
+    struct ObservedStart(Probe,mpsc::Sender<()>);
+    impl speak::AudioOutput for ObservedStart {
+        fn output(&mut self,audio:&speak::Audio,cancel:&dyn Fn()->bool)->Result<()> {
+            self.1.send(())?;
+            self.0.output(audio,cancel)
+        }
+    }
     /// Plays until cancelled or `hold` passes; records what it was given.
     pub(crate) struct Probe {
         pub log: Arc<Mutex<Vec<(usize, bool)>>>,
@@ -649,8 +563,8 @@ pub(crate) mod tests {
             line_id: Some(line.into()),
             text: line.into(),
             language: "en".into(),
-            voice: speak::VOICE.into(),
-            generator: GENERATOR.into(),
+            voice: "M3".into(),
+            generator: "supertonic-3".into(),
             settings: json!({}),
         };
         let audio = speak::Audio { samples: (0..samples).map(|i| (i as f32 * 0.01).sin() * 0.1).collect(), sample_rate: 16_000, first_audio_ms: 0., synthesis_ms: 0. };
@@ -669,7 +583,7 @@ pub(crate) mod tests {
         heimdall_archive::Journal::open(&session).unwrap().records().unwrap().into_iter()
             .filter(|r| r.kind == gate::KIND && r.payload["line"] == "bank_line").map(|r| r.payload).collect()
     }
-    /// The line has ended and its outcome is journalled (the record lands just after the voice frees).
+    /// The line has ended and its outcome is journalled.
     fn settle(tools: &Tools, records: usize) {
         wait_idle(tools);
         let start = Instant::now();
@@ -688,10 +602,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// ("using an iPhone should feel exactly as using just a different microphone on the Mac"; his 8 Nov
+    /// Toby, 13 Nov ("using an iPhone should feel exactly as using just a different microphone on the Mac"; his 8 Nov
     /// 04:24 rule reversed): a phone turn's ack reaches the phone as speech, named with the turn, with its recorded
     /// audio; nothing plays on the Mac, and the agent is told it was said.
-    #[cfg(feature = "phone")]
     #[test]
     fn a_phone_turns_acknowledgement_goes_to_the_phone_not_the_mac() {
         let (_t, tools) = tools();
@@ -716,7 +629,27 @@ pub(crate) mod tests {
         assert!(!crate::remote::phone_turn());
         crate::remote::HUB.unsubscribe(id);
     }
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
+    /// Bug note 2026-12-04T02-10-00 (`pipeline::ack::tests::the_island_and_the_ack_wait_for_the_same_moment` under
+    /// parallel load: no ack record): the voice went idle a moment before its record was written. Whoever sees it idle
+    /// finds the record queued, a played line's and a waiting ack's skip alike, however slow the thread is just then.
+    #[test]
+    fn an_idle_voice_has_its_record_queued() {
+        let (_t, tools) = tools();
+        let clip = add_clip(&tools, "sure", 1600);
+        let _log = probe(&tools, Duration::from_millis(1));
+        tools.voice_bank.idle_pause_ms.store(500, Ordering::Release);
+        play(&tools, clip, tools.voice_bank.epoch(), "u1").unwrap();
+        wait_idle(&tools);
+        assert_eq!(playback_records(&tools).len(), 1, "idle, and the played line's record is there");
+        // An ack waiting out his quiet, stopped while it waits: its skip.
+        let started = play_ack_after(&tools, clip, "u2", true, Duration::from_secs(10), json!({"line":"bank_line"}), |_| {});
+        assert!(matches!(started, Ok(AckStart::Waiting)));
+        tools.interrupt();
+        wait_idle(&tools);
+        let records = playback_records(&tools);
+        assert_eq!(records.len(), 2, "idle, and the skipped ack's record is there: {records:#?}");
+        assert_eq!(records[1]["outcome"], "skipped");
+    }
     #[test]
     fn line_plays_and_each_interruption_stops_it() {
         let (_t, tools) = tools();
@@ -724,7 +657,7 @@ pub(crate) mod tests {
         let log = probe(&tools, Duration::from_millis(20));
         play(&tools, clip, tools.voice_bank.epoch(), "u1").unwrap();
         settle(&tools, 1);
-        // The take plays once, at the user's voice speed (default 1.15x: 1600 samples stretched to 1391).
+        // The take plays once, at Toby's voice speed (default 1.15x: 1600 samples stretched to 1391).
         assert_eq!(*log.lock().unwrap(), [(1391, false)]);
         let snapshot=tools.send_context.lock().unwrap().snapshot();
         assert_eq!(snapshot.turns.len(),1);
@@ -741,13 +674,15 @@ pub(crate) mod tests {
         for (n, (interrupt, label)) in cases.into_iter().enumerate() {
             tools.enabled.store(true, Ordering::Release);
             tools.voice("mic:1", false);
-            let log = probe(&tools, Duration::from_secs(10));
+            // line_playing includes the queue. Interrupt only after the fake
+            // output entered playback, even when the archive writer is busy.
+            let (entered,started)=mpsc::channel();
+            let log=Arc::new(Mutex::new(vec![]));
+            let out=log.clone();
+            tools.voice_bank.set_output(Box::new(move ||Box::new(ObservedStart(Probe{log:out.clone(),hold:Duration::from_secs(10)},entered.clone())) as Box<dyn speak::AudioOutput>));
             play(&tools, clip, tools.voice_bank.epoch(), label).unwrap();
             let start = Instant::now();
-            while log.lock().unwrap().is_empty() && !tools.voice_bank.line_playing() {
-                assert!(start.elapsed() < Duration::from_secs(2));
-            }
-            std::thread::sleep(Duration::from_millis(30));
+            started.recv_timeout(Duration::from_secs(2)).expect("fake playback did not start");
             interrupt(&tools);
             settle(&tools, n + 2);
             let ended=tools.send_context.lock().unwrap().finished_ns.expect("interrupted bank playback must arm follow-up");
@@ -765,8 +700,8 @@ pub(crate) mod tests {
         tools.interrupt();
         assert_eq!(play(&tools, clip, epoch, "stale"), Err("interrupted"));
         tools.voice("mic:1", true);
-        assert_eq!(play(&tools, clip, tools.voice_bank.epoch(), "talking"), Err("owner_talking"));
-        // The user starting to talk over a line that is playing does not stop it by itself: only the
+        assert_eq!(play(&tools, clip, tools.voice_bank.epoch(), "talking"), Err("toby_talking"));
+        // Toby starting to talk over a line that is playing does not stop it by itself: only the
         // barge-in decision's interrupt does.
         tools.voice("mic:1", false);
         let log = probe(&tools, Duration::from_millis(150));
@@ -783,7 +718,6 @@ pub(crate) mod tests {
         assert_eq!(playback_records(&tools).last().unwrap()["outcome"], "played");
     }
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn never_overlaps_agent_speech() {
         let (t, tools) = tools();
@@ -831,11 +765,11 @@ pub(crate) mod tests {
             line_id: None,
             text: "The build passed.".into(),
             language: "en".into(),
-            voice: speak::VOICE.into(),
-            generator: GENERATOR.into(),
-            settings: voicebank::supertonic_settings("auto"),
+            voice: "M3".into(),
+            generator: "supertonic-3".into(),
+            settings: json!({"denoising_steps":5,"speed":1.05,"language":"en","backend":"auto"}),
         };
-        bank.record(meta(Origin::Agent), audio);
+        bank.record(meta(Origin::Agent), audio,heimdall_archive::wall_ns());
         let start = Instant::now();
         loop {
             let counts = bank.store().unwrap().counts().unwrap();
@@ -849,25 +783,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fill_job_runs_only_on_ac_while_idle_and_quiet() {
+    fn retired_bank_takes_remain_lossless_and_separate_from_jarvis() -> Result<()> {
         let (_t, tools) = tools();
-        let power = Arc::new(Mutex::new(heimdall_night::gate::State { on_ac: false, idle_seconds: 900. }));
-        let p = power.clone();
-        tools.test_quiet_since(Instant::now() - Duration::from_secs(600));
-        // No supertonic models in this lab dir: an open gate reaches synthesis and fails there, which proves
-        // the gate opened; the store stays empty.
-        tools.voice_bank.lines_played.store(0, Ordering::Release);
-        start_fill_with(&tools, move || Some(*p.lock().unwrap()), Duration::from_millis(5));
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(!tools.voice_bank.is_open(), "battery: the bank was never opened");
-        *power.lock().unwrap() = heimdall_night::gate::State { on_ac: true, idle_seconds: 10. };
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(!tools.voice_bank.is_open(), "user active: still closed");
-        *power.lock().unwrap() = heimdall_night::gate::State { on_ac: true, idle_seconds: 900. };
-        let start = Instant::now();
-        while !tools.voice_bank.is_open() {
-            assert!(start.elapsed() < Duration::from_secs(5), "AC + idle + quiet opened the gate");
-            std::thread::sleep(Duration::from_millis(5));
+        assert!(!tools.voice_bank.is_open());
+        let store = tools.voice_bank.store()?;
+        let id = add_clip(&tools, "legacy", 257);
+        let audio = store.audio(id)?;
+        assert_eq!(audio.sample_rate, 16_000);
+        assert_eq!(audio.samples.len(), 257);
+        for (i, sample) in audio.samples.iter().enumerate() {
+            assert_eq!(sample.to_bits(), ((i as f32 * 0.01).sin() * 0.1).to_bits());
         }
+        assert!(!store.takes("M3", "supertonic-3")?.is_empty());
+        assert!(store.takes(speak::drama3::VOICE, speak::drama3::GENERATOR)?.is_empty());
+        Ok(())
     }
 }

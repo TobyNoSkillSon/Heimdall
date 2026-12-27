@@ -1,4 +1,4 @@
-""""short ones for just fixing bugs and checking whether it works, and for the public release we only
+"""Toby, 4 Dec 19:53: "short ones for just fixing bugs and checking whether it works, and for the public release we only
 have the long one." His own editions build in [profile.fast]; the public edition and check.sh --release in
 [profile.release]; the short full check runs the public edition's gates only when public code changed."""
 import os, re, subprocess, tempfile, tomllib, unittest

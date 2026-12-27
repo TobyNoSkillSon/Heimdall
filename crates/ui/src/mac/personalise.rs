@@ -30,6 +30,9 @@ use crate::UiAction;
 
 /// The row's title in the main menu's Personalisation section.
 pub const TITLE: &str = "Name & Icon";
+/// Name & Icon ▸ Custom icon…: asks Heimdall to create and set up a custom icon.
+pub const CUSTOM_ICON_TITLE: &str = "Custom icon\u{2026}";
+pub const CUSTOM_ICON_PROMPT: &str = "I want a custom icon for you. Please ask me what icon I want, create it for me, and set it up.";
 
 // The grid: seven 32-pt cells a row, 4 pt apart, 14 pt in from both edges (Add Model's search field's inset).
 const COLUMNS: usize = 7;
@@ -337,6 +340,17 @@ define_class!(
             let text = sender.stringValue().to_string();
             with_state(move |s| commit_field(s, field, &text));
         }
+
+        #[unsafe(method(personaliseCustomIcon:))]
+        fn personalise_custom_icon(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                s.menu.cancelTracking();
+                s.emit(UiAction::AgentWindow(crate::model::AgentWindowAction::Send {
+                    text: CUSTOM_ICON_PROMPT.into(),
+                    steer: false,
+                }));
+            });
+        }
     }
 );
 
@@ -395,6 +409,7 @@ pub(crate) fn submenu(identity: &Identity, mtm: MainThreadMarker) -> (Retained<N
     let item = menu_item("", None, None, "", None, mtm);
     item.setView(Some(&grid));
     sub.addItem(&item);
+    sub.addItem(&menu_item(CUSTOM_ICON_TITLE, Some("sparkles"), Some(sel!(personaliseCustomIcon:)), "", Some(&target), mtm));
     sub.addItem(&NSMenuItem::separatorItem(mtm));
 
     let title_font = menu_font();
@@ -445,6 +460,7 @@ pub(crate) fn submenu(identity: &Identity, mtm: MainThreadMarker) -> (Retained<N
     if let Some(last) = rows.fields.last() {
         last.host.setFrameSize(NSSize::new(WIDTH, FIELD_ROW + 2.0));
     }
+    show_menu_images(&sub);
     (sub, rows)
 }
 
@@ -474,7 +490,7 @@ impl FieldRow {
         }
     }
 
-    /// Whether the field is being typed in (its text is the user's until he commits).
+    /// Whether the field is being typed in (its text is Toby's until he commits).
     fn editing(&self) -> bool {
         self.input.currentEditor().is_some()
     }

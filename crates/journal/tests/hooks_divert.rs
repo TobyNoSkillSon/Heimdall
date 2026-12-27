@@ -20,7 +20,7 @@ fn a_diversion_takes_only_the_installed_journals_own_data_folder_and_ends_when_s
     hook::divert(&data, Some((private.clone(), Arc::new(NoImages))));
     assert!(hook::diverting(&data));
     hook::typed("b", "for Loki");
-    hook::heard("h1", 0, "mic", "User", "heard for Loki", true);
+    hook::heard("h1", 0, "mic", "Toby", "heard for Loki", true);
     // Review 23 Nov (item 9): Heimdall's own records stay his while Loki is on air: his thread's capture, task notices,
     // a wake and its reply.
     hook::record(heimdall_journal::Record::now(heimdall_journal::Kind::AgentMessage, "agent", "Heimdall's thread capture"));

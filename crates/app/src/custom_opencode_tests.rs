@@ -227,7 +227,7 @@ fn opencode_gets_one_provider_in_its_own_shape_and_keeps_the_rest() {
         "settings": {"baseURL": "https://api.example.com/v1", "apiKey": "{file:/k}"},
         "models": {"qwen3-coder": {"name": "qwen3-coder"}, "org/model:tag": {"name": "org/model:tag"}}}));
     for k in ["model", "mcp"] { assert_eq!(v2[k], old[k], "{k} kept"); }
-    assert_eq!(v2["permission"], heimdall_emergency::harness::opencode_permission(), "the no-prompt rule (custom1204)");
+    assert_eq!(v2["permission"], old["permission"], "the user's permission rules stay (review1214)");
     assert_eq!(v2["provider"]["other"], json!({"npm": "x"}), "another provider kept");
     let v1 = with_provider(v2.clone(), Generation::V1, "http://localhost:8080/v1", &models[..1], None);
     assert_eq!(v1["provider"][PROVIDER_ID], json!({"npm": "@ai-sdk/openai-compatible", "name": "Custom (localhost)",
@@ -238,47 +238,186 @@ fn opencode_gets_one_provider_in_its_own_shape_and_keeps_the_rest() {
     assert_eq!(gone["provider"]["other"], json!({"npm": "x"}));
 }
 
+/// ---- review1214 ---- OpenCode's provider allow and block lists are the user's: a connect never widens or overrides
+/// them. One that keeps the provider out refuses the connect with words saying where; one that lets it in is left
+/// byte for byte, and a disconnect leaves both lists as they are.
 #[test]
-fn opencodes_provider_allowlist_lets_the_provider_in_and_out() {
-    // An OpenCode file that allows only OpenCode Go: `opencode models` then left heimdall-custom out.
+fn opencodes_provider_lists_are_never_widened_or_overridden() {
     let models = vec!["qwen".to_string()];
-    let old = json!({"enabled_providers": ["opencode-go"], "disabled_providers": ["heimdall-custom", "openai"], "model": "opencode-go/glm"});
-    for generation in [Generation::V1, Generation::V2] {
-        let on = with_provider(old.clone(), generation, "http://127.0.0.1:8123/v1", &models, None);
-        assert_eq!(on["enabled_providers"], json!(["opencode-go", "heimdall-custom"]), "{generation:?}: joins the allowlist");
-        assert_eq!(on["disabled_providers"], json!(["openai"]), "{generation:?}: leaves the blocklist, the rest stays");
-        let again = with_provider(on.clone(), generation, "http://127.0.0.1:8123/v1", &models, None);
-        assert_eq!(again, on, "{generation:?}: a second connect changes nothing");
-        let off = without_provider(on);
-        assert_eq!(off["enabled_providers"], json!(["opencode-go"]), "{generation:?}: leaves the allowlist on disconnect");
-        assert_eq!(off["model"], "opencode-go/glm");
+    let refused = [
+        (json!({"enabled_providers": ["opencode-go"], "model": "opencode-go/glm"}), "enabled_providers"),
+        (json!({"enabled_providers": []}), "enabled_providers"),
+        (json!({"disabled_providers": ["openai", "heimdall-custom"]}), "disabled_providers"),
+        (json!({"enabled_providers": ["heimdall-custom"], "disabled_providers": ["heimdall-custom"]}), "disabled_providers"),
+        (json!({"enabled_providers": "heimdall-custom"}), "enabled_providers"),
+    ];
+    for (old, list) in refused {
+        let e = check_opencode(&old.to_string(), "{file:/k}", true).unwrap_err();
+        assert!(e.contains(list), "{old}: {e}");
+        for generation in [Generation::V1, Generation::V2] {
+            assert!(plan_connect(&old.to_string(), generation, "http://127.0.0.1:8123/v1", &models, None, "{file:/k}", None).is_err(), "{old}");
+        }
     }
-    // No allowlist: none is made (OpenCode then loads every provider).
+    // Listed there already: allowed, and the lists stay exactly as written.
+    let text = "{\n  \"enabled_providers\": [\"opencode-go\", \"heimdall-custom\"],\n  \"disabled_providers\": [\"openai\"],\n  \"model\": \"opencode-go/glm\"\n}\n";
+    for generation in [Generation::V1, Generation::V2] {
+        let on = plan_connect(text, generation, "http://127.0.0.1:8123/v1", &models, None, "{file:/k}", None).unwrap();
+        assert!(on.starts_with("{\n  \"enabled_providers\": [\"opencode-go\", \"heimdall-custom\"],\n  \"disabled_providers\": [\"openai\"],\n  \"model\": \"opencode-go/glm\""), "{on}");
+        let again = plan_connect(&on, generation, "http://127.0.0.1:8123/v1", &models, None, "{file:/k}", None).unwrap();
+        assert_eq!(again, on, "{generation:?}: a second connect changes nothing");
+        assert_eq!(plan_disconnect(&on, "{file:/k}").unwrap(), text, "{generation:?}: disconnect leaves the lists and restores the file");
+    }
+    // No lists: none is made; the Value shapes never touch them either.
     let none = with_provider(json!({}), Generation::V1, "http://127.0.0.1:8123/v1", &models, None);
     assert!(none.get("enabled_providers").is_none() && none.get("disabled_providers").is_none());
-    // An allowlist emptied by the disconnect stays: removing it would widen OpenCode to every provider.
-    let only = with_provider(json!({"enabled_providers": []}), Generation::V1, "http://127.0.0.1:8123/v1", &models, None);
-    assert_eq!(only["enabled_providers"], json!(["heimdall-custom"]));
-    assert_eq!(without_provider(only)["enabled_providers"], json!([]));
+    let lists = json!({"enabled_providers": ["heimdall-custom"], "disabled_providers": ["x"]});
+    assert_eq!(without_provider(with_provider(lists.clone(), Generation::V2, "http://127.0.0.1:8123/v1", &models, None)), lists);
+}
+
+/// ---- review1214 ---- A restrictive OpenCode file with ordered permission rules (nested ones included) and comments,
+/// in both generations: connect adds only the provider and the title model, every other byte stays where it was, and
+/// disconnect gives back the file exactly. No permission is written or reordered.
+const RESTRICTIVE: &str = "{\n  // Toby's rules: the order is the precedence\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"permission\": {\n    \"*\": \"deny\",\n    \"bash\": {\n      \"git status\": \"allow\",\n      \"git *\": \"ask\",\n      \"*\": \"deny\", // last wins\n    },\n    \"edit\": \"ask\",\n    \"read\": { \"*.env\": \"deny\", \"*\": \"allow\" },\n  },\n  /* other providers */\n  \"provider\": { \"other\": { \"npm\": \"x\" } },\n  \"model\": \"opencode-go/glm\",\n}\n";
+
+fn permission_block(text: &str) -> &str {
+    let a = text.find("\"permission\"").unwrap();
+    let b = a + text[a..].find("\n  },\n").unwrap();
+    &text[a..b]
+}
+
+fn read_settings_text(text: &str) -> (Value, bool) {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("o.jsonc");
+    std::fs::write(&f, text).unwrap();
+    read_settings(&f).unwrap()
 }
 
 #[test]
-fn connect_turns_opencodes_prompts_off_like_harness_apply() {
-    let models = vec!["qwen".to_string()];
+fn connect_keeps_restrictive_ordered_permissions_and_comments_byte_for_byte() {
+    let models = vec!["qwen3-coder".to_string()];
     for generation in [Generation::V1, Generation::V2] {
-        let v = with_provider(json!({"permission": {"bash": "ask", "edit": "ask"}, "model": "x"}), generation, "http://127.0.0.1:8124/v1", &models, None);
-        assert_eq!(v["permission"], heimdall_emergency::harness::opencode_permission(), "{generation:?}");
-        assert_eq!(v["permission"]["*"], "allow");
-        assert_eq!(v["model"], "x");
+        let on = plan_connect(RESTRICTIVE, generation, "https://api.example.com/v1", &models, Some("{file:/k}"), "{file:/k}", Some("heimdall-custom/qwen3-coder")).unwrap();
+        assert_eq!(permission_block(&on), permission_block(RESTRICTIVE), "{generation:?}");
+        assert!(on.contains("// Toby's rules") && on.contains("/* other providers */") && on.contains("// last wins"), "{on}");
+        assert_eq!(on.matches("allow").count(), RESTRICTIVE.matches("allow").count(), "no grant added: {on}");
+        let (v, _) = read_settings_text(&on);
+        // The order in the text is the order OpenCode reads (whatever serde_json's map keeps): nested rules included.
+        let at = |k: &str| on.find(k).unwrap();
+        assert!(at("\"git status\"") < at("\"git *\"") && at("\"git *\"") < at("\"*\": \"deny\", // last wins"), "{generation:?}: nested rules keep their order");
+        assert!(at("\"*\": \"deny\",\n    \"bash\"") < at("\"edit\"") && at("\"edit\"") < at("\"read\""));
+        assert_eq!(v["permission"], read_settings_text(RESTRICTIVE).0["permission"]);
+        assert_eq!(v["provider"]["other"], json!({"npm": "x"}));
+        assert_eq!(v["small_model"], "heimdall-custom/qwen3-coder");
+        let section = match generation { Generation::V1 => "provider", Generation::V2 => "providers" };
+        assert_eq!(v[section][PROVIDER_ID]["models"], json!({"qwen3-coder": {"name": "qwen3-coder"}}));
+        assert_eq!(plan_disconnect(&on, "{file:/k}").unwrap(), RESTRICTIVE, "{generation:?}: disconnect restores the file exactly");
     }
-    // Connect on a real file: `harness check` then finds nothing to change in OpenCode's permission.
+    // On a real file through connect and disconnect: the same bytes come back.
+    let server = good();
+    for generation in [Generation::V1, Generation::V2] {
+        let (_d, env) = home();
+        let file = opencode_dir(&env.home).join("opencode.jsonc");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, RESTRICTIVE).unwrap();
+        let host = FakeHost { generation: Some(generation), ..FakeHost::default() };
+        connect(&env, &server.base, KEY, &host).unwrap();
+        let on = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(permission_block(&on), permission_block(RESTRICTIVE));
+        assert!(!on.contains(KEY));
+        disconnect(&env, &host).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), RESTRICTIVE, "{generation:?}");
+    }
+}
+
+/// ---- review1214 ---- Files Heimdall cannot edit exactly are refused before any side effect: nothing in the
+/// Keychain, no key file, no T3 change, the file untouched; a disconnect refused the same way forgets nothing.
+#[test]
+fn uneditable_or_conflicting_opencode_files_are_refused_before_any_side_effect() {
+    let server = good();
+    let foreign_v1 = json!({"provider": {"heimdall-custom": {"npm": "@ai-sdk/openai-compatible", "name": "Mine", "options": {"baseURL": "https://x/v1", "apiKey": "{env:MY_KEY}"}}}}).to_string();
+    let foreign_v2 = json!({"providers": {"heimdall-custom": {"name": "Custom (x)", "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "https://x/v1"}, "models": {"m": {"name": "m", "limit": {"context": 8}}}}}}).to_string();
+    let cases = [
+        ("{\"model\": \"a\", \"model\": \"b\"}".to_string(), "twice"),
+        ("{\"permission\": {\"bash\": {\"*\": \"deny\", \"*\": \"allow\"}}}".to_string(), "twice"),
+        ("[1, 2]".to_string(), "not an object"),
+        ("{\"model\": \"a\"".to_string(), "not JSON"),
+        ("{\"provider\": [\"heimdall-custom\"]}".to_string(), "not an object"),
+        ("{\"providers\": \"x\"}".to_string(), "not an object"),
+        ("{\"enabled_providers\": [\"opencode-go\"]}".to_string(), "enabled_providers"),
+        (foreign_v1, "did not write"),
+        (foreign_v2, "did not write"),
+    ];
+    for (text, why) in cases {
+        let (_d, env) = home();
+        let file = opencode_config(&env.home);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &text).unwrap();
+        let t3_before = std::fs::read_to_string(t3_settings(&env.home)).unwrap();
+        let host = FakeHost::default();
+        let e = connect(&env, &server.base, KEY, &host).unwrap_err();
+        assert!(e.contains(why), "{text}: {e}");
+        assert!(!e.contains(KEY));
+        assert!(host.saved.lock().unwrap().is_none(), "{text}: nothing kept in the Keychain");
+        assert!(!opencode_dir(&env.home).join(KEY_FILE).exists(), "{text}: no key file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{text}: untouched");
+        assert_eq!(std::fs::read_to_string(t3_settings(&env.home)).unwrap(), t3_before, "{text}: T3 untouched");
+        assert!(!env.data.join("harness-backups").exists(), "{text}: no backup either");
+        if why == "enabled_providers" { continue; }
+        // Disconnect refuses the same file and forgets nothing.
+        std::fs::write(opencode_dir(&env.home).join(KEY_FILE), "kept").unwrap();
+        *host.saved.lock().unwrap() = Some(("b".into(), None));
+        assert!(disconnect(&env, &host).is_err(), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert!(opencode_dir(&env.home).join(KEY_FILE).exists() && host.saved.lock().unwrap().is_some(), "{text}: nothing forgotten");
+    }
+}
+
+/// ---- review1214 ---- Retries and upgrades of Heimdall's own entry keep working: a second connect with the same
+/// endpoint writes nothing, a new URL or key replaces the owned entry in place, 1.x to 2.x moves it, and a second
+/// disconnect is a no-op.
+#[test]
+fn owned_provider_updates_retries_and_disconnects_keep_working() {
+    let models = vec!["qwen".to_string()];
+    let k = "{file:/k}";
+    let v1 = plan_connect("", Generation::V1, "http://127.0.0.1:1/v1", &models, Some(k), k, None).unwrap();
+    assert_eq!(plan_connect(&v1, Generation::V1, "http://127.0.0.1:1/v1", &models, Some(k), k, None).unwrap(), v1, "a retry changes nothing");
+    let moved = plan_connect(&v1, Generation::V1, "https://api.example.com/v1", &["a".to_string(), "b".to_string()], None, k, None).unwrap();
+    let (v, _) = read_settings_text(&moved);
+    assert_eq!(v["provider"][PROVIDER_ID]["options"], json!({"baseURL": "https://api.example.com/v1"}));
+    assert_eq!(v["provider"][PROVIDER_ID]["models"].as_object().unwrap().len(), 2);
+    let v2 = plan_connect(&moved, Generation::V2, "https://api.example.com/v1", &models, Some(k), k, None).unwrap();
+    let (v, _) = read_settings_text(&v2);
+    assert!(v.get("provider").is_none(), "the 1.x entry and its emptied section go: {v2}");
+    assert!(v["providers"][PROVIDER_ID].is_object());
+    let off = plan_disconnect(&v2, k).unwrap();
+    assert_eq!(read_settings_text(&off).0, json!({}));
+    assert_eq!(plan_disconnect(&off, k).unwrap(), off, "a second disconnect is a no-op");
+    // A real home: connect twice, the second writes nothing; disconnect twice.
     let server = good();
     let (_d, env) = home();
-    std::fs::create_dir_all(opencode_dir(&env.home)).unwrap();
-    std::fs::write(opencode_config(&env.home), json!({"permission": "ask"}).to_string()).unwrap();
-    connect(&env, &server.base, "", &FakeHost::default()).unwrap();
-    let (written, _) = read_settings(&opencode_config(&env.home)).unwrap();
-    assert!(heimdall_emergency::harness::with_opencode_permission(written).1.is_empty(), "nothing left for harness apply");
+    let host = FakeHost::default();
+    connect(&env, &server.base, KEY, &host).unwrap();
+    let first = std::fs::read_to_string(opencode_config(&env.home)).unwrap();
+    let again = connect(&env, &server.base, KEY, &host).unwrap();
+    assert!(again.lines.iter().any(|l| l.contains("OpenCode settings unchanged")), "{:?}", again.lines);
+    assert_eq!(std::fs::read_to_string(opencode_config(&env.home)).unwrap(), first);
+    disconnect(&env, &host).unwrap();
+    disconnect(&env, &host).unwrap();
+    assert!(!opencode_dir(&env.home).join(KEY_FILE).exists());
+}
+
+/// ---- review1214 ---- A file changed on disk between Heimdall's read and its write is never overwritten.
+#[test]
+fn a_file_changed_on_disk_is_not_overwritten() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("opencode.json");
+    std::fs::write(&f, "{\"a\": 2}").unwrap();
+    assert!(write_text(&f, Some("{\"a\": 1}"), "{\"a\": 3}").unwrap_err().contains("changed"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"a\": 2}");
+    assert!(write_text(&d.path().join("new.json"), Some("{}"), "{}").is_err(), "a file that vanished is refused too");
+    assert!(write_text(&f, None, "{}").is_err(), "a file that appeared is refused too");
+    write_text(&f, Some("{\"a\": 2}"), "{\"a\": 3}").unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"a\": 3}");
 }
 
 #[test]
@@ -401,15 +540,16 @@ fn a_refused_key_stops_connect_with_nothing_written_and_no_key_in_the_words() {
 }
 
 #[test]
-fn a_commented_opencode_file_is_backed_up_and_its_settings_kept() {
+fn a_commented_opencode_file_is_backed_up_and_keeps_its_comments() {
     let server = good();
     let (_d, env) = home();
     let dir = opencode_dir(&env.home);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("opencode.jsonc"), "{\n  // mine\n  \"model\": \"anthropic/claude\",\n}\n").unwrap();
-    let done = connect(&env, &server.base, "", &FakeHost { generation: Some(Generation::V1), ..Default::default() }).unwrap();
-    assert!(done.lines.iter().any(|l| l.contains("backup")), "{:?}", done.lines);
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("opencode.jsonc")).unwrap()).unwrap();
+    connect(&env, &server.base, "", &FakeHost { generation: Some(Generation::V1), ..Default::default() }).unwrap();
+    let text = std::fs::read_to_string(dir.join("opencode.jsonc")).unwrap();
+    assert!(text.starts_with("{\n  // mine\n  \"model\": \"anthropic/claude\","), "comments kept in place (review1214): {text}");
+    let (v, _) = read_settings(&dir.join("opencode.jsonc")).unwrap();
     assert_eq!(v["model"], "anthropic/claude");
     assert!(v["provider"][PROVIDER_ID]["options"].get("apiKey").is_none(), "keyless");
     let backups: Vec<_> = std::fs::read_dir(env.data.join("harness-backups")).unwrap().flatten().collect();
@@ -419,7 +559,7 @@ fn a_commented_opencode_file_is_backed_up_and_its_settings_kept() {
 
 #[test]
 fn an_agents_setup_of_a_custom_server_reaches_opencode_and_t3_like_a_paste() {
-    // `Heimdall setup --provider custom --custom-url …` in the relay-only app (it kept only the Keychain items).
+    // `Heimdall setup --provider custom --custom-url …` in Heimdall T3 (4 Dec 21:45: it kept only the Keychain items).
     if !ROUTED { return; }
     let server = good();
     let (_d, env) = home();
@@ -506,7 +646,7 @@ fn lab_connect_this_mac() {
     for l in &done.lines { println!("{l}"); }
 }
 
-/// ---- custom1204 allow ---- Found live: Background Tasks ▸ Model took the Custom Qwen, but its jobs ran on
+/// ---- custom1204 allow ---- Found live 4 Dec 22:11: Background Tasks ▸ Model took the Custom Qwen, but its jobs ran on
 /// Haiku because `opencode` was not on the allowed accounts. Pasting the endpoint is the user's choice to use it: the
 /// connect says the instance joins the list and sends the app the action that adds it.
 #[test]
@@ -564,13 +704,29 @@ fn opencodes_title_model_is_the_chosen_local_model() {
     }
     // A title model he set is kept by connect; no OpenCode file: nothing is made.
     let (_d, env) = home();
-    write_settings(&opencode_config(&env.home), &json!({"small_model": "anthropic/claude-haiku"})).unwrap();
+    std::fs::create_dir_all(opencode_dir(&env.home)).unwrap();
+    std::fs::write(opencode_config(&env.home), json!({"small_model": "anthropic/claude-haiku"}).to_string()).unwrap();
     connect(&env, &server.base, "", &FakeHost::default()).unwrap();
     let config: Value = serde_json::from_str(&std::fs::read_to_string(opencode_config(&env.home)).unwrap()).unwrap();
     assert_eq!(config["small_model"], "anthropic/claude-haiku");
     let (_d, env) = home();
     assert!(!set_title_model(&env, "heimdall-custom/qwen").unwrap());
     assert!(!opencode_config(&env.home).exists());
+    // ---- review1214 ---- The relay's title edit keeps comments and rule order, and refuses an ambiguous file.
+    let (_d, env) = home();
+    let file = opencode_dir(&env.home).join("opencode.jsonc");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, RESTRICTIVE).unwrap();
+    assert!(set_title_model(&env, "heimdall-custom/qwen").unwrap());
+    let on = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(permission_block(&on), permission_block(RESTRICTIVE));
+    assert!(on.starts_with(&RESTRICTIVE[..RESTRICTIVE.len() - 3]) && on.contains("\"small_model\": \"heimdall-custom/qwen\""), "{on}");
+    assert!(set_title_model(&env, "heimdall-custom/other").unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), on.replace("heimdall-custom/qwen", "heimdall-custom/other"), "replaced in place");
+    let dup = "{\"small_model\": \"ollama/a\", \"small_model\": \"anthropic/b\"}";
+    std::fs::write(&file, dup).unwrap();
+    assert!(set_title_model(&env, "heimdall-custom/qwen").unwrap_err().contains("twice"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), dup);
 }
 
 /// VM run C, 5 Dec: T3's short list per provider left the Custom models out; the search's are added to the same

@@ -1,4 +1,4 @@
-//! Morgan item 3 (3 Dec): the island holds at every display scaling. System Settings ▸ Displays offers a built-in
+//! Foster item 3 (3 Dec): the island holds at every display scaling. System Settings ▸ Displays offers a built-in
 //! display at sizes from "Larger Text" to "More Space"; AppKit reports each as a screen of that many points, and the
 //! notch, a fixed piece of glass, as that many points too (about 24 pt deep at a 14" Larger Text, about 38 pt at a 16"
 //! More Space). Every gallery card plays at each size under every invariant (I10: the shape inside its window; I5:
@@ -80,7 +80,7 @@ fn grant_list(i: &Island) -> Option<(f64, f64)> {
     })
 }
 
-/// The sizes as the user's MacBook Pro shows them by default are the design itself: the 16" default is `Display::MBP16`
+/// The sizes as Toby's MacBook Pro shows them by default are the design itself: the 16" default is `Display::MBP16`
 /// exactly, and the 14" default (the same 32 pt notch) lays every scene out as the 16" does where the screen's size
 /// plays no part.
 #[test]
@@ -254,6 +254,7 @@ fn the_veil_stays_over_the_sharp_lines_at_every_notch_depth() {
         scroll,
         hot: false,
         composer_empty: true,
+        composer_lines: 1,
         attached: vec![],
         working: false,
         persona: None,

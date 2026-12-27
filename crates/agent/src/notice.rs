@@ -1,6 +1,6 @@
-//! What a non-the user message to the agent is allowed to do, and the text of every start.
+//! What a non-Toby message to the agent is allowed to do, and the text of every start.
 //!
-//! A notice (T3, worker, question answer, fast-read result) never steers a turn that serves the user: it waits for the
+//! A notice (T3, worker, question answer, fast-read result) never steers a turn that serves Toby: it waits for the
 //! turn to settle, coalesces with the others waiting, and at most one notice-only turn runs per 30 seconds
 //! (lab/harness/EXPECTED.md E1.6–E1.10, E1.18, E2.2–E2.4). Context-only kinds are appended without a turn.
 //! Every start appends the catch-up and the restart message before any wake (E4.1).
@@ -12,9 +12,9 @@ pub const CONTEXT_WINDOW_MS: u64 = 30 * 60_000;
 pub const NOTICE_GAP_MS: u64 = 30_000;
 /// A failed delivery is resent once only while the failure is younger than this, in the same process (E1.14).
 pub const RESEND_WINDOW_MS: u64 = 2 * 60_000;
-/// The user's wake that failed at the provider for a passing reason (`transient_failure`: a timeout, a dropped connection,
+/// Toby's wake that failed at the provider for a passing reason (`transient_failure`: a timeout, a dropped connection,
 /// an overload or a server error) is resent after each of these delays in turn, then given up (bug notes 26 Oct
-/// 00:52:29 and 00:54:39: six timeouts in a row, one resend, then nothing until the user spoke again). Each attempt is
+/// 00:52:29 and 00:54:39: six timeouts in a row, one resend, then nothing until Toby spoke again). Each attempt is
 /// already Pi's own three tries over about 40 s, so the whole series ends within about four minutes; every delay is
 /// shorter than `RESEND_WINDOW_MS`, which counts from the latest failure.
 pub const RETRY_DELAYS_MS: [u64; 3] = [5_000, 15_000, 45_000];
@@ -50,26 +50,26 @@ pub const EMERGENCY_LATE: &str = "emergency-late-";
 pub const RELAY_UNSAID: &str = "relay-unsaid";
 /// A notice whose text repeats one already delivered within this window is dropped (E6.4).
 pub const REPEAT_WINDOW_MS: u64 = 24 * 60 * 60_000;
-/// The user's request (a voice wake or typed text) queued at most this long before a start — while a reload waited for
+/// Toby's request (a voice wake or typed text) queued at most this long before a start — while a reload waited for
 /// its turn, Pi compacted, or the process restarted — is still a request: it goes out after the start context and
 /// gets its answer (bug note 20 Oct 22:12:57). Older queued requests are history (E4.4).
 pub const START_RESUME_MS: u64 = 5 * 60_000;
 /// The same labelled words within this interval are one utterance heard on two microphones (bug note 21 Oct 00:10:14:
 /// AirPods and the Shure each turned "Okay, I have both enabled right now…" into a wake, 173 ms apart). Every
-/// microphone is labelled `Mic`, so the user repeating a short line this fast counts too; its words already went out.
+/// microphone is labelled `Mic`, so Toby repeating a short line this fast counts too; its words already went out.
 pub const HEARD_TWICE_MS: u64 = 3_000;
 /// About 32,000 tokens: after a compaction the summary, the kept tail and the catch-up still fit the request budget.
 pub const CATCHUP_BYTES: usize = 128 * 1024;
 
 /// The id of the first-run greeting the app sends once per profile when Setup finishes.
 pub const FIRST_RUN: &str = "first-run-greeting";
-/// A switch of model or account the user asked for just completed on the built-in agent (bug note 2026-11-10T06-19-44):
+/// A switch of model or account Toby asked for just completed on the built-in agent (bug note 2026-11-10T06-19-44):
 /// a wake right after the new start, like the first-run greeting, so the agent confirms it once.
 pub const SWITCH_DONE: &str = "switch-done:";
-/// What the agent is told when a switch the user asked for just completed (`what`: the model or account it now runs on).
-/// Bug note 2026-11-10T06-19-44: the new session obeyed "don't do anything unless the user talks to you" and stayed
-/// silent, and the user had to ask whether the switch had happened.
-/// Review 1111: `by_owner` false (the agent's settings tool or a settings.json edit made the change) does not say he asked.
+/// What the agent is told when a switch Toby asked for just completed (`what`: the model or account it now runs on).
+/// Bug note 2026-11-10T06-19-44: the new session obeyed "don't do anything unless Toby talks to you" and stayed
+/// silent, and Toby had to ask whether the switch had happened.
+/// Review 1111: `by_toby` false (the agent's settings tool or a settings.json edit made the change) does not say he asked.
 pub fn switch_done_message(what: &str, by_owner: bool) -> String {
     let user = crate::identity::user();
     let who = if by_owner { format!("{} asked for a switch", crate::identity::user_start()) } else { format!("Heimdall's settings switched your model (not {user}'s click)") };
@@ -79,22 +79,22 @@ spoken line naming the model or account you now run on. Say nothing else unless 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
-    /// The user clicked an answer to Heimdall's own `ask` (E1.6): a wake, and it counts as the user addressing Heimdall.
+    /// Toby clicked an answer to Heimdall's own `ask` (E1.6): a wake, and it counts as Toby addressing Heimdall.
     Answer,
-    /// A T3 thread asks a question or waits for an approval (E1.7, E1.8): a wake, held until the user has spoken after a
+    /// A T3 thread asks a question or waits for an approval (E1.7, E1.8): a wake, held until Toby has spoken after a
     /// start.
     Question,
-    /// An owned worker finished, failed or is stuck (E1.7): a wake; before the user has spoken after a start, context.
+    /// An owned worker finished, failed or is stuck (E1.7): a wake; before Toby has spoken after a start, context.
     Event,
     /// The result of a task Heimdall started or a run it sent a message into (`terminal:` ids from crates/t3): a wake
-    /// also right after a start while the user has not spoken, and one still queued at a start goes out after it, once
+    /// also right after a start while Toby has not spoken, and one still queued at a start goes out after it, once
     /// (after a rebuild and restart the agent keeps receiving its tasks' completion notices; at
     /// 04:00:52 the night pass's result became context 29 minutes after the install's start and woke nobody).
     Result,
     /// Fast-read result, worker progress, unheard speech, connection state (E1.10): context only, never a turn.
     Context,
     /// A scheduled wake (`agent::wakes`, `selfwake:` ids; night 21 Oct): the agent's own note to itself, or a local
-    /// agent's message, due now. A wake also right after a start (the user has not spoken yet) and when it waited out the
+    /// agent's message, due now. A wake also right after a start (Toby has not spoken yet) and when it waited out the
     /// context window: it was asked for exactly this moment.
     Scheduled,
 }
@@ -142,10 +142,10 @@ impl NoticeKind {
             Self::Scheduled
         } else if id.starts_with("ask-") || (text.starts_with("Question ") && text.split_once(": ").is_some_and(|(_, rest)| rest.split_once(" clicked ").is_some_and(|(who, _)| !who.contains(':')))) {
             Self::Answer
-        // The user's pick on an island suggestion card (crates/app/src/suggester.rs): he chose it, so it wakes like an answer.
+        // Toby's pick on an island suggestion card (crates/app/src/suggester.rs): he chose it, so it wakes like an answer.
         } else if id.starts_with("suggest-pick:") {
             Self::Answer
-        // Floating islands (night 1022): the user's approvals, buttons and controls wake like an `ask` click; his ticks,
+        // Floating islands (night 1022): Toby's approvals, buttons and controls wake like an `ask` click; his ticks,
         // opens, closes and thread answers ride along as context (crates/app/src/islands/responses.rs).
         } else if id.starts_with("islands-answer:") {
             Self::Answer
@@ -173,6 +173,9 @@ impl NoticeKind {
             || id.starts_with("t3-offline")
             // A task moved to another Claude account after a usage limit (crates/t3 failover.rs): said, never a wake.
             || id.starts_with("t3-failover:")
+            // Integrated review, 15 Dec: the end of a turn a viewer's Report Refresh message started in its owner's task
+            // (crates/t3 told.rs `refresh_id`): the refresh's own work, never a worker's completion to say.
+            || id.starts_with("refresh-turn:")
             // Arriving or leaving that is a blip, or already told within 10 minutes (app remote_presence.rs): said, never
             // a wake. A real change (`presence:`) is an event and wakes.
             || id.starts_with("presence-context:")
@@ -205,7 +208,7 @@ pub fn stored_kind(wire: &serde_json::Value) -> Option<NoticeKind> {
     Some(if kind == NoticeKind::Event && text.starts_with("[Heimdall notice: terminal:") { NoticeKind::Result } else { kind })
 }
 
-/// `[17:52:38 Mic · User] words`: each labelled line of a transcript row gets its clock time.
+/// `[17:52:38 Mic · Toby] words`: each labelled line of a transcript row gets its clock time.
 pub fn timed(labelled: &str, at_ms: u64) -> String {
     stamped(labelled, Some(at_ms))
 }
@@ -223,7 +226,7 @@ pub fn stamped(labelled: &str, at_ms: Option<u64>) -> String {
 }
 
 /// The last thing every start appends (E4.1). Nothing above it is a request.
-/// The start's last line after the user switched relay mode off (bug note 2026-11-08T02-03-47): Heimdall kept running,
+/// The start's last line after Toby switched relay mode off (bug note 2026-11-08T02-03-47): Heimdall kept running,
 /// only the agent changed hands, so "you have just been restarted" was wrong.
 pub fn relay_back_message(at_ms: u64) -> String {
     format!(
@@ -244,7 +247,7 @@ pub struct CatchupLine {
     pub id: String,
     /// When it was heard or queued; `None` when the row never recorded a time (it reads `(earlier)`).
     pub at_ms: Option<u64>,
-    /// Labelled text without its time (`[Mic · User] words`).
+    /// Labelled text without its time (`[Mic · Toby] words`).
     pub text: String,
     /// A spool observation (recorded as supplied once added) rather than a typed message or a notice.
     pub observation: bool,
@@ -332,7 +335,7 @@ pub fn provider_rejection(error: &str, repaired: bool) -> Option<String> {
     if !rejected {
         return None;
     }
-    // Out of credits: a resend fails the same way, and only the user can add credit (E10.6).
+    // Out of credits: a resend fails the same way, and only Toby can add credit (E10.6).
     if lower.contains("credit balance is too low") {
         return Some("Agent couldn't answer: Anthropic credits used up; your words go with the next request".into());
     }
@@ -390,17 +393,21 @@ mod tests {
     #[test]
     fn every_outbox_id_has_its_kind() {
         let k = NoticeKind::classify;
-        assert_eq!(k("ask-1b2c", "Question ask-1b2c: The user clicked Yes. Question: Install?"), NoticeKind::Answer);
-        // The user's pick on an island suggestion card (crates/app/src/suggester.rs): he chose it, so it wakes like an answer.
-        assert_eq!(k("suggest-pick:5f0a", "[Heimdall suggestion, picked by User] Topic: CAD file."), NoticeKind::Answer);
+        assert_eq!(k("ask-1b2c", "Question ask-1b2c: Toby clicked Yes. Question: Install?"), NoticeKind::Answer);
+        // Toby's pick on an island suggestion card (crates/app/src/suggester.rs): he chose it, so it wakes like an answer.
+        assert_eq!(k("suggest-pick:5f0a", "[Heimdall suggestion, picked by Toby] Topic: CAD file."), NoticeKind::Answer);
         assert!(NoticeKind::Answer.wakes());
         assert_eq!(k("fastread-9", "Fast read: read at 390 wpm."), NoticeKind::Context);
-        assert_eq!(k("islands-answer:1f2e", "The user chose Yes on the approval 'Delete old caches'."), NoticeKind::Answer);
-        assert_eq!(k("islands-context:9a8b", "The user ticked 'Arsenal: push' in To do."), NoticeKind::Context);
+        assert_eq!(k("islands-answer:1f2e", "Toby chose Yes on the approval 'Delete old caches'."), NoticeKind::Answer);
+        assert_eq!(k("islands-context:9a8b", "Toby ticked 'Arsenal: push' in To do."), NoticeKind::Context);
         assert_eq!(k("plan-refresh-1792630210300", "Plan: added \u{201c}Arsenal: push branch\u{201d}."), NoticeKind::Context);
         assert!(!NoticeKind::Context.wakes(), "the plan refresher's notice never wakes the agent");
         assert_eq!(k("terminal:t:r:completed", "Worker t run r completed."), NoticeKind::Result);
         assert_eq!(k("terminal:t:r:completed:again", "Task t completed."), NoticeKind::Result);
+        // Integrated review, 15 Dec (crates/t3 told.rs): a turn released at its sub-agent hold limit is progress, an
+        // event with no result directive; a Report Refresh's own turn is context.
+        assert_eq!(k("progress:t:r:completed", "Task t completed. It is still waiting on sub-agent 'A'."), NoticeKind::Event);
+        assert_eq!(k("refresh-turn:t:r:completed", "Task t completed."), NoticeKind::Context);
         assert!(NoticeKind::Result.wakes());
         assert_eq!(NoticeKind::parse(NoticeKind::Result.as_str()), Some(NoticeKind::Result));
         assert_eq!(k("stuck:t:r:a", "Worker t looks stuck."), NoticeKind::Event);
@@ -418,7 +425,7 @@ mod tests {
         assert_eq!(k("w", "Worker monitoring paused"), NoticeKind::Context);
         assert_eq!(k("unheard-speech:1", "Done."), NoticeKind::Context);
         // Scheduled wakes (agent::wakes): their own kind, a wake, whatever the note says.
-        assert_eq!(k("selfwake:wake-3f2a1c", "Scheduled wake wake-3f2a1c: … Your note: ask the user a question"), NoticeKind::Scheduled);
+        assert_eq!(k("selfwake:wake-3f2a1c", "Scheduled wake wake-3f2a1c: … Your note: ask Toby a question"), NoticeKind::Scheduled);
         assert!(NoticeKind::Scheduled.wakes());
         assert_eq!(k(FIRST_RUN, "This is your first run on the user's Mac"), NoticeKind::Scheduled);
         // Bug note 2026-11-10T06-19-44: a completed switch wakes the agent to confirm it, even right after its start.
@@ -428,7 +435,7 @@ mod tests {
     #[test]
     fn lines_carry_clock_times_and_the_restart_message_comes_last() {
         let at = 1_760_801_558_000; // any instant; the label is local time
-        assert_eq!(timed("[Mic · User] hi\n[Discord · Dave] yo", at), format!("[{0} Mic · User] hi\n[{0} Discord · Dave] yo", crate::clock::local_hms(at)));
+        assert_eq!(timed("[Mic · User] hi\n[Discord · Kuba] yo", at), format!("[{0} Mic · User] hi\n[{0} Discord · Kuba] yo", crate::clock::local_hms(at)));
         let mut ctx = StartContext::new(at, Some("Reloaded to pick up new tools".into()));
         ctx.add_lines([
             CatchupLine { id: "b".into(), at_ms: Some(at - 60_000), text: "[Mic · User] second".into(), observation: true },
@@ -441,12 +448,12 @@ mod tests {
         let reason = text.find("Reloaded to pick up new tools").unwrap();
         assert!(text.find("second").unwrap() < reason);
         assert!(text.ends_with(&restart_message(at)), "{text}");
-        assert!(restart_message(at).contains("Don't do anything unless the user talks to you"));
+        assert!(restart_message(at).contains("Don't do anything unless Toby talks to you"));
         assert!(StartContext::new(at, None).text().starts_with("Heimdall, you have just been restarted"));
         // Bug note 2026-11-08T02-03-47: a switch back from the relay is no restart of Heimdall.
         let back = StartContext { relay_back: true, ..StartContext::new(at, None) }.text();
-        assert!(back.starts_with("Heimdall, the user switched you back from the relay") && !back.contains("restarted"), "{back}");
-        assert!(back.ends_with("Don't do anything unless the user talks to you."), "{back}");
+        assert!(back.starts_with("Heimdall, Toby switched you back from the relay") && !back.contains("restarted"), "{back}");
+        assert!(back.ends_with("Don't do anything unless Toby talks to you."), "{back}");
     }
     #[test]
     fn catch_up_keeps_the_newest_lines_within_its_bound() {
@@ -482,7 +489,7 @@ mod tests {
             assert!(provider_rejection(e, false).unwrap().contains("usage limit is used up"), "{e}");
         }
         assert!(!quota_exhausted("429 Rate limit reached for requests") && !quota_exhausted("529 overloaded_error"));
-        assert!(provider_rejection("Stopped by the user", false).is_none());
+        assert!(provider_rejection("Stopped by Toby", false).is_none());
         assert!(provider_rejection("Anthropic did not answer within 120 seconds", false).unwrap().contains("did not start answering in time"));
     }
     #[test]

@@ -7,7 +7,7 @@
     python3 crates/speakers/scripts/fetch_models.py --verify-only  fetch and check the files, cut no clip
 
 The meeting audio and its references are test and scoring data, never a model: a build or a user download needs only
-MODELS (Morgan item 11, 3 Dec: a source build left "30 megabytes of people talking" in models/speakers/). The app
+MODELS (Foster item 11, 3 Dec: a source build left "30 megabytes of people talking" in models/speakers/). The app
 bundle never carries them (scripts/bundle_models.py lists its speaker files by name)."""
 import hashlib, json, shutil, subprocess, sys, urllib.request
 from pathlib import Path

@@ -8,7 +8,7 @@
 //! so it stays still while Spaces slide and draws above them; it never takes the mouse. The drag is taken by a second,
 //! empty window, the catcher, which stays in the ordinary window stack: macOS never offers a drag to a window in a
 //! SkyLight space of a process's own (measured 24 Oct with a live Finder drag: the joined window got no
-//! `draggingEntered:`, the same window outside the space got every callback; the user, 12:26: "There is no animation").
+//! `draggingEntered:`, the same window outside the space got every callback; Toby, 12:26: "There is no animation").
 //! `lab/drop-on-notch-live/` repeats that drag against a replica.
 //!
 //! While the island shows more than the notch (speaking, a line, the conversation) the swell and glow are the island's
@@ -32,6 +32,7 @@
 
 pub(crate) mod check;
 pub(crate) mod pasteboard;
+mod promise;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -153,7 +154,7 @@ impl DragWatch {
     }
 }
 
-/// Bug note 2026-10-28T17-29-59: at 17:29 the user let go of a screenshot and a link over the notch several times and the
+/// Bug note 2026-10-28T17-29-59: at 17:29 Toby let go of a screenshot and a link over the notch several times and the
 /// app got nothing (no `notch_drop` in the journal, no file in the drops folder between 17:20 and 19:12), while the
 /// same process took drops before and after; a drag that died in the drop target left no trace. What the target saw
 /// of one armed drag, said at its end when it was let go over the zone and nothing was taken.
@@ -316,7 +317,7 @@ mod seen_tests {
     }
 
     /// Bug note 2026-11-03T18-33-35: at 18:32:57 and 18:33:16 on 3 Nov, while the agent worked and then showed a
-    /// line, the user let a screenshot go over the notch; the catcher was armed (the line is said only for an armed drag)
+    /// line, Toby let a screenshot go over the notch; the catcher was armed (the line is said only for an armed drag)
     /// but macOS never offered the drag to it. Such a drop is taken from the drag pasteboard at the drag's end.
     #[test]
     fn a_drop_over_the_notch_that_macos_never_offered_is_still_taken() {
@@ -1064,7 +1065,7 @@ impl Target {
         true
     }
 
-    /// A drop on the open pull-down while the user writes in its composer (`drop::route`): its items go into the composer
+    /// A drop on the open pull-down while Toby writes in its composer (`drop::route`): its items go into the composer
     /// and ride with his message; the swell settles and the composer shows them, with no flight into the notch and
     /// no cue. False when the drop goes to the agent as a notch drop.
     fn attach(&mut self, items: &[DropItem], now: f64) -> bool {
@@ -1106,25 +1107,34 @@ impl Target {
             // The swallow plays at once with a stand-in; the message waits for the files.
             self.layers.set_thumb(thumbnail(&[DropItem { kind: DropKind::File, path: None, url: None, text: None }], self.place.display.scale));
             self.motion.dropped(now, p);
+            // The app holds the drop's place now, from its moment, so words he finishes before the files land still
+            // wait for them (`crates/app/src/drop_reserve.rs`). On the next turn of the main queue, never re-entrantly
+            // from inside the drag's callback; the files' `Dropped` is queued after it on the same queue.
+            DispatchQueue::main().exec_async(move || super::island::host::emit(UiAction::DropPromised { at_ms }));
         }
         self.after(now);
-        // One callback per file: a receiver may promise several.
-        let total: usize = promises.iter().map(|r| r.fileNames().count().max(1)).sum();
-        let got: std::sync::Arc<std::sync::Mutex<Vec<Option<PathBuf>>>> = Default::default();
+        // One callback per file, in whatever order they finish: a receiver may promise several. The files go on in
+        // the drag's order, receiver by receiver and by promised name (`promise.rs`), each callback taken once.
+        let names: Vec<Vec<String>> = promises.iter().map(|r| r.fileNames().iter().map(|n| n.to_string()).collect()).collect();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(promise::PromiseOrder::new(names)));
         let queue = self.promise_queue.clone();
         let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
-        for r in promises {
+        for (i, r) in promises.into_iter().enumerate() {
             let got = got.clone();
             let block = block2::RcBlock::new(move |file: std::ptr::NonNull<objc2_foundation::NSURL>, error: *mut objc2_foundation::NSError| {
-                let path = if error.is_null() { unsafe { file.as_ref() }.path().map(|s| PathBuf::from(s.to_string())) } else { None };
-                let mut g = got.lock().unwrap();
-                g.push(path);
-                if g.len() == total {
-                    let files: Vec<PathBuf> = g.iter().flatten().cloned().collect();
+                let at = unsafe { file.as_ref() }.path().map(|s| PathBuf::from(s.to_string())).unwrap_or_default();
+                let arrival = promise::Arrival { at, ok: error.is_null() };
+                // Held only to record; a poisoned lock (a panic in another callback) still keeps what it holds.
+                let done = got.lock().unwrap_or_else(|e| e.into_inner()).arrive(i, arrival);
+                if let Some(files) = done {
                     DispatchQueue::main().exec_async(move || {
                         let items: Vec<DropItem> = files.into_iter().map(|f| DropItem { kind: drop::kind_of(&f, f.is_dir()), path: Some(f), url: None, text: None }).collect();
                         if items.is_empty() {
                             eprintln!("drop: no promised file arrived");
+                            // The held place is let go at once (and said on the island), never left to its limit.
+                            if !to_composer {
+                                super::island::host::emit(UiAction::PromisedFiles(Dropped { items, at_ms }));
+                            }
                             return;
                         }
                         if to_composer {
@@ -1139,7 +1149,8 @@ impl Target {
                             t.confirm = Some((now, CommandCue::Done { id: None, kind: CommandKind::Drop(kind), label }));
                             t.after(now);
                         });
-                        super::island::host::emit(UiAction::Dropped(dropped));
+                        // Only to the place held for this drop (`DropPromised` above), never as a drop of its own.
+                        super::island::host::emit(UiAction::PromisedFiles(dropped));
                     });
                 }
             });
@@ -1227,6 +1238,49 @@ fn make_panel(mtm: MainThreadMarker, sharing: NSWindowSharingType) -> Retained<N
     panel.setLevel(NSMainMenuWindowLevel + 5);
     panel.setCollectionBehavior(overlay_behavior());
     panel
+}
+
+/// Pure clipboard paste decision for the notch composer: returns image attachment items when the pasteboard carries
+/// image file URLs or raw image data (without non-URL plain text), or `None` so normal text paste runs unchanged.
+pub(crate) fn classify_paste_images<F, S>(
+    snap: drop::Snapshot,
+    is_dir: &F,
+    save_fn: &mut S,
+    stamp: &str,
+) -> Option<Vec<DropItem>>
+where
+    F: Fn(&Path) -> bool,
+    S: FnMut(&str, &[u8]) -> Option<PathBuf>,
+{
+    let only = if !snap.files.is_empty() && snap.files.iter().all(|p| drop::kind_of(p, is_dir(p)) == DropKind::Image) {
+        drop::Snapshot { files: snap.files, image: snap.image, ..Default::default() }
+    } else if snap.image.is_some() {
+        let text = snap.text.as_deref().map(str::trim).unwrap_or("");
+        if !text.is_empty() && drop::as_link(text).is_none() {
+            return None;
+        }
+        drop::Snapshot { image: snap.image, ..Default::default() }
+    } else {
+        return None;
+    };
+    let mut items = drop::classify(only, is_dir, save_fn, stamp);
+    items.retain(|i| i.kind == DropKind::Image && i.path.is_some());
+    (!items.is_empty()).then_some(items)
+}
+
+/// Cmd+V in the notch composer: if `pb` holds an image (PNG/TIFF/JPEG/HEIC data or image file URLs), saves/attaches
+/// it through the same composer attachment path as drag-and-drop and returns `true`; returns `false` for normal text.
+pub(crate) fn paste_image(pb: &NSPasteboard) -> bool {
+    let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let stamp = drop::stamp(at_ms);
+    let dir = drop::drops_dir();
+    let access = pasteboard::file_access(pb);
+    let snap = pasteboard::snapshot_with(pb, &access);
+    let items = classify_paste_images(snap, &|p: &Path| p.is_dir(), &mut |name, bytes| save(&dir, name, bytes), &stamp);
+    std::mem::drop(access);
+    let Some(items) = items else { return false };
+    DispatchQueue::main().exec_async(move || super::island::apply(Event::ComposerAttach(items)));
+    true
 }
 
 /// The island's frame changed (`Host::render`). Silently nothing when the drop target is mid-call (it asks the island
@@ -1393,16 +1447,9 @@ fn operation(mask: NSDragOperation) -> NSDragOperation {
     }
 }
 
-/// Whether the notch takes this drag: its source allows a copy or a link, and it is not Heimdall's own invite drag. The invite's PNG
-/// is dragged out to another app (crates/ui/src/mac/friend_invite.rs), so it is not a drop for the notch.
+/// Whether the notch takes this drag: its source allows a copy or a link.
 fn takes(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-    if operation(sender.draggingSourceOperationMask()) == NSDragOperation::None {
-        return false;
-    }
-    let own_invite = sender
-        .draggingSource()
-        .is_some_and(|source| source.class().name().to_str() == Ok("HeimdallInviteQR"));
-    !own_invite
+    operation(sender.draggingSourceOperationMask()) != NSDragOperation::None
 }
 
 /// A drag entered or moved: Copy over the zone (the notch swells), nothing elsewhere.
@@ -1507,3 +1554,78 @@ define_class!(
         }
     }
 );
+
+#[cfg(test)]
+mod paste_image_tests {
+    use super::*;
+    use crate::island::drop::ImageData;
+
+    fn fake_save(name: &str, bytes: &[u8]) -> Option<PathBuf> {
+        (!bytes.is_empty()).then(|| PathBuf::from(format!("/tmp/drops/{name}")))
+    }
+
+    #[test]
+    fn raw_png_clipboard_attaches_image() {
+        let snap = drop::Snapshot {
+            image: Some(ImageData { bytes: vec![0x89, b'P', b'N', b'G'], ext: "png" }),
+            ..Default::default()
+        };
+        let items = classify_paste_images(snap, &|_| false, &mut fake_save, "20261223-221500").expect("should attach");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, DropKind::Image);
+        assert!(items[0].path.as_ref().unwrap().to_string_lossy().ends_with(".png"));
+    }
+
+    #[test]
+    fn image_file_url_attaches_even_when_finder_also_sets_filename_text() {
+        let snap = drop::Snapshot {
+            files: vec![PathBuf::from("/Users/toby/Desktop/shot.png")],
+            text: Some("shot.png".into()),
+            ..Default::default()
+        };
+        let items = classify_paste_images(snap, &|_| false, &mut fake_save, "20261223-221500").expect("should attach");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, DropKind::Image);
+        assert_eq!(items[0].path.as_deref(), Some(Path::new("/Users/toby/Desktop/shot.png")));
+    }
+
+    #[test]
+    fn plain_text_clipboard_falls_through_to_normal_text_paste() {
+        let snap = drop::Snapshot {
+            text: Some("hello world".into()),
+            ..Default::default()
+        };
+        assert!(classify_paste_images(snap, &|_| false, &mut fake_save, "20261223-221500").is_none());
+    }
+
+    #[test]
+    fn mixed_rich_text_and_image_preserves_text_paste() {
+        let snap = drop::Snapshot {
+            text: Some("copied paragraph".into()),
+            image: Some(ImageData { bytes: vec![1, 2, 3], ext: "tiff" }),
+            ..Default::default()
+        };
+        assert!(classify_paste_images(snap, &|_| false, &mut fake_save, "20261223-221500").is_none());
+    }
+
+    #[test]
+    fn browser_copy_image_with_url_text_still_attaches_image() {
+        let snap = drop::Snapshot {
+            text: Some("https://example.com/photo.png".into()),
+            image: Some(ImageData { bytes: vec![1, 2, 3], ext: "png" }),
+            ..Default::default()
+        };
+        let items = classify_paste_images(snap, &|_| false, &mut fake_save, "20261223-221500").expect("should attach");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, DropKind::Image);
+    }
+
+    #[test]
+    fn non_image_file_url_does_not_attach_as_image() {
+        let snap = drop::Snapshot {
+            files: vec![PathBuf::from("/Users/toby/Desktop/notes.txt")],
+            ..Default::default()
+        };
+        assert!(classify_paste_images(snap, &|_| false, &mut fake_save, "20261223-221500").is_none());
+    }
+}

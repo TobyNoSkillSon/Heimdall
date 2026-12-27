@@ -1,6 +1,6 @@
 ---
 name: task-skills
-description: The skills and tools of the agents you start through T3, one line each. Use when writing a brief (name the skill the task should load) and before telling the user a task cannot do something.
+description: Use to one-line index of skills and tools available to delegated T3 tasks; check before briefing or saying a task cannot do something.
 metadata:
   class: public
 ---

@@ -29,7 +29,7 @@ pub fn overlay_behavior() -> objc2_app_kit::NSWindowCollectionBehavior {
     B::CanJoinAllSpaces | B::CanJoinAllApplications | B::Stationary | B::FullScreenAuxiliary | B::IgnoresCycle
 }
 
-/// The display the user is on: the one under the pointer (`NSMouseInRect`'s convention for a point on a shared edge:
+/// The display Toby is on: the one under the pointer (`NSMouseInRect`'s convention for a point on a shared edge:
 /// x in [minX, maxX), y in (minY, maxY]), else the nearest to it. `None` only with no displays.
 pub fn screen_under(frames: &[NSRect], pointer: NSPoint) -> Option<usize> {
     let inside = |r: &NSRect| {

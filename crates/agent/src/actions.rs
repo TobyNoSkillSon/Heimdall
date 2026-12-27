@@ -23,7 +23,7 @@ pub struct AskOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// What the user's click on this option approves that Heimdall's deny list refuses otherwise (`AskGrant`).
+    /// What Toby's click on this option approves that Heimdall's deny list refuses otherwise (`AskGrant`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<AskGrant>,
 }
@@ -57,6 +57,34 @@ pub struct AskGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_transcripts: Option<String>,
     // ---- end night1201 system ----
+    /// One app's entry under one privacy service to reset (bug note 2026-12-12T19-52-07,
+    /// `heimdall_emergency::grants::TccReset`): his click allows exactly `tccutil reset <service> <bundle>`, once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcc_reset: Option<AskTccReset>,
+}
+impl AskGrant {
+    /// The one T3 thread this option's launch agent and privacy reset hold for: each one's own, or `relay` where it names
+    /// none (the schema's rule). Err when they would be two sessions (second review of ba387d292: a launch agent naming
+    /// no thread beside a reset naming thread X was bound to X; `parse_ask` refuses such a card before it is shown).
+    pub fn session(&self, relay: Option<String>) -> Result<Option<String>, String> {
+        let agent = self.launch_agent.as_ref().map(|a| a.thread.clone().or_else(|| relay.clone()));
+        let tcc = self.tcc_reset.as_ref().map(|t| t.thread.clone().or_else(|| relay.clone()));
+        match (agent, tcc) {
+            (Some(a), Some(t)) if a != t => Err(format!("the launch agent holds for {a:?} and the privacy reset for {t:?}: two sessions on one option")),
+            (Some(a), _) => Ok(a),
+            (None, Some(t)) => Ok(t),
+            (None, None) => Ok(relay),
+        }
+    }
+}
+/// A privacy reset on a card (night1213 grant-tcc): the service as tccutil names it, the one app's bundle id, and the
+/// T3 thread that will run it (none: the relay's own, filled in at the click; review of fa3ed5fb3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskTccReset {
+    pub service: String,
+    pub bundle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
 }
 // ---- night1201 system ----
 /// A launch agent on a card: its label, its plist (as the hook keeps it: absolute, normalised) and the T3 thread that
@@ -81,7 +109,7 @@ pub struct AskItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     pub question: String,
-    /// One quiet line under the question: what it decides and what happens next (bug note 2026-11-23T21-16-48: the user
+    /// One quiet line under the question: what it decides and what happens next (bug note 2026-11-23T21-16-48: Toby
     /// answered a card "not important rn" without seeing it decided whether his job answers went out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
@@ -228,7 +256,8 @@ fn grant_lines(g: &AskGrant) -> usize {
     };
     // night1201 system: a launch agent is its label and its plist; the prune one line (two when daily).
     let night1201 = g.launch_agent.as_ref().map_or(0, |a| whole(&a.label) + whole(&a.plist)) + g.prune_transcripts.as_ref().map_or(0, |m| if m == "daily" { 2 } else { 1 });
-    deletes + g.login_items.iter().chain(&g.keychain).map(|s| whole(s)).sum::<usize>() + night1201
+    let tcc = g.tcc_reset.as_ref().map_or(0, |t| whole(&format!("{} for {}", t.service, t.bundle)));
+    deletes + g.login_items.iter().chain(&g.keychain).map(|s| whole(s)).sum::<usize>() + night1201 + tcc
 }
 /// The home folder and the Vault, as the hook reads grants.
 fn grant_roots() -> (std::path::PathBuf, std::path::PathBuf) {
@@ -247,7 +276,7 @@ fn ask_grant(g: &serde_json::Value, field: &str) -> std::result::Result<AskGrant
                 .map(|s| s.as_str().map(|s| s.trim().to_owned()).ok_or(format!("{field}.grant.{key}: text"))).collect(),
         }
     };
-    ensure_str(g.is_object() && g.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "delete" | "folder" | "loginItems" | "keychain" | "launchAgent" | "pruneTranscripts")), format!("{field}.grant: {{delete: [exact paths]}} (with {{folder}} for a batch), {{loginItems: [names]}}, {{keychain: one new file path}}, {{launchAgent: {{label, plist, thread?}}}} and/or {{pruneTranscripts: \"once\" or \"daily\"}}"))?;
+    ensure_str(g.is_object() && g.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "delete" | "folder" | "loginItems" | "keychain" | "launchAgent" | "pruneTranscripts" | "tccReset")), format!("{field}.grant: {{delete: [exact paths]}} (with {{folder}} for a batch), {{loginItems: [names]}}, {{keychain: one new file path}}, {{launchAgent: {{label, plist, thread?}}}}, {{pruneTranscripts: \"once\" or \"daily\"}} and/or {{tccReset: {{service, bundle}}}}"))?;
     let (delete, login_items) = (list("delete")?, list("loginItems")?);
     let folder = match g.get("folder") {
         None | Some(serde_json::Value::Null) => None,
@@ -281,7 +310,24 @@ fn ask_grant(g: &serde_json::Value, field: &str) -> std::result::Result<AskGrant
         },
     };
     // ---- end night1201 system ----
-    ensure_str(!delete.is_empty() || !login_items.is_empty() || keychain.is_some() || launch_agent.is_some() || prune_transcripts.is_some(), format!("{field}.grant: name a path to delete, a login item, a new keychain, a launch agent or the transcript prune"))?;
+    // night1213 grant-tcc: one app's privacy entry, checked as the hook keeps it.
+    let tcc_reset = match g.get("tccReset") {
+        None => None,
+        Some(t) => {
+            ensure_str(t.is_object() && t.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "service" | "bundle" | "thread")), format!("{field}.grant.tccReset: {{service, bundle, thread?}}"))?;
+            let text = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let r = heimdall_emergency::grants::TccReset::new(text("service"), text("bundle")).map_err(|e| format!("{field}.{e}"))?;
+            // Review of fa3ed5fb3: the session it holds for, as a launch agent's (one grant has one session).
+            let thread = Some(text("thread").trim().to_owned()).filter(|t| !t.is_empty());
+            ensure_str(thread.as_ref().is_none_or(|t| t.chars().count() <= 1024 && !t.chars().any(char::is_control)), format!("{field}.grant.tccReset.thread: one T3 thread id"))?;
+            // Second review of ba387d292: an omitted thread is the relay's, so a launch agent with none beside a reset
+            // naming one (or the other way round) is two sessions too (`AskGrant::session`).
+            let agent = launch_agent.as_ref().map(|a| a.thread.as_ref());
+            ensure_str(agent.is_none_or(|a| a == thread.as_ref()), format!("{field}.grant: launchAgent.thread and tccReset.thread name one session (an omitted one is the relay's); ask for each on its own option"))?;
+            Some(AskTccReset { service: r.service, bundle: r.bundle, thread })
+        }
+    };
+    ensure_str(!delete.is_empty() || !login_items.is_empty() || keychain.is_some() || launch_agent.is_some() || prune_transcripts.is_some() || tcc_reset.is_some(), format!("{field}.grant: name a path to delete, a login item, a new keychain, a launch agent, the transcript prune or one app's privacy reset"))?;
     ensure_str(delete.len() <= MAX_PATHS && login_items.len() <= MAX_LOGIN_ITEMS, format!("{field}.grant: at most {MAX_PATHS} paths and {MAX_LOGIN_ITEMS} login items"))?;
     let (home, vault) = grant_roots();
     // Exact paths, at most `MAX_LOOSE` outside a batch of one narrow folder's children (bug note 2026-11-17T12-10-53).
@@ -306,12 +352,12 @@ fn ask_grant(g: &serde_json::Value, field: &str) -> std::result::Result<AskGrant
     }
     let unique = |v: &[String]| v.iter().enumerate().all(|(i, a)| !v[..i].contains(a));
     ensure_str(unique(&delete) && unique(&login_items), format!("{field}.grant: name each path and login item once"))?;
-    Ok(AskGrant { delete, folder, login_items, keychain, launch_agent, prune_transcripts })
+    Ok(AskGrant { delete, folder, login_items, keychain, launch_agent, prune_transcripts, tcc_reset })
 }
 fn ensure_str(ok: bool, why: String) -> std::result::Result<(), String> {
     if ok { Ok(()) } else { Err(why) }
 }
-/// The grants the user's picks on a card make: each picked option that carries one and that his own pointer clicked
+/// The grants Toby's picks on a card make: each picked option that carries one and that his own pointer clicked
 /// (`by_hand`, the island's `click_source`: in both lists), with its question id and label. Typed Other, a key, his
 /// voice, an accessibility press or another process's event never does.
 pub fn card_grants(items: &[AskItem], answers: &[AskAnswer], by_hand: &[AskAnswer]) -> Vec<(String, String, AskGrant)> {
@@ -345,7 +391,7 @@ pub struct Question {
     pub created_ms: u64,
     pub expires_ms: u64,
 }
-/// The user's answer to one question of a card: the labels he picked (one for single select, any for multi-select) and
+/// Toby's answer to one question of a card: the labels he picked (one for single select, any for multi-select) and
 /// his own words under Other.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskAnswer {
@@ -357,14 +403,14 @@ pub struct AskAnswer {
 }
 /// How long an unanswered question stays answerable.
 pub const QUESTION_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
-/// What `ask_answers` stores for a question the user left without a pick when he sent the card.
+/// What `ask_answers` stores for a question Toby left without a pick when he sent the card.
 pub const UNANSWERED: &str = "(unanswered)";
 /// UI owner presents the question's options and calls Actions::answer with the receipt ID and the clicked label.
 /// Harness owner enqueues notices as follow-up prompts, deduplicating their durable ID.
 pub trait ActionSink: Send + Sync {
     fn notice(&self, notice: &Notice, permit: &DeliveryPermit) -> Result<()>;
     fn question(&self, question: &Question, permit: &DeliveryPermit) -> Result<()>;
-    /// The agent closed an open question after the user answered by voice: the card shows `answer` and closes.
+    /// The agent closed an open question after Toby answered by voice: the card shows `answer` and closes.
     fn question_closed(&self, id: &str, answer: &str, permit: &DeliveryPermit) -> Result<()>;
     fn deliver(&self, id: &str, text: &str, permit: &DeliveryPermit) -> Result<()>;
     /// Must wait for Pi's tool-result checkpoint/turn settlement before restarting.
@@ -380,7 +426,7 @@ pub struct Actions {
     /// Confirmation questions only a click answers (`require_click`), with when they stop counting.
     click_only: Mutex<std::collections::HashMap<String, u64>>,
 }
-/// What became of the user's click on a question card.
+/// What became of Toby's click on a question card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clicked {
     /// The agent is resumed with it.
@@ -427,7 +473,7 @@ impl Actions {
         if !db.prepare("PRAGMA table_info(ask_answers)")?.query_map([], |r| r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|n| n == "clicked") {
             db.execute_batch("ALTER TABLE ask_answers ADD COLUMN clicked INTEGER NOT NULL DEFAULT 0")?;
         }
-        // Bug note 2026-11-13T18-04-30: the card as the user clicked it (its questions as JSON), kept after the receipt body
+        // Bug note 2026-11-13T18-04-30: the card as Toby clicked it (its questions as JSON), kept after the receipt body
         // is retired, so a batch archive checks the thread titles it showed (`ask_card`).
         if !db.prepare("PRAGMA table_info(ask_answers)")?.query_map([], |r| r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|n| n == "card") {
             db.execute_batch("ALTER TABLE ask_answers ADD COLUMN card TEXT")?;
@@ -645,7 +691,7 @@ impl Actions {
     fn question_text(items: &[AskItem]) -> String {
         items.iter().map(|i| i.question.as_str()).collect::<Vec<_>>().join("\n")
     }
-    /// The user clicked `choice` on question `id`: the agent is resumed with it, once. A click on a question his voice
+    /// Toby clicked `choice` on question `id`: the agent is resumed with it, once. A click on a question his voice
     /// already closed is dropped (talking "should cancel the question"; a later click is never a
     /// second, contradicting answer).
     pub fn answer(&self, id: &str, choice: &str, permit: &DeliveryPermit) -> Result<Clicked> {
@@ -660,7 +706,7 @@ impl Actions {
         let question_id = Self::items_of(&body)?.first().map_or_else(|| "q1".to_owned(), |q| q.id.clone());
         self.answer_card(id, &[AskAnswer { question_id, labels: vec![choice.to_owned()], other: None }], permit)
     }
-    /// The user answered card `id` (a click, or Send): `answers` holds at most one answer per question, and a question with
+    /// Toby answered card `id` (a click, or Send): `answers` holds at most one answer per question, and a question with
     /// none is delivered as left unanswered (Send works with some answered). The agent is resumed with them, once. Answers on a card his voice already closed are dropped, as clicks are.
     pub fn answer_card(&self, id: &str, answers: &[AskAnswer], permit: &DeliveryPermit) -> Result<Clicked> {
         permit.check()?;
@@ -791,7 +837,7 @@ impl Actions {
         ensure!(out.iter().any(|(_, part)| part.is_some()), "ASK_INCOMPLETE: answer at least one question on the card");
         Ok(out)
     }
-    /// `ask_close`: the agent closes an open question with the user's spoken answer. Nothing is delivered back (the agent
+    /// `ask_close`: the agent closes an open question with Toby's spoken answer. Nothing is delivered back (the agent
     /// already knows); the card shows the answer and closes. Closing twice, or a question already clicked, is fine.
     pub fn close_question(&self, id: &str, answer: &str, permit: &DeliveryPermit) -> Result<String> {
         Ok(match self.close(id, answer, permit)? {
@@ -801,7 +847,7 @@ impl Actions {
         }
         .into())
     }
-    /// Close an open question with the user's words: the agent's `ask_close`, or the host when he spoke to Heimdall while
+    /// Close an open question with Toby's words: the agent's `ask_close`, or the host when he spoke to Heimdall while
     /// the card was up (`Tools::voice_closes`). Only the first close shows; the rest report what happened.
     pub fn close(&self, id: &str, answer: &str, permit: &DeliveryPermit) -> Result<Closed> {
         let sink = self.sink()?;
@@ -827,7 +873,7 @@ impl Actions {
             _ => Ok(Closed::NotOpen),
         }
     }
-    /// A guarded T3 call's confirmation question (`CONFIRM_REQUIRED`): only the user's click approves it, so his voice
+    /// A guarded T3 call's confirmation question (`CONFIRM_REQUIRED`): only Toby's click approves it, so his voice
     /// does not close its card. Remembered for an hour, by its exact words.
     pub fn require_click(&self, question: &str) {
         let now = crate::now_ms();
@@ -845,16 +891,16 @@ impl Actions {
         let now = crate::now_ms();
         self.click_only.lock().unwrap().get(question.trim()).is_some_and(|until| *until > now)
     }
-    /// The question and the user's answer (the clicked label, or his spoken words via `ask_close`), kept after the
+    /// The question and Toby's answer (the clicked label, or his spoken words via `ask_close`), kept after the
     /// receipt body is retired. T3 confirmations check it.
     pub fn ask_answer(&self, id: &str) -> Result<Option<(String, String)>> {
         Ok(self.db.lock().unwrap().query_row("SELECT question,answer FROM ask_answers WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
-    /// The question and the label the user clicked; `None` for an unanswered question or one closed by voice.
+    /// The question and the label Toby clicked; `None` for an unanswered question or one closed by voice.
     pub fn ask_click(&self, id: &str) -> Result<Option<(String, String)>> {
         Ok(self.db.lock().unwrap().query_row("SELECT question,answer FROM ask_answers WHERE id=? AND clicked=1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
-    /// Bug note 2026-11-13T18-04-30: the card the user clicked (its questions, as shown) and when it was asked; `None`
+    /// Bug note 2026-11-13T18-04-30: the card Toby clicked (its questions, as shown) and when it was asked; `None`
     /// unless he answered it by click.
     pub fn ask_card(&self, id: &str) -> Result<Option<(Vec<AskItem>, u64)>> {
         let row: Option<(Option<String>, Option<i64>)> = self.db.lock().unwrap().query_row(
@@ -905,6 +951,13 @@ impl Actions {
             |r| r.get(0),
         )?)
     }
+    /// Reserve a non-repeatable operation before crossing the process boundary.
+    /// A crash or lost response leaves it reserved until the outcome can be inspected.
+    pub fn begin_once(&self, id: &str, permit: &DeliveryPermit) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        permit.with(|| Ok(db.execute("UPDATE receipts SET state='in_flight' WHERE id=? AND state='pending'", [id])? == 1))
+    }
+
     pub fn set_state(&self, id: &str, state: &str, permit: &DeliveryPermit) -> Result<()> {
         permit.with(|| {
             self.db

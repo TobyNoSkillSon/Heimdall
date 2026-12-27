@@ -18,7 +18,7 @@ fn event(j: &Journal, kind: &str, host: u64, payload: serde_json::Value) -> Resu
 fn final_row(db: &rusqlite::Connection, sid: i64, id: &str, start: u64, text: &str) -> Result<()> {
     let words = json!([{"text": text, "start_ns": start, "end_ns": start + S / 2}]);
     db.execute(
-        "INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,?3,'mic','User',?4,?5,?6,?7)",
+        "INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,?2,?3,'mic','Toby',?4,?5,?6,?7)",
         params![sid, id, ((WALL + start) / 1_000_000) as i64, start as i64, (start + S) as i64, text, words.to_string()],
     )?;
     Ok(())

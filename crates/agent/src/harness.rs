@@ -52,15 +52,15 @@ pub trait Harness: Send {
     /// can tell; a start compacts first when its catch-up would pass the threshold (E4.2).
     async fn context_tokens(&mut self) -> Result<Option<(Option<u64>, u64)>> { Ok(None) }
     async fn compact_history(&mut self) -> Result<()> { anyhow::bail!("this agent transport cannot compact") }
-    /// The user's new words can restart the running turn instead of steering it: the turn has neither acted (no tool
+    /// Toby's new words can restart the running turn instead of steering it: the turn has neither acted (no tool
     /// call, none being written) nor replied (no reply written or being written), so one answer can take his earlier
     /// and new words together (night pass H2: a steer waits for the request in flight and then gets an answer of its
     /// own, so a question said twice was answered twice). A cheap check on what the bridge has seen so far.
     fn can_rejoin(&self) -> bool { false }
-    /// Ends the running turn without an answer, so the next input starts it again with everything the user said, if it
+    /// Ends the running turn without an answer, so the next input starts it again with everything Toby said, if it
     /// still has neither acted nor replied once the events already waiting from the transport are taken in (night
     /// review 4: a tool call or reply that started streaming is never cut). Returns whether it ended the turn; when
-    /// not, the user's words steer it. The ended turn's deliveries complete (their words stay in the conversation);
+    /// not, Toby's words steer it. The ended turn's deliveries complete (their words stay in the conversation);
     /// nothing is resent.
     async fn rejoin(&mut self) -> Result<bool> { Ok(false) }
     /// When the provider's prompt cache for this conversation was last written (`maintenance::LastRequest`).
@@ -799,7 +799,7 @@ fn prompt_text(path: &std::path::Path, exe: &std::path::Path) -> Result<String> 
     Ok(PROMPT.into())
 }
 /// Every runtime fill Heimdall's prompt gets, for Pi's launch and the relay (`relay_prompt::text`): the configured names
-/// (Personalise; unchanged for Heimdall and the user), the tool log, the connectors guide, the emergency protocol, the docs
+/// (Personalise; unchanged for Heimdall and Toby), the tool log, the connectors guide, the emergency protocol, the docs
 /// folder, the memory folder, and the taste ledger's path and commands for the profile in `data` (`crate::taste`).
 pub fn fill_prompt(text: &str, exe: &std::path::Path, tool_log: Option<&std::path::Path>, data: Option<&std::path::Path>) -> String {
     fill_paths(&crate::identity::fill(text, &crate::identity::current()), exe, tool_log, data)
@@ -896,7 +896,7 @@ pub fn docs_dir(exe: &std::path::Path) -> PathBuf {
         }
     }
 }
-/// The prompt's name for the agent's quick-access memory folder ("some kind of folder in your own
+/// The prompt's name for the agent's quick-access memory folder (Toby, 8 Nov 06:41: "some kind of folder in your own
 /// files where you can just put things so you can quickly access them"; "you can just do an ls on the folder"). Plain
 /// Markdown notes and a `MEMORY.md` index the agent reads and writes with its file tools; no tool of its own.
 pub const MEMORY_PLACEHOLDER: &str = "HEIMDALL_MEMORY_DIR";
@@ -939,7 +939,7 @@ pub fn compact_command(id: &str) -> Value {
 pub fn marked_prompt(id: &str, text: &str, now_ms: u64) -> String {
     format!("[Heimdall delivery: {id}]\n{}\n{text}", crate::clock::now_line_with(now_ms, turn_context(now_ms).as_deref()))
 }
-/// What the app adds to every delivery's `[Now: …]` line (where the user is and where the reply goes; `app::presence`).
+/// What the app adds to every delivery's `[Now: …]` line (where Toby is and where the reply goes; `app::presence`).
 /// Unset (tests, the public edition, a lab run without a bridge): the line is the date and time alone.
 type TurnContext = Box<dyn Fn(u64) -> Option<String> + Send + Sync>;
 static TURN_CONTEXT: std::sync::OnceLock<TurnContext> = std::sync::OnceLock::new();
@@ -995,9 +995,9 @@ pub struct Pi {
     /// Deliveries of a turn `rejoin` ended: they complete without error when it settles (night pass H2).
     joining: std::collections::HashSet<String>,
     /// The running turn started writing a reply or a tool call (a text or tool-call block streams): it has acted, so
-    /// the user's words steer it instead of restarting it (night review 4).
+    /// Toby's words steer it instead of restarting it (night review 4).
     streamed: bool,
-    /// The user's Stop came during a compaction: the turn stops as the compaction ends, never cutting it.
+    /// Toby's Stop came during a compaction: the turn stops as the compaction ends, never cutting it.
     stop_after_compaction: bool,
     /// The last request that carried the history (`maintenance::LastRequest`); `None` after a compaction.
     last_request: Option<(u64, String, String)>,
@@ -1104,7 +1104,7 @@ impl Pi {
     pub fn compacting(&self) -> bool {
         self.compacting
     }
-    /// A compaction Heimdall asked for, or one Pi reported starting and not yet ending. The user's Stop never cuts it
+    /// A compaction Heimdall asked for, or one Pi reported starting and not yet ending. Toby's Stop never cuts it
     /// (`abort`) and Agent off waits for it (`Process::watch_permit`, the supervisor). A prompt Pi refused as
     /// "compacting" with no compaction seen does not count, so it cannot hold a stop forever.
     pub fn compaction_running(&self) -> bool {
@@ -1335,7 +1335,7 @@ impl Pi {
             && self.completion_receipts.is_empty() && self.completion_deadline.is_none()
             && !self.pending.iter().any(|event| matches!(event, Event::Complete { query: true, .. } | Event::Deferred { .. }))
     }
-    /// Ends the turn so the user's next input restarts it (`Harness::rejoin`), unless it has acted or replied by now.
+    /// Ends the turn so Toby's next input restarts it (`Harness::rejoin`), unless it has acted or replied by now.
     /// Events Pi already wrote are taken in first: the bridge may not have read a tool call or reply that started
     /// streaming (night review 4), and an abort then would cut it. Pi drops an aborted assistant message from the
     /// next request, so the restarted request carries the earlier words and the new ones, and nothing else.
@@ -1357,7 +1357,7 @@ impl Pi {
         let (running_provider, running_model) = self.config.selected_model();
         Some(crate::maintenance::LastRequest { at_ms: *at_ms, same_model: provider.as_str() == running_provider && model.as_str() == running_model })
     }
-    /// The user's Stop. A compaction is never cut ("When the agent is compacting I should not be able to
+    /// Toby's Stop. A compaction is never cut ("When the agent is compacting I should not be able to
     /// interrupt you"; Pi's `abort` would throw the summary away after its input was billed): Heimdall's own compaction
     /// has no turn to stop and runs on, and a turn compacting inside its run stops as the compaction ends (`next`).
     pub async fn abort(&mut self) -> Result<()> {
@@ -1377,7 +1377,7 @@ impl Pi {
         self.control(json!({"type":"clear_queue"})).await?;
         self.control(json!({"type":"abort"})).await?;
         for wake in self.wakes.drain(..) {
-            // An abort ends the turn on purpose (the user's Stop, a reload that aborts, the loop guard): the bridge
+            // An abort ends the turn on purpose (Toby's Stop, a reload that aborts, the loop guard): the bridge
             // settles it and never resends it.
             self.pending.push_back(Event::Other(json!({"type":"heimdall_aborted","id":wake.id,"reason":reason})));
             self.pending.push_back(Event::Complete {
@@ -2004,7 +2004,7 @@ fs.writeFileSync('tool.pid',String(child.pid));setInterval(()=>{},1000);
         pi.shutdown().await.unwrap();
     }
     /// Night audit H8: Agent off waited 5 minutes for a compaction the harness let run 15, so Off cut slow summaries
-    /// the user had paid for. Both read one limit.
+    /// Toby had paid for. Both read one limit.
     #[test]
     fn agent_off_waits_as_long_as_the_harness_lets_a_compaction_run() {
         let d=tempfile::tempdir().unwrap();
@@ -2273,7 +2273,7 @@ fs.writeFileSync('tool.pid',String(child.pid));setInterval(()=>{},1000);
         assert!(dev.ends_with("docs/connectors.md") && dev.is_file(), "{}", dev.display());
         let filled = super::with_connectors_doc(PROMPT, bundled);
         assert!(!filled.contains(super::CONNECTORS_PLACEHOLDER));
-        assert!(filled.contains("read the guide at `/Applications/Heimdall.app/Contents/Resources/docs/connectors.md`"));
+        assert!(filled.contains("follow `/Applications/Heimdall.app/Contents/Resources/docs/connectors.md`"));
     }
     #[tokio::test]
     async fn signed_main_startup_allowance_exceeds_old_helper_deadline() {
@@ -2403,7 +2403,7 @@ else:
 
 /// A settled assistant answer is separate from per-delivery completion and MCP
 /// speech. Keeping it singular prevents merged/steered wakes duplicating a turn.
-/// The reply path (`crate::reply`): the text is what the user hears or reads, and `stop_reason` tells a finished reply
+/// The reply path (`crate::reply`): the text is what Toby hears or reads, and `stop_reason` tells a finished reply
 /// from an aborted or failed one. Every settled reply reports, also with empty text, so the turn's reply state closes.
 fn final_answer_event(message: &Value) -> Option<Event> {
     if message["role"] != "assistant" || !matches!(message["stopReason"].as_str(),Some("stop"|"length"|"error"|"aborted")) {return None;}
@@ -2464,7 +2464,7 @@ mod prompt_source_tests {
         let log = crate::tool_log::path(data);
         let text = super::with_tool_log(prompt, Some(&log));
         assert!(!text.contains(crate::tool_log::PROMPT_PLACEHOLDER));
-        assert!(text.contains("/Users/x/Library/Application Support/Heimdall/logs/tools.log`, newest last"), "{text}");
+        assert!(text.contains("`/Users/x/Library/Application Support/Heimdall/logs/tools.log`"), "{text}");
         assert!(text.contains("/Users/x/Library/Application Support/Heimdall/logs/tools.log.1`"));
         // The owned config logs into its data folder.
         let fixture = super::PiConfig::fixture("/bin/false".into(), "/tmp/s/session.jsonl".into(), "/tmp".into());
@@ -2496,4 +2496,9 @@ mod prompt_source_tests {
         std::fs::write(bundled.join("README.md"), "# Docs\n").unwrap();
         assert_eq!(super::docs_dir(&exe), bundled);
     }
+}
+
+#[test]
+fn worker_updates_survive_a_relay_switch() {
+    assert!(WORKER_PROMPT.contains("Never send an update to a remembered relay thread ID"));
 }

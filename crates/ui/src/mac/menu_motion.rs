@@ -2,7 +2,7 @@
 //! display's rate. AppKit resizes an open menu window through `updateWindowFrameTo:offset:animated:completion:`: either
 //! in one frame, or (`animated` YES) through NSWindow's old blocking resize (`NSMoveHelper`, a nested run loop): measured on 30 Oct,
 //! macOS 27 (lab/menu-motion), a Phonon S disclosure held the main thread for 122 ms with the window 5 pt into its
-//! 24 pt change, then finished in a few frames: the user's "runs in like five frames". Here that call returns at once and
+//! 24 pt change, then finished in a few frames: Toby's "runs in like five frames". Here that call returns at once and
 //! the frame steps on the window's own display link, each step through AppKit's own unanimated update (which lays the
 //! rows out for that frame), the completion run with the last one. A window not on screen (a menu's first placement)
 //! or a move without a new size goes straight through. Nothing runs at rest: the link exists only while a resize is under way.
@@ -179,7 +179,7 @@ fn original(window: &NSWindow, frame: NSRect, offset: NSPoint, completion: Optio
 /// One step of a resize as the window shows it: AppKit's own unanimated update to `frame`, then the menu's content laid
 /// out for that frame.
 ///
-/// "it's still jumping like a motherfucker". Archive footage of 22:00:30–22:01:50 (5 fps): at rest
+/// Toby, 3 Dec 22:01: "it's still jumping like a motherfucker". Archive footage of 22:00:30–22:01:50 (5 fps): at rest
 /// the menu sits right, but every frame caught inside a header press shows the whole content, tiles included, moved
 /// with the window's bottom edge: down by the height grown so far on an open (an empty band over the tiles), up on a
 /// fold (the tiles cut off), then back at the end. AppKit's `-[NSPopupMenuWindow updateWindowFrameTo:offset:animated:
@@ -242,7 +242,7 @@ fn settle(window: &NSWindow) -> Option<NSRect> {
     })?;
     unsafe { let _: () = msg_send![&*r.link, invalidate]; }
     if let Some(rows) = &r.rows { rows.clear(); }
-    let at = window.frame();
+    let at = super::submenus_left::status_frame(window, window.frame());
     original(window, at, r.offset, r.completion.as_deref());
     for c in &r.more { original(window, at, r.offset, Some(c)); }
     Some(at)
@@ -251,8 +251,15 @@ fn settle(window: &NSWindow) -> Option<NSRect> {
 unsafe extern "C-unwind" fn update(this: &NSWindow, cmd: Sel, frame: NSRect, offset: NSPoint, animated: Bool, completion: *mut AnyObject) {
     let _ = animated;
     let Some(old) = UPDATE.get() else { return };
-    let from = this.frame();
+    let from = super::submenus_left::status_frame(this, this.frame());
     let ticker = MainThreadMarker::new().map(|mtm| TICKER.with(|t| t.get_or_init(|| unsafe { msg_send![Ticker::alloc(mtm), init] }).clone()));
+    // Only the status menu announces section changes. The state may be
+    // borrowed during a header press, so anchor its resize target here too.
+    let mut frame = super::submenus_left::status_frame(this, frame);
+    if from.size.width >= super::controls::TILE_ROW_WIDTH && super::submenus_left::is_status_window(this) {
+        // Prevent width-creep on expand/collapse: keep the status menu pinned to its initial width.
+        frame.size.width = frame.size.width.min(from.size.width);
+    }
     // A menu already on screen changing size animates, whichever way AppKit asked (it snaps some changes and runs the
     // blocking resize for others, 30 Oct); its first placement and a move without a new size go straight through.
     let resized = (from.size.width - frame.size.width).abs() >= 0.5 || (from.size.height - frame.size.height).abs() >= 0.5;
@@ -341,6 +348,11 @@ fn tick(link: &AnyObject) {
         return;
     };
     if let Some(link) = finished { unsafe { let _: () = msg_send![&*link, invalidate]; } }
+    let mut frame = super::submenus_left::status_frame(&window, frame);
+    let cur_w = window.frame().size.width;
+    if cur_w >= super::controls::TILE_ROW_WIDTH && super::submenus_left::is_status_window(&window) {
+        frame.size.width = frame.size.width.min(cur_w);
+    }
     original(&window, frame, offset, completion.flatten().as_deref());
     // The retargeting requests' completions, at the frame already reached (no new size, no layout).
     for c in more { original(&window, frame, offset, Some(&c)); }
@@ -867,7 +879,7 @@ mod tests {
 
     fn top(r: NSRect) -> f64 { r.origin.y + r.size.height }
 
-    /// The whole menu moved up and down as its sections opened. A menu hangs from the menu bar: in
+    /// Toby, 27 Nov 16:02: the whole menu moved up and down as its sections opened. A menu hangs from the menu bar: in
     /// every step of an open, a fold and the switches between them its top edge stays exactly where it is, on a whole
     /// point or a half one (a 2x display places windows on half points; rounding origin and height apart stepped such a
     /// top half a point at the first frame and back at the last).
@@ -970,7 +982,7 @@ mod tests {
         }
     }
 
-    /// "it's still jumping". The menu's frame and its content's place recorded at every 120 Hz step
+    /// Toby, 3 Dec 22:01: "it's still jumping". The menu's frame and its content's place recorded at every 120 Hz step
     /// of its first placement, an Agent section opening (+148 pt, measured from the footage), a fold, and a press
     /// during a motion: the content's top stays on the window's top edge in every frame, so nothing above the
     /// pressed header moves. Without the menu's own layout each step (as AppKit leaves a status item's menu), the content
@@ -1014,6 +1026,40 @@ mod tests {
             if !lays_out {
                 // The jump the footage showed, reproduced: the content moved by most of a section's height mid-press.
                 assert!(worst > 100.0, "without the layout the content rides on the bottom edge: worst {worst}");
+            }
+        }
+    }
+    /// 15 Dec 2026 screenshot (`fec2a013`): expanding Personalisation (694 -> 823 pt) and folding it back on a 2x
+    /// notched display (whole-point 1084.0 and half-point 1079.5 bar ceilings) keeps the menu's top edge pinned at
+    /// every 120 Hz step even when AppKit initially requests a 16 pt detached target frame.
+    #[test]
+    fn personalisation_expand_and_fold_hold_the_bar_ceiling_on_every_step() {
+        use super::super::submenus_left::{place_status_for_screens, DisplayGeometry};
+        let t0 = Instant::now();
+        let at = |ms: f64| t0 + std::time::Duration::from_secs_f64(ms / 1000.0);
+        for (ceiling, safe_top) in [(1084.0, 32.0), (1079.5, 37.5)] {
+            let mbp = DisplayGeometry {
+                frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1728.0, 1117.0)),
+                visible: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1728.0, ceiling)),
+                safe_top,
+                scale: 2.0,
+            };
+            let btn = NSRect::new(NSPoint::new(1220.0, ceiling), NSSize::new(40.0, 1117.0 - ceiling));
+            let folded = hung(ceiling, 694.0);
+            let detached_expand = NSRect::new(NSPoint::new(1204.0, ceiling - 16.0 - 823.0), NSSize::new(312.0, 823.0));
+            let anchored_expand = place_status_for_screens(detached_expand, Some(btn), &[mbp], Some(mbp), Some(mbp));
+            assert_eq!(top(anchored_expand), ceiling);
+            assert_eq!(anchored_expand.origin.x, 1204.0);
+
+            for (from, to) in [(folded, anchored_expand), (anchored_expand, folded)] {
+                let course = Course { from, to, start: t0 };
+                for i in 0..=30 {
+                    let (step_frame, _) = course.at(at(i as f64 * 8.33));
+                    let checked = place_status_for_screens(step_frame, Some(btn), &[mbp], Some(mbp), Some(mbp));
+                    assert_eq!(top(step_frame), ceiling, "ceiling {ceiling} step {i}: {step_frame:?}");
+                    assert_eq!(top(checked), ceiling, "ceiling {ceiling} checked step {i}: {checked:?}");
+                    assert_eq!(step_frame.origin.x, 1204.0, "ceiling {ceiling} step {i}: x drifted");
+                }
             }
         }
     }

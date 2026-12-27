@@ -1,5 +1,5 @@
 //! `heimdall-ui-demo --island <dir>`: the island checked in process, offscreen. Stills of every gallery card's
-//! states over the user's desktop crop (`island-<card>-<n>.png`); the windows' properties; clicks through the real event
+//! states over Toby's desktop crop (`island-<card>-<n>.png`); the windows' properties; clicks through the real event
 //! path (synthetic `NSEvent`s sent to the click target's window: AppKit's own dispatch, the island's own `hit`); and
 //! the cost at rest, measured. Nothing reaches the screen: the island's windows are never ordered in (the overlay
 //! space check orders in one invisible stand-in parked far off every display).
@@ -134,7 +134,7 @@ fn pull_down(c: &mut Checks) {
     advance(0.1);
     super::apply(Event::SpokenText(Some("The build is green.".into())));
     advance(0.6);
-    super::apply(Event::SpokenText(Some("Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.".into())));
+    super::apply(Event::SpokenText(Some("Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.".into())));
     advance(1.0);
     let both = with_host(|h| h.island.spoken().len()).unwrap_or(0);
     c.check(both == 2, "while speaking the island holds both sentences, the second added to the first");
@@ -230,7 +230,7 @@ fn open_chat(c: &mut Checks, dir: &Path, mtm: MainThreadMarker) {
     c.check(placed, "its composer is placed");
     let editing = field.as_ref().is_some_and(|f| f.currentEditor().is_some());
     let responder = control.firstResponder().is_some_and(|r| field.as_ref().and_then(|f| f.currentEditor()).is_some_and(|e| std::ptr::eq(&*r as *const _ as *const u8, &*e as *const _ as *const u8)));
-    c.check(editing && responder, "⌃⌘H: the composer is the click target's first responder (User types at once)");
+    c.check(editing && responder, "⌃⌘H: the composer is the click target's first responder (Toby types at once)");
     c.check(field.as_ref().is_some_and(|f| f.placeholderString().is_none_or(|p| p.to_string().is_empty())), "the composer's native field draws no placeholder (the island draws the one)");
     let drawn = with_host(|h| h.island.frame(h.clock.unwrap_or(0.0)).slots.iter().filter(|s| matches!(&*s.content, crate::island::object::Content::Text { lines, .. } if lines.iter().any(|l| *l == crate::island::object::composer_placeholder()))).count()).unwrap_or(0);
     c.check(drawn == 1, &format!("one drawn placeholder ({drawn})"));
@@ -267,7 +267,7 @@ fn open_chat(c: &mut Checks, dir: &Path, mtm: MainThreadMarker) {
     advance(0.3);
     let shown = field.as_ref().map(|f| f.stringValue().to_string()).unwrap_or_default();
     c.check(shown.is_empty() && placeholders() == 1, &format!("backspaced empty ({shown:?}): the placeholder is back"));
-    let long = "what are we running on the gpu that is almost all the time at sixty percent, and can we stop it while I am on a call with Dave";
+    let long = "what are we running on the gpu that is almost all the time at sixty percent, and can we stop it while I am on a call with Kuba";
     type_in(&field, long, true);
     advance(0.5);
     c.check(composite(&dir.join("island-composer-long-2x.png"), Some(4.0)), "a long message in the composer rendered at 2x");
@@ -293,7 +293,7 @@ fn open_chat(c: &mut Checks, dir: &Path, mtm: MainThreadMarker) {
 /// Bug note 2026-11-10T16-30-03 ("copy paste doesn't work"): ⌘V, ⌘A, ⌘X, ⌘Z and ⇧⌘Z in the focused composer, sent as
 /// AppKit sends a key equivalent to the key window (`performKeyEquivalent:` on the click target; the window is never
 /// key offscreen, so the check calls it as `NSApplication` would). A named lab pasteboard stands in for the general one
-/// (`copy::set_check_pasteboard`): the user's clipboard is never touched.
+/// (`copy::set_check_pasteboard`): Toby's clipboard is never touched.
 fn edit_keys(c: &mut Checks, mtm: MainThreadMarker) {
     use crate::island::object::Class;
     use objc2_app_kit::NSPasteboard;
@@ -472,7 +472,7 @@ pub(crate) fn type_in(field: &Option<Retained<objc2_app_kit::NSTextField>>, text
     spin(0.0);
 }
 
-/// The island as the user sees it: its drawing with the click target's native views (the composer's field, the typed
+/// The island as Toby sees it: its drawing with the click target's native views (the composer's field, the typed
 /// text and the caret) drawn over it in place, at the display's scale. `zoom`: only the composer, at that scale
 /// (4 on a 2x display: the field at twice its real size).
 pub(crate) fn composite(path: &Path, zoom: Option<f64>) -> bool {
@@ -513,7 +513,7 @@ fn notes_fit(c: &mut Checks) {
     let (scale, room) = with_host(|h| (h.place.display.scale, crate::island::object::note_max_w(&h.place.display))).unwrap_or((2.0, 600.0));
     let short = super::raster::note(&Detail::Text("Saved.".into()), false, room, scale).map(|d| d.w);
     c.check(short.is_some_and(|w| w < 120.0), &format!("a short text note is drawn as wide as its text ({short:?} of {room})"));
-    let long = super::raster::note(&Detail::Text("The build is green, the audio fix from Dave is in, and the old build stays as the rollback until tomorrow.".into()), false, room, scale).map(|d| d.w);
+    let long = super::raster::note(&Detail::Text("The build is green, the audio fix from Kuba is in, and the old build stays as the rollback until tomorrow.".into()), false, room, scale).map(|d| d.w);
     c.check(long.is_some_and(|w| w > 300.0 && w <= 420.0), &format!("a long text note wraps at the reply's width ({long:?})"));
     let small = super::raster::note(&Detail::Table { headers: vec!["Run".into(), "Time".into()], rows: vec![vec!["a".into(), "1".into()]] }, false, room, scale).map(|d| d.w);
     c.check(small.is_some_and(|w| w < 160.0), &format!("a small table is as wide as its columns ({small:?})"));
@@ -798,7 +798,7 @@ pub(crate) fn render_relay_activity(dir: &Path) -> Vec<String> {
     const REPLY: &str = "Green: 412 tests passed. A worker is fixing the slow one; I'll tell you when it lands.";
     let row = |k: u64, kind: ChatKind| ChatEntry { at_ms: 1_792_780_000_000 + k * 1000, kind };
     let earlier = vec![
-        row(0, ChatKind::User("What did Dave push this morning?".into())),
+        row(0, ChatKind::User("What did Kuba push this morning?".into())),
         row(1, ChatKind::Heimdall { text: "The audio fix for the call recorder. The old build stays as the rollback.".into(), heard: Heard::Whole }),
         row(2, ChatKind::User("Is the build green?".into())),
     ];
@@ -835,7 +835,7 @@ pub(crate) fn render_relay_activity(dir: &Path) -> Vec<String> {
     c.failed
 }
 
-/// `heimdall-ui-demo --recovery-countdown <dir>`: the quota recovery card, four choices and its
+/// `heimdall-ui-demo --recovery-countdown <dir>` (Toby, 30 Oct 06:30): the quota recovery card, four choices and its
 /// countdown, offscreen at real size: at 0:47 (13 s into its minute), at 0:00 (still open, the controller's to close),
 /// and the same card without a countdown, as every other card looks. Returns the failures.
 pub(crate) fn render_recovery_countdown(dir: &Path) -> Vec<String> {
@@ -1001,7 +1001,7 @@ pub(crate) fn render_composer(dir: &Path) -> Vec<String> {
     advance(0.1);
     super::apply(Event::SpokenText(Some("The build is green.".into())));
     advance(0.6);
-    super::apply(Event::SpokenText(Some("Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.".into())));
+    super::apply(Event::SpokenText(Some("Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.".into())));
     advance(1.0);
     super::apply(Event::Speaking(false));
     advance(2.0);

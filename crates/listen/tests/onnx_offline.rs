@@ -1,6 +1,5 @@
 use listen::onnx::{Silero, SmartTurn, VadState};
 #[test]
-#[ignore = "needs the .wav audio fixtures that are not in the public repository"]
 fn recurrent_states_are_independent_and_turn_uses_whisper() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let path = root.join("silero/silero_vad.onnx");

@@ -1,4 +1,4 @@
-//! What the viewer's drag handle and copy button hand to another app ("something at the top that I can
+//! What the viewer's drag handle and copy button hand to another app (Toby 2 Nov: "something at the top that I can
 //! drag into a chat, which copies the entire file, so I can send the report to someone else"; 21 Nov: "All of the
 //! reports should have everything in it, and when they click the copy button on the report island, then it should be
 //! just copied and be able to send to someone"). Any file goes as it is; an HTML page goes as ONE self-contained copy
@@ -16,15 +16,15 @@
 //!   scripts that answers those loads from the map. A `fetch` gets a real `Response`, so JSON and CSV work from disk in
 //!   Safari and Chrome alike (Chrome refuses `fetch` of `file://` even on the original page).
 //!
-//! Bounds: only what the viewer itself may read (`scope`: the page's folder, or the Work for a Work page) is carried,
-//! so the copy holds what the user saw and nothing from elsewhere on the Mac. Nothing hidden on the way is ever carried
+//! Bounds: only what the viewer itself may read (`scope`: the page's folder, or the Vault for a Vault page) is carried,
+//! so the copy holds what Toby saw and nothing from elsewhere on the Mac. Nothing hidden on the way is ever carried
 //! (`.ssh/`, `.env`, any dot-folder: review 2 Nov), in the page's own folder or outside it. Each element takes only its own kind of file (an image only an image, a script only JavaScript), and a
 //! script's literals only media, fonts, styles, scripts and data, so a page cannot smuggle a key or a document out.
-//! A folder that is nobody's report (the home folder, the Work, a folder directly in either, `~/Library`, an app's
+//! A folder that is nobody's report (the home folder, the Vault, a folder directly in either, `~/Library`, an app's
 //! data) is not bundled at all, and nothing named or holding a secret is ever carried (`share_bounds`, review 22 Nov
 //! B4).
 //!
-//! The Work is wide and the copy leaves the Mac (the viewer's offline rule, review 20 Nov S4, must not get a way out
+//! The Vault is wide and the copy leaves the Mac (the viewer's offline rule, review 20 Nov S4, must not get a way out
 //! through a copy): scripts, documents and data (JavaScript, JSON, CSV, text, PDF, pages) come from a report's own
 //! folder and the sidecar folders beside it (`../data/`), from a folder that holds many reports only when they are
 //! the page's own by name, and never through a symlink out of the page's folder; pictures, audio and video only from

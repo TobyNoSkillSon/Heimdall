@@ -1,4 +1,4 @@
-//! A drop on the open pull-down (30 Oct 03:00, the user: "dropping should attach to the message being typed (or send it,
+//! A drop on the open pull-down (30 Oct 03:00, Toby: "dropping should attach to the message being typed (or send it,
 //! like a notch drop)"): `Island::drop_route`, `Event::ComposerAttach`, the composer's thumbnails and their remove
 //! badges, and the send that carries them.
 
@@ -32,6 +32,7 @@ fn open(i: &mut Island) {
     i.apply(Event::OpenChat, 0.0);
     i.apply(Event::Tick, 1.0);
     assert_eq!(i.class(), Class::Reply);
+    assert_eq!(i.take_outputs(), vec![Output::NotchOpened(None)]);
 }
 
 #[test]

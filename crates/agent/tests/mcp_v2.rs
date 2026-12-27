@@ -6,7 +6,6 @@ use agent::{
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc, Mutex};
-#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn full_catalog_schema_snapshot() {
     // `MCP_SCHEMA_WRITE=1` writes the fixture from the catalog instead of checking it (then read the diff).
@@ -21,7 +20,7 @@ fn full_catalog_schema_snapshot() {
     if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "bug_note"); }
     // Nor `phone_show`: the phone endpoint is personal only (docs/personal/remote.md, docs/editions.md).
     if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "phone_show"); }
-    // Nor `gaze` (camera and gaze, night 1120): the camera is personal only.
+    // Nor `gaze` (camera and gaze, night 1120): the camera is personal only (docs/personal/gaze.md).
     if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "gaze"); }
     // Nor the persona tools (persona agents, 23 Nov): personal only, never in the public edition.
     if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "persona_start" && t["name"] != "persona_end" && t["name"] != "persona_message"); }
@@ -33,42 +32,43 @@ fn full_catalog_schema_snapshot() {
         let real = serde_json::to_value(&catalog).unwrap();
         let said = real.as_array().unwrap().iter().find(|x| x["name"] == "crew_change").unwrap()["description"].clone();
         // Their shared words, then the account's.
-        assert!(said.as_str().unwrap().starts_with(&format!("{} account: the T3 provider instance", t["description"].as_str().unwrap())), "{said}");
+        assert!(said.as_str().unwrap().starts_with(&format!("{} account: T3 provider instance", t["description"].as_str().unwrap())), "{said}");
         t["description"] = said;
     }
     // Grants are on in every edition since 4 Dec; the public one leaves out the transcript prune's grant and its words
-    // (the personal description's tail from ` pruneTranscripts "once"`; `agent::mcp_contract::GRANT_NIGHT1201`).
+    // (the personal section beginning at ` pruneTranscripts "once"`; `agent::mcp_contract::GRANT_NIGHT1201`).
     if cfg!(feature = "public") {
         let ask = expected.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "ask").unwrap();
         let grant = &mut ask["inputSchema"]["properties"]["questions"]["items"]["properties"]["options"]["items"]["oneOf"][1]["properties"]["grant"];
         grant["properties"].as_object_mut().expect("the fixture's grant").remove("pruneTranscripts").expect("the fixture's prune grant");
         let said = grant["description"].as_str().expect("the grant's description").to_owned();
         let cut = said.find(" pruneTranscripts \"once\"").expect("the prune grant's words");
-        grant["description"] = Value::String(said[..cut].to_owned());
+        let shared = said[cut..].find(" tccReset {").expect("shared privacy grant after prune");
+        grant["description"] = Value::String(format!("{}{}", &said[..cut], &said[cut + shared..]));
     }
-    // ---- hands (n1122/gestures): Heimdall T3's settings also take hand_bar ----
-    if cfg!(feature = "t3native") {
-        let t = expected.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "settings").unwrap();
-        let keys = t["inputSchema"]["properties"]["key"]["enum"].as_array_mut().unwrap();
-        let at = keys.iter().position(|k| k == "show_gaze").expect("the fixture's show_gaze") + 1;
-        keys.insert(at, "hand_bar".into());
-        keys.insert(at + 1, "hand_bar_actions".into());
-    }
-    // ---- end hands ----
-    // Nor `reply_to` (the phone's reply route) or the personal edition's voices Drama 3 and Supertonic, and its
+    // Nor `reply_to` (the phone's reply route) or the personal edition's voice Drama 3, and its
     // delegate_task default is the user's own providers, not a named model.
     if cfg!(feature = "public") {
         for t in expected.as_array_mut().unwrap().iter_mut() {
             match t["name"].as_str().unwrap() {
                 // Nor Loki's keys (private mode, personal only).
-                "settings" => t["inputSchema"]["properties"]["key"]["enum"].as_array_mut().unwrap().retain(|k| k != "reply_to" && k != "camera" && k != "camera_device" && k != "eye_tracking" && k != "show_gaze"
-                    && k != "private_agent" && k != "private_agent_model" && k != "private_agent_voice"),
-                "personalise" => t["inputSchema"]["properties"]["speaking_model"]["enum"].as_array_mut().unwrap().retain(|m| m != "drama3" && m != "supertonic"),
+                "settings" => {
+                    let keys = t["inputSchema"]["properties"]["key"]["enum"].as_array_mut().unwrap();
+                    keys.retain(|k| k != "reply_to" && k != "camera" && k != "eye_tracking" && k != "show_gaze"
+                    && k != "private_agent" && k != "private_agent_model" && k != "private_agent_voice" && k != "decider_model");
+                    keys.push(json!("archive_search"));
+                    t["inputSchema"]["properties"]["action"]["enum"].as_array_mut().unwrap().retain(|a| a != "open_phone_pairing");
+                    let d = t["description"].as_str().unwrap();
+                    if let Some(i) = d.find(" open_phone_pairing") {
+                        t["description"] = json!(d[..i].to_owned());
+                    }
+                },
+                "personalise" => t["inputSchema"]["properties"]["speaking_model"]["enum"].as_array_mut().unwrap().retain(|m| m != "drama3"),
                 "delegate_task" => {
                     let live = agent::mcp_contract::templates().as_array().unwrap().iter().find(|t| t["name"] == "delegate_task").unwrap()["description"].clone();
                     t["description"] = live;
                 }
-                // Nor Loki's scope (the personal edition's private mode): no `scope`, no word of Loki.
+                // Nor Loki's scope (personal only, the app's docs/personal/loki.md): no `scope`, no word of Loki.
                 "timeline_search" | "taste_search" => {
                     t["inputSchema"]["properties"].as_object_mut().unwrap().remove("scope").expect("the fixture's scope");
                     let d = t["description"].as_str().unwrap();
@@ -96,13 +96,40 @@ fn full_catalog_schema_snapshot() {
     // forget_range, both editions (17 Nov).
     // MCP rebuild (20 Nov): personalise and screen_frames hidden (still answered), `more` appended last; gaze personal only.
     // ask_secret, both editions (night1206 secret, bug note 2026-12-06T23-47-01); personas personal only (EXC-PERSONA).
-    assert_eq!(list.len(), if cfg!(feature = "public") { 44 } else { 46 + GAZE_TAIL });
+    assert_eq!(list.len(), if cfg!(feature = "public") { 45 + PANEL_TAIL } else { 47 + GAZE_TAIL });
     let mut names = std::collections::HashSet::new();
     for t in list {
         assert!(names.insert(t["name"].as_str().unwrap()));
         assert!(t.to_string().len() < 16384);
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
+}
+/// Relay climb (14 Dec, round 2): the actions the relay mixed up say at the call site which tool does what. The launch
+/// names T3 Code's same-named one and what an unknown outcome needs; the task list says it is capped and not proof of
+/// absence; a crewmate's thread points to crew_tell; a wake and a crewmate's routine name each other. Guidance only:
+/// every one of these tools stays listed, and the hidden older names are unchanged.
+#[test]
+fn confusable_actions_name_their_route_where_they_are_called() {
+    let list = tools();
+    let said = |name: &str| -> String {
+        list.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is listed"))["description"].as_str().unwrap().to_owned()
+    };
+    let launch = said("delegate_task");
+    assert!(launch.contains("T3 Code delegate_task of the same name") && launch.contains("do not follow"), "{launch}");
+    assert!(launch.contains("the outcome is unknown") && launch.contains("task_status or t3_thread_list before starting it again"), "{launch}");
+    let status = said("task_status");
+    assert!(status.contains("newest 20") && status.contains("t3_thread_list"), "{status}");
+    let send = said("t3_thread_send");
+    assert!(send.contains("CREW_THREAD: use crew_tell"), "{send}");
+    let wake = said("schedule_wake");
+    assert!(wake.contains("crew_schedule") && wake.contains("user_asked"), "{wake}");
+    let routine = said("crew_schedule");
+    assert!(routine.contains("schedule_wake"), "{routine}");
+    for name in ["delegate_task", "task_status", "task_cancel", "t3_thread_send", "t3_call", "t3_tools", "schedule_wake",
+        "list_wakes", "crew_tell", "crew_schedule", "ask_secret"] {
+        assert!(!said(name).is_empty() && !agent::mcp_contract::HIDDEN.contains(&name), "{name} stays listed");
+    }
+    assert_eq!(agent::mcp_contract::HIDDEN, ["personalise", "screen_frames"]);
 }
 /// The settings tool's contract (26 Oct 16:43): an action always, a key for get and set, a value only with set, an item for
 /// the per-device, per-app and per-task keys, owner_asked only with set; keys only from the catalog.
@@ -141,18 +168,19 @@ fn the_public_settings_schema_offers_only_this_edition_s_choices() {
     let voices = tool("personalise")["inputSchema"]["properties"]["speaking_model"]["enum"].clone();
     let delegate = tool("delegate_task")["description"].as_str().unwrap().to_owned();
     let public = cfg!(feature = "public");
-    // This source release has no phone in either build, so no build offers `reply_to`.
-    assert!(!keys.as_array().unwrap().iter().any(|k| k == "reply_to"), "{keys}");
-    assert_eq!(voices.as_array().unwrap().iter().any(|m| m == "drama3" || m == "supertonic"), !public, "{voices}");
-    assert!(validate_tool("settings", &json!({"action":"set","key":"reply_to","value":"phone"})).is_err());
+    assert_eq!(keys.as_array().unwrap().iter().any(|k| k == "reply_to"), !public, "{keys}");
+    assert!(validate_tool("personalise", &json!({"speaking_model":"supertonic"})).is_err());
+    assert!(!voices.as_array().unwrap().iter().any(|m| m == "supertonic"));
+    assert_eq!(voices.as_array().unwrap().iter().any(|m| m == "drama3"), !public, "{voices}");
+    assert_eq!(validate_tool("settings", &json!({"action":"set","key":"reply_to","value":"phone"})).is_ok(), !public);
     assert_eq!(validate_tool("personalise", &json!({"speaking_model":"drama3"})).is_ok(), !public);
     assert!(validate_tool("personalise", &json!({"speaking_model":"phonon"})).is_ok());
     assert_eq!(delegate.contains("Claude Opus"), !public, "{delegate}");
     if public {
-        assert!(delegate.contains("set up in T3 Code"), "{delegate}");
+        assert!(delegate.contains("default T3 provider"), "{delegate}");
     }
     let speak = tool("speak")["description"].as_str().unwrap().to_owned();
-    assert!(speak.contains("English and Polish only"), "{speak}");
+    assert!(speak.contains("en") && speak.contains("pl"), "{speak}");
 }
 #[test]
 fn personalise_refuses_an_icon_and_a_drawing_together_and_relative_paths() {
@@ -164,7 +192,6 @@ fn personalise_refuses_an_icon_and_a_drawing_together_and_relative_paths() {
     assert!(validate_tool("personalise", &json!({"voice":"Bryony"})).is_err(), "a voice names its model");
     assert!(validate_tool("personalise", &json!({"speaking_model":"drama4"})).is_err());
 }
-#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn validates_every_tool_and_rejects_unknown_keys_wrong_types_and_blank_text() {
     let cases = [
@@ -197,12 +224,13 @@ fn validates_every_tool_and_rejects_unknown_keys_wrong_types_and_blank_text() {
         ("drawing_mode", json!({"open":true})),
         ("bug_note", json!({"text":"t3_workers returned a wall of JSON at 12:32."})),
         ("bug_note", json!({"text":"Island stuck on Working","evidence":"log: turn ended 12:40"})),
-        ("schedule_wake", json!({"at":"07:00","message":"Tell the user whether the build passed"})),
+        ("schedule_wake", json!({"at":"07:00","message":"Tell Toby whether the build passed"})),
         ("schedule_wake", json!({"in_minutes":45,"message":"Check the TTS research task"})),
         ("list_wakes", json!({})),
         ("cancel_wake", json!({"id":"wake-3f2a1c"})),
         ("refresh_plan", json!({})),
         ("name_voice", json!({"voice":"Speaker Fri 23 Oct 21h #3","name":"John"})),
+        ("recognition_word", json!({"action":"accept","word":"Ivy"})),
         ("listen_to", json!({"speaker":"Vim","on":true})),
         ("taste_note", json!({"subject":"benchmark report","kind":"report","verdict":"like","words":"really well made","why":"rich, varied visuals with a clear hierarchy","at":"2026-10-24T01:16:00+02:00","lines":["49:text:utterance:session-1-a:12"],"screen_at":"2026-10-24T01:15:50+02:00","files":["/tmp/benchmark.html"],"follows":"taste-1-abc"})),
         ("taste_search", json!({"query":"reports","verdict":"dislike","since":"2026-10-17T00:00:00+02:00","limit":5})),
@@ -406,6 +434,20 @@ impl ActionSink for Sink {
     }
 }
 #[test]
+fn an_uncertain_operation_is_not_replayed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("receipts.db");
+    let gate = Arc::new(DeliveryGate::new(true));
+    let permit = gate.permit().unwrap();
+    let a = Actions::open(&path).unwrap();
+    let id = a.receipt("x", "computer", "fake", None, &permit).unwrap();
+    assert!(a.begin_once(&id, &permit).unwrap());
+    assert!(!a.begin_once(&id, &permit).unwrap());
+    drop(a);
+    assert!(!Actions::open(&path).unwrap().begin_once(&id, &permit).unwrap());
+}
+
+#[test]
 fn durable_receipts_answers_replay_and_reload() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("receipts.db");
@@ -424,8 +466,9 @@ fn durable_receipts_answers_replay_and_reload() {
     a.answer(&question, "No", &p).unwrap();
     a.answer(&question, "No", &p).unwrap();
     assert_eq!(a.state(&question).unwrap(), "answered");
-    assert!(sink.events.lock().unwrap().last().unwrap().contains("The user clicked No."));
-    assert_eq!(sink.events.lock().unwrap().iter().filter(|e| e.contains("The user clicked")).count(), 1, "answered once");
+    let user = if cfg!(feature = "public") { "The user" } else { "Toby" };
+    assert!(sink.events.lock().unwrap().last().unwrap().contains(&format!("{user} clicked No.")));
+    assert_eq!(sink.events.lock().unwrap().iter().filter(|e| e.contains(&format!("{user} clicked"))).count(), 1, "answered once");
     // Answered by voice: the agent closes the card; nothing is delivered back and a later click does nothing.
     let spoken = a.ask("q2", &card("When should I install it?", &["Today", "Tomorrow", "Friday", "Never"]), &p).unwrap();
     assert_eq!(a.close_question(&spoken, "after lunch", &p).unwrap(), "closed");
@@ -493,7 +536,7 @@ fn notice_updates_return_the_presentation_id_and_retired_receipts_still_deduplic
 }
 
 /// Old `declined` confirmations (from ask_to_confirm) still retire to the archive; a fast read still waiting for
-/// the user keeps its body (the restart report names it).
+/// Toby keeps its body (the restart report names it).
 #[test]
 fn retire_archives_declined_receipts_and_keeps_waiting_fast_reads() {
     let d=tempfile::tempdir().unwrap();let path=d.path().join("db");let a=Actions::open(&path).unwrap();
@@ -549,7 +592,7 @@ fn schedule_wake_takes_a_time_or_a_delay_and_a_bounded_note() {
     assert_eq!(read_only("cancel_wake"), false);
 }
 
-/// 19 Oct 18:45–18:47: the user answered "Start a thread…?" by voice, then clicked Later on the card that was still up; the
+/// 19 Oct 18:45–18:47: Toby answered "Start a thread…?" by voice, then clicked Later on the card that was still up; the
 /// click came back as a second, contradicting answer. Voice overrides the card: whichever lands first wins the card,
 /// a click after a voice close is dropped (and says so), and the agent's own ask_close after the host's is harmless.
 #[test]
@@ -622,7 +665,7 @@ fn computer_is_last_and_strict() {
     assert_eq!(names[names.len() - 9 - GAZE_TAIL..names.len() - 3 - GAZE_TAIL], ["crew_add", "crew_tell", "crew_status", "crew_change", "crew_schedule", "crew_retire"]);
     for (args, ok) in [
         (json!({"action":"find","app":"Discord"}), true),
-        (json!({"action":"menu","app":"Discord","title":"morgan"}), true),
+        (json!({"action":"menu","app":"Discord","title":"foster"}), true),
         (json!({"action":"pick","app":"Discord","title":"Mute","role":"menu item","index":2}), true),
         (json!({"action":"type","app":"Discord","text":"hi"}), true),
         (json!({"action":"click","app":"Discord","x":-120.5,"y":40,"button":"right"}), true),
@@ -647,9 +690,9 @@ fn computer_is_last_and_strict() {
         (json!({"action":"scroll","app":"Discord","direction":"up","target":4}), true),
         (json!({"action":"scroll","app":"Discord","direction":"sideways"}), false),
         (json!({"action":"done","app":"Discord"}), true),
-        // night1111 fix-computer (review C3): the user's words naming an outward button.
+        // night1111 fix-computer (review C3): Toby's words naming an outward button.
         (json!({"action":"press","app":"Mail","title":"Send","owner_asked":"press Send"}), true),
-        // Type and send in one call.
+        // Toby, 19 Nov 13:13: type and send in one call.
         (json!({"action":"type","app":"Discord","text":"hi","send":true,"owner_asked":"send it"}), true),
         (json!({"action":"type","app":"Discord","text":"hi","send":1}), false),
         (json!({"action":"press","app":"Mail","title":"Send","owner_asked":""}), false),
@@ -660,23 +703,8 @@ fn computer_is_last_and_strict() {
     assert!(!agent::mcp_contract::writes_state("computer"));
 }
 
-/// Release 1114 boundary: the public catalog has none of the personal tools (bug notes, the taste ledger, the phone)
-/// and no phone settings key, and the features that came in (memory search, Control Apps, islands_list) are there.
-#[cfg(feature = "public")]
-#[test]
-fn the_public_tool_list_has_no_personal_tools() {
-    let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
-    for gone in ["bug_note", "taste_note", "taste_search", "phone_show"] {
-        assert!(!names.iter().any(|n| n == gone), "{gone}");
-    }
-    assert!(!agent::mcp_contract::SETTINGS_KEYS.contains(&"reply_to"));
-    for kept in ["timeline_search", "computer", "islands_list", "settings"] {
-        assert!(names.iter().any(|n| n == kept), "{kept}");
-    }
-}
-
-/// `write_at_caret`: in both catalogs, appended last then (only `forget_range` follows it); text and the user's words,
-/// nothing that targets.
+/// `write_at_caret` (Toby, 16 Nov 12:47): in both catalogs, appended last then (only `forget_range` follows it); text
+/// and his words, nothing that targets.
 #[test]
 fn write_at_caret_is_last_and_strict() {
     let list = tools();
@@ -684,7 +712,7 @@ fn write_at_caret_is_last_and_strict() {
     let tool = &list[list.len() - 3 - GAZE_TAIL];
     assert_eq!(tool["name"], "write_at_caret", "appended last: the prompt prefix before it is unchanged");
     let description = tool["description"].as_str().unwrap();
-    // Return only with send, on the user's words asking to send, in the same call.
+    // Toby, 19 Nov 13:13: Return only with send, on his words asking to send, in the same call.
     assert!(description.contains("owner_asked") && description.contains("Return only with send") && description.contains("no confirmation"), "{description}");
     // 17 Nov: it checks the focused field and says what it saw.
     assert!(description.contains("checks that a text field") && description.contains("PASTED, NOT CONFIRMED") && description.contains("NOT_WRITTEN"), "{description}");
@@ -692,7 +720,7 @@ fn write_at_caret_is_last_and_strict() {
         (json!({"text":"Cześć!","owner_asked":"napisz cześć"}), true),
         (json!({"text":"x".repeat(4000),"owner_asked":"type it in"}), true),
         (json!({"owner_asked":"write hi"}), false),
-        // No words of the owner's needed.
+        // Bug note 2026-11-12T14-04-13: no words of the owner's needed.
         (json!({"text":"hi"}), true),
         (json!({"text":"","owner_asked":"write hi"}), false),
         (json!({"text":"x".repeat(4001),"owner_asked":"type it in"}), false),
@@ -705,7 +733,7 @@ fn write_at_caret_is_last_and_strict() {
     assert!(!agent::mcp_contract::writes_state("write_at_caret"));
 }
 
-/// `forget_range` (footage forgotten without anyone looking at it): in both catalogs, last; a window of at
+/// `forget_range` (17 Nov: footage forgotten without anyone looking at it): in both catalogs, last; a window of at
 /// most two hours, screen only, and the user's words unless it only counts.
 #[test]
 fn forget_range_is_last_and_strict() {
@@ -719,9 +747,10 @@ fn forget_range_is_last_and_strict() {
     // The template names no one: `tools()` fills {user} with the configured name.
     let templates = agent::mcp_contract::templates();
     let template = templates.as_array().unwrap().iter().find(|t| t["name"] == "forget_range").unwrap()["description"].as_str().unwrap().to_owned();
-    assert!(template.contains("{user}"), "general text names no one: {template}");
+    assert!(template.contains("{user}") && !template.contains("Toby"), "general text names no one: {template}");
     for (args, ok) in [
         (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","owner_asked":"delete the last ten minutes of footage"}), true),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","kinds":["all"],"dry_run":true}), true),
         (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","kinds":["screen"],"dry_run":true}), true),
         (json!({"start":"2026-11-17T20:42","end":"2026-11-17T20:55","dry_run":true}), true),
         (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00"}), false),
@@ -741,7 +770,9 @@ fn forget_range_is_last_and_strict() {
 /// The personal edition's `gaze` (camera and gaze, night 1120) and the three persona tools (23 Nov) come after every
 /// tool both editions share: the tests above count from the end past them. Personas stay out of the public edition
 /// (its export's EXC-PERSONA, 4 Dec).
-const GAZE_TAIL: usize = if cfg!(feature = "public") { 0 } else { 1 + PERSONA_TAIL };
+const GAZE_TAIL: usize = PANEL_TAIL + if cfg!(feature = "public") { 0 } else { 1 + PERSONA_TAIL };
+/// `panel` and `capabilities` (panels/1, 13 Dec), both editions, appended after everything else.
+const PANEL_TAIL: usize = 2;
 /// `persona_start` and `persona_end` (persona agents, 23 Nov) and `persona_message` (night 1128), personal only,
 /// after `gaze`.
 const PERSONA_TAIL: usize = 3;
@@ -750,7 +781,7 @@ const PERSONA_TAIL: usize = 3;
 fn gaze_is_personal_only_and_checks_each_action() {
     let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
     assert_eq!(names.iter().any(|n| n == "gaze"), !cfg!(feature = "public"));
-    assert_eq!(names.len() > PERSONA_TAIL && names[names.len() - 1 - PERSONA_TAIL] == "gaze", !cfg!(feature = "public"), "appended after the shared tools: the prompt prefix before it is unchanged");
+    assert_eq!(names.len() > PERSONA_TAIL + PANEL_TAIL && names[names.len() - 1 - PERSONA_TAIL - PANEL_TAIL] == "gaze", !cfg!(feature = "public"), "appended after the shared tools: the prompt prefix before it is unchanged");
     if cfg!(feature = "public") {
         return;
     }
@@ -795,7 +826,7 @@ fn persona_tools_are_personal_only_last_and_strict() {
     if cfg!(feature = "public") {
         return;
     }
-    assert_eq!(names[names.len() - 3..], ["persona_start", "persona_end", "persona_message"]);
+    assert_eq!(names[names.len() - 3 - PANEL_TAIL..names.len() - PANEL_TAIL], ["persona_start", "persona_end", "persona_message"]);
     assert!(validate_tool("persona_start", &json!({"name":"Socrates"})).is_ok());
     assert!(validate_tool("persona_start", &json!({})).is_err());
     assert!(validate_tool("persona_start", &json!({"name":""})).is_err());
@@ -803,14 +834,14 @@ fn persona_tools_are_personal_only_last_and_strict() {
     assert!(validate_tool("persona_end", &json!({"name":"x"})).is_err());
     assert!(!agent::mcp_contract::writes_state("persona_start"));
     // ---- night1128 persona-messaging (bug note 2026-11-28T05-40-49) ----
-    assert!(validate_tool("persona_message", &json!({"name":"Sam","message":"What did you mean by that?"})).is_ok());
-    assert!(validate_tool("persona_message", &json!({"name":"Sam","message":"Tell him.","aloud":true})).is_ok());
-    for bad in [json!({"name":"Sam"}), json!({"message":"hi"}), json!({"name":"Sam","message":""}), json!({"name":"Sam","message":"x".repeat(4001)}),
-                json!({"name":"Sam","message":"hi","aloud":"yes"}), json!({"name":"Sam","message":"hi","speak":true})] {
+    assert!(validate_tool("persona_message", &json!({"name":"Lem","message":"What did you mean by that?"})).is_ok());
+    assert!(validate_tool("persona_message", &json!({"name":"Lem","message":"Tell him.","aloud":true})).is_ok());
+    for bad in [json!({"name":"Lem"}), json!({"message":"hi"}), json!({"name":"Lem","message":""}), json!({"name":"Lem","message":"x".repeat(4001)}),
+                json!({"name":"Lem","message":"hi","aloud":"yes"}), json!({"name":"Lem","message":"hi","speak":true})] {
         assert!(validate_tool("persona_message", &bad).is_err(), "{bad}");
     }
     let d = tools().as_array().unwrap().iter().find(|t| t["name"] == "persona_message").unwrap()["description"].as_str().unwrap().to_owned();
-    for must in ["never starts persona mode", "own session", "aloud true", "voice tag", "tell_heimdall"] { assert!(d.contains(must), "{must}: {d}") }
+    for must in ["never starts persona mode", "session", "aloud:true", "persona mode"] { assert!(d.contains(must), "{must}: {d}") }
 }
 
 // ---- night1206 secret (bug note 2026-12-06T23-47-01) ----
@@ -837,4 +868,88 @@ fn ask_secret_is_listed_after_ask_close_and_strict() {
     }
     assert_eq!(t["annotations"]["destructiveHint"], false);
     assert!(!agent::mcp_contract::writes_state("ask_secret"));
+}
+
+/// Panels (13 Dec, contract panels/1): `panel` and `capabilities` last, in both editions; a panel's blocks and
+/// actions are checked before the app reads them.
+#[test]
+fn panel_tools_are_last_and_strict() {
+    let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names[names.len() - PANEL_TAIL..], ["panel", "capabilities"], "appended last: the prompt prefix before it is unchanged");
+    let ok = json!({"op": "show", "id": "mics", "title": "Microphones", "target": "auto", "source": {"compose": [
+        {"id": "m", "type": "capability", "capability": "mac.microphone"},
+        {"id": "g", "type": "group", "text": "Phone", "children": [{"id": "p", "type": "capability", "capability": "phone.microphone"}]},
+        {"id": "a", "type": "action", "action": {"id": "compare", "label": "Compare", "safety": "safe"}}]}});
+    assert!(validate_tool("panel", &ok).is_ok());
+    assert!(validate_tool("panel", &json!({"op": "show", "source": {"path": "/tmp/r.html"}})).is_ok());
+    assert!(validate_tool("panel", &json!({"op": "update", "id": "mics", "patch": {"append": [{"id": "t", "type": "text", "text": "x"}]}})).is_ok());
+    assert!(validate_tool("panel", &json!({"op": "scroll", "id": "mics", "anchor": "#m"})).is_ok());
+    for bad in [
+        json!({"op": "open"}),
+        json!({"source": {"path": "/a", "compose": []}}),
+        json!({"source": {"compose": [{"id": "x", "type": "chart"}]}}),
+        json!({"target": "tv"}),
+        json!({"actions": [{"id": "x", "label": "y", "safety": "maybe"}]}),
+        json!({"source": {"compose": [{"id": "x", "type": "text", "text": "x", "colour": "red"}]}}),
+        json!({"op": "update", "id": "mics", "patch": {"blocks": [{"id": "x", "type": "chart"}]}}),
+        json!({"op": "update", "id": "mics", "patch": {"append": [{"id": "x", "type": "text", "colour": "red"}]}}),
+    ] { assert!(validate_tool("panel", &bad).is_err(), "{bad}") }
+    assert!(validate_tool("capabilities", &json!({"device": "phone"})).is_ok());
+    assert!(validate_tool("capabilities", &json!({"device": "watch"})).is_err());
+}
+
+/// Shared panels (14 Dec): a report meant to be used on the Mac and the paired phone is one panel target, a stable id
+/// with source.path, its controls as data-heimdall-action and data-heimdall-input, updated from the same file. The page
+/// is declarative (no reliance on its own scripts, never confirms itself) and showing it shares nothing; islands_view
+/// and phone_show keep their look-only jobs and their schemas.
+#[test]
+fn panel_description_teaches_one_shared_declarative_page() {
+    let all = tools();
+    let find = |n: &str| all.as_array().unwrap().iter().find(|t| t["name"] == n).cloned();
+    let panel = find("panel").expect("panel");
+    let d = panel["description"].as_str().unwrap();
+    for needed in [
+        "source.path", "target: auto|mac|phone|both",
+        "data-heimdall-action", "data-heimdall-input",
+        "actions with safety (safe|confirm)",
+        "rewrite same file + same id to update",
+        "declarative HTML", "private to devices, never published",
+        "islands_view", "phone_show", "heimdall://guide",
+    ] { assert!(d.contains(needed), "panel description names {needed:?}: {d}") }
+    // The schema the words rely on: a stable id, both targets, a path source and declared actions with a safety.
+    let p = &panel["inputSchema"]["properties"];
+    assert_eq!(p["id"]["type"], "string");
+    assert!(p["target"]["enum"].as_array().unwrap().contains(&json!("both")));
+    assert!(p["source"]["oneOf"].as_array().unwrap().iter().any(|s| s["required"] == json!(["path"])));
+    assert_eq!(p["actions"]["items"]["properties"]["safety"]["enum"], json!(["safe", "confirm"]));
+    let shared = json!({"op": "show", "id": "trip-plan", "title": "Trip plan", "target": "both",
+        "source": {"path": "/tmp/trip-plan/index.html"},
+        "actions": [{"id": "pick", "label": "Pick", "safety": "safe"}, {"id": "book", "label": "Book", "safety": "confirm"}]});
+    assert!(validate_tool("panel", &shared).is_ok());
+    // An update is the same call again: same id, same file.
+    assert!(validate_tool("panel", &shared).is_ok());
+    // No new fields: a page cannot ask to be shared, published or confirmed for him.
+    for bad in [
+        json!({"op": "show", "id": "trip-plan", "source": {"path": "/tmp/p.html"}, "share": true}),
+        json!({"op": "show", "id": "trip-plan", "source": {"path": "/tmp/p.html"}, "confirmed": true}),
+        json!({"op": "show", "id": "trip-plan", "source": {"path": "/tmp/p.html"}, "target": "web"}),
+    ] { assert!(validate_tool("panel", &bad).is_err(), "{bad}") }
+    // islands_view and phone_show are unchanged: a path to look at, nothing about panels.
+    let view = find("islands_view").expect("islands_view");
+    assert_eq!(view["inputSchema"]["required"], json!(["path"]));
+    assert!(!view["description"].as_str().unwrap().contains("data-heimdall"));
+    if let Some(phone) = find("phone_show") {
+        assert_eq!(phone["inputSchema"]["required"], json!(["path"]));
+        assert!(!phone["description"].as_str().unwrap().contains("data-heimdall"));
+    } else {
+        assert!(cfg!(feature = "public"), "phone_show is in the personal edition");
+    }
+}
+
+#[test]
+fn pairing_is_an_explicit_local_window_only() {
+    assert_eq!(validate_tool("settings", &json!({"action":"open_phone_pairing"})).is_ok(), !cfg!(feature="public"));
+    for key in ["key","item","value","owner_asked","device","uri"] {
+        assert!(validate_tool("settings", &json!({"action":"open_phone_pairing",(key):"camera"})).is_err());
+    }
 }

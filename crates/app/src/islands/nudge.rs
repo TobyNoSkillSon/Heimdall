@@ -1,10 +1,10 @@
 //! The notch and the floating islands (night 1022, the [notch] part of `docs/archive/briefs/night-1022-islands.md`).
 //!
-//! - The nudge: when a floating island newly needs the user (its `attention` is set, or a plan island gains an open item
+//! - The nudge: when a floating island newly needs Toby (its `attention` is set, or a plan island gains an open item
 //!   in Waiting on you), the notch plays one small nudge (`ui::UiUpdate::FloatingNudge`), so he notices even when the
 //!   side dock is off screen (on Goals, every open ask). `needs` and `nudges` are pure; `listen` subscribes them to the host's
 //!   `IslandsEvent::Changed` (this part never watches the folder). The first snapshot after launch is the baseline:
-//!   what already needed the user before Heimdall started does not nudge (the islands keep their own attention pulse).
+//!   what already needed Toby before Heimdall started does not nudge (the islands keep their own attention pulse).
 //! - While every island is hidden (⌃⌘,, `visibility.rs`), a result that arrives (an island newly `done` or `failed`)
 //!   nudges too, as the bell: the island that shows it is off screen.
 //! - Pulling a reply out: `pull_out` keeps the pulled-down reply as markdown in `<root>/docs/<id>.md` and puts a viewer
@@ -20,11 +20,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use ui::agent_notice::Detail;
 
-/// What needs the user now: a key per island with `attention` (its id) and per open waiting item of a plan island
+/// What needs Toby now: a key per island with `attention` (its id) and per open waiting item of a plan island
 /// (`<island>/<item id>`), with whether it is a question.
 pub type Needs = BTreeMap<String, bool>;
 
-/// What needs the user in this snapshot of every island. Hidden islands do not count (nothing on screen to look at).
+/// What needs Toby in this snapshot of every island. Hidden islands do not count (nothing on screen to look at).
 pub fn needs(islands: &[(String, Map<String, Value>)]) -> Needs {
     let mut out = Needs::new();
     for (id, o) in islands {
@@ -41,7 +41,7 @@ pub fn needs(islands: &[(String, Map<String, Value>)]) -> Needs {
             _ => {}
         }
         if o.get("preset").and_then(Value::as_str) == Some("todo") {
-            // Goals' items are all asks (31 Oct): each open one needs the user; elsewhere, Waiting on you does.
+            // Goals' items are all asks (31 Oct): each open one needs Toby; elsewhere, Waiting on you does.
             let asks = o.get("list").and_then(Value::as_str) == Some("goals");
             for item in o.get("items").and_then(Value::as_array).into_iter().flatten() {
                 let Some(item) = item.as_object() else { continue };
@@ -59,7 +59,7 @@ pub fn needs(islands: &[(String, Map<String, Value>)]) -> Needs {
     out
 }
 
-/// One nudge per thing that newly needs the user (`true`: a question), in key order. A waiting island that turns into a
+/// One nudge per thing that newly needs Toby (`true`: a question), in key order. A waiting island that turns into a
 /// question nudges again; one that stays, or goes, does not.
 pub fn nudges(before: &Needs, now: &Needs) -> Vec<bool> {
     now.iter().filter(|(k, q)| before.get(*k).is_none_or(|was| !*was && **q)).map(|(_, q)| *q).collect()
@@ -81,7 +81,7 @@ pub fn new_results(before: &Results, now: &Results) -> usize {
     now.iter().filter(|(k, s)| before.get(*k) != Some(*s)).count()
 }
 
-/// Subscribes to the host's island events: `send(question)` once per island that newly needs the user, and while every
+/// Subscribes to the host's island events: `send(question)` once per island that newly needs Toby, and while every
 /// island is hidden (`hidden()`) once per new result. Called once at startup; the listener only diffs in memory and
 /// hands each nudge to `send` (a `Ui::send`, which never blocks).
 pub fn listen(send: impl Fn(bool) + Send + Sync + 'static) {
@@ -122,7 +122,7 @@ pub fn reply_title(now_ms: u128) -> String {
 }
 
 /// Keeps `text` (the reply as written, markdown) as `<root>/docs/<id>.md` and puts a viewer island for it that grows
-/// out of the notch, open, and stays until the user closes it. `now_ms` names it (`reply-<ms>`). Returns the island id
+/// out of the notch, open, and stays until Toby closes it. `now_ms` names it (`reply-<ms>`). Returns the island id
 /// and the document's path.
 pub fn pull_out(root: &Root, text: &str, now_ms: u128) -> Result<(String, PathBuf)> {
     let text = text.trim();
@@ -133,7 +133,7 @@ pub fn pull_out(root: &Root, text: &str, now_ms: u128) -> Result<(String, PathBu
 }
 
 /// Writes `bytes` as `<root>/docs/<id>.<ext>` and puts a viewer island titled `title` for it that grows out of the
-/// notch, open, and stays until the user closes it.
+/// notch, open, and stays until Toby closes it.
 fn keep(root: &Root, id: &str, title: &str, ext: &str, bytes: &[u8]) -> Result<(String, PathBuf)> {
     let id = safe_id(id);
     let path = root.docs().join(format!("{id}.{ext}"));
@@ -174,7 +174,7 @@ fn image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// 23 Oct (the user: "when you're giving me a table inside of it, I cannot actually pull the table out"): the pulled-down
+/// 23 Oct (Toby: "when you're giving me a table inside of it, I cannot actually pull the table out"): the pulled-down
 /// turn leaves whole. Its reply (`text`, may be empty) and its text and table notes go into one markdown document,
 /// each note under its title in bold; an SVG or an image note becomes its own viewer island (`image` loads an
 /// archived image's bytes). A single note pulled out alone is titled by its own title. Returns the islands put.
@@ -330,11 +330,11 @@ mod tests {
     fn pulling_out_writes_the_markdown_and_a_viewer_island_from_the_notch() {
         let d = tempfile::tempdir().unwrap();
         let root = Root(d.path().join("FloatingIslands"));
-        let text = "**The build is green.**\n\n- Dave pushed the audio fix\n- tests pass\n";
+        let text = "**The build is green.**\n\n- Kuba pushed the audio fix\n- tests pass\n";
         let (id, path) = pull_out(&root, text, 1_792_596_000_123).unwrap();
         assert_eq!(id, "reply-1792596000123");
         assert_eq!(path, root.docs().join("reply-1792596000123.md"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "**The build is green.**\n\n- Dave pushed the audio fix\n- tests pass\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "**The build is green.**\n\n- Kuba pushed the audio fix\n- tests pass\n");
         let o = root.read(&id).expect("the island");
         assert_eq!(o["id"], json!(id));
         assert_eq!(o["preset"], json!("viewer"));
@@ -392,7 +392,7 @@ mod tests {
         listen(move |q| s.lock().unwrap().push(q));
         let e = |v: Value| IslandsEvent::Changed(vec![island("nudge-test-job", v)]);
         super::super::publish(&e(json!({"attention": "waiting"})));
-        assert!(seen.lock().unwrap().is_empty(), "already needing User at launch: no nudge");
+        assert!(seen.lock().unwrap().is_empty(), "already needing Toby at launch: no nudge");
         super::super::publish(&e(json!({})));
         super::super::publish(&e(json!({"attention": "question"})));
         super::super::publish(&e(json!({"attention": "question", "stage": "Asking"})));

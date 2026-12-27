@@ -1,5 +1,5 @@
-//! Code-driven job islands ("Islands: code-driven first"): a pure reducer from a bound thread's
-//! T3 activity items, its sub-agents and a ModelLab run to what its island shows, with no model, within one T3 pass
+//! Code-driven job islands (Toby, 30 Oct 01:08: "Islands: code-driven first"): a pure reducer from a bound thread's
+//! T3 activity items, its sub-agents and a TrainingLab run to what its island shows, with no model, within one T3 pass
 //! (30 s). Before, the binding wrote only state and a stage on a state change and the plan refresher named stages
 //! every 5–30 minutes, so an island sat on "Starting" for 25 minutes (Assistant/Plans/background-jobs/design.html).
 //!
@@ -11,12 +11,12 @@
 //! sentence or reasoning line, the latest picture, a rolling log of its actions and its plan accumulate beside it
 //! (`worklog`; bug notes 2026-12-07T21-28-57 and 21-30-06: Antigravity's and Codex's threads say what they do in
 //! reasoning items and multi-line commands, and every job island now carries its last actions, counts and plan step). The compact history is round 2's (`key_phases`/`collapse` in
-//! `tools/build_round2.py`), drawn as look A's rail of steps (the user has not picked a round-2 look; A is the default).
+//! `tools/build_round2.py`), drawn as look A's rail of steps (Toby has not picked a round-2 look; A is the default).
 //!
 //! Items are the activity view's (`t3_thread_read` `view: "activity"`): `{type, status, title, text, updatedAt, runId,
 //! position, itemId}`; a command's text is `"$ cmd\n output"`, a file change's first line its path, a dynamic tool's
 //! text the JSON of `toolName`, `input`, `output`. Incremental: one `Reducer` per run, fed only new items.
-//! Its scenario tests replay recorded threads and stay in the private repository.
+//! Scenario tests replay four real threads (one of them Antigravity's): `crates/app/tests/fixtures/island-stages/`.
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -34,9 +34,9 @@ const WEAK: [&str; 2] = ["Reading", "Editing"];
 /// Stages the compact history folds into one "Preparing" (round 2).
 const PREPARING: [&str; 5] = ["Reading", "Checking", "Editing", "Committing", "Building"];
 /// Stages the history always keeps visible.
-const KEEP: [&str; 3] = ["Paused", "Your answer", "Reviewing"];
+const KEEP: [&str; 3] = ["Paused", "Asks Heimdall", "Reviewing"];
 /// Phases that never fold into the one before, however short (round 1's `phases`).
-const STRONG: [&str; 4] = ["Reviewing", "Sub-agents", "Paused", "Your answer"];
+const STRONG: [&str; 4] = ["Reviewing", "Sub-agents", "Paused", "Asks Heimdall"];
 /// Most stages in the history; older ones fold into "Earlier".
 pub const HISTORY: usize = 4;
 /// A history segment under this share of the task gives its time to the one before.
@@ -308,7 +308,7 @@ pub fn is_fetch(c: &str) -> bool { ["curl", "wget", "hf download", "huggingface-
 const DATA_EXT: [&str; 26] = [".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".npz", ".npy", ".onnx", ".mlmodel", ".zip", ".tar",
     ".gz", ".tgz", ".xz", ".zst", ".parquet", ".arrow", ".wav", ".flac", ".mp3", ".mp4", ".mov", ".dmg", ".pkg", ".jsonl"];
 
-/// Downloading (a download read "Reading"), on the command's first line: `hf download`,
+/// Downloading (Toby 30 Oct: a download read "Reading"), on the command's first line: `hf download`,
 /// `huggingface-cli download`, `git lfs pull`, `ollama pull`, or `curl`/`wget` of a model, data or archive file.
 pub fn is_download(c: &str) -> bool {
     let c = c.lines().next().unwrap_or("");
@@ -499,7 +499,7 @@ fn opens_more(line: &str) -> bool { line.contains("<<") && !line.contains("<<<")
 
 #[derive(Clone, Debug, PartialEq)]
 enum Sig {
-    Owner,
+    Toby,
     Question,
     Research,
     /// A file written: its path; a draft is Drafting, a deliverable Writing, else Editing.
@@ -528,7 +528,7 @@ enum Sig {
 impl Sig {
     fn stage(&self) -> Option<&'static str> {
         Some(match self {
-            Sig::Question => "Your answer",
+            Sig::Question => "Asks Heimdall",
             Sig::Research => "Researching",
             Sig::Edit(p) => if is_draft_path(p) { "Drafting" } else if deliverable(p) { "Writing" } else { "Editing" },
             Sig::Draft(_) => "Drafting",
@@ -563,7 +563,7 @@ fn tool_parts(text: &str) -> (String, String) {
 fn classify(it: &Value) -> Sig {
     let text = it["text"].as_str().unwrap_or("");
     match it["type"].as_str().unwrap_or("") {
-        "user_message" => Sig::Owner,
+        "user_message" => Sig::Toby,
         "approval_request" | "user_input_request" => Sig::Question,
         "web_search" => Sig::Research,
         "file_change" => Sig::Edit(text.lines().next().unwrap_or("").trim().to_owned()),
@@ -675,11 +675,14 @@ pub struct Reducer {
     pub position: Option<u64>,
     /// Items fed (tests, logs).
     pub items: usize,
-    /// For the island agent's signals: the user's brief (the run's first message), his latest message, the latest agent
+    /// For the island agent's signals: Toby's brief (the run's first message), his latest message, the latest agent
     /// sentences and stage signals with their times, when the newest picture was named, the open approval, and when
     /// a helper last finished.
     brief: Option<String>,
-    owner: Option<String>,
+    toby: Option<String>,
+    /// When `toby` (a follow-up after the brief) arrived: a name Heimdall gave the island before it may be renamed
+    /// (bug note 2026-12-12T15-17-44, `names::worker_may_name`).
+    toby_at: Option<f64>,
     recent: std::collections::VecDeque<(f64, String)>,
     picture_at: Option<f64>,
     approval: Option<String>,
@@ -693,6 +696,12 @@ pub struct Reducer {
     merged: Vec<String>,
     /// The deliverable the newest agent message naming one named (`kept_report::named_in`), not checked on disk.
     delivered: Option<String>,
+    /// Recent deliverables named by agent messages, HTML pages first then newest first (not checked on disk).
+    deliverables: Vec<String>,
+    /// True once this reducer has seen the run from its start (position 0 or a prior run's item).
+    pub complete_from_start: bool,
+    /// True if any command in this run was moved to the background.
+    pub background_started: bool,
     // ---- end lane R ----
     // ---- bug note 2026-12-07T14-32-33: when it should end (`eta`) ----
     /// The share the run's measured progress gave at each change: (when, share), oldest first.
@@ -716,6 +725,7 @@ pub struct Reducer {
 
 /// Progress readings kept per run for its rate (`eta::rate_end`).
 pub const PROGRESS_SEEN: usize = 64;
+const DELIVERABLES: usize = 8;
 
 /// The stage as the compact history and the island agent's triggers name it: weak stages are one Preparing.
 pub fn key_stage(stage: &str) -> &str {
@@ -738,7 +748,7 @@ pub fn brief_of(text: &str) -> Option<String> {
 
 /// Lines kept for the island agent's `recent` (reasoning lines joined them: bug note 2026-12-07T21-30-06).
 pub const RECENT: usize = 16;
-/// Characters of the user's brief the island agent gets.
+/// Characters of Toby's brief the island agent gets.
 pub const BRIEF_CHARS: usize = 1600;
 
 impl Reducer {
@@ -748,7 +758,7 @@ impl Reducer {
 
     /// The stage the island shows: a question over everything, then a live training run, then the items' stage.
     fn display(&self) -> String {
-        if self.base == "Your answer" { return self.base.clone() }
+        if self.base == "Asks Heimdall" { return self.base.clone() }
         self.pin.clone().unwrap_or_else(|| self.base.clone())
     }
 
@@ -775,7 +785,10 @@ impl Reducer {
             if self.position.is_some_and(|q| p <= q) { return }
             self.position = Some(p);
         }
-        if !self.run.is_empty() && it["runId"].as_str().is_some_and(|r| r != self.run) { return }
+        if !self.run.is_empty() && it["runId"].as_str().is_some_and(|r| r != self.run) {
+            self.complete_from_start = true;
+            return;
+        }
         self.items += 1;
         let at = at_of(it).unwrap_or(self.last_at).max(self.started);
         self.last_at = self.last_at.max(at);
@@ -812,8 +825,9 @@ impl Reducer {
             Sig::Say(t) => {
                 let s = first_sentence(t);
                 if !s.is_empty() { self.say = Some(s.clone()); self.say_at = at; self.note(at, format!("said: {s}")) }
-                // Lane R (bug note 2026-11-11T12-05-15): the report a final reply names.
-                if let Some(p) = super::kept_report::named_in(t) { self.delivered = Some(p) }
+                // Lane R (bug note 2026-11-11T12-05-15): every deliverable an agent message names, HTML pages first
+                // so a later screenshot or note never clobbers a report page.
+                for p in super::kept_report::all_named_in(t).into_iter().rev() { self.record_deliverable(p) }
                 // Bug note 2026-12-07T14-32-33: its own estimate and its own count, for when the job should end.
                 if let Some(e) = super::eta::stated_end(t, at) { self.stated = Some(e) }
                 self.said_count = super::eta::counted(t);
@@ -824,9 +838,10 @@ impl Reducer {
                 if !s.is_empty() { self.thought = Some((at, s.clone())); self.note(at, format!("thought: {s}")) }
             }
             Sig::Plan(p) => if !p.is_empty() { self.plan = p.clone() },
-            Sig::Owner => {
+            Sig::Toby => {
                 let t = text.trim();
-                if self.brief.is_some() { self.owner = Some(t.chars().take(400).collect()) }
+                // A follow-up shows its words, not Heimdall's mark on them (`t3::workers::from_heimdall`, 14 Dec).
+                if self.brief.is_some() { self.toby = Some(t3::workers::unmarked(t).trim().chars().take(400).collect()); self.toby_at = Some(at) }
                 // Heimdall's task message carries its preamble first: the brief is what follows the rule. A message cut
                 // before the rule gives no brief (islands audit, 17 Nov: in 34% of calls the "goal" was the preamble);
                 // the binding reads that message whole.
@@ -861,6 +876,7 @@ impl Reducer {
             // A file a heredoc writes is touched, whatever else the command does (a write then a compile is Building).
             if let Some(w) = written(&c) { self.files.insert(w); }
             if text.lines().skip(1).any(|l| l.contains("Command running in background with ID") || l.contains("was moved to the background")) {
+                self.background_started = true;
                 self.background.push(at);
                 // The strongest stage among the open work: a monitor after a judge keeps Reviewing.
                 if let Some(st) = background_stage(&c, &sig) { self.background_stage = Some(st) }
@@ -880,14 +896,14 @@ impl Reducer {
         }
         if self.background.is_empty() { self.held = None; self.background_stage = None }
         if sig == Sig::Question {
-            if self.base != "Your answer" { self.before_question = Some(self.base.clone()) }
+            if self.base != "Asks Heimdall" { self.before_question = Some(self.base.clone()) }
             self.asked.get_or_insert(at);
-            self.set_base("Your answer", at);
+            self.set_base("Asks Heimdall", at);
             return;
         }
         let Some(stage) = sig.stage() else { return };
         // Answered: the next stage signal takes over at once (review: it waited for a strong stage or 45 s).
-        if self.base == "Your answer" { self.asked = None; self.pending = None; self.set_base(stage, at); return }
+        if self.base == "Asks Heimdall" { self.asked = None; self.pending = None; self.set_base(stage, at); return }
         if (self.base == "Sub-agents" || self.base == "Reviewing" || self.held.as_deref() == Some(self.base.as_str())) && WEAK.contains(&stage) { return }
         // Reads between edits are part of the editing (bug note 2026-12-07T21-28-57: Antigravity writes a file, reads its
         // task log, writes the next; each read restarted the edit's hold, and the island read "Reading" through an hour
@@ -935,6 +951,18 @@ impl Reducer {
         self.pictures.truncate(PICTURES);
     }
 
+    fn record_deliverable(&mut self, p: String) {
+        self.deliverables.retain(|x| x != &p);
+        if super::kept_report::is_page(&p) {
+            self.deliverables.insert(0, p);
+        } else {
+            let at = self.deliverables.iter().take_while(|x| super::kept_report::is_page(x)).count();
+            self.deliverables.insert(at, p);
+        }
+        self.deliverables.truncate(DELIVERABLES);
+        self.delivered = self.deliverables.first().cloned();
+    }
+
     /// The sub-agents at work now (their titles) and how many there were, at `at`. Opens and closes are what changed
     /// since the last look, as the prototype's sub-agent events.
     pub fn subagents(&mut self, open: &[String], total: usize, at: f64) {
@@ -970,15 +998,15 @@ impl Reducer {
         }
     }
 
-    /// The thread asks the user (T3 waiting, a pending request) as of `at`.
+    /// The thread asks Toby (T3 waiting, a pending request) as of `at`.
     pub fn asking(&mut self, at: f64) { self.asked.get_or_insert(at.max(self.since)); }
 
-    /// The thread no longer asks (the user answered, or the request went): a question stage goes back to the work it
+    /// The thread no longer asks (Toby answered, or the request went): a question stage goes back to the work it
     /// interrupted at once, not after the next strong signal (review, 30 Oct).
     pub fn answered(&mut self, at: f64) {
         self.asked = None;
-        if self.base == "Your answer" {
-            let back = self.before_question.take().filter(|b| b != "Your answer" && b != "Starting").unwrap_or_else(|| "Reading".into());
+        if self.base == "Asks Heimdall" {
+            let back = self.before_question.take().filter(|b| b != "Asks Heimdall" && b != "Starting").unwrap_or_else(|| "Reading".into());
             self.set_base(&back, at.max(self.since));
         }
     }
@@ -987,7 +1015,7 @@ impl Reducer {
     pub fn brief(&self) -> Option<&str> { self.brief.as_deref() }
 
     /// A brief read before this run (an earlier run of the thread, or its first message read whole): a message that
-    /// starts this run is then the user's or Heimdall's follow-up, not the brief.
+    /// starts this run is then Toby's or Heimdall's follow-up, not the brief.
     pub fn carry_brief(&mut self, brief: &str) {
         if self.brief.is_none() && !brief.trim().is_empty() { self.brief = Some(brief.chars().take(BRIEF_CHARS).collect()) }
     }
@@ -1012,14 +1040,24 @@ impl Reducer {
         if self.progress_seen.len() > PROGRESS_SEEN { self.progress_seen.remove(0); }
     }
 
-    /// The worker's latest progress sentence: its newest message or reasoning, whichever came last.
+    /// The worker's latest progress sentence: its newest message, reasoning, or meaningful tool activity, whichever came last.
     fn progress_line(&self) -> Option<String> {
-        match (&self.say, &self.thought) {
-            (Some(_), Some((t, th))) if *t > self.say_at => Some(th.clone()),
-            (Some(s), _) => Some(s.clone()),
-            (None, Some((_, th))) => Some(th.clone()),
-            (None, None) => None,
+        let mut best: Option<(f64, String)> = None;
+        if let Some(s) = &self.say {
+            best = Some((self.say_at, s.clone()));
         }
+        if let Some((t, th)) = &self.thought {
+            if best.as_ref().is_none_or(|(bt, _)| *t > *bt) {
+                best = Some((*t, th.clone()));
+            }
+        }
+        if let Some(a) = self.actions.back() {
+            let line = a.line();
+            if !line.trim().is_empty() && best.as_ref().is_none_or(|(bt, _)| a.at > *bt) {
+                best = Some((a.at, line));
+            }
+        }
+        best.map(|(_, line)| line)
     }
 
     /// What the island shows now.
@@ -1057,7 +1095,8 @@ impl Reducer {
             train: self.train.clone(),
             position: self.position,
             brief: self.brief.clone(),
-            owner: self.owner.clone(),
+            toby: self.toby.clone(),
+            toby_at: self.toby_at,
             recent: self.recent.iter().cloned().collect(),
             picture_at: self.picture_at,
             approval: self.approval.clone(),
@@ -1066,6 +1105,8 @@ impl Reducer {
             status: self.status.clone(),
             merged: self.merged.clone(),
             delivered: self.delivered.clone(),
+            deliverables: self.deliverables.clone(),
+            ended_at: Some(self.last_at.max(self.since)),
             progress_eta,
             stated_eta: self.stated,
         }
@@ -1137,7 +1178,9 @@ pub struct Signals {
     pub train: Option<super::train::Train>,
     pub position: Option<u64>,
     pub brief: Option<String>,
-    pub owner: Option<String>,
+    pub toby: Option<String>,
+    /// When `toby` arrived (`Reducer::toby_at`).
+    pub toby_at: Option<f64>,
     /// (when, "said: …" or "build: …"), oldest first.
     pub recent: Vec<(f64, String)>,
     pub picture_at: Option<f64>,
@@ -1154,6 +1197,12 @@ pub struct Signals {
     /// not in the island agent's input.
     #[serde(skip)]
     pub delivered: Option<String>,
+    /// Lane R: recent deliverables named by agent messages, HTML pages first then newest first.
+    #[serde(skip)]
+    pub deliverables: Vec<String>,
+    /// Frozen end timestamp for `Shown::Ended` band segments so finished islands do not drift and rewrite disk every pass.
+    #[serde(skip)]
+    pub ended_at: Option<f64>,
     /// When the run should end by its measured progress (`eta::train_end`, `eta::rate_end`), and by its own words
     /// (`eta::stated_end`), epoch seconds. Code's own (`eta::estimate`), not in the island agent's input.
     #[serde(skip)]
@@ -1170,7 +1219,7 @@ pub struct Signals {
     pub plan: Vec<(String, String)>,
 }
 
-/// How the island stands for its history: still at work, asking the user, or over.
+/// How the island stands for its history: still at work, asking Toby, or over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown { Running, Asking, Ended }
 
@@ -1202,7 +1251,7 @@ impl Signals {
         let ph = phases(&self.changes, now);
         let kp = key_phases(&ph);
         let (cur, since) = match shown {
-            Shown::Asking => ("Your answer".to_owned(), self.asked_since.unwrap_or(now - 30.0)),
+            Shown::Asking => ("Asks Heimdall".to_owned(), self.asked_since.unwrap_or(now - 30.0)),
             Shown::Ended => match kp.last() { Some(k) => (k.2.clone(), k.0), None => return Vec::new() },
             Shown::Running if matches!(self.stage.as_str(), "Starting" | "Done") => match kp.last() { Some(k) => (k.2.clone(), k.0), None => ("Preparing".into(), self.started) },
             Shown::Running => (self.stage.clone(), self.stage_since),
@@ -1249,9 +1298,12 @@ impl Signals {
     /// The band's stage segments (round 3): the history ending in the current stage; a failed job ends in a red Failed
     /// stage; a done one has no current stage (the renderer dims it and ends it in a green check).
     pub fn segments(&self, shown: Shown, state: &str) -> Vec<(f64, f64, String)> {
-        let now = self.now.max(self.started);
+        let now = match shown {
+            Shown::Ended => self.ended_at.unwrap_or(self.now).max(self.started),
+            _ => self.now.max(self.started),
+        };
         let cur = match shown {
-            Shown::Asking => "Your answer".to_owned(),
+            Shown::Asking => "Asks Heimdall".to_owned(),
             Shown::Running if self.stage == "Starting" => "Reading".to_owned(),
             Shown::Running => self.stage.clone(),
             Shown::Ended => {
@@ -1291,7 +1343,14 @@ impl Signals {
         if shown == Shown::Running {
             let log: Vec<&str> = self.actions.iter().rev().take(worklog::LOG_ROWS).rev().map(|(_, l)| l.as_str()).collect();
             if !log.is_empty() { out.push(("log", json!(log))) }
-            if let Some((i, n, t)) = worklog::plan_now(&self.plan) { out.push(("plan", json!({"step": i, "total": n, "title": t}))) }
+            if let Some((i, n, t)) = worklog::plan_now(&self.plan) {
+                let mut pl = json!({"step": i, "total": n, "title": t});
+                // Compact window of up to 5 milestones around the active step so deterministic offline counts match.
+                let start = i.saturating_sub(3).min(n.saturating_sub(5));
+                let steps: Vec<Value> = self.plan.iter().skip(start).take(5).map(|(title, st)| json!([st, title])).collect();
+                if !steps.is_empty() { pl["steps"] = json!(steps); }
+                out.push(("plan", pl));
+            }
         }
         let mut tally = Map::new();
         if self.tools > 0 { tally.insert("tools".into(), json!(self.tools)); }
@@ -1405,13 +1464,13 @@ pub fn collapse(kp: Vec<(f64, f64, String)>) -> Vec<(f64, f64, String)> {
 
 /// Round 3's band history (`tools/island_band.py` `history`): every segment keeps the name it had live; repeats merge;
 /// flickers under 20 s join the segment before; the current stage closes it; beyond four, the shortest past stage joins
-/// its longer neighbour (Paused, Your answer, Reviewing, Sub-agents and Training last), and a merged run of weak stages
+/// its longer neighbour (Paused, Asks Heimdall, Reviewing, Sub-agents and Training last), and a merged run of weak stages
 /// is called Preparing. (start, end, name).
 pub fn band_history(changes: &[(f64, String)], at: f64, cur: &str) -> Vec<(f64, f64, String)> { band_history_max(changes, at, cur, HISTORY) }
 
 /// `band_history` with at most `max` segments (a failed job keeps one place for its red Failed stage).
 pub fn band_history_max(changes: &[(f64, String)], at: f64, cur: &str, max: usize) -> Vec<(f64, f64, String)> {
-    const KEEP3: [&str; 5] = ["Paused", "Your answer", "Reviewing", "Sub-agents", "Training"];
+    const KEEP3: [&str; 5] = ["Paused", "Asks Heimdall", "Reviewing", "Sub-agents", "Training"];
     let mut out: Vec<(f64, f64, String)> = Vec::new();
     for (a, n) in changes.iter().filter(|(a, _)| *a <= at) {
         let n = if n == "Starting" { "Reading" } else { n.as_str() };
@@ -1466,3 +1525,6 @@ pub fn with_current(mut kp: Vec<(f64, f64, String)>, at: f64, cur: &str, since: 
     collapse(kp)
 }
 
+#[cfg(test)]
+#[path = "stages_tests.rs"]
+mod tests;

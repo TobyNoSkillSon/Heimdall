@@ -24,7 +24,7 @@
         TEST_HARNESS.with(|p| *p.borrow_mut()=Some(temp.path().join("missing-pi")));
         let runtime=AgentRuntime::start(settings,temp.path().into(),session.clone(),Arc::new(Tools::new(temp.path(),temp.path())),None)?;
         for id in 0..3 {
-            runtime.send(Command::Observe(Observation { id:id.to_string(),timestamp_ms:1,source:"mic".into(),speaker:"User".into(),language:"en".into(),text:"keep this transcript".into() }))?;
+            runtime.send(Command::Observe(Observation { id:id.to_string(),timestamp_ms:1,source:"mic".into(),speaker:"Toby".into(),language:"en".into(),text:"keep this transcript".into() }))?;
             runtime.send(Command::Wake { images:vec![],urgent:false })?;
             runtime.barrier()?;
             assert!(runtime.is_running());

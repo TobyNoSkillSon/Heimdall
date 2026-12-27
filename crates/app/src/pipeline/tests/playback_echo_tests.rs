@@ -1,6 +1,6 @@
 //! The Mac's own output heard on his microphone, judged by its sound (pipeline/playback_echo.rs, bug note
 //! 2026-11-27T19-36-02), end to end through the real `Pipeline` with synthetic audio: a played signal on an app's or
-//! Heimdall's own tap, and the microphone hearing it delayed and quieter through a room, with or without the user talking.
+//! Heimdall's own tap, and the microphone hearing it delayed and quieter through a room, with or without Toby talking.
 use super::plumbing_tests::{rig, turn, Detect, Speech};
 use super::*;
 use capture::playback_match::fixtures::{add_noise, room, voice};
@@ -37,11 +37,11 @@ fn tap(a: &mut Pipeline, own: bool) -> String {
     id
 }
 /// `seconds` of audio from `start`: what was played, and what the microphone heard. `echo`: the speakers' level at
-/// the microphone (0: headphones); `the user`: his voice's level and its stretch (ms after `start`).
-fn scene(seconds: f32, echo: f32, owner: Option<(f32, u64, u64)>) -> (Vec<f32>, Vec<f32>) {
+/// the microphone (0: headphones); `toby`: his voice's level and its stretch (ms after `start`).
+fn scene(seconds: f32, echo: f32, toby: Option<(f32, u64, u64)>) -> (Vec<f32>, Vec<f32>) {
     let played = voice(seconds, 210., 7);
     let mut mic = if echo > 0. { room(&played, 30, 250, 0.12, echo, 11) } else { vec![0.; played.len()] };
-    if let Some((level, from, to)) = owner {
+    if let Some((level, from, to)) = toby {
         let his = voice(seconds, 115., 23);
         let (a, b) = ((from * 16) as usize, ((to * 16) as usize).min(mic.len()));
         for i in a..b {
@@ -60,7 +60,7 @@ fn rings(a: &mut Pipeline, mic: &str, played: &str, start: u64, scene: &(Vec<f32
 /// the same-words rule, the browser's own utterance still open (no words yet), the voice check 0.33 against his
 /// print, the decider saying send 0.93. The line is the browser's playback: "Unknown", never a wake.
 #[test]
-fn the_browser_heard_through_the_speakers_is_not_owner() {
+fn the_browser_heard_through_the_speakers_is_not_toby() {
     let (_t, mut a, mic) = rig(false);
     let app = tap(&mut a, false);
     let start = capture::host_now_ns() - 60 * S;
@@ -71,6 +71,8 @@ fn the_browser_heard_through_the_speakers_is_not_owner() {
     a.hooks.mic_voice.push_back((Some(0.33), Some(0.41)));
     turn(&mut a, &mic, at, GARBLED, Detect::Final, 0, Some(0.93), S / 2, |a| rings(a, &mic, &app, start, &s));
     assert_eq!(mic_row(&a, at).0, "Unknown");
+    assert_eq!(a.hooks.send.len(), 1, "app audio consumed a prediction");
+    assert_eq!(records(&a, "send_decision")[0]["inference_skipped"], true);
     assert!(outcomes(&a).iter().all(|o| o != "send"), "{:?}", outcomes(&a));
     assert!(records(&a, "agent_wake").is_empty());
     let p = records(&a, "mic_playback");
@@ -145,6 +147,8 @@ fn heimdalls_own_output_heard_back_is_heimdalls() {
     assert_eq!(mic_row(&a, at), ("Heimdall".to_string(), "archive_only".to_string()));
     assert!(outcomes(&a).is_empty());
     assert_eq!(records(&a, "mic_echo")[0]["own"], true);
+    assert!(a.tools.send_context.lock().unwrap().snapshot().pending.is_empty());
+    assert_eq!(a.hooks.send.len(), 1, "self playback did not reach inference");
 }
 
 /// A line his print verified as his is overruled only by a certain match: his own words with him talking stay his.
@@ -194,4 +198,21 @@ fn heimdalls_voice_heard_back_never_stops_it() {
     assert_eq!(a.hooks.user_voice.len(), 8, "no window was scored");
     a.tools.interrupt();
     speech.cancelled(said);
+}
+
+/// Same playback reference and delay as the self-only case, with a verified
+/// near-end voice throughout the command. Do not discard the barge-in.
+#[test]
+fn verified_owner_over_heimdalls_speakers_keeps_the_wake() {
+    let (_t, mut a, mic) = rig(false);
+    let own = tap(&mut a, true);
+    let start = capture::host_now_ns() - 60 * S;
+    let at = start + 8 * S;
+    let s = scene(20., 0.08, Some((0.3, 7_800, 10_800)));
+    a.hooks.mic_voice.push_back((Some(0.82), Some(0.1)));
+    turn(&mut a, &mic, at, "Heimdall can you pause the video for me please",
+        Detect::Final, 0, Some(0.97), S / 2, |a| rings(a, &mic, &own, start, &s));
+    assert_eq!(mic_row(&a, at).0, "User");
+    assert_eq!(outcomes(&a).last().map(String::as_str), Some("send"));
+    assert!(a.hooks.send.is_empty());
 }

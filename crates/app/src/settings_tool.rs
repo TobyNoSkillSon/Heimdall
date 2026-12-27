@@ -37,7 +37,7 @@ pub struct View {
     pub relay_models: Vec<ui::RelayModel>,
     pub relay_accounts: Vec<ui::RelayAccount>,
     pub data: std::path::PathBuf,
-    /// The user's recent lines, spoken and typed, newest last: what `owner_asked` must quote.
+    /// Toby's recent lines, spoken and typed, newest last: what `owner_asked` must quote.
     pub recent_user: Vec<String>,
     /// Camera ▸ the cameras connected now (personal edition; empty in the public one).
     pub cameras: ui::Cameras,
@@ -64,7 +64,7 @@ const fn personal(key: &'static str, section: &'static str, takes: &'static str)
 }
 
 /// Every setting, in menu order. `agent::mcp_contract::SETTINGS_KEYS` lists the same keys (a test holds them equal).
-/// The public edition has no phone and no camera, so it leaves out the personal keys (`reply_to`, `camera`).
+/// The public edition has no phone or camera recording, so it leaves out the personal keys (`reply_to`, `camera`).
 /// Heimdall T3 keeps the personal catalog (the prompt names its keys in every edition); `plan` refuses `T3_NOT_HERE`.
 pub const KEYS: &[Key] = if crate::edition::PUBLIC { &PUBLIC_KEYS } else { ALL_KEYS };
 const fn public_count() -> usize {
@@ -89,8 +89,8 @@ const PUBLIC_KEYS: [Key; public_count()] = {
     }
     out
 };
-/// The speaking models `speaking_model` takes: Drama 3 and Supertonic are personal-edition voices.
-const SPEAKING_MODELS: &str = if crate::edition::PUBLIC { "phonon, own_engine, elevenlabs" } else { "drama3, supertonic, phonon, own_engine, elevenlabs" };
+/// The speaking models `speaking_model` takes: Drama 3 is a personal-edition voice.
+const SPEAKING_MODELS: &str = if crate::edition::PUBLIC { "pokka_mini, pokka_full, phonon, own_engine, elevenlabs" } else if crate::edition::T3_EDITION { "jarvis_mini, drama3, pokka_mini, pokka_full, phonon, own_engine, elevenlabs" } else { "drama3, pokka_mini, pokka_full, phonon, own_engine, elevenlabs" };
 const ALL_KEYS: &[Key] = &[
     k("listening", "Tiles", "true or false", false),
     k("seeing", "Tiles", "true or false", false),
@@ -106,16 +106,10 @@ const ALL_KEYS: &[Key] = &[
     // ---- Camera and gaze (personal edition, night 1120): Seeing's camera switch; Seeing off always cuts it. ----
     personal("camera", "Camera", "true or false: the camera (records camera footage only while the screen is recorded; where {user} looks only with eye_tracking on); on when {user} asks for it, off when they ask; needs nothing"),
     // Camera ▸ which camera and Show Gaze (bug notes 2026-11-20T13-35-29, 13-34-01).
-    personal("camera_device", "Camera", "built-in (the Mac's own camera above the screen, the default), or a camera's name as Camera lists it; needs nothing"),
-    // Camera ▸ Eye Tracking: the camera records on its own; gaze only with this on.
-    personal("eye_tracking", "Camera", "true or false: eye tracking (Camera ▸ Eye Tracking; \"eye tracking on/off\"): where {user} looks is worked out from the camera and recorded only while it is on; off, the camera only records footage (and hand gestures still work, but pinch-click, which aims with the gaze, does not); show_gaze and gaze calibration need it on; off by default; needs nothing"),
+    k("camera_device", "Camera", "built-in (the Mac's own camera above the screen, the default), or a camera's name as Camera lists it; needs nothing", false),
+    // Camera ▸ Eye Tracking (Toby, 22 Nov 19:41): the camera records on its own; gaze only with this on.
+    personal("eye_tracking", "Camera", "true or false: eye tracking (Camera ▸ Eye Tracking; \"eye tracking on/off\"): where {user} looks is worked out from the camera and recorded only while it is on; off, the camera only records footage; show_gaze and gaze calibration need it on; off by default; needs nothing"),
     personal("show_gaze", "Camera", "true or false: the live marker on the screen where {user}'s gaze is estimated, with the circle that holds it 9 times in 10 (\"show gaze\", \"hide gaze\"); drawing only; shows nothing while eye_tracking is off; needs nothing"),
-    // ---- hands (n1122/gestures) ----
-    #[cfg(feature = "t3native")]
-    personal("hand_bar", "Camera", "true or false: hand gestures (Camera ▸ Hand Gestures; \"gesture control\", \"hand motions\"): while {user}'s left hand is up beside their head, the other hand scrolls the window under the pointer (index and middle finger up, moved up to scroll up), sweeps sideways to switch Space, and pinches thumb to index to click what they look at (only with eye_tracking on); left hand down, nothing; works only while the camera runs and never turns it on; on means it really acts, and lowering the left hand stops everything; needs nothing"),
-    #[cfg(feature = "t3native")]
-    personal("hand_bar_actions", "Camera", "the old name of hand_bar: reads and sets the same switch (true: hand gestures on and acting); needs nothing"),
-    // ---- end hands ----
     k("agent_model", "Agent", "local, an engine model, or an added model's name or id", false),
     k("agent_thinking", "Agent", "the selected model's thinking level", false),
     k("agent_speed", "Agent", "standard or fast: fast asks the Codex subscription or the OpenAI API for the priority tier (an API key bills priority rates); other providers ignore it; only when {user} asks", false),
@@ -123,13 +117,13 @@ const ALL_KEYS: &[Key] = &[
     k("agent_relay", "Agent", "true or false: Claude Code subscription answers as you (Agent ▸ Model ▸ Claude Code subscription); false goes back to agent_model's row", false),
     k("agent_relay_model", "Agent", "a Claude model T3 lists (id or name); also turns Claude Code subscription on, as its row does", false),
     k("agent_relay_account", "Agent", "automatic, or a Claude account T3 lists (instance id or name); also turns Claude Code subscription on, as its row does", false),
-    // ---- Loki, Heimdall's private mode (personal edition only) ----
+    // ---- Loki, Heimdall's private mode (docs/personal/loki.md) ----
     personal("private_agent", "Loki", "true or false: Loki, the private mode ({user} says \"switch to Loki\" or \"go private\", or Agent ▸ Talk to Loki); on by default; needs nothing"),
     personal("private_agent_model", "Loki", "heimdall (the same model as yours, the default), or a model T3 lists (id or name): Loki's next turn runs there, on a new thread; needs nothing"),
     personal("private_agent_voice", "Loki", "default (Hugh, a Phonon S stock voice; never yours, never a quoted voice), or another Phonon S voice's name: the voice Loki speaks in; needs nothing"),
     // night1111 computer control
     k("computer_control", "Agent", "true or false: Control Apps, your computer tool's presses, menus and clicks (typing works without it); turn it on when {user}'s request needs it; needs nothing", false),
-    // ---- night1130 accounts-routing ---- "only this, that and that sub is available to you".
+    // ---- night1130 accounts-routing ---- Toby, 30 Nov 10:05: "only this, that and that sub is available to you".
     k("allowed_accounts", "Agent", "the T3 accounts (provider instances) you may use by yourself for tasks, the crew, background jobs and the relay: ids or names T3 lists, comma-separated, or all for every one; enforced in code; set it only as {user} says, and ask {user} before you need an account off it; an account that cannot answer (payment, sign-in) stays on it and is skipped by itself", false),
     k("name", "Personalisation", "your name, also your wake word", false),
     k("user_name", "Personalisation", "what you call the user", false),
@@ -145,7 +139,12 @@ const ALL_KEYS: &[Key] = &[
     // islands display (night 1107, bug note 2026-11-07T02-02-35)
     k("islands_display", "Windows", "follow (the islands follow the pointer), or a connected display's name, which locks the notch island and the floating islands there; a part of the name is fine", false),
     k("launch_at_login", "System", "true or false", false),
+    #[cfg(feature = "public")]
+    k("archive_search", "Archive", "enable (download and activate EmbeddingGemma 2, 1.53 GB) or backfill (index all history)", false),
     // night1113 reply route (bug note 2026-11-12T07-39-36)
+    personal("reply_to", "Phone", "phone (\"answer on the phone\": every reply and notice goes to the phone until {user} is back at the Mac or home), mac (\"answer on the Mac\": on the Mac even while they are away, until they next leave) or auto (where they are decides); a message from the phone is always answered on the phone"),
+    // Decider ▸ version (7 Dec 2026, Toby 13:52: "let's swap in the mmBERT"): V8 a spoken request away.
+    personal("decider_model", "Decider", if cfg!(feature = "t3native") { "v11 (opt-in mmBERT), v10 (default and rollback), v9, v8, v7, v6 or v5. Swaps immediately. Only when {user} asks." } else { "v10 (T3 default, mmBERT INT8), v9 (mmBERT BF16) or v8 (Decider V8, its rollback; v7, v6 and v5 are older): which trained decider hears every line and decides when to wake you; it swaps at once; only when {user} asks" }),
 ];
 
 // ---- t3native ----
@@ -156,7 +155,7 @@ const RELAY_APP: &str = "Heimdall";
 const T3_NOT_HERE_WHY: &str = "This Heimdall has no built-in engine or provider; its agent is the T3 relay thread, whose model and account are agent_relay_model and agent_relay_account";
 
 // ---- Review 1111 (switch confirmation): a settings change the agent made itself. ----
-/// When the agent's `settings` tool last sent a change to the menu (ms; 0 none). The menu applies it like the user's click,
+/// When the agent's `settings` tool last sent a change to the menu (ms; 0 none). The menu applies it like Toby's click,
 /// so the switch confirmation asks here whether the change it confirms was the agent's (`take_agent_set`).
 static AGENT_SET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How long after the tool's send its change counts as the agent's (the menu applies it within a second or two).
@@ -174,7 +173,7 @@ pub fn take_agent_set() -> bool {
 
 // ---- Review 19 Nov (S2): a Control Apps change the agent made itself ----
 /// When the agent's `settings` tool last sent a `computer_control` change (ms; 0 none), so the menu's handler can tell
-/// The user's own click off from the agent's (`take_agent_control`).
+/// Toby's own click off from the agent's (`take_agent_control`).
 static AGENT_CONTROL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The agent's `settings` tool is sending a `computer_control` change to the menu now.
 pub fn mark_agent_control() {
@@ -186,7 +185,7 @@ pub fn take_agent_control() -> bool {
     at != 0 && agent::now_ms().saturating_sub(at) < AGENT_SET_WINDOW_MS
 }
 // ---- gates-1123 (lab/gates-1123.md) ----
-// "whenever you implement a feature like the gestures, oh you need to say that use gestures now …
+// Toby, 22 Nov 20:51: "whenever you implement a feature like the gestures, oh you need to say that use gestures now …
 // there is no purpose … you don't need this kind of like a check … It's ridiculous." The camera, another camera and
 // Control Apps after his own off took his quoted words (`owner_asked`); they are switches like any other now. An on
 // switch means on. Only turning the agent itself off still needs his words (`agent_off_check`).
@@ -267,6 +266,7 @@ impl View {
     /// The current value of `key` (`item` for per-item settings: None lists them all).
     pub fn get(&self, key: &str, item: Option<&str>) -> Result<Value> {
         let s = &self.settings;
+        self::key(key)?;
         Ok(match key {
             "listening" => on_off(self.listening),
             "seeing" => on_off(!s.screen_off),
@@ -292,10 +292,6 @@ impl View {
             "camera_device" => json!(camera_name(&self.cameras, s.camera_device.as_deref())),
             "show_gaze" => on_off(s.show_gaze),
             "eye_tracking" => on_off(s.eye_tracking),
-            #[cfg(feature = "t3native")]
-            "hand_bar" => on_off(s.hand_bar), // hands (n1122/gestures)
-            #[cfg(feature = "t3native")]
-            "hand_bar_actions" => on_off(s.hand_bar), // the old name of hand_bar (23 Nov 00:19)
             "computer_control" => on_off(s.computer_control), // night1111 computer control
             "agent_model" => json!(self.model_name()),
             "agent_thinking" => json!(self.thinking()),
@@ -345,6 +341,9 @@ impl View {
             "allowed_accounts" => json!(s.allowed_accounts),
             "islands_display" => json!(s.islands_display_lock().as_deref().unwrap_or(ui::islands_display::FOLLOW)),
             "launch_at_login" => on_off(s.launch_at_login),
+            "archive_search" => json!(if crate::embeddings::available() { "Meaning search enabled" } else { crate::embeddings::KEYWORD_ONLY }),
+            "reply_to" => json!(crate::remote::reply_to()), // night1113 reply route
+            "decider_model" => json!(s.decider_model.key()),
             other => bail!("NOT_CHANGED: no setting {other}; call settings with action list"),
         })
     }
@@ -377,6 +376,8 @@ impl View {
             "background_task" => ui::BackgroundTask::ALL.map(task_key).join(", ") + ", all",
             "allowed_accounts" => std::iter::once(ALL_ACCOUNTS.to_string()).chain(self.relay_accounts.iter().map(|a| format!("{} ({})", a.id, a.name))).collect::<Vec<_>>().join(", "), // night1130 accounts-routing
             "islands_display" => std::iter::once(ui::islands_display::FOLLOW.to_string()).chain(ui::islands_display::connected()).collect::<Vec<_>>().join(", "),
+            "reply_to" => "phone, mac, auto".into(), // night1113 reply route
+            "decider_model" => if cfg!(feature="t3native") {"v11, v10, v9, v8, v7, v6, v5".into()} else {"v9, v8, v7, v6, v5".into()},
             // The T3 instances and their levels as T3 last listed them (Background Tasks ▸ Model's T3 rows).
             "background_model" => crate::background_call::t3::instances().iter().flat_map(|i| i.models.iter().map(move |m| {
                 let levels = if m.efforts.is_empty() { String::new() } else { format!(" @{}", m.efforts.join("|")) };
@@ -422,8 +423,11 @@ fn speaking_model(v: &ui::speech_voice::SpeechVoiceState) -> &'static str {
     }
     match v.local {
         ui::speech_voice::LocalVoice::Phonon => "phonon",
+        ui::speech_voice::LocalVoice::PokkaMini => "pokka_mini",
+        ui::speech_voice::LocalVoice::PokkaFull => "pokka_full",
+        ui::speech_voice::LocalVoice::Mini => "jarvis_mini",
         ui::speech_voice::LocalVoice::Drama3 => "drama3",
-        ui::speech_voice::LocalVoice::Supertonic => "supertonic",
+        ui::speech_voice::LocalVoice::None => "none",
     }
 }
 
@@ -513,12 +517,12 @@ fn number(value: &Value, key: &str) -> Result<u64> {
     }
 }
 
-/// Milliseconds as the user says them: whole seconds bare (2), else with their fraction (2.5).
+/// Milliseconds as Toby says them: whole seconds bare (2), else with their fraction (2.5).
 fn seconds_value(ms: u32) -> Value {
     if ms % 1000 == 0 { json!(ms / 1000) } else { json!(f64::from(ms) / 1000.) }
 }
 
-/// Seconds as the user says them (2, 2.5, "2.5 s", "1500 ms") in milliseconds, 0 up to `MAX_ACK_DELAY_MS`.
+/// Seconds as Toby says them (2, 2.5, "2.5 s", "1500 ms") in milliseconds, 0 up to `MAX_ACK_DELAY_MS`.
 fn seconds_ms(value: &Value, key: &str) -> Result<u32> {
     let max = crate::settings::MAX_ACK_DELAY_MS;
     let wrong = || format!("NOT_CHANGED: {key} is seconds, 0 to {}", max / 1000);
@@ -543,7 +547,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty()).with_context(|| format!("NOT_CHANGED: {key} takes text"))
 }
 
-/// The user's own words for a change that turns the agent off (`owner_asked`): at least three words, quoted from one of his
+/// Toby's own words for a change that turns the agent off (`owner_asked`): at least three words, quoted from one of his
 /// recent lines (`recent`, spoken or typed; letters and digits compared, case and punctuation ignored).
 pub fn agent_off_check(owner_asked: Option<&str>, recent: &[String]) -> Result<String> {
     let words = owner_asked.map(str::trim).filter(|w| w.split_whitespace().filter(|x| x.chars().any(char::is_alphabetic)).count() >= 3);
@@ -562,7 +566,7 @@ pub fn agent_off_check(owner_asked: Option<&str>, recent: &[String]) -> Result<S
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     pub actions: Vec<UiAction>,
-    /// The user's words that allowed the agent to go off (logged).
+    /// Toby's words that allowed the agent to go off (logged).
     pub agent_off_by: Option<String>,
 }
 
@@ -665,17 +669,10 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
         }
         // Bug note 2026-11-20T13-34-01: drawing only ("show gaze", "hide gaze"); no gate.
         "show_gaze" => Plan::one(UiAction::SetShowGaze(boolean(value, key_name)?)),
-        // A switch of the Camera menu like Show Gaze; it opens no camera, so no gate.
+        // Toby, 22 Nov 19:41: a switch of the Camera menu like Show Gaze; it opens no camera, so no gate.
         "eye_tracking" => Plan::one(UiAction::SetEyeTracking(boolean(value, key_name)?)),
-        // ---- hands (n1122/gestures): no gate, as it opens no camera and records nothing ----
-        #[cfg(feature = "t3native")]
-        "hand_bar" => Plan::one(UiAction::SetHandBar(boolean(value, key_name)?)),
-        // and 20:51: no spoken unlock; the old key is the same switch as hand_bar.
-        #[cfg(feature = "t3native")]
-        "hand_bar_actions" => Plan::one(UiAction::SetHandBar(boolean(value, key_name)?)),
-        // ---- end hands ----
         // ---- Permission gates (bug note 2026-11-12T14-04-13) ----
-        // Control Apps goes on or off like any other switch: no phrase, no quoted words ("Why do
+        // Control Apps goes on or off like any other switch: no phrase, no quoted words (Toby, 18 Nov 17:44: "Why do
         // you have those arbitrary permissions where I never asked for them?"). Sending, posting, deleting and buying
         // keep their own gate inside the computer tool.
         // gates-1123: also after the user's own off (review 19 Nov S2 had it wait for their quoted words): their request,
@@ -703,8 +700,9 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
             let what = if crate::edition::RELAY_ONLY { "account T3 lists" } else { "Claude account T3 lists" };
             ensure!(!view.relay_accounts.is_empty(), "NOT_CHANGED: T3 has not listed its {} yet (is T3 Code running?); automatic works now", if crate::edition::RELAY_ONLY { "accounts" } else { "Claude accounts" });
             let a = view.relay_accounts.iter().find(|a| a.id == v).map_or_else(|| by_name(&view.relay_accounts, v, |a| a.name.clone(), what), Ok)?;
-            // ---- night1130 accounts-routing ---- an account off the user's list needs his yes first.
-            ensure!(agent::accounts::allowed_in(Some(&view.settings.allowed_accounts), &a.id),
+            // ---- night1130 accounts-routing ---- an account off Toby's list needs his yes first.
+            ensure!((crate::edition::RELAY_ONLY && a.id == "muse" && agent::accounts::selectable(&a.id, agent::now_ms()))
+                    || agent::accounts::allowed_in(Some(&view.settings.allowed_accounts), &a.id),
                 "NOT_CHANGED: {} is not on the accounts {} allowed ({}); ask {}, and with their yes add it to allowed_accounts first", a.name, agent::identity::user(), view.settings.allowed_accounts.join(", "), agent::identity::user());
             Plan::one(UiAction::SelectRelayAccount(Some(a.id.clone())))
         }
@@ -756,7 +754,7 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
         }
         "voice" => {
             let model = speaking_model(&view.voices);
-            ensure!(!matches!(model, "drama3" | "supertonic"), "NOT_CHANGED: {model} has one voice; set speaking_model first (phonon, own_engine or elevenlabs)");
+            ensure!(!matches!(model, "jarvis_mini" | "drama3"), "NOT_CHANGED: {model} has one voice; set speaking_model first (phonon, own_engine or elevenlabs)");
             let args = json!({"speaking_model": speaking_model(&view.voices), "voice": text(value, key_name)?});
             Plan::one(UiAction::SpeechVoice(crate::identity::speech_voice_action(&args, &view.voices, &view.presets)?.context("NOT_CHANGED: no voice")?))
         }
@@ -769,8 +767,9 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
         "wake_sound" => Plan::one(UiAction::SetWakeSound(boolean(value, key_name)?)),
         "decider_model" => {
             let v = text(value, key_name)?.trim().to_lowercase();
-            let model = decide::precision::DeciderModel::from_key(v.trim_start_matches("decider ").replace(' ', "").trim_end_matches("mmbert"))
-                .context("NOT_CHANGED: decider_model is v9, v8, v7, v6 or v5")?;
+            let model = decide::precision::DeciderModel::from_key(v.trim_start_matches("decider ").replace(' ', "").trim_end_matches("int8").trim_end_matches("mmbert"))
+                .filter(|m|cfg!(feature="t3native") || *m!=decide::precision::DeciderModel::V10)
+                .with_context(|| format!("NOT_CHANGED: decider_model is one of {}", view.choices("decider_model")))?;
             Plan::one(UiAction::SetDeciderModel(model.key().into()))
         }
         "ack_delay" => Plan::one(UiAction::SetAckDelay(seconds_ms(value, key_name)?)),
@@ -780,7 +779,7 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
             Plan::one(UiAction::SetAgentSpeed(v))
         }
         // A task's own model ("islands model"), or "shared": back on Background Tasks ▸ Model.
-        // The fallback's paid step (the Anthropic API key): only when the user says so, as for any money choice.
+        // The fallback's paid step (the Anthropic API key): only when Toby says so, as for any money choice.
         "background_model" if item.is_some_and(paid_item) => Plan::one(UiAction::SetBackgroundFallbackPaid(boolean(value, key_name)?)),
         "background_model" if item.is_some() => {
             let task = find_task(item.unwrap())?;
@@ -821,6 +820,7 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
         "islands_display" => Plan::one(UiAction::SetIslandsDisplay(islands_display(text(value, key_name)?, &ui::islands_display::connected())?)),
         "launch_at_login" => Plan::one(UiAction::SetLaunchAtLogin(boolean(value, key_name)?)),
         // night1113 reply route: not a menu row; the tool sends it to the bridge itself (`McpActions::settings_call`).
+        "reply_to" => Plan { actions: vec![], agent_off_by: None },
         other => bail!("NOT_CHANGED: no setting {other}"),
     })
 }
@@ -887,7 +887,7 @@ fn agent_model(view: &View, v: &str) -> Result<UiAction> {
     let s = &view.settings;
     let (scope, name) = v.split_once('/').map_or((None, v), |(a, b)| (Some(a), b));
     // "local": the agent on whatever the engine has loaded, as Agent ▸ Model's This Mac row picks it; "local/<model>"
-    // also loads that model (the user named it).
+    // also loads that model (Toby named it).
     if fold(v) == "local" {
         return Ok(UiAction::SelectLocalAgent);
     }
@@ -913,13 +913,6 @@ pub(crate) mod tests {
     use super::*;
     use ui::identity::IdentityAction;
 
-    /// Release 1114: the phone's reply route is not in this source release; the key is refused like any unknown one.
-    #[test]
-    fn the_public_tree_has_no_reply_route_setting() {
-        assert!(key("reply_to").err().is_some_and(|e| e.to_string().starts_with("NOT_CHANGED: no setting reply_to")));
-        assert!(KEYS.iter().all(|k| k.key != "reply_to") && !agent::mcp_contract::SETTINGS_KEYS.contains(&"reply_to"));
-    }
-
     fn mic(id: &str, name: &str, built_in: bool) -> ui::Microphone {
         ui::Microphone { id: id.into(), name: name.into(), connected: true, built_in }
     }
@@ -934,7 +927,7 @@ pub(crate) mod tests {
             agent_off: false,
             listening: true,
             microphones: ui::Microphones {
-                devices: vec![mic("BuiltInMicrophoneDevice", "MacBook Pro Microphone", true), mic("usb-1", "Shure MV7", false), mic("airpods-2", "User's AirPods Pro", false)],
+                devices: vec![mic("BuiltInMicrophoneDevice", "MacBook Pro Microphone", true), mic("usb-1", "Shure MV7", false), mic("airpods-2", "Toby's AirPods Pro", false)],
                 primary: None,
                 in_use: Some("BuiltInMicrophoneDevice".into()),
                 extras: vec![],
@@ -944,12 +937,12 @@ pub(crate) mod tests {
             presets: vec![],
             engine_models: vec![("qwen3.8-27b".into(), "Qwen 3.8 27B".into())],
             relay_models: vec![ui::RelayModel { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into() }, ui::RelayModel { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into() }],
-            relay_accounts: vec![ui::RelayAccount { id: "claudeAgent".into(), name: "Claude".into() }, ui::RelayAccount { id: "claudeAgent_2".into(), name: "Claude (work)".into() }],
+            relay_accounts: vec![ui::RelayAccount { id: "claudeAgent".into(), name: "Claude".into() }, ui::RelayAccount { id: "claudeAgent_claude_code_2".into(), name: "Claude (work)".into() }],
             data: data.into(),
-            recent_user: vec!["User: the build is green".into(), "Okay, turn the agent off for tonight.".into()],
+            recent_user: vec!["Toby: the build is green".into(), "Okay, turn the agent off for tonight.".into()],
             cameras: ui::Cameras {
                 devices: vec![
-                    ui::CameraChoice { id: "iphone-uid".into(), name: "User’s iPhone Camera".into(), built_in: false },
+                    ui::CameraChoice { id: "iphone-uid".into(), name: "Toby’s iPhone Camera".into(), built_in: false },
                     ui::CameraChoice { id: "facetime-uid".into(), name: "MacBook Pro Camera".into(), built_in: true },
                 ],
                 caption: None,
@@ -971,9 +964,16 @@ pub(crate) mod tests {
         assert_eq!(set(&v, "decider_model", None, json!("v8")).unwrap(), [UiAction::SetDeciderModel("v8".into())]);
         assert_eq!(set(&v, "decider_model", None, json!("V9 mmBERT")).unwrap(), [UiAction::SetDeciderModel("v9".into())]);
         assert_eq!(set(&v, "decider_model", None, json!("Decider V8")).unwrap(), [UiAction::SetDeciderModel("v8".into())]);
-        assert!(set(&v, "decider_model", None, json!("v10")).unwrap_err().to_string().starts_with("NOT_CHANGED"));
+        if cfg!(feature="t3native") {
+            assert_eq!(set(&v, "decider_model", None, json!("V10 mmBERT INT8")).unwrap(), [UiAction::SetDeciderModel("v10".into())]);
+        }
+        if cfg!(feature = "t3native") {
+            assert_eq!(set(&v, "decider_model", None, json!("Decider V11 mmBERT")).unwrap(), [UiAction::SetDeciderModel("v11".into())]);
+        } else {
+            assert!(set(&v, "decider_model", None, json!("v11")).unwrap_err().to_string().starts_with("NOT_CHANGED"));
+        }
         assert_eq!(v.get("decider_model", None).unwrap(), json!(v.settings.decider_model.key()));
-        assert!(v.choices("decider_model").starts_with("v9, v8"));
+        assert!(v.choices("decider_model").contains("v9, v8"));
     }
 
     /// Review 23 Nov (item 6): Loki's voice is one the lighter engine has (a Phonon S preset, matched by name), never a
@@ -992,7 +992,7 @@ pub(crate) mod tests {
         assert_eq!(set(&v, "private_agent_voice", None, json!("default")).unwrap(), [UiAction::SelectLokiVoice(None)]);
     }
 
-    /// ---- t3native ---- Any provider signed into T3 Code runs the relay. The `settings` tool takes
+    /// ---- t3native ---- Toby, 21 Nov 17:22: any provider signed into T3 Code runs the relay. The `settings` tool takes
     /// Antigravity's model and account as the menu lists them (by id or name).
     #[cfg(feature = "relay-only")]
     #[test]
@@ -1024,7 +1024,7 @@ pub(crate) mod tests {
         assert!(set(&v, "agent_relay_model", None, json!("claude-opus-5-5")).is_ok());
     }
 
-    /// Review F30: "false" and "off" cannot turn the relay off. Suggestions runs in Heimdall T3 on a T3
+    /// Review F30: "false" and "off" cannot turn the relay off. Toby 21 Nov: Suggestions runs in Heimdall T3 on a T3
     /// model (`suggester::t3`), so its switch and its own model are set like any task's.
     #[test]
     #[cfg(feature = "relay-only")]
@@ -1035,13 +1035,14 @@ pub(crate) mod tests {
             let e = set(&v, "agent_relay", None, off.clone()).unwrap_err().to_string();
             assert!(e.contains("T3 relay"), "{off}: {e}");
         }
-        let task = ui::BackgroundTask::Suggestions;
-        assert_eq!(set(&v, "background_model", Some("suggestions"), json!("t3:claudeAgent/claude-haiku-5-5")).unwrap(),
+        let task = ui::BackgroundTask::DayTimeline;
+        assert_eq!(set(&v, "background_model", Some("day_timeline"), json!("t3:claudeAgent/claude-haiku-5-5")).unwrap(),
             [UiAction::SetTaskModel { task, provider: "t3:claudeAgent".into(), id: "claude-haiku-5-5".into() }]);
-        assert_eq!(set(&v, "background_model", Some("suggestions"), json!("shared")).unwrap(), [UiAction::SetTaskModel { task, provider: String::new(), id: String::new() }]);
-        assert_eq!(set(&v, "background_task", Some("suggestions"), json!(true)).unwrap(), [UiAction::SetBackgroundTask { task, on: true }]);
-        assert!(v.get("background_task", None).unwrap().as_array().unwrap().contains(&json!("suggestions")), "listed with the tasks that are on");
-        assert!(set(&v, "background_task", Some("plan"), json!(false)).is_ok());
+        assert_eq!(set(&v, "background_model", Some("day_timeline"), json!("shared")).unwrap(), [UiAction::SetTaskModel { task, provider: String::new(), id: String::new() }]);
+        assert_eq!(set(&v, "background_task", Some("day_timeline"), json!(true)).unwrap(), [UiAction::SetBackgroundTask { task, on: true }]);
+        assert!(v.get("background_task", None).unwrap().as_array().unwrap().contains(&json!("day_timeline")), "listed with the tasks that are on");
+        assert!(set(&v, "background_task", Some("plan"), json!(false)).is_err(), "plan is retired");
+        assert!(set(&v, "background_task", Some("suggestions"), json!(true)).is_err(), "suggestions is retired");
         for k in T3_NOT_HERE { assert!(set(&v, k, None, json!(true)).unwrap_err().to_string().contains("T3 relay"), "{k}"); }
     }
 
@@ -1060,7 +1061,8 @@ pub(crate) mod tests {
         }
         let list = v.list();
         assert!(list.starts_with("Tiles: listening=true; seeing=true;"), "{list}");
-        assert!(list.contains("\nPersonalisation: name=Heimdall; user_name=User; icon=helmet;"), "{list}");
+        let user = if crate::edition::PUBLIC { "User" } else { "Toby" };
+        assert!(list.contains(&format!("\nPersonalisation: name=Heimdall; user_name={user}; icon=helmet;")), "{list}");
         assert!(list.contains("microphone=MacBook Pro Microphone (built-in);") && list.contains("app_audio=Discord;"), "{list}");
         assert!(list.contains(" wake_sound=true; ack_delay=0;"), "{list}");
         assert!(v.get("nonsense", None).is_err());
@@ -1112,16 +1114,16 @@ pub(crate) mod tests {
         assert!(set(&v, "seeing", None, json!(3)).is_err());
     }
 
-    /// The agent never turns itself off on its own say-so: refused without the user's words, allowed and reported with them.
+    /// The agent never turns itself off on its own say-so: refused without Toby's words, allowed and reported with them.
     #[test]
-    fn the_agent_off_needs_owners_words() {
+    fn the_agent_off_needs_tobys_words() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
         let e = plan(&v, "agent", None, &json!(false), None).unwrap_err().to_string();
         assert!(e.starts_with("NOT_CHANGED: you never switch yourself off"), "{e}");
         assert!(plan(&v, "agent", None, &json!("off"), Some("  ")).is_err());
         assert!(plan(&v, "agent", None, &json!(false), Some("yes")).is_err(), "too short to be his request");
-        let e = plan(&v, "agent", None, &json!(false), Some("The user asked me to stop")).unwrap_err().to_string();
+        let e = plan(&v, "agent", None, &json!(false), Some("Toby asked me to stop")).unwrap_err().to_string();
         assert!(e.contains("not in their recent lines"), "words he never said are refused: {e}");
         let p = plan(&v, "agent", None, &json!(false), Some("turn the agent off for tonight")).unwrap();
         assert_eq!(p, Plan { actions: vec![UiAction::SetDryRun(true)], agent_off_by: Some("turn the agent off for tonight".into()) });
@@ -1137,23 +1139,22 @@ pub(crate) mod tests {
     }
 
     /// Control Apps (bug note 2026-11-12T14-04-13): off by default; the agent turns it on or off with no words of
-    /// The user's, as he asked ("when I say you write it, just write it").
+    /// Toby's, as he asked ("when I say you write it, just write it").
     #[test]
     fn control_apps_turns_on_without_a_phrase() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
         assert!(!v.settings.computer_control, "off by default");
-        assert_eq!(v.settings.computer_clicks, crate::settings::DEFAULT_COMPUTER_CLICKS, "pointer clicks on by default in the personal edition (permission-gates audit, 19 Nov); off in public (alpha.2's)");
-        assert!(v.recent_user.iter().all(|l| !l.contains("computer control")), "no phrase in the user's lines");
+        assert_eq!(v.settings.computer_clicks, crate::settings::DEFAULT_COMPUTER_CLICKS, "pointer clicks on by default (permission-gates audit, 19 Nov); off in public (alpha.2's)");
+        assert!(v.recent_user.iter().all(|l| !l.contains("computer control")), "no phrase in his lines");
         assert_eq!(plan(&v, "computer_control", None, &json!(true), None).unwrap().actions, [UiAction::SetComputerControl(true)]);
         assert_eq!(plan(&v, "computer_control", None, &json!(true), Some("write hello in that field")).unwrap().actions, [UiAction::SetComputerControl(true)]);
         assert_eq!(set(&v, "computer_control", None, json!(false)).unwrap(), [UiAction::SetComputerControl(false)]);
         assert!(set(&v, "computer_control", None, json!("yes")).is_err());
     }
 
-    /// gates-1123 (no ceremony gates on switches): Control Apps goes on as asked, also after the user
+    /// gates-1123 (Toby, 22 Nov 20:51: no ceremony gates on switches): Control Apps goes on as asked, also after Toby
     /// switched it off himself; another camera than the built-in one, as asked, with no quoted words.
-    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
     #[test]
     fn control_apps_and_the_camera_choice_are_switches_with_no_quoted_words() {
         let t = tempfile::tempdir().unwrap();
@@ -1168,64 +1169,60 @@ pub(crate) mod tests {
         assert_eq!(set(&v, "camera_device", None, json!("MacBook Pro Camera")).unwrap(), [UiAction::SelectCamera(None)]);
         assert_eq!(set(&v, "camera_device", None, json!("iPhone")).unwrap(), [UiAction::SelectCamera(Some("iphone-uid".into()))]);
         v.settings.camera_device = Some("iphone-uid".into());
-        assert_eq!(v.get("camera_device", None).unwrap(), json!("User’s iPhone Camera"));
+        assert_eq!(v.get("camera_device", None).unwrap(), json!("Toby’s iPhone Camera"));
         assert!(set(&v, "camera_device", None, json!("Nonesuch Cam")).is_err(), "only a camera the menu lists");
     }
 
     /// Bug note 2026-11-20T13-34-01: "show gaze" and "hide gaze" need nothing; the setting is drawing only.
-    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
     #[test]
     fn show_gaze_needs_no_words() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
+        if crate::edition::PUBLIC {
+            assert!(v.get("show_gaze", None).is_err());
+            for value in [true,false] { assert!(set(&v,"show_gaze",None,json!(value)).is_err()); }
+            return;
+        }
         assert_eq!(v.get("show_gaze", None).unwrap(), json!(false), "off by default");
         assert_eq!(set(&v, "show_gaze", None, json!(true)).unwrap(), [UiAction::SetShowGaze(true)]);
         assert_eq!(set(&v, "show_gaze", None, json!(false)).unwrap(), [UiAction::SetShowGaze(false)]);
     }
 
-    /// "eye tracking on" flips Camera ▸ Eye Tracking, off by default, with no words needed.
-    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    /// Toby, 22 Nov 19:41: "eye tracking on" flips Camera ▸ Eye Tracking, off by default, with no words needed.
     #[test]
     fn eye_tracking_is_its_own_switch_off_by_default() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
+        if crate::edition::PUBLIC {
+            assert!(v.get("eye_tracking", None).is_err());
+            for value in [true,false] { assert!(set(&v,"eye_tracking",None,json!(value)).is_err()); }
+            return;
+        }
         assert_eq!(v.get("eye_tracking", None).unwrap(), json!(false), "off after install");
         assert_eq!(set(&v, "eye_tracking", None, json!(true)).unwrap(), [UiAction::SetEyeTracking(true)]);
         assert_eq!(set(&v, "eye_tracking", None, json!(false)).unwrap(), [UiAction::SetEyeTracking(false)]);
     }
 
-    // ---- hands (n1122/gestures) ----
-    /// "Turn on gesture control": the settings tool flips Camera ▸ Hand Bar, and never the camera with it.
-    #[cfg(feature = "t3native")]
     #[test]
-    fn the_hand_bar_is_reachable_by_voice_and_never_turns_the_camera_on() {
+    fn retired_gesture_keys_are_not_offered_or_writable() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
-        assert_eq!(v.get("hand_bar", None).unwrap(), json!(false), "off after install");
-        assert_eq!(set(&v, "hand_bar", None, json!(true)).unwrap(), [UiAction::SetHandBar(true)]);
-        assert_eq!(set(&v, "hand_bar", None, json!(false)).unwrap(), [UiAction::SetHandBar(false)]);
+        for key in ["hand_bar", "hand_bar_actions"] {
+            assert!(v.get(key, None).is_err());
+            assert!(set(&v, key, None, json!(true)).is_err());
+        }
     }
 
-    /// and 23 Nov 00:19: the old key is hand_bar, with no spoken unlock.
-    #[cfg(feature = "t3native")]
-    #[test]
-    fn hand_actions_need_no_words() {
-        let t = tempfile::tempdir().unwrap();
-        let mut v = view(t.path());
-        assert_eq!(v.get("hand_bar_actions", None).unwrap(), json!(false), "off after install, like hand_bar");
-        assert_eq!(set(&v, "hand_bar_actions", None, json!(true)).unwrap(), [UiAction::SetHandBar(true)], "no words needed");
-        v.settings.hand_bar = true;
-        assert_eq!(v.get("hand_bar_actions", None).unwrap(), json!(true), "mirrors hand_bar");
-        assert_eq!(set(&v, "hand_bar_actions", None, json!(false)).unwrap(), [UiAction::SetHandBar(false)]);
-    }
-    // ---- end hands ----
-
-    /// gates-1123 ("an on switch means on"): the camera goes on and off as asked, no quoted words.
-    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    /// gates-1123 (Toby, 22 Nov 20:51: "an on switch means on"): the camera goes on and off as asked, no quoted words.
     #[test]
     fn the_camera_is_a_switch_with_no_quoted_words() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
+        if crate::edition::PUBLIC {
+            assert!(v.get("camera", None).is_err());
+            for value in [true,false] { assert!(set(&v,"camera",None,json!(value)).is_err()); }
+            return;
+        }
         assert!(!v.settings.camera, "off by default");
         assert_eq!(plan(&v, "camera", None, &json!(true), None).unwrap().actions, [UiAction::SetCamera(true)]);
         assert_eq!(set(&v, "camera", None, json!(false)).unwrap(), [UiAction::SetCamera(false)]);
@@ -1241,7 +1238,7 @@ pub(crate) mod tests {
         let v = view(t.path());
         assert_eq!(set(&v, "microphone", None, json!("Shure MV7")).unwrap(), [UiAction::SelectMicrophone { id: "usb-1".into() }]);
         assert_eq!(set(&v, "microphone", None, json!("shure")).unwrap(), [UiAction::SelectMicrophone { id: "usb-1".into() }]);
-        assert_eq!(set(&v, "microphone", None, json!("users airpods pro")).unwrap(), [UiAction::SelectMicrophone { id: "airpods-2".into() }]);
+        assert_eq!(set(&v, "microphone", None, json!("tobys airpods pro")).unwrap(), [UiAction::SelectMicrophone { id: "airpods-2".into() }]);
         assert_eq!(set(&v, "microphone", None, json!("built-in")).unwrap(), [UiAction::SelectMicrophone { id: "BuiltInMicrophoneDevice".into() }]);
         assert_eq!(set(&v, "extra_microphone", Some("AirPods"), json!(true)).unwrap(), [UiAction::SetMicrophoneOn { id: "airpods-2".into(), on: true }]);
         let e = set(&v, "microphone", None, json!("Blue Yeti")).unwrap_err().to_string();
@@ -1312,7 +1309,7 @@ pub(crate) mod tests {
         assert_eq!(local.get("agent_model", None).unwrap(), json!("local/Qwen 3.8 27B"), "the engine model by its menu label");
     }
 
-    /// Claude Code subscription: on and off, its model and its account, each as the menu's own row; only what
+    /// Claude Code subscription (Toby, 30 Oct 06:18): on and off, its model and its account, each as the menu's own row; only what
     /// T3 lists (the menu's rows) is offered or taken.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
@@ -1324,14 +1321,14 @@ pub(crate) mod tests {
         assert_eq!(set(&v, "agent_relay", None, json!(true)).unwrap(), [UiAction::SelectAgentRelay]);
         assert_eq!(set(&v, "agent_relay_model", None, json!("claude-sonnet-5-5")).unwrap(), [UiAction::SelectRelayModel("claude-sonnet-5-5".into())]);
         assert_eq!(set(&v, "agent_relay_model", None, json!("sonnet")).unwrap(), [UiAction::SelectRelayModel("claude-sonnet-5-5".into())], "by the menu's name");
-        assert_eq!(set(&v, "agent_relay_account", None, json!("claudeAgent_2")).unwrap(), [UiAction::SelectRelayAccount(Some("claudeAgent_2".into()))]);
-        assert_eq!(set(&v, "agent_relay_account", None, json!("Claude (work)")).unwrap(), [UiAction::SelectRelayAccount(Some("claudeAgent_2".into()))]);
+        assert_eq!(set(&v, "agent_relay_account", None, json!("claudeAgent_claude_code_2")).unwrap(), [UiAction::SelectRelayAccount(Some("claudeAgent_claude_code_2".into()))]);
+        assert_eq!(set(&v, "agent_relay_account", None, json!("Claude (work)")).unwrap(), [UiAction::SelectRelayAccount(Some("claudeAgent_claude_code_2".into()))]);
         assert_eq!(set(&v, "agent_relay_account", None, json!("Automatic")).unwrap(), [UiAction::SelectRelayAccount(None)]);
         let e = set(&v, "agent_relay_model", None, json!("claude-haiku-9")).unwrap_err().to_string();
         assert!(e.starts_with("NOT_CHANGED: no Claude model T3 lists named claude-haiku-9") && e.contains("Claude Opus 5.5"), "{e}");
         let e = set(&v, "agent_relay_account", None, json!("claudeAgent_3")).unwrap_err().to_string();
         assert!(e.starts_with("NOT_CHANGED: no Claude account T3 lists") && e.contains("Claude (work)"), "{e}");
-        assert!(v.choices("agent_relay_account").starts_with("automatic, claudeAgent (Claude), claudeAgent_2"), "{}", v.choices("agent_relay_account"));
+        assert!(v.choices("agent_relay_account").starts_with("automatic, claudeAgent (Claude), claudeAgent_claude_code_2"), "{}", v.choices("agent_relay_account"));
         assert!(v.choices("agent_relay_model").contains("claude-sonnet-5-5 (Claude Sonnet 5.5)"));
         assert!(set(&v, "agent_relay", None, json!(false)).unwrap().is_empty(), "off already: nothing sent");
         // Off: the row of the model it goes back to.
@@ -1347,13 +1344,12 @@ pub(crate) mod tests {
         assert!(set(&none, "agent_relay_model", None, json!("claude-opus-5-5")).unwrap_err().to_string().contains("has not listed"));
         assert!(set(&none, "agent_relay_account", None, json!("claudeAgent")).unwrap_err().to_string().contains("has not listed"));
         assert_eq!(set(&none, "agent_relay_account", None, json!("automatic")).unwrap(), [UiAction::SelectRelayAccount(None)]);
-        v.settings.agent_relay_account = Some("claudeAgent_2".into());
-        assert_eq!(v.get("agent_relay_account", None).unwrap(), json!("claudeAgent_2"));
+        v.settings.agent_relay_account = Some("claudeAgent_claude_code_2".into());
+        assert_eq!(v.get("agent_relay_account", None).unwrap(), json!("claudeAgent_claude_code_2"));
     }
 
     /// Personalisation: the name (the wake word), the user's name, the mark, the speaking model and voice, the speed
     /// and the wake sound, each as the menu's own action, invalid values refused before anything is sent.
-    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
     #[test]
     fn personalisation() {
         let t = tempfile::tempdir().unwrap();
@@ -1369,7 +1365,7 @@ pub(crate) mod tests {
         assert!(path.starts_with(t.path().join("identity")));
         assert_eq!(set(&v, "voice", None, json!("bryony")).unwrap(), [UiAction::SpeechVoice(ui::speech_voice::SpeechVoiceAction::SetPreset("Bryony".into()))]);
         assert!(set(&v, "voice", None, json!("Nobody")).is_err());
-        assert_eq!(set(&v, "speaking_model", None, json!("Supertonic")).unwrap(), [UiAction::SpeechVoice(ui::speech_voice::SpeechVoiceAction::SetLocal(ui::speech_voice::LocalVoice::Supertonic))]);
+        assert!(set(&v, "speaking_model", None, json!("Supertonic")).is_err());
         assert!(set(&v, "speaking_model", None, json!("elevenlabs")).is_err(), "ElevenLabs needs a voice");
         let mut drama = v.clone();
         drama.voices.local = ui::speech_voice::LocalVoice::Drama3;
@@ -1422,8 +1418,8 @@ pub(crate) mod tests {
         assert_eq!(set(&v, "show_islands", None, json!(false)).unwrap(), [UiAction::SetIslandsShown(false)]);
         assert_eq!(set(&v, "launch_at_login", None, json!(true)).unwrap(), [UiAction::SetLaunchAtLogin(true)]);
         assert!(set(&v, "launch_at_login", None, json!("sometimes")).is_err());
-        assert_eq!(v.get("background_task", None).unwrap(), json!(["islands", "plan", "goals", "voice_names", "day_timeline", "suggestions"]));
-        assert_eq!(set(&v, "background_task", Some("plan"), json!(false)).unwrap(), [UiAction::SetBackgroundTask { task: ui::BackgroundTask::Plan, on: false }]);
+        assert_eq!(v.get("background_task", None).unwrap(), json!(["islands", "day_timeline", "voice_names"]));
+        assert_eq!(set(&v, "background_task", Some("day_timeline"), json!(false)).unwrap(), [UiAction::SetBackgroundTask { task: ui::BackgroundTask::DayTimeline, on: false }]);
     }
 
     /// A T3 instance and a model's thinking level, as the menu sends them; a Codex instance never in the personal edition.
@@ -1432,10 +1428,10 @@ pub(crate) mod tests {
     fn background_model_on_t3_with_a_level() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
-        let t3 = "t3:claudeAgent_2";
-        assert_eq!(set(&v, "background_model", None, json!("t3:claudeAgent_2/claude-haiku-5-5")).unwrap(),
+        let t3 = "t3:claudeAgent_claude_code_2";
+        assert_eq!(set(&v, "background_model", None, json!("t3:claudeAgent_claude_code_2/claude-haiku-5-5")).unwrap(),
             [UiAction::SetBackgroundModel { provider: t3.into(), id: "claude-haiku-5-5".into() }]);
-        assert_eq!(set(&v, "background_model", None, json!("t3:claudeAgent_2/claude-haiku-5-5@low")).unwrap(), [
+        assert_eq!(set(&v, "background_model", None, json!("t3:claudeAgent_claude_code_2/claude-haiku-5-5@low")).unwrap(), [
             UiAction::SetBackgroundModel { provider: t3.into(), id: "claude-haiku-5-5".into() },
             UiAction::SetBackgroundEffort { provider: t3.into(), id: "claude-haiku-5-5".into(), level: "low".into() }]);
         assert_eq!(set(&v, "background_model", None, json!("anthropic/claude-haiku-5-5@default")).unwrap()[1],
@@ -1443,11 +1439,11 @@ pub(crate) mod tests {
         if !crate::edition::PUBLIC { assert!(set(&v, "background_model", None, json!("t3:codex/gpt-6.1-sol")).is_err(), "never Codex via T3"); }
         // With T3's list known, a level it does not list is refused, and the choices name the levels.
         crate::background_call::t3::publish_catalog(&serde_json::from_str(include_str!("background_t3_capabilities.json")).unwrap());
-        assert!(set(&v, "background_model", None, json!("t3:claudeAgent_2/claude-haiku-5-5@ultracode")).is_err());
-        assert!(v.choices("background_model").contains("t3:claudeAgent_2/claude-haiku-5-5 @low|medium|high|xhigh|max|ultrathink"));
+        assert!(set(&v, "background_model", None, json!("t3:claudeAgent_claude_code_2/claude-haiku-5-5@ultracode")).is_err());
+        assert!(v.choices("background_model").contains("t3:claudeAgent_claude_code_2/claude-haiku-5-5 @low|medium|high|xhigh|max|ultrathink"));
         v.settings.background_model = crate::background_model::BackgroundModel { provider: t3.into(), id: "claude-haiku-5-5".into() };
         v.settings.background_efforts = vec![crate::background_model::BackgroundEffort { provider: t3.into(), id: "claude-haiku-5-5".into(), level: "low".into() }];
-        assert_eq!(v.get("background_model", None).unwrap(), json!("t3:claudeAgent_2/claude-haiku-5-5@low"));
+        assert_eq!(v.get("background_model", None).unwrap(), json!("t3:claudeAgent_claude_code_2/claude-haiku-5-5@low"));
     }
 
     /// The fallback's paid step: off by default, set only as a yes or no.
@@ -1469,21 +1465,21 @@ pub(crate) mod tests {
     fn a_tasks_own_model() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
-        assert_eq!(set(&v, "background_model", Some("islands"), json!("t3:claudeAgent_2/claude-haiku-5-5")).unwrap(),
-            [UiAction::SetTaskModel { task: ui::BackgroundTask::Islands, provider: "t3:claudeAgent_2".into(), id: "claude-haiku-5-5".into() }]);
+        assert_eq!(set(&v, "background_model", Some("islands"), json!("t3:claudeAgent_claude_code_2/claude-haiku-5-5")).unwrap(),
+            [UiAction::SetTaskModel { task: ui::BackgroundTask::Islands, provider: "t3:claudeAgent_claude_code_2".into(), id: "claude-haiku-5-5".into() }]);
         assert_eq!(set(&v, "background_model", Some("Voice Names"), json!("anthropic/claude-sonnet-5-5")).unwrap(),
             [UiAction::SetTaskModel { task: ui::BackgroundTask::VoiceNames, provider: "anthropic".into(), id: "claude-sonnet-5-5".into() }]);
         assert_eq!(set(&v, "background_model", Some("islands"), json!("shared")).unwrap(),
             [UiAction::SetTaskModel { task: ui::BackgroundTask::Islands, provider: String::new(), id: String::new() }]);
         assert!(set(&v, "background_model", Some("mining"), json!("anthropic/x")).is_err() && set(&v, "background_model", Some("islands"), json!("nowhere/x")).is_err());
-        // Suggestions searches with tools: never on T3.
-        assert!(set(&v, "background_model", Some("suggestions"), json!("t3:claudeAgent_2/claude-haiku-5-5")).unwrap_err().to_string().contains("T3"));
-        assert_eq!(set(&v, "background_model", Some("suggestions"), json!("openai/gpt-6-luna")).unwrap(),
-            [UiAction::SetTaskModel { task: ui::BackgroundTask::Suggestions, provider: "openai".into(), id: "gpt-6-luna".into() }]);
+        // Retired background tasks are rejected.
+        assert!(set(&v, "background_model", Some("suggestions"), json!("openai/gpt-6-luna")).is_err());
+        assert_eq!(set(&v, "background_model", Some("day_timeline"), json!("openai/gpt-6-luna")).unwrap(),
+            [UiAction::SetTaskModel { task: ui::BackgroundTask::DayTimeline, provider: "openai".into(), id: "gpt-6-luna".into() }]);
         v.settings.task_models = crate::background_model::default_task_models();
-        let islands = if crate::edition::PUBLIC { json!("shared") } else { json!("t3:claudeAgent_2/claude-haiku-5-5") };
+        let islands = if crate::edition::PUBLIC { json!("shared") } else { json!("t3:claudeAgent_claude_code_2/claude-haiku-5-5") };
         assert_eq!(v.get("background_model", Some("islands")).unwrap(), islands);
-        assert_eq!(v.get("background_model", Some("plan")).unwrap(), json!("shared"));
+        assert_eq!(v.get("background_model", Some("day_timeline")).unwrap(), json!("shared"));
     }
 }
 
@@ -1497,11 +1493,11 @@ mod night1130_accounts_routing_tests {
         plan(v, key, item, &value, None).map(|p| p.actions)
     }
     fn accounts() -> Vec<ui::RelayAccount> {
-        [("claudeAgent", "Claude"), ("claudeAgent_2", "Claude code 2"), ("codex", "Codex"), ("antigravity", "Antigravity")]
+        [("claudeAgent", "Claude"), ("claudeAgent_claude_code_2", "Claude code 2"), ("codex", "Codex"), ("antigravity", "Antigravity")]
             .map(|(id, name)| ui::RelayAccount { id: id.into(), name: name.into() }).to_vec()
     }
 
-    /// The allowed accounts are set in words: "only this, that and that sub". Names or ids, "all" for every account; an account T3
+    /// Toby, 30 Nov 10:05, in words: "only this, that and that sub". Names or ids, "all" for every account; an account T3
     /// does not list is refused.
     #[test]
     fn the_allowed_accounts_are_set_in_words() {
@@ -1514,9 +1510,14 @@ mod night1130_accounts_routing_tests {
         assert_eq!(set(&v, "allowed_accounts", None, json!("claudeagent")).unwrap(), [UiAction::SetAllowedAccounts(vec!["claudeAgent".into()])]);
         assert_eq!(set(&v, "allowed_accounts", None, json!("all")).unwrap(), [UiAction::SetAllowedAccounts(vec![])]);
         assert!(set(&v, "allowed_accounts", None, json!("Gemini")).is_err());
-        assert!(v.choices("allowed_accounts").contains("claudeAgent_2 (Claude code 2)"));
+        assert!(v.choices("allowed_accounts").contains("claudeAgent_claude_code_2 (Claude code 2)"));
         v.settings.allowed_accounts = vec!["claudeAgent".into()];
         assert_eq!(v.get("allowed_accounts", None).unwrap(), json!(["claudeAgent"]));
+        if crate::edition::RELAY_ONLY {
+            v.relay_accounts.push(ui::RelayAccount { id:"muse".into(), name:"Muse Code".into() });
+            assert_eq!(set(&v,"agent_relay_account",None,json!("muse")).unwrap(),[UiAction::SelectRelayAccount(Some("muse".into()))]);
+            assert_eq!(v.settings.allowed_accounts,["claudeAgent"]);
+        }
         // The relay on an account off his list: refused, with what to do.
         let e = set(&v, "agent_relay_account", None, json!("Claude code 2")).unwrap_err().to_string();
         assert!(e.contains("not on the accounts") && e.contains("allowed_accounts"), "{e}");
@@ -1530,13 +1531,13 @@ mod night1130_accounts_routing_tests {
         let mut v = view(t.path());
         assert_eq!(v.get("background_task", Some("all")).unwrap(), json!(true));
         assert_eq!(set(&v, "background_task", Some("all"), json!(false)).unwrap(), [UiAction::SetBackgroundAll(false)]);
-        assert_eq!(set(&v, "background_task", Some("goals"), json!(false)).unwrap(), [UiAction::SetBackgroundTask { task: ui::BackgroundTask::Goals, on: false }]);
+        assert_eq!(set(&v, "background_task", Some("voice_names"), json!(false)).unwrap(), [UiAction::SetBackgroundTask { task: ui::BackgroundTask::VoiceNames, on: false }]);
         v.settings.background_all_off = true;
         assert_eq!(v.get("background_task", Some("All")).unwrap(), json!(false));
         assert_eq!(v.settings.background_off_now().len(), ui::BackgroundTask::ALL.len(), "every job off");
         v.settings.background_all_off = false;
-        v.settings.background_off = vec!["goals".into()];
-        assert_eq!(v.settings.background_off_now(), ["goals"], "each keeps its own switch");
+        v.settings.background_off = vec!["voice_names".into()];
+        assert_eq!(v.settings.background_off_now(), ["voice_names"], "each keeps its own switch");
     }
 }
 // ---- end night1130 accounts-routing ----

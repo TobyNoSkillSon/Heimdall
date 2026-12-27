@@ -285,7 +285,9 @@ impl Motions for MacMotions {
         trusted()?;
         let picked = self.picked.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, element)) = picked.as_ref().filter(|(id, _)| *id == target.id) else { return Err(Trouble::Failed) };
-        if !go() {
+        // Layout may have changed after the probe. Never press a control
+        // whose process or bounds no longer match the visible highlight.
+        if !go() || pid(element.0)!=target.pid || frame(element.0)!=Some(target.frame) || !go() {
             return Err(Trouble::Failed);
         }
         let action = key("AXPress");

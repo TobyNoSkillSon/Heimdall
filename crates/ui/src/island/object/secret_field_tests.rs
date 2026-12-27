@@ -18,6 +18,7 @@ fn open_at(i: &mut Island, t: f64) {
     i.apply(Event::OpenChat, t);
     i.apply(Event::Tick, t + 1.0);
     assert_eq!(i.class(), Class::Reply);
+    assert_eq!(i.take_outputs(), vec![Output::NotchOpened(None)]);
 }
 
 fn field_owner(i: &Island, t: f64) -> Option<Target> {
@@ -160,7 +161,7 @@ fn an_empty_secret_says_nothing_was_sent() {
     assert!(texts(&i, 5.6).iter().any(|t| t == SECRET_PLACEHOLDER), "typing clears the note: {:?}", texts(&i, 5.6));
 }
 
-// ---- G1122 [secret glow] ("the entire thing just starts glowing so that we know that it's special") ----
+// ---- G1122 [secret glow] (Toby 22 Nov: "the entire thing just starts glowing so that we know that it's special") ----
 
 /// The glow's opacity and rect, and the composer's fill rect, at `t`.
 fn glow(i: &Island, t: f64) -> Option<(f64, super::Rect, super::Rect)> {

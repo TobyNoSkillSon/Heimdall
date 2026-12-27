@@ -1,4 +1,4 @@
-//! Crewmates: permanent workers under Heimdall (17:09–17:13: "a persistent worker inside of Heimdall …
+//! Crewmates: permanent workers under Heimdall (Toby, 14 Nov 17:09–17:13: "a persistent worker inside of Heimdall …
 //! whenever the T3 Code thread is getting killed … he just wakes up and does stuff. Nothing is ever lost because it's
 //! actually with you"; "it's essentially a permanent sub-agent that is always under you").
 //!
@@ -8,7 +8,7 @@
 //! crash, a usage limit) and is reopened, resumed or replaced from the record; the record is never lost.
 //!
 //! Rules this module holds:
-//! - Everything reaches a crewmate through here (the user, 17:13: "I want all of the tasks … to go through you and then to
+//! - Everything reaches a crewmate through here (Toby, 17:13: "I want all of the tasks … to go through you and then to
 //!   them"): the agent's `crew_tell`, a project tool's `heimdall --crew tell`, the crewmate's own schedules, and
 //!   Heimdall's resume and wake messages. `Workers::crew_guard` refuses every other send, stop or archive of a crew
 //!   thread. Each delivery is in the inbox before it is tried, so a failed one is tried again on the next pass.
@@ -30,11 +30,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Inbox sources whose results reach the agent only in the digest.
-pub const QUIET_SOURCES: [&str; 2] = ["local", "schedule"];
+pub const QUIET_SOURCES: [&str; 4] = ["local", "schedule", REFRESH_SOURCE, UNASSIGNED_SOURCE];
+/// Integrated review, 15 Dec: the source of a Report Refresh message (`queue_exact`, the app's `islands::refresh`). A
+/// turn it starts is the refresh's own work (the crew's history, never a direct assignment owed its result); a steer of
+/// it into a running turn leaves that turn's source as it was, so neither a direct assignment's result nor a routine
+/// turn's digest changes because a page was refreshed.
+pub const REFRESH_SOURCE: &str = "refresh";
+/// A turn on a crewmate's thread that Heimdall neither assigned (`runs` / `sent_runs`) nor owes as a continuation of an
+/// outstanding direct assignment (e.g. an unassigned T3 handover/notification after prior work settled, or an external
+/// MCP `user_message`): kept in the crew's history, never attributed to an earlier finished `agent` assignment.
+pub const UNASSIGNED_SOURCE: &str = "unassigned";
 /// One history entry keeps at most this much text.
 pub const HISTORY_TEXT: usize = 32 * 1024;
 /// A message into a crewmate is at most this long.
 pub const MESSAGE_BYTES: usize = 64 * 1024;
+/// How long an undelivered exact message's sent text is kept (`CrewStore::queue_exact`).
+const EXACT_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 /// What a new thread is given of the history: the last result and the latest entries, within this many bytes.
 pub const SUMMARY_BYTES: usize = 8 * 1024;
 /// How often each crewmate's thread is read to see it still exists and which account it runs on.
@@ -161,10 +172,20 @@ impl CrewStore {
              CREATE TABLE IF NOT EXISTS schedules(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL COLLATE NOCASE,every TEXT NOT NULL,message TEXT NOT NULL,
                next_ms INTEGER NOT NULL,last_ms INTEGER,created_ms INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS exact_texts(id INTEGER PRIMARY KEY,text TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS assigned_runs(thread TEXT NOT NULL,run TEXT NOT NULL,ms INTEGER NOT NULL,PRIMARY KEY(thread,run));
+             CREATE TABLE IF NOT EXISTS owed_outcome_runs(thread TEXT NOT NULL,run TEXT NOT NULL,ms INTEGER NOT NULL,clear_ms INTEGER,PRIMARY KEY(thread,run));
+             CREATE TABLE IF NOT EXISTS continuations(thread TEXT NOT NULL,run TEXT NOT NULL,assignment TEXT NOT NULL,ms INTEGER NOT NULL,PRIMARY KEY(thread,run));
              CREATE INDEX IF NOT EXISTS history_name ON history(name,ms);
              CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(state,id);",
         )?;
         Ok(Self { db: Mutex::new(db) })
+    }
+    pub(crate) fn cancel_recovery(&self,thread:&str)->Result<()> {
+        let db=self.db.lock().unwrap();
+        db.execute("UPDATE crew SET resume_run=NULL,resume_state=NULL WHERE thread=?",[thread])?;
+        db.execute("UPDATE inbox SET state='refused',how='cancelled by owner' WHERE state='pending' AND retry=1 AND name IN (SELECT name FROM crew WHERE thread=?)",[thread])?;
+        Ok(())
     }
     pub fn get(&self, name: &str) -> Result<Option<Mate>> {
         Ok(self.db.lock().unwrap().query_row(&format!("SELECT {MATE_COLUMNS} FROM crew WHERE name=?"), [name.trim()], mate).optional()?)
@@ -181,7 +202,7 @@ impl CrewStore {
     }
     /// The active crewmate whose body `thread` is. Bug note 2026-11-22T17-06-10: a retired crewmate's row keeps its old
     /// thread for a re-add, and that row made the thread a crew thread for good (archive refused with CREW_THREAD naming
-    /// "Heimdall public build" and "MediaDesk, notes", which crew_status no longer listed). Only an active crewmate's
+    /// "Heimdall public build" and "SocialHub, notes", which crew_status no longer listed). Only an active crewmate's
     /// thread is a crew thread.
     pub fn crewmate_of(&self, thread: &str) -> Result<Option<String>> {
         Ok(self.db.lock().unwrap().query_row("SELECT name FROM crew WHERE thread=? AND retired_ms IS NULL LIMIT 1", [thread], |r| r.get(0)).optional()?)
@@ -223,8 +244,65 @@ impl CrewStore {
         ensure!(!text.is_empty(), "message: empty");
         ensure!(text.len() <= MESSAGE_BYTES, "message: {} KB, at most {} KB", text.len() / 1024, MESSAGE_BYTES / 1024);
         let db = self.db.lock().unwrap();
-        db.execute("INSERT OR IGNORE INTO inbox(name,op,source,text,ms,retry) VALUES(?,?,?,?,?,?)", params![m.name, op, source, text, now(), retry as i64])?;
+        let inserted = db.execute("INSERT OR IGNORE INTO inbox(name,op,source,text,ms,retry) VALUES(?,?,?,?,?,?)", params![m.name, op, source, text, now(), retry as i64])?;
+        // A reused relay action must never acknowledge another assignment as this one's delivery.
+        if inserted == 0 && op.starts_with("tell:") {
+            ensure!(db.query_row("SELECT name=? AND text=? AND source=? FROM inbox WHERE op=?",
+                params![m.name, text, source, op], |r| r.get::<_, bool>(0))?,
+                "CREW_ACTION_CONFLICT: this action id already belongs to a different assignment");
+        }
         Ok(db.query_row("SELECT id FROM inbox WHERE op=?", [op], |r| r.get(0))?)
+    }
+    /// Report Refresh (app `islands/refresh.rs`, 15 Dec): a message for `Crew::deliver_exact` only. Its row is never
+    /// `pending`, so the crew's pass never takes it and never starts or moves a body for it; one row per `op`.
+    ///
+    /// `shown` is all the crew keeps of it where anyone reads (the inbox row's text: crew history, `crew_status`, the
+    /// Crew island, a new body's handover); `text`, what goes into the body (a one-use key and receipt commands), is
+    /// kept apart (`exact_texts`) only until it is delivered (review of 15 Dec).
+    ///
+    /// Integrated review, 15 Dec: an exact row is a Report Refresh's, never a direct assignment: any `source` but a
+    /// routine one is kept as `REFRESH_SOURCE`, so its turn is never owed or told as the crewmate's result.
+    pub fn queue_exact(&self, name: &str, shown: &str, text: &str, source: &str, op: &str) -> Result<i64> {
+        let source = if QUIET_SOURCES.contains(&source) { source } else { REFRESH_SOURCE };
+        let m = self.need(name)?;
+        ensure!(m.retired_ms.is_none(), "CREW_RETIRED: {} is retired", m.name);
+        let (shown, text) = (shown.trim(), text.trim());
+        ensure!(!text.is_empty() && !shown.is_empty(), "message: empty");
+        ensure!(text.len() <= MESSAGE_BYTES, "message: {} KB, at most {} KB", text.len() / 1024, MESSAGE_BYTES / 1024);
+        let db = self.db.lock().unwrap();
+        // The sent text of an exact row that never went is kept a day at most (Report Refresh closes its request within
+        // the hour; a repeat after that finds nothing to send and is refused before any send).
+        db.execute("DELETE FROM exact_texts WHERE id IN (SELECT id FROM inbox WHERE state='exact' AND ms<?)", [now() - EXACT_KEEP_MS])?;
+        db.execute("INSERT OR IGNORE INTO inbox(name,op,source,text,ms,retry,state) VALUES(?,?,?,?,?,0,'exact')", params![m.name, op, source, shown, now()])?;
+        let (id, name, state): (i64, String, String) = db.query_row("SELECT id,name,state FROM inbox WHERE op=?", [op], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        ensure!(name.eq_ignore_ascii_case(&m.name), "REPLAY_CONFLICT: operation {op} belongs to another crewmate");
+        // A repeat after delivery stores nothing again: the text is gone for good once it went.
+        if state == "exact" {
+            db.execute("INSERT OR IGNORE INTO exact_texts(id,text) VALUES(?,?)", params![id, text])?;
+        }
+        Ok(id)
+    }
+    /// What an exact row sends, while it is undelivered.
+    fn exact_text(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.db.lock().unwrap().query_row("SELECT text FROM exact_texts WHERE id=?", [id], |r| r.get(0)).optional()?)
+    }
+    /// An exact row went: marked delivered with `how`, its text dropped, in one transaction.
+    fn delivered_exact(&self, id: i64, how: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let tx = db.unchecked_transaction()?;
+        tx.execute("UPDATE inbox SET state='delivered',how=?,delivered_ms=? WHERE id=?", params![how, now(), id])?;
+        tx.execute("DELETE FROM exact_texts WHERE id=?", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// Whether inbox row `id` is a Report Refresh message (`queue_exact`): a send of it held behind background work is
+    /// dropped once the request has closed (`Workers::expire_held_refreshes`).
+    pub fn refresh_row(&self, id: i64) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND state IN ('exact','delivered') AND source=?)", params![id, REFRESH_SOURCE], |r| r.get(0))?)
+    }
+    /// Whether exact row `id` still keeps its text (tests, diagnostics).
+    pub fn exact_kept(&self, id: i64) -> Result<bool> {
+        Ok(self.exact_text(id)?.is_some())
     }
     pub fn record(&self, name: &str, kind: &str, source: Option<&str>, run: Option<&str>, text: &str) -> Result<()> {
         self.db.lock().unwrap().execute(
@@ -232,6 +310,19 @@ impl CrewStore {
             params![name, now(), kind, source, run, cut(text, HISTORY_TEXT)],
         )?;
         Ok(())
+    }
+    /// Bug note 2026-12-15T04-29-27 (bed-1215): when crewmate `name`'s exact run `run` was recorded as completed with
+    /// nothing it still waited on (`Crew::on_result`'s own `out` row, `completed` or `completed: <reply>`), by the newest
+    /// record of that run. None when that run has no such record: its outcome is not recorded yet, it ended another way,
+    /// or it completed still waiting on sub-jobs (`completed (<what it waits on>)`). Another run's record never counts,
+    /// whatever its time (`Mate::last_ms` is any run's, an unrelated wake's included).
+    pub fn run_completed_ms(&self, name: &str, run: &str) -> Result<Option<i64>> {
+        if run.is_empty() { return Ok(None); }
+        let newest: Option<(i64, String)> = self.db.lock().unwrap().query_row(
+            "SELECT ms,text FROM history WHERE name=? AND run=? AND kind='out' ORDER BY id DESC LIMIT 1",
+            params![name, run], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        Ok(newest.filter(|(_, text)| text == "completed" || text.starts_with("completed: ")).map(|(ms, _)| ms))
     }
     fn set(&self, name: &str, column: &str, value: rusqlite::types::Value) -> Result<()> {
         self.db.lock().unwrap().execute(&format!("UPDATE crew SET {column}=? WHERE name=?"), params![value, name])?;
@@ -258,14 +349,159 @@ impl CrewStore {
             |r| r.get(0),
         )?)
     }
-    fn run_source(&self, thread: &str, run: &str) -> Result<(String, bool)> {
-        let db = self.db.lock().unwrap();
-        let exact: Option<(String, i64)> = db.query_row("SELECT source,retry FROM runs WHERE thread=? AND run=?", params![thread, run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        if let Some((s, retry)) = exact {
-            return Ok((s, retry != 0));
+    /// Exact source row recorded in `runs` for `(thread, run)`, if Heimdall's crew layer delivered that run.
+    fn exact_run_source(&self, thread: &str, run: &str) -> Result<Option<(String, bool)>> {
+        if run.is_empty() {
+            return Ok(None);
         }
-        let latest: Option<String> = db.query_row("SELECT source FROM runs WHERE thread=? ORDER BY rowid DESC LIMIT 1", [thread], |r| r.get(0)).optional()?;
-        Ok((latest.unwrap_or_else(|| "agent".into()), false))
+        let db = self.db.lock().unwrap();
+        let exact: Option<(String, i64)> = db
+            .query_row("SELECT source,retry FROM runs WHERE thread=? AND run=?", params![thread, run], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(exact.map(|(s, retry)| (s, retry != 0)))
+    }
+    /// Opus review 15 Dec, finding 2: whether inbox message `id`, delivered into `thread`, is a genuine direct
+    /// assignment of the agent's, whose run owes the agent one outcome even when it ends empty or `NO_REPLY`: its
+    /// `crew_add` or `crew_tell` message (`tell:`), one of its own messages T3 had queued and Heimdall sent again
+    /// (`crew-queue:…:again`), or the resume of an assigned run whose failure went unreported because of that resume.
+    /// Never a schedule, a project tool, a Report Refresh, a sub-job wake, a re-brief or a lost-thread note: those are
+    /// automatic, and their silent ends stay in the crew's history. Read from the message's own operation, never from
+    /// owed work, titles or words.
+    pub(crate) fn assigns(&self, id: i64, thread: &str) -> Result<bool> {
+        let row: Option<(String, String)> = self.db.lock().unwrap().query_row("SELECT op,source FROM inbox WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((op, source)) = row else { return Ok(false) };
+        if source != "agent" {
+            return Ok(false);
+        }
+        if op.starts_with("tell:") || (op.starts_with("crew-queue:") && op.ends_with(":again")) {
+            return Ok(true);
+        }
+        match op.strip_prefix(&format!("resume:{thread}:")) {
+            Some(run) => self.assigned_run(thread, run),
+            None => Ok(false),
+        }
+    }
+    /// Run `run` of `thread` answers a genuine direct assignment (`assigns`). Kept a month.
+    pub(crate) fn assign_run(&self, thread: &str, run: &str) -> Result<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM assigned_runs WHERE ms<?", [now() - 30 * 86_400_000])?;
+        db.execute("INSERT OR IGNORE INTO assigned_runs VALUES(?,?,?)", params![thread, run, now()])?;
+        Ok(())
+    }
+    /// Opus review 15 Dec, finding 2: direct assignment `run` of `thread` (its own run, `assign_run`) answered with nothing
+    /// (empty or `NO_REPLY`) while sub-jobs still ran: not news while they run, and its one outcome notice is still owed.
+    /// Kept per assignment run, so another assignment on the same long-lived thread neither replaces nor settles it: only
+    /// its own notice (`Crew::pass`, when the sub-jobs end and no turn follows) or a turn that explicitly continues it
+    /// (`continuation_of`) does.
+    fn owe_outcome(&self, thread: &str, run: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("INSERT OR IGNORE INTO owed_outcome_runs VALUES(?,?,?,NULL)", params![thread, run, now()])?;
+        Ok(())
+    }
+    /// The assignment runs of `thread` whose outcome notice is still owed (`owe_outcome`), oldest first, each with when
+    /// its thread's sub-jobs were last seen all ended and nothing running (`clear_ms`).
+    pub fn outcomes_owed(&self, thread: &str) -> Result<Vec<(String, Option<i64>)>> {
+        Ok(self.db.lock().unwrap().prepare("SELECT run,clear_ms FROM owed_outcome_runs WHERE thread=? ORDER BY ms,rowid")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// Whether assignment run `run` of `thread` still owes its outcome notice.
+    pub fn outcome_owed(&self, thread: &str, run: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM owed_outcome_runs WHERE thread=? AND run=?)", params![thread, run], |r| r.get(0))?)
+    }
+    fn outcome_clear_at(&self, thread: &str, run: &str, at: Option<i64>) -> Result<()> {
+        self.db.lock().unwrap().execute("UPDATE owed_outcome_runs SET clear_ms=? WHERE thread=? AND run=?", params![at, thread, run])?;
+        Ok(())
+    }
+    /// Assignment run `run` of `thread` was told (its own notice, or its continuation's): that one only.
+    fn outcome_told(&self, thread: &str, run: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM owed_outcome_runs WHERE thread=? AND run=?", params![thread, run])?;
+        Ok(())
+    }
+    /// Run `run` of `thread` explicitly continues assignment run `assignment` (the crew's sub-job wake or resume naming
+    /// it or one of its continuations, or T3's own hand-over turn while it is the thread's one owed and newest
+    /// assignment). Kept a month.
+    fn continue_run(&self, thread: &str, run: &str, assignment: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM continuations WHERE ms<?", [now() - 30 * 86_400_000])?;
+        db.execute("INSERT OR IGNORE INTO continuations VALUES(?,?,?,?)", params![thread, run, assignment, now()])?;
+        Ok(())
+    }
+    /// The assignment run that run `run` of `thread` explicitly continues (`continue_run`).
+    pub fn continuation_of(&self, thread: &str, run: &str) -> Result<Option<String>> {
+        Ok(self.db.lock().unwrap().query_row("SELECT assignment FROM continuations WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?)
+    }
+    /// The newest direct assignment run of `thread` (`assign_run`).
+    fn newest_assigned(&self, thread: &str) -> Result<Option<String>> {
+        Ok(self.db.lock().unwrap().query_row("SELECT run FROM assigned_runs WHERE thread=? ORDER BY ms DESC,rowid DESC LIMIT 1", [thread], |r| r.get(0)).optional()?)
+    }
+    /// The owed assignment run inbox message `id`, delivered into `thread`, explicitly continues: the crew's own sub-job
+    /// wake (`wake:{thread}:{run}`) or resume (`resume:{thread}:{run}`) naming that assignment run, or a run that
+    /// continues it.
+    fn continued_by(&self, id: i64, thread: &str) -> Result<Option<String>> {
+        let op: Option<String> = self.db.lock().unwrap().query_row("SELECT op FROM inbox WHERE id=?", [id], |r| r.get(0)).optional()?;
+        let Some(op) = op else { return Ok(None) };
+        let Some(named) = op.strip_prefix(&format!("wake:{thread}:")).or_else(|| op.strip_prefix(&format!("resume:{thread}:"))) else { return Ok(None) };
+        if self.outcome_owed(thread, named)? {
+            return Ok(Some(named.to_owned()));
+        }
+        Ok(self.continuation_of(thread, named)?.filter(|a| self.outcome_owed(thread, a).unwrap_or(false)))
+    }
+    /// Whether run `run` of `thread` answers a genuine direct assignment (`assign_run`).
+    pub fn assigned_run(&self, thread: &str, run: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM assigned_runs WHERE thread=? AND run=?)", params![thread, run], |r| r.get(0))?)
+    }
+    /// The source a run answers to, using worker-store facts when available (`sent`: Heimdall's `sent_runs`; `start`:
+    /// `run_starts.kind`).
+    ///
+    /// Rules:
+    /// 1. An exact row in `runs` always wins.
+    /// 2. Without an exact row, old finished `agent` runs never carry forward: only an active owed direct assignment
+    ///    (`owed`) attributes an unrecorded run to `"agent"`, and only when Heimdall sent it (`sent`) or T3 started it
+    ///    as a background continuation (`start != Some("user_message")`). An external `user_message` (not in `runs` and
+    ///    not in `sent_runs`, e.g. an MCP agent wake/supervision) stays `UNASSIGNED_SOURCE` even while work is owed.
+    /// 3. Without `owed`, any unrecorded run is `UNASSIGNED_SOURCE`.
+    pub(crate) fn run_source_with(&self, thread: &str, run: &str, sent: bool, start: Option<&str>) -> Result<(String, bool)> {
+        if let Some(exact) = self.exact_run_source(thread, run)? {
+            return Ok(exact);
+        }
+        if self.owes(thread)? && (sent || start != Some("user_message")) {
+            return Ok(("agent".into(), false));
+        }
+        Ok((UNASSIGNED_SOURCE.into(), false))
+    }
+    /// Store-only attribution when no `Workers` handle is at hand: exact `runs` row, else `"agent"` only while a direct
+    /// assignment is still owed (`owed`), else `UNASSIGNED_SOURCE` (never inherits a settled old `"agent"` source).
+    fn run_source(&self, thread: &str, run: &str) -> Result<(String, bool)> {
+        self.run_source_with(thread, run, false, None)
+    }
+    /// Whether run `run` of `thread` answers the agent (its source is not a routine one, `run_source`): its outcome is
+    /// someone's to hear, whichever notice carries it (`Workers::refresh_would_carry`).
+    pub fn direct_run(&self, thread: &str, run: &str) -> Result<bool> {
+        Ok(!QUIET_SOURCES.contains(&self.run_source(thread, run)?.0.as_str()))
+    }
+    /// Run `run` of `thread` is a Report Refresh's own turn (a resend of held refresh messages, `Workers::held_resends`):
+    /// recorded as the refresh's, so it owes nothing and settles nothing (`on_result`).
+    pub fn mark_refresh_run(&self, thread: &str, run: &str) -> Result<()> {
+        self.set_run_source(thread, run, REFRESH_SOURCE, false, true)
+    }
+    fn owed_key(thread: &str) -> String {
+        format!("owed:{thread}")
+    }
+    /// A direct assignment (any source but a routine one) went into `thread`: its result is owed to the agent until a
+    /// result of the agent's reaches it whole (`on_result`).
+    fn owe(&self, thread: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("INSERT OR REPLACE INTO meta VALUES(?,?)", params![Self::owed_key(thread), now().to_string()])?;
+        Ok(())
+    }
+    /// Whether a direct assignment into `thread` still waits for its result to reach the agent (tests, diagnostics).
+    pub fn owes(&self, thread: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?)", [Self::owed_key(thread)], |r| r.get(0))?)
+    }
+    fn settle_owed(&self, thread: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM meta WHERE key=?", [Self::owed_key(thread)])?;
+        Ok(())
     }
     fn set_run_source(&self, thread: &str, run: &str, source: &str, retry: bool, fresh: bool) -> Result<()> {
         let db = self.db.lock().unwrap();
@@ -331,11 +567,12 @@ impl CrewStore {
             let mut kept: Vec<String> = vec![];
             let mut size = out.len();
             for l in lines.iter().rev() {
-                if size + l.len() > SUMMARY_BYTES {
-                    break;
-                }
-                size += l.len() + 1;
-                kept.push(l.clone());
+                // Keep the latest instruction even when it is larger than the entire handover.
+                let remaining = SUMMARY_BYTES.saturating_sub(size + 1);
+                if remaining < 4 { break }
+                let line = if l.len() > remaining { cut(l, remaining - 3) } else { l.clone() };
+                size += line.len() + 1;
+                kept.push(line);
             }
             kept.reverse();
             out.push_str(&kept.join("\n"));
@@ -351,6 +588,41 @@ impl CrewStore {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, i64>(6)? != 0))
         })?)
     }
+    fn due_schedules(&self, at: i64) -> Result<Vec<(i64, i64)>> {
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare("SELECT id,next_ms FROM schedules WHERE next_ms<=?")?;
+        let rows = query.query_map([at], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn fire_schedule(&self, sid: i64, next: i64, at: i64) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        // Serialize the eligibility check with removal, pause and other passes.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx.query_row(
+            "SELECT c.name,s.every,s.message FROM schedules s JOIN crew c ON c.name=s.name
+             WHERE s.id=? AND s.next_ms=? AND s.next_ms<=? AND c.paused=0 AND c.retired_ms IS NULL",
+            params![sid, next, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?;
+        let Some((name, every, message)) = row else { return Ok(()) };
+        let text = message.trim();
+        ensure!(!text.is_empty() && text.len() <= MESSAGE_BYTES, "invalid schedule message");
+        let inserted = tx.execute(
+            "INSERT INTO inbox(name,op,source,text,ms) VALUES(?,?,'schedule',?,?) ON CONFLICT(op) DO NOTHING",
+            params![name, format!("schedule:{sid}:{next}"), text, at],
+        )?;
+        if inserted == 1 {
+            tx.execute("INSERT INTO history(name,ms,kind,source,text) VALUES(?,?,'event','schedule',?)",
+                params![name, at, cut(&format!("schedule {sid} ({every}) fired"), HISTORY_TEXT)])?;
+        }
+        match next_fire(&every, at)? {
+            Some(n) => tx.execute("UPDATE schedules SET next_ms=?,last_ms=? WHERE id=?", params![n, at, sid])?,
+            None => tx.execute("DELETE FROM schedules WHERE id=?", [sid])?,
+        };
+        tx.commit()?;
+        Ok(())
+    }
+
     fn schedules(&self, name: &str) -> Result<Vec<(i64, String, String, i64)>> {
         Ok(self.db.lock().unwrap().prepare("SELECT id,every,message,next_ms FROM schedules WHERE name=? ORDER BY next_ms")?.query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
     }
@@ -478,6 +750,10 @@ impl Crew {
         // Review 22 Nov N9: a move said ("moving to …") before a restart is asked again, a taken-back one dropped again.
         if let Err(e) = crew.restore_asks() { eprintln!("t3: asked moves not restored: {e:#}"); }
         Ok(crew)
+    }
+    /// Whether this crew is the one attached to `w` (its owner): a crew store opened for other workers is foreign.
+    pub(crate) fn attached_to(&self, w: &Workers) -> bool {
+        std::ptr::eq(self.workers.as_ptr(), w)
     }
     // ---- fix-rest (review 22 Nov N9): an account ask outlives a restart ----
     fn ask_key(thread: &str) -> String { format!("asked:{thread}") }
@@ -724,15 +1000,25 @@ impl Crew {
             self.store.mark(id, "refused", "retired")?;
             return Ok(format!("Not delivered: {name} is retired."));
         }
-        if m.paused && source != "agent" {
+        if m.paused {
             return Ok(format!("Held for {name}, which is paused; it goes when crew_change unpauses it."));
         }
         let message = Self::framed(&source, &text);
         let w = self.w()?;
-        let result: Result<(String, String, Option<String>, bool)> = async {
+        if let Some(thread)=m.thread.as_deref() {
+            if let Some((mode,at))=w.job_hold(thread)? {
+                if mode=="stopped" || (mode=="stop" && crate::now_ms().saturating_sub(at)>=90_000) {
+                    return Ok(format!("{name} stopped. Message held. The stopped job cannot receive messages."));
+                }
+                return Ok(format!("Held for {name} until Play."))
+            }
+        }
+        // `landed`: the message itself started or went into the run named (not held behind background work, not left
+        // in T3's queue), so that run answers it (`CrewStore::assign_run`).
+        let result: Result<(String, String, Option<String>, bool, bool)> = async {
             let Some(thread) = m.thread.clone() else {
                 let (thread, run) = self.start(&m, id, &message, permit).await?;
-                return Ok((format!("started its thread {thread}"), thread, run, true));
+                return Ok((format!("started its thread {thread}"), thread, run, true, true));
             };
             let read = w.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await;
             let row = match read {
@@ -740,7 +1026,7 @@ impl Crew {
                     self.lose(&m.name, &thread, "gone from T3")?;
                     let m = self.store.need(&name)?;
                     let (new, run) = self.start(&m, id, &message, permit).await?;
-                    return Ok((format!("its thread {thread} was gone, so it started a new one ({new}) from its brief and history"), new, run, true));
+                    return Ok((format!("its thread {thread} was gone, so it started a new one ({new}) from its brief and history"), new, run, true, true));
                 }
                 Err(e) => return Err(e),
                 Ok(r) => r["thread"].clone(),
@@ -750,7 +1036,7 @@ impl Crew {
             }
             // ---- night1126 crew-switchover (bug notes 2026-11-24T08-10-45, 08-06-35) ----
             // A thread whose last turn stopped on a usage limit: T3 holds every message sent to it behind that turn
-            // (its queue waits for the limit to reset on that account), where the user saw "could not send queued message"
+            // (its queue waits for the limit to reset on that account), where Toby saw "could not send queued message"
             // and nobody could send it. The message waits in the inbox instead, while the harness engine moves the
             // thread to an account with quota; it goes on the first pass after the move (or after the reset).
             // Archived too (review 26 Nov): an idle crew thread may now be archived, and reopening one whose last turn
@@ -762,7 +1048,7 @@ impl Crew {
             }
             // ---- end night1126 crew-switchover ----
             let archived = row["archived"] == true;
-            // Bug note 2026-12-04T10-54-28 ("you're queuing messages to the work instead of actually steer
+            // Bug note 2026-12-04T10-54-28 (Toby, 10:54: "you're queuing messages to the work instead of actually steer
             // them"): into a running turn a message goes as a steer, never T3's automatic choice, which queued the
             // 10:34:06 message behind a turn still starting. And the line says what T3 did, not what the thread looked
             // like before the send ("went into its running turn" was a snapshot taken before T3 queued it).
@@ -797,19 +1083,32 @@ impl Crew {
                     self.lose(&m.name, &thread, "gone from T3")?;
                     let m = self.store.need(&name)?;
                     let (new, run) = self.start(&m, id, &message, permit).await?;
-                    return Ok((format!("its thread {thread} was gone, so it started a new one ({new}) from its brief and history"), new, run, true));
+                    return Ok((format!("its thread {thread} was gone, so it started a new one ({new}) from its brief and history"), new, run, true, true));
                 }
             }
-            let _ = sent?;
+            let sent = sent?;
+            let landed = !sent.starts_with("Held for") && !how.starts_with("was queued");
             let after = w.task_row(&thread)?.and_then(|r| r.0);
             let fresh = after.is_some() && after != before;
-            Ok((how.to_owned(), thread, after, fresh))
+            Ok((how.to_owned(), thread, after, fresh, landed))
         }
         .await;
         match result {
-            Ok((how, thread, run, fresh)) => {
+            Ok((how, thread, run, fresh, landed)) => {
                 if let Some(run) = &run {
                     self.store.set_run_source(&thread, run, &source, retry, fresh)?;
+                    // Opus review 15 Dec, finding 2: the run a genuine direct assignment went into owes it one outcome.
+                    if landed && self.store.assigns(id, &thread)? {
+                        self.store.assign_run(&thread, run)?;
+                    }
+                    if let Some(assignment) = if landed { self.store.continued_by(id, &thread)? } else { None } {
+                        self.store.continue_run(&thread, run, &assignment)?;
+                    }
+                }
+                // A direct assignment (the agent's crew_tell, its re-brief, a resume or wake of one): its result is the
+                // agent's however routine turns interleave with it (`run_source`).
+                if !QUIET_SOURCES.contains(&source.as_str()) {
+                    self.store.owe(&thread)?;
                 }
                 let line = format!("Told {name}: {how}. Its result {}.", if QUIET_SOURCES.contains(&source.as_str()) { "goes into the crew's history" } else { "arrives as a notice" });
                 self.store.mark(id, "delivered", &line)?;
@@ -838,6 +1137,76 @@ impl Crew {
                 Ok(format!("Queued for {name}: it could not go now ({error}). It stays in {name}'s inbox and goes on Heimdall's next pass."))
             }
         }
+    }
+    /// Report Refresh (app `islands/refresh.rs`, 15 Dec): inbox message `id` (`queue_exact`) into `thread` only, which
+    /// must still be its crewmate's current, unarchived, unheld body: a steer into its running turn or a turn of its own
+    /// (`Workers::execute_inner`'s choice, kept per operation). It never starts, replaces, reopens or follows a body:
+    /// anything else is refused before a send. `CREW_EXACT_GONE:` names a body that is no longer there to take it
+    /// (retired, another thread now, archived, gone from T3); `CREW_EXACT:` anything else (paused, held until Play, a
+    /// usage limit, unreadable). Every try is the same T3 operation (`crew-send:{id}`), so a repeat after an unknown
+    /// outcome never sends twice; once delivered, a repeat answers as the first time.
+    ///
+    /// What the crew keeps of it (history, `crew_status`, the Crew island) is the row's shown text, never the sent text
+    /// with its key and commands (`queue_exact`).
+    pub async fn deliver_exact(&self, id: i64, thread: &str, permit: &DeliveryPermit) -> Result<String> {
+        let _one = self.deliver.lock().await;
+        let (name, source, shown, state, how, _, _) = self.store.inbox(id)?;
+        if state == "delivered" {
+            return Ok(how.unwrap_or_default());
+        }
+        ensure!(state == "exact", "CREW_EXACT: message {id} to {name} is {state}");
+        // A row queued before exact rows were kept as the refresh's (`queue_exact`) is one all the same.
+        let source = if QUIET_SOURCES.contains(&source.as_str()) { source } else { REFRESH_SOURCE.to_owned() };
+        let text = self.store.exact_text(id)?.with_context(|| format!("CREW_EXACT: message {id} to {name} has nothing left to send"))?;
+        let m = self.store.need(&name)?;
+        ensure!(m.retired_ms.is_none(), "CREW_EXACT_GONE: {name} is retired");
+        ensure!(!m.paused, "CREW_EXACT: {name} is paused");
+        ensure!(m.thread.as_deref() == Some(thread), "CREW_EXACT_GONE: {thread} is no longer {name}'s thread");
+        let w = self.w()?;
+        ensure!(w.job_hold(thread)?.is_none(), "CREW_EXACT: {name} is held until Play");
+        let row = match w.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await {
+            Err(e) if gone(&format!("{e:#}")) => bail!("CREW_EXACT_GONE: {name}'s thread {thread} is gone from T3"),
+            Err(e) => return Err(e),
+            Ok(r) => r["thread"].clone(),
+        };
+        ensure!(row.is_object(), "CREW_EXACT: {name}'s thread {thread} could not be read");
+        ensure!(row["archived"] != true, "CREW_EXACT_GONE: {name}'s thread {thread} is archived");
+        if !row["activeRunId"].is_string() && matches!(row["status"].as_str(), Some("failed" | "queued")) {
+            if let Some(account) = held_on_limit(&w.client, thread, &row).await {
+                bail!("CREW_EXACT: {name}'s last turn stopped on {}'s usage limit", crate::harness::name(&account));
+            }
+        }
+        let before = w.task_row(thread)?.and_then(|r| r.0);
+        let op = format!("crew-send:{id}");
+        // A send T3 already took under this operation (its steer, or the steer's usual-way fallback) whose bookkeeping
+        // below never finished: its answer, never a second send (the workers' held-send check comes before their
+        // replay check, so a repeat while other messages wait there would hold this one again).
+        let done = [op.clone(), format!("{op}:auto")].iter().find_map(|o| w.op_result(o).ok().flatten()).and_then(|v| v.as_str().map(str::to_owned));
+        let sent = match done {
+            Some(sent) => sent,
+            None => w.execute_inner("t3_thread_send", json!({"threadId":thread,"message":Self::framed(&source, &text)}), &op, permit).await?,
+        };
+        // Its own turn's result goes to the crew's history; a steer leaves the running turn's result where it went.
+        let line = if sent.starts_with("Held for") { sent.clone() } else {
+            let how = delivered_how(&sent, false).unwrap_or("went into its thread");
+            if how.starts_with("went into its running turn") {
+                format!("Told {name}: {how}. That turn's result goes where it went before.")
+            } else {
+                format!("Told {name}: {how}. Its result goes into the crew's history.")
+            }
+        };
+        // Marked first, so nothing after the send can make a repeat send it again (a repeat answers `line`).
+        self.store.delivered_exact(id, &line)?;
+        let after = w.task_row(thread)?.and_then(|r| r.0);
+        let fresh = after.is_some() && after != before;
+        // Integrated review, 15 Dec: a turn of its own answers the refresh (`REFRESH_SOURCE`, quiet); a steer into a
+        // running turn leaves that turn's source (`set_run_source`: only the agent's own message makes a turn direct).
+        // Never owed: a refresh is no assignment, so the result of a direct one stays owed or settled as it was.
+        if let Some(run) = &after {
+            self.store.set_run_source(thread, run, &source, false, fresh)?;
+        }
+        self.store.record(&name, "in", Some(&source), after.as_deref(), &shown)?;
+        Ok(line)
     }
     /// A new thread for `m`: its standing intro, what its history holds, then the message.
     async fn start(&self, m: &Mate, id: i64, message: &str, permit: &DeliveryPermit) -> Result<(String, Option<String>)> {
@@ -892,17 +1261,53 @@ impl Crew {
         task.push_str(&format!("\n\nThe message:\n{message}"));
         Ok(task)
     }
+    /// Resolves `effort` to the option id/value supported by `model_id` (on `account`, when known)
+    /// from T3's live catalog (`effort`, `thought_level`, or `reasoningEffort`). When no single
+    /// candidate matches or multiple candidates disagree on option id, falls back to `("effort", effort)`
+    /// so downstream `MODEL_UNAVAILABLE` / `MODEL_AMBIGUOUS` errors remain intact.
+    async fn effort_option_for(&self, client: &crate::Client, account: Option<&str>, model_id: &str, effort: &str) -> Result<Option<(String, Value)>> {
+        let catalog = crate::client::capabilities_with_custom(client).await?;
+        let providers = crate::harness::providers_of(&catalog);
+        let candidates: Vec<&crate::harness::Provider> = providers
+            .iter()
+            .filter(|p| p.enabled && account.is_none_or(|id| p.instance == id) && p.models.iter().any(|m| m == model_id))
+            .collect();
+        match candidates.as_slice() {
+            [one] => crate::text::map_effort_option(one.model_options.get(model_id).map(Vec::as_slice), effort),
+            many if !many.is_empty() => {
+                // Only map unambiguously when every candidate agrees on the same effort option id.
+                let ids: Vec<Option<&str>> = many.iter().map(|p| {
+                    p.model_options.get(model_id).and_then(|o| crate::text::effort_option(o)).and_then(|o| o["id"].as_str())
+                }).collect();
+                let first = ids[0];
+                if first.is_some() && ids.iter().all(|id| *id == first) {
+                    let opts = many[0].model_options.get(model_id).map(Vec::as_slice);
+                    crate::text::map_effort_option(opts, effort)
+                } else {
+                    Ok(Some(("effort".to_owned(), json!(effort))))
+                }
+            }
+            _ => Ok(Some(("effort".to_owned(), json!(effort)))),
+        }
+    }
     async fn launch(&self, m: &Mate, op: &str, task: String, permit: &DeliveryPermit, w: &Arc<Workers>) -> Result<(String, Option<String>)> {
         let op = op.to_owned();
         // Public edition: no model named means the user's own T3 providers decide (`workers::catalog_default`).
         let mut target = if m.model.is_empty() { json!({}) } else { json!({"model":m.model}) };
-        if !m.effort.is_empty() {
-            target["options"] = json!({"effort":m.effort});
-        }
         // n1122/misc (bug note 2026-11-20T09-01-25): a thread-less crewmate starts where crew_change put it; any other
         // still starts where the quota says (`workers::selection`).
         let start = self.store.meta(&Self::start_key(m))?.filter(|v| !v.is_empty());
         if let Some(account) = &start { target["providerInstanceId"] = json!(account); }
+        if !m.effort.is_empty() {
+            let opt = if !m.model.is_empty() {
+                self.effort_option_for(&w.client, start.as_deref(), &m.model, &m.effort).await?
+            } else {
+                Some(("effort".to_owned(), json!(m.effort)))
+            };
+            if let Some((id, value)) = opt {
+                target["options"] = json!({ id: value });
+            }
+        }
         let mut a = json!({"task":task,"title":format!("{TITLE_PREFIX}{}", m.name),"target":target});
         if let Some(f) = &m.folder {
             a["path"] = json!(f);
@@ -929,8 +1334,34 @@ impl Crew {
         self.store.db.lock().unwrap().execute("UPDATE crew SET thread=NULL,adopted=0,lost=? WHERE name=? AND thread=?", params![thread, name, thread])?;
         self.store.record(name, "event", None, None, &format!("lost thread {thread}: {why}"))
     }
+    /// Resolves `(source, retry, exact_in_runs, sent)` for `(thread, run)` from both `crew.sqlite` and `workers.db`.
+    fn resolve_source(&self, w: &Workers, thread: &str, run: &str) -> Result<(String, bool, bool, bool)> {
+        let sent = !run.is_empty() && w.sent(thread, run)?;
+        if !run.is_empty() {
+            if let Some((s, retry)) = self.store.exact_run_source(thread, run)? {
+                return Ok((s, retry, true, sent));
+            }
+            // A turn T3 started for a Report Refresh message (`Workers::told_refresh`, from the send's own answer) is
+            // the refresh's even when its source row was never written (the send's bookkeeping did not see the run).
+            if w.told_refresh(thread, run)? {
+                return Ok((REFRESH_SOURCE.to_owned(), false, true, sent));
+            }
+        }
+        let start = if run.is_empty() { None } else { w.run_start(thread, run)? };
+        let (s, retry) = self.store.run_source_with(thread, run, sent, start.as_deref())?;
+        Ok((s, retry, false, sent))
+    }
+    /// The resolved source of `run` on `thread` (for harness resumes and worker checks that hold `Workers`).
+    pub(crate) fn run_source(&self, w: &Workers, thread: &str, run: &str) -> Result<String> {
+        Ok(self.resolve_source(w, thread, run)?.0)
+    }
+    /// Whether `run` on `thread` answers a direct assignment (`Workers::refresh_would_carry`), using both stores.
+    pub(crate) fn direct_run(&self, w: &Workers, thread: &str, run: &str) -> Result<bool> {
+        Ok(!QUIET_SOURCES.contains(&self.resolve_source(w, thread, run)?.0.as_str()))
+    }
     /// Called by `Workers` with each finished run of a crew thread, before its notice: recorded, and true when the
-    /// agent is not told now (a routine result, an interim turn, or a first failure the next pass resumes).
+    /// agent is not told now (a routine, unassigned, empty/`NO_REPLY` or interim turn, or a first failure the next pass
+    /// resumes).
     ///
     /// `interim`: T3 itself started the run (a "notification", "activity" or "t3" start in `Workers`' `run_starts`,
     /// not a message), and its reply and every carried turn's are only interim waiting lines. Bug note 2026-11-15T22-53-59: between 22:23 and 22:54 on 15 Nov the Heimdall app crewmate
@@ -941,42 +1372,116 @@ impl Crew {
     /// line (`text::interim`), answers nobody and is news to nobody, so it goes into the crew's history (the digest)
     /// only. A turn a message started always answers it, and a self-started turn with a real report, a question or a
     /// staged build still wakes the agent.
-    pub fn on_result(&self, thread: &str, run: &str, state: &str, reply: Option<&str>, still: Option<&str>, carried: &[String], interim: bool) -> bool {
+    ///
+    /// `silent`: `state == "completed"`, no killed background work, and this turn's reply plus every carried reply is
+    /// empty or `NO_REPLY` (`text::silent_crew_reply`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_result(&self, thread: &str, run: &str, state: &str, reply: Option<&str>, earlier: &[String], still: Option<&str>, carried: &[String], interim: bool, silent: bool) -> bool {
         let r = (|| -> Result<bool> {
             let Some(name) = self.store.crewmate_of(thread)? else { return Ok(false) };
-            let (source, retry) = self.store.run_source(thread, run)?;
+            let w = self.w()?;
+            let (source, retry, exact_in_runs, sent) = self.resolve_source(&w, thread, run)?;
             let body = format!("{state}{}{}", still.map(|s| format!(" ({s})")).unwrap_or_default(), reply.map(|r| format!(": {r}")).unwrap_or_default());
             self.store.record(&name, "out", Some(&source), Some(run), &body)?;
+            let saved_reply = reply.filter(|r| !crate::text::silent_crew_reply(r)).map(|r| cut(r, HISTORY_TEXT));
             {
                 let db = self.store.db.lock().unwrap();
-                db.execute("UPDATE crew SET last_state=?,last_ms=?,last_result=COALESCE(?,last_result) WHERE name=?", params![state, now(), reply.map(|r| cut(r, HISTORY_TEXT)), name])?;
+                db.execute("UPDATE crew SET last_state=?,last_ms=?,last_result=COALESCE(?,last_result) WHERE name=?", params![state, now(), saved_reply, name])?;
             }
             let m = self.store.need(&name)?;
+            // Opus review 15 Dec, finding 2 (Toby: every worker started directly comes back once with its result or
+            // what blocked it): a genuine direct assignment's own run (`CrewStore::assigns`), or a notice carrying one,
+            // that ends empty or `NO_REPLY` with nothing open is told once as ended without reporting an outcome
+            // (`text::finished_with`), below like any direct result, and settles what it owed. Whether that is said is
+            // the relay's rule (an explicit "stay quiet" topic, Jarvis), not this filter's.
+            // The direct assignment this run answers, by its exact run: its own, one it carries, or an owed one it
+            // explicitly continues (`continuation_of`). Never another assignment's, and never a schedule's, a project
+            // tool's, a Report Refresh's or an unassigned wake's turn.
+            let mut answers = self.store.assigned_run(thread, run)?.then(|| run.to_owned());
+            for c in carried.iter().filter(|c| c.as_str() != run) {
+                if answers.is_none() && self.store.assigned_run(thread, c)? {
+                    answers = Some(c.clone());
+                }
+            }
+            if answers.is_none() {
+                answers = self.store.continuation_of(thread, run)?.filter(|a| self.store.outcome_owed(thread, a).unwrap_or(false));
+            }
+            if answers.is_none() && !exact_in_runs && !sent && w.run_start(thread, run)?.is_some_and(|k| k != "user_message") {
+                // T3's own turn (it hands over ended sub-jobs) continues the one owed assignment only while that is the
+                // thread's newest: after another assignment, whose sub-jobs it hands over is unknown.
+                if let [(a, _)] = self.store.outcomes_owed(thread)?.as_slice() {
+                    if self.store.newest_assigned(thread)?.as_deref() == Some(a.as_str()) {
+                        self.store.continue_run(thread, run, a)?;
+                        answers = Some(a.clone());
+                    }
+                }
+            }
+            let assigned = answers.is_some();
+            if state == "completed" && silent && !(assigned && still.is_none()) {
+                // A direct assignment that said nothing while sub-jobs still run: nothing to tell yet, and its one
+                // outcome notice stays owed under its own run (never a sub-job's own result, never a notice while they
+                // run).
+                if let (Some(a), Some(_)) = (&answers, still) {
+                    self.store.owe_outcome(thread, a)?;
+                }
+                // An explicit direct send that ended silently with nothing open settles its own owed flag so later
+                // unassigned wakes cannot inherit it; an unrecorded background continuation leaves real owed work open.
+                let direct_send = (exact_in_runs || sent) && !QUIET_SOURCES.contains(&source.as_str());
+                if direct_send && still.is_none() && self.store.outcomes_owed(thread)?.is_empty() {
+                    self.store.settle_owed(thread)?;
+                }
+                eprintln!("t3: crewmate {name}'s empty or NO_REPLY turn {run} goes to the digest only");
+                return Ok(true);
+            }
             if interim && state == "completed" {
                 eprintln!("t3: crewmate {name}'s interim turn {run} goes to the digest only");
                 return Ok(true);
             }
             // Earlier turns this notice carries: if any answers the agent, the notice goes to the agent whole.
+            let mut carries_direct = false;
             for c in carried.iter().filter(|c| c.as_str() != run) {
-                if !QUIET_SOURCES.contains(&self.store.run_source(thread, c)?.0.as_str()) {
-                    return Ok(false);
+                if !QUIET_SOURCES.contains(&self.resolve_source(&w, thread, c)?.0.as_str()) {
+                    carries_direct = true;
+                    break;
                 }
             }
-            Ok(match state {
+            let needs_attention = |text: &str| crate::text::waits_on_user(text) || crate::text::escalates(text);
+            let attention = reply.is_some_and(needs_attention) || earlier.iter().any(|r| needs_attention(r));
+            let quiet = !carries_direct && match state {
+                // A Report Refresh's own turn is not resumed, retried or moved, and its usage limit or sign-in failure
+                // is no news of the crewmate's (integrated review, 15 Dec): the app closes its request and the relay
+                // hears so; a late resume would refresh a page nobody waits for. Earlier direct outcomes it carries
+                // still go to the agent whole (`carries_direct`).
+                "failed" | "interrupted" if source == REFRESH_SOURCE => true,
+                "completed" if source == REFRESH_SOURCE => true,
                 // A usage limit or a sign-in failure has its own handling (the account move, the sign-in retry).
                 "failed" | "interrupted" if reply.and_then(|r| r.lines().next()).is_some_and(|l| crate::failover::usage_limit(l).is_some() || crate::text::auth_failure(l).is_some()) => false,
                 // ---- t3native ---- every harness's limit, as the relay-only harness engine reads it (`harness::classify`:
                 // Codex, Grok, a spent balance): the engine moves the thread, so no resume lands on the spent account
                 // (review r3, neon S6).
                 "failed" | "interrupted" if cfg!(feature = "relay-only") && reply.is_some_and(|r| r.lines().any(|l| crate::harness::usage_limit(l).is_some()) || agent::limits::parse(r, now() as u64).is_some()) => false,
-                "failed" | "interrupted" if !retry && m.retired_ms.is_none() => {
+                "failed" | "interrupted" if !retry && !m.paused && m.retired_ms.is_none() && w.job_hold(thread)?.is_none() => {
                     let db = self.store.db.lock().unwrap();
                     db.execute("UPDATE crew SET resume_run=?,resume_state=? WHERE name=?", params![run, state, name])?;
                     true
                 }
-                "completed" => QUIET_SOURCES.contains(&source.as_str()) && !reply.is_some_and(crate::text::waits_on_user),
+                "completed" => QUIET_SOURCES.contains(&source.as_str()) && !attention,
                 _ => false,
-            })
+            };
+            // Toby, 15 Dec 2026: a direct assignment's result (or failure) reaching the agent whole, with nothing it
+            // still waits on, is what was owed. A turn still waiting on its sub-jobs, one resumed by itself, or a
+            // routine/unassigned result leaves the assignment owed (`run_source_with`).
+            let direct = carries_direct || !QUIET_SOURCES.contains(&source.as_str());
+            if !quiet && direct && still.is_none() {
+                // Only the assignment this run answers is told; another still owed keeps the thread owed.
+                if let Some(a) = &answers {
+                    self.store.outcome_told(thread, a)?;
+                }
+                if self.store.outcomes_owed(thread)?.is_empty() {
+                    self.store.settle_owed(thread)?;
+                }
+            }
+            Ok(quiet)
         })();
         r.unwrap_or_else(|e| {
             eprintln!("t3: crew result of {thread} not recorded: {e:#}");
@@ -1012,9 +1517,10 @@ impl Crew {
         // the first pass once the host answers again (the watcher wakes the harness engine; this pass follows). Review
         // 1201 #1: per crewmate, by its own provider; schedules still fire into the inbox, which keeps them.
         // A turn that failed or was interrupted: resumed once, with one notice.
-        for m in mates.iter().filter(|m| !offline(m.provider.as_deref())) {
+        for m in mates.iter().filter(|m| !m.paused && !offline(m.provider.as_deref())) {
             let resume: Option<(String, String)> = self.store.db.lock().unwrap().query_row("SELECT resume_run,resume_state FROM crew WHERE name=? AND resume_run IS NOT NULL", [&m.name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (Some((run, state)), Some(thread)) = (resume, m.thread.clone()) else { continue };
+            if w.job_hold(&thread)?.is_some() { continue }
             // ---- t3native ---- T3's own record of the turn decides, not only its reply: a limit in its error items is
             // the harness engine's to move, so the crew does not resume it on the spent account (review r3, neon S6).
             // An unreadable thread is looked at again on the next pass.
@@ -1042,7 +1548,7 @@ impl Crew {
                     Ok(_) => {}
                 }
             }
-            let (source, _) = self.store.run_source(&thread, &run)?;
+            let (source, _, _, _) = self.resolve_source(&w, &thread, &run)?;
             let note = format!("Heimdall: your last turn ended {state} before it finished (a restart, a crash or a provider error). Carry on from where you left off. First check whether background jobs or sub-tasks you had started still run, and restart any that died.");
             let id = self.store.queue(&m.name, &note, &source, &format!("resume:{thread}:{run}"), true)?;
             self.store.set(&m.name, "resume_run", rusqlite::types::Value::Null)?;
@@ -1052,21 +1558,8 @@ impl Crew {
                     let _ = w.actions.drain(permit);
         }
         // Schedules that came due: into the inbox under an id per firing, so a firing is never doubled or lost.
-        let due: Vec<(i64, String, String, String, i64)> = self
-            .store
-            .db
-            .lock()
-            .unwrap()
-            .prepare("SELECT s.id,s.name,s.every,s.message,s.next_ms FROM schedules s JOIN crew c ON c.name=s.name WHERE s.next_ms<=? AND c.retired_ms IS NULL AND c.paused=0")?
-            .query_map([now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (sid, name, every, message, next) in due {
-            self.store.queue(&name, &message, "schedule", &format!("schedule:{sid}:{next}"), false)?;
-            self.store.record(&name, "event", Some("schedule"), None, &format!("schedule {sid} ({every}) fired"))?;
-            match next_fire(&every, now().max(next))? {
-                Some(n) => self.store.db.lock().unwrap().execute("UPDATE schedules SET next_ms=?,last_ms=? WHERE id=?", params![n, now(), sid])?,
-                None => self.store.db.lock().unwrap().execute("DELETE FROM schedules WHERE id=?", [sid])?,
-            };
+        for (sid, next) in self.store.due_schedules(now())? {
+            self.store.fire_schedule(sid, next, now())?;
         }
         // The inbox: whatever has not gone yet.
         let offline_mates: std::collections::HashSet<String> = self.store.all(false)?.into_iter().filter(|m| offline(m.provider.as_deref())).map(|m| m.name).collect();
@@ -1079,8 +1572,9 @@ impl Crew {
         }
         // Sub-job wakes: the crewmate waited on its sub-agents or background commands; they ended and nothing woke it.
         for m in self.store.all(false)? {
-            if offline(m.provider.as_deref()) { continue; }
+            if m.paused || offline(m.provider.as_deref()) { continue; }
             let Some(thread) = m.thread.clone().filter(|_| m.adopted) else { continue };
+            if w.job_hold(&thread)?.is_some() { continue }
             let row = w.task_row(&thread)?;
             let (run, status) = row.as_ref().map(|r| (r.0.clone(), r.1.clone())).unwrap_or_default();
             // night1126 crew-switchover (bug note 2026-11-24T08-06-35): a crewmate waiting on its sub-jobs is waiting
@@ -1093,6 +1587,30 @@ impl Crew {
             }
             let open = w.open_work(&thread)?;
             let waiting: Option<(String, Option<String>, Option<i64>)> = self.store.db.lock().unwrap().query_row("SELECT waiting,waiting_run,waiting_clear_ms FROM crew WHERE name=? AND waiting IS NOT NULL", [&m.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            // Opus review 15 Dec, finding 2: a direct assignment that said nothing while its sub-jobs ran is told once,
+            // as ended without reporting an outcome, when they have all ended, nothing runs, no sub-job wake is due
+            // (that wake's turn is the continuation that answers it) and `grace` passed with no turn after them.
+            let busy = !open.is_empty() || crate::threads::ACTIVE.contains(&status.as_str()) || waiting.is_some();
+            for (owed, clear) in self.store.outcomes_owed(&thread)? {
+                if busy {
+                    if clear.is_some() {
+                        self.store.outcome_clear_at(&thread, &owed, None)?;
+                    }
+                    continue;
+                }
+                match clear {
+                    None => self.store.outcome_clear_at(&thread, &owed, Some(now()))?,
+                    Some(c) if now() - c >= grace as i64 => {
+                        eprintln!("t3: crewmate {}'s direct run {owed} ended without an outcome and its sub-jobs have ended; telling it once", m.name);
+                        // Settled by its exact run once its notice is recorded (also when the delivery itself waits in
+                        // the outbox); a notice not recorded is tried again on the next pass.
+                        if w.owed_outcome_notice(&thread, &owed, permit).await? {
+                            self.store.outcome_told(&thread, &owed)?;
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             if !open.is_empty() {
                 // Work a running turn waits on inside itself is the turn's own business; only a turn that ended with
                 // work still open is waiting.
@@ -1112,7 +1630,7 @@ impl Crew {
                 None => self.store.set(&m.name, "waiting_clear_ms", now().into())?,
                 Some(c) if now() - c >= grace as i64 => {
                     let note = format!("Heimdall: the work you were waiting on has ended ({labels}). Check its result, carry on, and end with your report.");
-                    let (source, _) = self.store.run_source(&thread, run.as_deref().unwrap_or(""))?;
+                    let (source, _, _, _) = self.resolve_source(&w, &thread, run.as_deref().unwrap_or(""))?;
                     let id = self.store.queue(&m.name, &note, &source, &format!("wake:{thread}:{}", run.as_deref().unwrap_or("")), false)?;
                     self.store.set(&m.name, "waiting", rusqlite::types::Value::Null)?;
                     self.deliver(id, permit).await?;
@@ -1123,6 +1641,7 @@ impl Crew {
         // Each thread now and then: still there, and on which account (a usage-limit move changes it).
         for m in self.store.all(false)? {
             let Some(thread) = m.thread.clone().filter(|_| m.adopted) else { continue };
+            if m.paused || w.job_hold(&thread)?.is_some() { continue; }
             if self.store.int_col(&m.name, "checked_ms")?.is_some_and(|c| now() - c < body_check as i64) {
                 continue;
             }
@@ -1160,6 +1679,9 @@ impl Crew {
         }
         let Some(thread) = m.thread.as_deref() else { return if m.lost.is_some() { "lost its thread".into() } else { "not started".into() } };
         let w = self.w().ok();
+        if let Some((mode,_))=w.as_ref().and_then(|w|w.job_hold(thread).ok().flatten()) {
+            return if mode=="pause" {"paused".into()} else {"stopped".into()};
+        }
         let row = w.as_ref().and_then(|w| w.task_row(thread).ok().flatten());
         let waiting = self.store.text_col(&m.name, "waiting").ok().flatten();
         match row {
@@ -1169,7 +1691,7 @@ impl Crew {
             _ => "idle".into(),
         }
     }
-    /// The crew at a glance for the Crew island: each active crewmate in crew order with its role,
+    /// The crew at a glance for the Crew island (Toby, 15 Nov 09:26): each active crewmate in crew order with its role,
     /// its state as one of `GLANCE_STATES`, its next schedule and its last result. Read-only: the store and the task
     /// rows, no T3 call.
     pub fn glance(&self) -> Result<Vec<Glance>> {
@@ -1186,10 +1708,22 @@ impl Crew {
             // is the crewmate at work, not idle (the Heimdall app crewmate's install, 7 Dec 14:31).
             let background = m.thread.as_deref().is_some_and(|t| w.as_ref().is_some_and(|w| w.background_work(t).unwrap_or(0) > 0));
             let sub_jobs = self.store.text_col(&m.name, "waiting")?.is_some() || background;
+            let held = match (&w,&m.thread) { (Some(w),Some(t)) => w.job_hold(t)?, _=>None };
+            let state = match held {
+                Some((mode,_)) if mode=="pause"=>"paused",
+                Some(_)=>"stopped",
+                None=>glance_state(&m,status.as_deref(),sub_jobs)
+            };
+            // A previous result must never masquerade as the running assignment.
+            let line = if matches!(state,"working"|"waiting") {
+                self.store.db.lock().unwrap().query_row(
+                    "SELECT text FROM inbox WHERE name=? AND state='delivered' ORDER BY delivered_ms DESC,id DESC LIMIT 1",
+                    [&m.name], |r|r.get::<_,String>(0)).optional()?
+            } else { m.last_result.clone() };
             out.push(Glance {
-                state: glance_state(&m, status.as_deref(), sub_jobs).into(),
+                state: state.into(),
                 next_ms: next.get(&m.name.to_lowercase()).copied(),
-                last: m.last_result.as_deref().map(|r| one_line(r, 600)),
+                last: line.as_deref().map(|r| one_line(r, 600)),
                 name: m.name,
                 role: one_line(&m.role, 200),
             });
@@ -1203,7 +1737,7 @@ impl Crew {
             let m = self.store.need(name)?;
             let mut out = self.reply_lines(&m, replies.unwrap_or(1).clamp(1, 5) as usize)?;
             out.push_str(&format!("{} · {} · {}", m.name, self.state(&m), m.role));
-            out.push_str(&format!("\nModel: {} {}\nAccount: {}", m.model, m.effort, Self::account_words(&m)));
+            out.push_str(&format!("\nModel: {} {}\nAccount: {}", m.model, m.effort, self.account_words(&m)));
             if let Some(f) = &m.folder {
                 out.push_str(&format!("\nFolder: {f}"));
             }
@@ -1243,7 +1777,7 @@ impl Crew {
                 let last = m.last_result.as_deref().filter(|_| m.last_ms.is_some_and(|l| l > seen)).map(|r| format!("; last: {}", one_line(r, 160))).unwrap_or_default();
                 format!("{ins} in ({routine} routine), {outs} results{last}")
             };
-            out.push(format!("{} · {} · {} · {} {} · {} · {since}", m.name, self.state(m), one_line(&m.role, 80), m.model, m.effort, Self::account_words(m)));
+            out.push(format!("{} · {} · {} · {} {} · {} · {since}", m.name, self.state(m), one_line(&m.role, 80), m.model, m.effort, self.account_words(m)));
         }
         let schedules = self.store.all_schedules()?;
         if let Some((name, _, every, _, next)) = schedules.first() {
@@ -1302,7 +1836,12 @@ impl Crew {
         }
         let m = self.store.need(&s("name").context("name missing")?)?;
         ensure!(m.retired_ms.is_none(), "CREW_RETIRED: {} is retired; crew_add brings it back", m.name);
-        // Bug note 2026-11-22T13-30-45: model "claudeAgent_2/claude-opus-5-5" was stored as a model name on
+        if a["paused"] == false {
+            if let Some(thread) = m.thread.as_deref() {
+                ensure!(self.w()?.job_hold(thread)?.is_none(), "Job held by its owner. A crew change cannot release its hold.");
+            }
+        }
+        // Bug note 2026-11-22T13-30-45: model "claudeAgent_claude_code_2/claude-opus-5-5" was stored as a model name on
         // the old account. An account written in front of the model is the account.
         let (account_arg, model_arg) = self.split_model(s("account"), s("model")).await?;
         // n1122/misc: an account is checked before anything is changed.
@@ -1310,6 +1849,16 @@ impl Crew {
             Some(account) => {
                 let target = self.account_target(&account).await?;
                 Self::can_run(&m, &target, model_arg.as_deref())?;
+                if let Some(eff) = s("effort") {
+                    let target_model = model_arg.clone().or_else(|| {
+                        (!m.model.is_empty()).then(|| {
+                            if m.thread.is_none() { m.model.clone() } else { crate::harness::target_model(&m.model, &target) }
+                        })
+                    });
+                    if let Some(target_model) = target_model {
+                        crate::text::map_effort_option(target.model_options.get(&target_model).map(Vec::as_slice), &eff)?;
+                    }
+                }
                 Some(target)
             }
             None => None,
@@ -1342,11 +1891,19 @@ impl Crew {
             let effort = effort.unwrap_or(m.effort.clone());
             // With an account they go with the engine's move: the thread's present account may not offer that model.
             if let (Some(thread), Some(provider), None) = (m.thread.as_deref(), m.provider.as_deref(), &target) {
-                let selection = json!({"instanceId":provider,"model":model,"options":{"effort":effort}});
-                self.w()?.execute_inner("t3_call", json!({"tool":"t3_thread_configure","args":{"threadId":thread,"modelSelection":selection}}), &format!("crew-model:{op}"), permit).await?;
+                let w = self.w()?;
+                let mut selection = json!({"instanceId":provider,"model":model});
+                if !effort.is_empty() {
+                    if let Some((id, value)) = self.effort_option_for(&w.client, Some(provider), &model, &effort).await? {
+                        selection["options"] = json!({ id: value });
+                    }
+                }
+                w.execute_inner("t3_call", json!({"tool":"t3_thread_configure","args":{"threadId":thread,"modelSelection":selection}}), &format!("crew-model:{op}"), permit).await?;
             }
-            self.store.set(&m.name, "model", model.into())?;
-            self.store.set(&m.name, "effort", effort.into())?;
+            if target.is_none() || (m.thread.is_none() && s("thread").is_none()) {
+                self.store.set(&m.name, "model", model.into())?;
+                self.store.set(&m.name, "effort", effort.into())?;
+            }
             done.push("model");
         }
         if let Some(thread) = s("thread") {
@@ -1410,7 +1967,7 @@ impl Crew {
     }
     // ---- night1126 crew-switchover: a crewmate's queued messages (bug note 2026-11-24T08-10-45) ----
     /// At 08:08 on 24 Nov the relay's recovery brief to EU4 sat in its thread's queue behind a turn that had failed on
-    /// the spent account; t3_queue promote_to_steer and cancel were refused (CREW_THREAD) and the user could not send it
+    /// the spent account; t3_queue promote_to_steer and cancel were refused (CREW_THREAD) and Toby could not send it
     /// either. `crew_change queued`: `steer` sends every queued message of the crewmate's thread now (into its running
     /// turn, else through its inbox as a new message, which waits for a move when a usage limit holds the thread);
     /// `cancel` takes them back. Each is recorded in its history.
@@ -1495,12 +2052,15 @@ impl Crew {
     }
     /// The meta key of the account a thread-less crewmate was told to start on.
     fn start_key(m: &Mate) -> String { format!("account:{}", m.name.to_lowercase()) }
-    /// Moves `m` to `to` (another Claude account such as `claudeAgent_2`, or another harness). A crewmate
+    /// The meta key of the most recent failed account move error, cleared on a new move, success, or retire.
+    fn error_key(name: &str) -> String { format!("account_error:{}", name.to_lowercase()) }
+    /// Moves `m` to `to` (another Claude account such as `claudeAgent_claude_code_2`, or another harness). A crewmate
     /// with a thread is moved in place by the harness engine (`harness::ask_move`: journaled, once its turn and its
     /// sub-agents or background commands end); one without a thread starts there. One line for the reply.
     fn move_account(&self, m: &Mate, to: &crate::harness::Provider, model: Option<String>, effort: Option<String>) -> Result<String> {
         let account = to.instance.as_str();
         let shown = crate::harness::name(account);
+        self.store.set_meta(&Self::error_key(&m.name), "")?;
         let Some(thread) = m.thread.as_deref() else {
             self.store.set_meta(&Self::start_key(m), account)?;
             self.store.set(&m.name, "provider", account.to_owned().into())?;
@@ -1543,17 +2103,34 @@ impl Crew {
         Ok(out)
     }
     /// The engine put `thread` on `to`: `crew_status` shows that now, not at the next look at the thread.
-    pub(crate) fn moved(&self, thread: &str, to: &crate::harness::Selection) -> Result<()> {
+    pub fn moved(&self, thread: &str, to: &crate::harness::Selection, effort: Option<&str>) -> Result<()> {
         let Some(name) = self.store.crewmate_of(thread)? else { return Ok(()) };
+        self.store.set_meta(&Self::error_key(&name), "")?;
         self.store.record(&name, "event", None, None, &format!("runs on {} now", to.instance))?;
         self.store.set(&name, "provider", to.instance.clone().into())?;
-        self.store.set(&name, "model", to.model.clone().into())
+        self.store.set(&name, "model", to.model.clone().into())?;
+        if let Some(e) = effort.filter(|e| !e.is_empty()) {
+            self.store.set(&name, "effort", e.to_owned().into())?;
+        }
+        Ok(())
+    }
+    /// The engine could not move `thread` to `to`: clear the persisted ask, record the failure in history,
+    /// and surface it on `crew_status` instead of leaving the crewmate silently stuck in "moving to …".
+    pub fn move_failed(&self, thread: &str, to: &str, why: &str) -> Result<()> {
+        let Some(name) = self.store.crewmate_of(thread)? else { return Ok(()) };
+        let reason = one_line(why, 200);
+        self.store.set_meta(&Self::ask_key(thread), "")?;
+        self.store.set_meta(&Self::error_key(&name), &format!("move to {} failed: {reason}", crate::harness::name(to)))?;
+        self.store.record(&name, "event", None, None, &format!("account: could not move to {to}: {reason}"))
     }
     /// A crewmate's account as `crew_status` shows it: where T3 runs it, and a move asked for and not made yet.
-    fn account_words(m: &Mate) -> String {
+    fn account_words(&self, m: &Mate) -> String {
         let on = m.provider.as_deref().map(|p| format!("{} ({p})", crate::harness::name(p))).unwrap_or_else(|| "account not known yet".into());
-        match m.thread.as_deref().and_then(crate::harness::asked_move) {
-            Some(a) => format!("{on}, moving to {}", crate::harness::name(&a.instance)),
+        if let Some(a) = m.thread.as_deref().and_then(crate::harness::asked_move) {
+            return format!("{on}, moving to {}", crate::harness::name(&a.instance));
+        }
+        match self.store.meta(&Self::error_key(&m.name)).ok().flatten().filter(|v| !v.is_empty()) {
+            Some(err) => format!("{on} ({err})"),
             None => on,
         }
     }
@@ -1616,6 +2193,7 @@ impl Crew {
             crate::harness::drop_move(thread);
             self.store.set_meta(&Self::ask_key(thread), "dropped")?;
         }
+        self.store.set_meta(&Self::error_key(&m.name), "")?;
         let db = self.store.db.lock().unwrap();
         db.execute("UPDATE crew SET retired_ms=?,resume_run=NULL,waiting=NULL WHERE name=?", params![now(), m.name])?;
         db.execute("UPDATE inbox SET state='refused',how='retired' WHERE name=? AND state='pending'", [&m.name])?;
@@ -1627,11 +2205,11 @@ impl Crew {
 }
 
 // ---- the local command ----
-/// `heimdall --crew <command>`: the way in for local processes (a project's server passing on the user's notes).
+/// `heimdall --crew <command>`: the way in for local processes (a project's server passing on Toby's notes).
 /// - `tell <name> <file|-> [--id KEY]`: queues the file's text (or stdin) for an existing crewmate. Heimdall delivers it
 ///   on its next pass, records it, and its result goes into the crew's history. `--id` makes a retry the same message.
 /// - `list`: the crew, one line each (read-only).
-/// - `import <registry.md>`: the one-time migration of an existing workers registry (a Markdown file) (night pass only, not for project tools).
+/// - `import <registry.md>`: the one-time migration of `Assistant/workers.md` (night pass only, not for project tools).
 ///
 /// It may not create, change or retire a crewmate (outside `import`), start or read threads, or call any other tool:
 /// it writes one inbox row in `crew.sqlite` and nothing else.
@@ -1669,7 +2247,7 @@ pub fn cli(args: &[String], data: impl FnOnce() -> Result<PathBuf>, stdin: &mut 
         Some("import") => {
             let file = args.get(1).context(usage)?;
             let text = std::fs::read_to_string(file)?;
-            let vault = Path::new(file).canonicalize()?.parent().and_then(Path::parent).map(Path::to_path_buf).context("registry: not inside the Work")?;
+            let vault = Path::new(file).canonicalize()?.parent().and_then(Path::parent).map(Path::to_path_buf).context("registry: not inside the Vault")?;
             let store = store()?;
             let mut added = vec![];
             for m in parse_registry(&text, &vault) {
@@ -1687,7 +2265,7 @@ pub fn cli(args: &[String], data: impl FnOnce() -> Result<PathBuf>, stdin: &mut 
     }
 }
 
-/// The states the Crew island draws: working (its thread runs, or it waits on its own sub-jobs), waiting (on the user:
+/// The states the Crew island draws: working (its thread runs, or it waits on its own sub-jobs), waiting (on Toby:
 /// its thread holds a pending question or approval), failed, idle, paused.
 pub const GLANCE_STATES: [&str; 5] = ["working", "waiting", "failed", "idle", "paused"];
 
@@ -1705,8 +2283,8 @@ pub struct Glance {
 }
 
 /// A crewmate's island state from its record, its task row's T3 status and whether it waits on its sub-jobs. T3's own
-/// `waiting` status is a pending approval or question: that waits on the user, not on the crewmate's work. A crewmate
-/// not started yet, or whose thread was lost, is idle (the next message starts it).
+/// `waiting` status is a pending approval or question: that waits on Toby, not on the crewmate's work. A crewmate not
+/// started yet, or whose thread was lost, is idle (the next message starts it).
 pub fn glance_state(m: &Mate, status: Option<&str>, sub_jobs: bool) -> &'static str {
     if m.paused {
         return "paused";
@@ -1716,15 +2294,15 @@ pub fn glance_state(m: &Mate, status: Option<&str>, sub_jobs: bool) -> &'static 
         Some(s) if crate::threads::ACTIVE.contains(&s) => "working",
         _ if sub_jobs => "working",
         Some("failed") => "failed",
-        // Only a real pending question or approval in T3 is a wait on the user. A finished reply that only reads like a
-        // question ("awaiting", "staged build") was an orange "waits on you" with nothing to open; Heimdall relays such
-        // a reply by voice instead.
+        // Bug note 2026-11-20T17-56-51: only a real pending question or approval in T3 is a wait on Toby. A finished
+        // reply that only reads like a question ("awaiting", "staged build") was an orange "waits on you" with nothing
+        // to open; Heimdall relays such a reply by voice instead.
         _ => "idle",
     }
 }
 
-/// The active workers of a workers registry file (one line each: project · what it owns · T3 thread · model · standing
-/// brief · started) as crewmates. Paths are made absolute from the Work root; a brief "(to write)" is kept as the path
+/// The active workers of `Assistant/workers.md` (one line each: project · what it owns · T3 thread · model · standing
+/// brief · started) as crewmates. Paths are made absolute from the Vault root; a brief "(to write)" is kept as the path
 /// it will have.
 pub fn parse_registry(text: &str, vault: &Path) -> Vec<Mate> {
     let mut out = vec![];
@@ -1775,7 +2353,7 @@ fn parse_model(text: &str) -> (String, String, Option<String>) {
 }
 
 /// Whether a kept launch's operation `op` is the start `base` names: `base` itself, or a relaunch of it (`{base}:rN`).
-/// Exact, delimiter included (review 1202 #4): a prefix match took `...:on:claudeAgent_2`'s kept launch for
+/// Exact, delimiter included (review 1202 #4): a prefix match took `...:on:claudeAgent_claude_code_2`'s kept launch for
 /// `...:on:claudeAgent`'s, reused its operation for the other account and met REPLAY_CONFLICT (and SQL LIKE reads the
 /// account's `_` as any character).
 fn same_start(op: &str, base: &str) -> bool {
@@ -1784,14 +2362,24 @@ fn same_start(op: &str, base: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_latest_history_survives_recovery_within_the_byte_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let store = CrewStore::open(&d.path().join("crew.sqlite")).unwrap();
+        store.db.lock().unwrap().execute("INSERT INTO crew(name,role,model,effort,created_ms) VALUES('Notes','read','a','medium',1)", []).unwrap();
+        store.record("Notes", "event", None, None, &format!("Latest instruction {}", "ą".repeat(SUMMARY_BYTES))).unwrap();
+        let summary = store.summary("Notes").unwrap();
+        assert!(summary.contains("Latest instruction") && summary.len() <= SUMMARY_BYTES);
+    }
+
     /// Review 1202 #4: a kept launch is reused only for the very start it was composed for.
     #[test]
     fn a_kept_launch_is_reused_only_for_its_own_start() {
         let base = "crew-start:7:first:on:claudeAgent";
         assert!(same_start(base, base));
         assert!(same_start("crew-start:7:first:on:claudeAgent:r2", base), "its relaunch");
-        assert!(!same_start("crew-start:7:first:on:claudeAgent_2", base), "another account");
-        assert!(!same_start("crew-start:7:first:on:claudeAgent_2:r1", base));
+        assert!(!same_start("crew-start:7:first:on:claudeAgent_claude_code_2", base), "another account");
+        assert!(!same_start("crew-start:7:first:on:claudeAgent_claude_code_2:r1", base));
         assert!(!same_start("crew-start:7:first:on:claudeAgent", "crew-start:7:first"), "the start before its account was set");
         assert!(!same_start("crew-start:7:first:on:claudeAgentX", base));
         assert!(!same_start("crew-start:7:first:on:claudeAgent:r", base));
@@ -1799,13 +2387,13 @@ mod tests {
     }
     #[test]
     fn registry_lines_become_crewmates() {
-        let text = "# x\n## Active\n\n- Newsletter, builder · the approval hub · mcp:024c · Opus 5.5 medium (claudeAgent_2) · Projects/Newsletter/WORKER.md · 14 Nov\n- Decider v7 · plan · mcp:aeb6 · Opus 5.5 high (claudeAgent) · Projects/Heimdall/lab/decider-v7/WORKER.md (to write) · 14 Nov\n## Retired\n- Old · x · mcp:1 · Opus 5.5 · a · b\n";
+        let text = "# x\n## Active\n\n- SocialHub, builder · the approval hub · mcp:024c · Opus 5.5 medium (claudeAgent_claude_code_2) · Projects/SocialHub/WORKER.md · 14 Nov\n- Decider v7 · plan · mcp:aeb6 · Opus 5.5 high (claudeAgent) · Projects/Heimdall/lab/decider-v7/WORKER.md (to write) · 14 Nov\n## Retired\n- Old · x · mcp:1 · Opus 5.5 · a · b\n";
         let got = parse_registry(text, Path::new("/V"));
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].name, "Newsletter, builder");
+        assert_eq!(got[0].name, "SocialHub, builder");
         assert_eq!(got[0].thread.as_deref(), Some("mcp:024c"));
         assert_eq!((got[0].model.as_str(), got[0].effort.as_str()), ("claude-opus-5-5", "medium"));
-        assert_eq!(got[0].provider.as_deref(), Some("claudeAgent_2"));
+        assert_eq!(got[0].provider.as_deref(), Some("claudeAgent_claude_code_2"));
         assert_eq!(got[1].brief.as_deref(), Some("/V/Projects/Heimdall/lab/decider-v7/WORKER.md"));
         assert_eq!(got[1].effort, "high");
     }
@@ -1820,6 +2408,28 @@ mod tests {
         assert!(!waits_for_network(&view("API Error: 500 internal"), 1_000, Some(&net), 2_000));
         // Review 1201 #1: a provider with no host of its own never waits.
         assert!(!waits_for_network(&view("getaddrinfo ENOTFOUND api.anthropic.com"), 1_000, None, 2_000));
+    }
+    #[test]
+    fn stale_schedule_snapshots_cannot_fire_after_removal_or_twice() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = CrewStore::open(&dir.path().join("crew.sqlite"))?;
+        store.db.lock().unwrap().execute_batch(
+            "INSERT INTO crew(name,role,model,effort,created_ms) VALUES('a','r','m','e',0);
+             INSERT INTO schedules(id,name,every,message,next_ms,created_ms) VALUES
+             (1,'a','every 30 min','removed',10,0),(2,'a','every 30 min','repeat',10,0);")?;
+        let first = store.due_schedules(10)?;
+        let second = store.due_schedules(10)?;
+        assert_eq!(first.len(), 2);
+        store.db.lock().unwrap().execute("DELETE FROM schedules WHERE id=1", [])?;
+        for (id, due) in first { store.fire_schedule(id, due, 10)?; }
+        for (id, due) in second { store.fire_schedule(id, due, 11)?; }
+        let db = store.db.lock().unwrap();
+        let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+        assert_eq!(count("SELECT count(*) FROM inbox")?, 1);
+        assert_eq!(count("SELECT count(*) FROM inbox WHERE op='schedule:2:10'")?, 1);
+        assert_eq!(count("SELECT count(*) FROM history WHERE source='schedule'")?, 1);
+        assert_eq!(count("SELECT next_ms FROM schedules WHERE id=2")?, 10 + 30 * 60_000);
+        Ok(())
     }
     #[test]
     fn schedules_parse_and_advance() {
@@ -1849,17 +2459,17 @@ mod tests {
         assert_eq!(glance_state(&idle, None, false), "idle", "not started yet");
         assert_eq!(glance_state(&idle, Some("running"), false), "working");
         assert_eq!(glance_state(&idle, Some("starting"), false), "working");
-        assert_eq!(glance_state(&idle, Some("waiting"), false), "waiting", "a pending request in T3 waits on the user");
+        assert_eq!(glance_state(&idle, Some("waiting"), false), "waiting", "a pending request in T3 waits on Toby");
         assert_eq!(glance_state(&idle, Some("completed"), true), "working", "its sub-jobs still run");
         assert_eq!(glance_state(&idle, Some("failed"), false), "failed");
         assert_eq!(glance_state(&m(true, None, None), Some("running"), false), "paused", "paused wins");
         let asks = m(false, Some("completed"), Some("Built it.\n\nShould I install it on the phone?"));
         // Bug note 2026-11-20T17-56-51: a reply that reads like a question is no pending request: not orange.
-        assert_eq!(glance_state(&asks, Some("completed"), false), "idle", "only a pending T3 request waits on the user");
+        assert_eq!(glance_state(&asks, Some("completed"), false), "idle", "only a pending T3 request waits on Toby");
         let staged = m(false, Some("completed"), Some("Staged build ready to install; awaiting the night window."));
         assert_eq!(glance_state(&staged, Some("completed"), false), "idle");
         assert_eq!(glance_state(&asks, Some("running"), false), "working", "a new run is under way");
-        let quiet = m(false, Some("completed"), Some("Filed three entries. Nothing needs the user."));
+        let quiet = m(false, Some("completed"), Some("Filed three entries. Nothing needs Toby."));
         assert_eq!(glance_state(&quiet, Some("completed"), false), "idle");
         assert!(GLANCE_STATES.iter().all(|s| ["working", "waiting", "failed", "idle", "paused"].contains(s)));
     }
@@ -1867,6 +2477,35 @@ mod tests {
     fn missing_threads_are_recognised() {
         assert!(gone("T3_TOOL_FAILED: Thread not found"));
         assert!(!gone("T3 Code closed: connection refused"));
+    }
+
+    #[test]
+    fn old_agent_source_never_carries_forward_to_unassigned_turns() {
+        let d = tempfile::tempdir().unwrap();
+        let store = CrewStore::open(&d.path().join("crew.sqlite")).unwrap();
+        // A prior direct assignment finished and settled owed.
+        store.set_run_source("t1", "r369", "agent", false, true).unwrap();
+        store.owe("t1").unwrap();
+        store.settle_owed("t1").unwrap();
+        assert!(!store.owes("t1").unwrap());
+        // Exact row still resolves as agent; settled thread never carries agent forward.
+        assert_eq!(store.run_source_with("t1", "r369", true, Some("user_message")).unwrap(), ("agent".into(), false));
+        assert_eq!(store.run_source_with("t1", "r370", false, Some("t3")).unwrap(), (UNASSIGNED_SOURCE.into(), false));
+        assert_eq!(store.run_source_with("t1", "r371", false, Some("notification")).unwrap(), (UNASSIGNED_SOURCE.into(), false));
+        assert_eq!(store.run_source_with("t1", "r372", false, Some("user_message")).unwrap(), (UNASSIGNED_SOURCE.into(), false));
+        assert_eq!(store.run_source_with("t1", "r373", false, None).unwrap(), (UNASSIGNED_SOURCE.into(), false));
+        assert_eq!(store.latest_source("t1").unwrap(), UNASSIGNED_SOURCE);
+        assert!(!store.direct_run("t1", "r370").unwrap());
+        // While a direct assignment is owed, T3 continuations and Heimdall-sent retries answer it,
+        // while external MCP user_messages (not in runs or sent_runs) remain unassigned.
+        store.owe("t1").unwrap();
+        assert_eq!(store.run_source_with("t1", "r374", false, Some("user_message")).unwrap(), (UNASSIGNED_SOURCE.into(), false));
+        assert_eq!(store.run_source_with("t1", "r375", false, Some("t3")).unwrap(), ("agent".into(), false));
+        assert_eq!(store.run_source_with("t1", "r376", false, Some("notification")).unwrap(), ("agent".into(), false));
+        assert_eq!(store.run_source_with("t1", "r377", true, Some("user_message")).unwrap(), ("agent".into(), false));
+        assert_eq!(store.latest_source("t1").unwrap(), "agent");
+        // A thread with no runs and no owed work never defaults to agent.
+        assert_eq!(store.run_source_with("t2", "r1", false, Some("t3")).unwrap(), (UNASSIGNED_SOURCE.into(), false));
     }
 }
 

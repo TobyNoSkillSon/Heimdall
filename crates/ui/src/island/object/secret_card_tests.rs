@@ -1,5 +1,5 @@
 //! night1206 secret (bug note 2026-12-06T23-47-01): Heimdall's own secret card. The relay needed the Mac password and
-//! asked in T3 Code, where the user got no notification; `ask_secret` now shows this card in the notch. Its secure field's
+//! asked in T3 Code, where Toby got no notification; `ask_secret` now shows this card in the notch. Its secure field's
 //! text never enters the island's state: only whether it holds something does, and the value leaves once, as
 //! `Output::AskSecret`, never as a card answer.
 

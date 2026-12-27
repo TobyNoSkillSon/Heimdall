@@ -1,5 +1,5 @@
 //! `islands plan [goals|scheduled|settled] VERB …`. On Goals the verbs work on its asks (`items`); its goals are listed,
-//! written by the Goals job. There is no To do list any more: old callers' `todo` (the list name,
+//! written by the Goals job. There is no To do list any more (Toby 31 Oct 17:58): old callers' `todo` (the list name,
 //! `--to todo`, the `islands todo` command) means Goals' asks, silently; `islands todo --id X` still works on X.
 
 use std::collections::HashSet;
@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{fail, stamp, text, usage};
 use crate::model::due::Cal;
-use crate::model::{j, time, Due, GoalState, Goals, Island, IslandFile, Json, Paths, Plan, PlanList, TaskState, TodoGroup};
+use crate::model::{j, time, Due, Island, IslandFile, Json, Paths, Plan, PlanList, TodoGroup};
 
 /// The items of a file as objects (a bare string becomes `{"title": …}`; anything else is dropped).
 fn objects(o: Option<&Json>) -> Vec<Json> {
@@ -52,47 +52,6 @@ fn print_list(id: &str) {
             line += &format!("  ({i})");
         }
         println!("{line}");
-    }
-    if l == "goals" {
-        print_goals(&o, now);
-    }
-}
-
-/// Goals, compactly: one line per goal (its state when not active, done of all known tasks, how long since it moved,
-/// its id), then its latest move and the task in hand.
-fn print_goals(o: &Json, now: f64) {
-    let goals = Goals::parse(o);
-    if goals.is_empty() {
-        return;
-    }
-    println!("  Goals");
-    for g in &goals {
-        let mut line = format!("  - {}", g.title);
-        match g.state {
-            GoalState::Done => line += " · done",
-            GoalState::Paused => line += " · paused",
-            GoalState::Active => {}
-        }
-        if let Some((d, n)) = g.progress() {
-            line += &format!(" · {d}/{n} tasks");
-        }
-        if let Some(m) = g.moved {
-            let mins = ((now - m).max(0.0) / 60.0) as i64;
-            let ago = if mins < 60 { format!("{} min", mins.max(1)) } else if mins < 1440 { format!("{} h", mins / 60) } else { format!("{} d", mins / 1440) };
-            line += &format!(" · moved {ago} ago");
-        }
-        if let Some(i) = &g.id {
-            line += &format!("  ({i})");
-        }
-        println!("{line}");
-        let current: Vec<&str> = g.tasks.iter().filter(|t| t.state == TaskState::Now).map(|t| t.title.as_str()).collect();
-        let mut sub = g.now.clone().unwrap_or_default();
-        if !current.is_empty() {
-            sub += &format!("{}now: {}", if sub.is_empty() { "" } else { " · " }, current.join(", "));
-        }
-        if !sub.is_empty() {
-            println!("      {sub}");
-        }
     }
 }
 
@@ -162,7 +121,7 @@ pub fn run(cmd: &str, args: Vec<String>) {
     if verb != "prune" && operands.is_empty() {
         fail(help);
     }
-    // One system (docs/one-system.md): nothing enters Scheduled without his yes, nothing Settled without
+    // One system (Toby, 2 Nov, docs/one-system.md): nothing enters Scheduled without his yes, nothing Settled without
     // proof. Those go through Heimdall's `plan_edit` (propose, then his yes; Settled with its proof), never this CLI.
     let into = to_list.clone().unwrap_or_else(|| id.clone());
     // `ISLANDS_LAB_PLAN_WRITES=1`: the CLI's own tests and lab fixtures only.

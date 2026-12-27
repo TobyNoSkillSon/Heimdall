@@ -126,7 +126,7 @@ pub enum DeliveryFate {
 /// How an interrupted or failed delivery resolved itself, for the host to report once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolved {
-    /// No tool ran: the same delivery is resent, its speech marked as repeated. Once for most failures; the user's wake
+    /// No tool ran: the same delivery is resent, its speech marked as repeated. Once for most failures; Toby's wake
     /// that failed for a passing reason is resent after each of `notice::RETRY_DELAYS_MS` (`Bridge::retry_due`).
     Retrying,
     /// A wake that waited out its retry delay went out again.
@@ -135,7 +135,7 @@ pub enum Resolved {
     Failed,
     /// A tool may have run: settled as done, never replayed (its calls are in the conversation).
     SettledAfterError,
-    /// An abort ended it (the user's Stop, a reload that aborts, the loop guard): settled, never resent.
+    /// An abort ended it (Toby's Stop, a reload that aborts, the loop guard): settled, never resent.
     Stopped,
     /// The provider refused the request as invalid (a 400 a resend cannot fix): not resent; its speech rides the
     /// next wake without the delivery's images. The reason is in plain words for the island (E10.2).
@@ -176,8 +176,8 @@ pub struct Bridge<H: Harness = harness::DryRun> {
     /// Deliveries an abort ended (`heimdall_aborted` before their error completion): never resent.
     aborted: std::collections::HashSet<String>,
     clock: clock::ClockHandle,
-    /// After a start, before the user's first addressed input: no notice wakes the agent (E1.16, E4.3).
-    awaiting_owner: bool,
+    /// After a start, before Toby's first addressed input: no notice wakes the agent (E1.16, E4.3).
+    awaiting_toby: bool,
     /// A start's catch-up and restart message are not in the conversation yet: every wake waits (E4.1).
     start_pending: bool,
     /// When the last notice-only turn went out (E1.18).
@@ -199,7 +199,7 @@ pub struct Bridge<H: Harness = harness::DryRun> {
     maintenance_checked: Option<(u64, bool)>,
     /// When the last request other than a cache-refresh ping went out (`keep_cache_warm`); `None` until one does.
     last_real_ms: Option<u64>,
-    /// Times the user's new words restarted the running turn (`MAX_RESTARTS`); counted from the turn's first wake.
+    /// Times Toby's new words restarted the running turn (`MAX_RESTARTS`); counted from the turn's first wake.
     restarts: u32,
     /// The running agent's history repair (`runtime/history-repair.mjs`) acted in this run: a refusal at its end is
     /// worded "still refuses after repair" (`notice::provider_rejection`). Cleared when the run settles.
@@ -211,7 +211,7 @@ pub struct Bridge<H: Harness = harness::DryRun> {
     /// provider works (docs/claude-relay.md). Emergency mode holds it: the provider is down.
     hold_compacts: bool,
 }
-/// The user's new words restart a turn that has neither acted nor replied at most this often (night review 4); later
+/// Toby's new words restart a turn that has neither acted nor replied at most this often (night review 4); later
 /// words steer it, so a long stream of chunks still gets an answer.
 pub const MAX_RESTARTS: u32 = 2;
 /// Spool keys: when the running compaction began, and where the last finished one's summary ends (`catchup_since`).
@@ -220,16 +220,189 @@ const HISTORY_COMPACTED_FROM: &str = "history_compacted_from_ms";
 /// Why an utterance's second copy (the same words on another microphone) is kept settled and never rides a wake.
 const HEARD_TWICE: &str = "the same words within 3 seconds (heard on another microphone)";
 /// Whose words a voice wake carries (night review 9). The decider also sends lines from call or system audio;
-/// those wakes go out like any other, but they are not the user addressing Heimdall: they never cancel Heimdall's idle
+/// those wakes go out like any other, but they are not Toby addressing Heimdall: they never cancel Heimdall's idle
 /// compaction (they wait for it), never restart a running turn (they steer it), do not count as his activity for the
 /// compaction's quiet wait, and do not end the wait for his first words after a start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speaker {
-    /// A line from the user's own microphone (his name, a send trigger, the decider, his answer to a question card).
-    Owner,
+    /// A line from Toby's own microphone (his name, a send trigger, the decider, his answer to a question card).
+    Toby,
     /// A line from any other source.
     Other,
 }
+// A legacy at_ms can be a delivery timestamp. Only newly recorded
+// observations with a source clock are eligible for range erasure.
+fn observation_schema(db: &Connection) -> Result<()> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('observations') WHERE name='capture_ms')", [], |r|r.get::<_,bool>(0))? {
+        db.execute_batch("ALTER TABLE observations ADD COLUMN capture_ms INTEGER")?;
+    }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS forgotten_capture(a INTEGER,b INTEGER,PRIMARY KEY(a,b));
+        CREATE TRIGGER IF NOT EXISTS suppress_forgotten_capture BEFORE INSERT ON observations
+        WHEN EXISTS(SELECT 1 FROM forgotten_capture WHERE a<=NEW.capture_ms AND b>NEW.capture_ms)
+        BEGIN
+            INSERT OR IGNORE INTO observations(id,text,settled,dropped) VALUES(NEW.id,'',1,'forgotten');
+            SELECT RAISE(IGNORE);
+        END;")?;
+    Ok(())
+}
+
+// Only queued speech with complete source attribution can be cancelled here.
+// Mixed, typed, image-bearing and previously submitted turns have other owners.
+fn guard_queued_speech(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE VIEW IF NOT EXISTS forgotten_queued_speech AS
+        SELECT d.id FROM deliveries d WHERE d.state='queued'
+        AND (d.query=0 OR EXISTS(SELECT 1 FROM wake_instructions w WHERE w.id=d.id))
+        AND json_array_length(d.wire,'$.observation_ids')>0
+        AND NOT EXISTS(SELECT 1 FROM json_each(d.wire,'$.message.content') part
+            WHERE json_extract(part.value,'$.type') IS NOT 'text')
+        AND NOT EXISTS(SELECT 1 FROM json_each(d.wire,'$.observation_ids') j
+            LEFT JOIN observations o ON o.id=j.value WHERE o.dropped IS NOT 'forgotten');
+        CREATE TRIGGER IF NOT EXISTS preserve_forgotten_delivery BEFORE UPDATE ON deliveries
+        WHEN OLD.state='cancelled' AND json_extract(OLD.wire,'$.forgotten')=1
+        BEGIN SELECT RAISE(IGNORE); END;")?;
+    for (name,op) in [("insert","INSERT"),("update","UPDATE OF wire,state")] {
+        db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS redact_queued_{name} AFTER {op} ON deliveries
+            WHEN NEW.state='queued' AND EXISTS(SELECT 1 FROM forgotten_queued_speech WHERE id=NEW.id)
+            BEGIN
+                UPDATE deliveries SET state='cancelled',wire=json_object('uuid',NEW.id,'forgotten',1) WHERE id=NEW.id;
+                DELETE FROM wake_instructions WHERE id=NEW.id;
+            END;"))?;
+    }
+    Ok(())
+}
+
+/// Scrub only timed microphone/app observations. Keep sequence numbers and
+/// deduplication ids. Never cancel a mixed delivery by its dispatch time.
+pub fn forget_observations(path: &Path, a: u64, b: u64, dry: bool) -> Result<usize> {
+    if !path.try_exists()? || a>=b { return Ok(0) }
+    let (a,b)=(i64::try_from(a)?,i64::try_from(b)?);
+    anyhow::ensure!(path.symlink_metadata()?.file_type().is_file(), "not a regular spool");
+    let flags = if dry { rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY } else { rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE };
+    let mut db = Connection::open_with_flags(path, flags)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    if dry {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('observations') WHERE name='capture_ms')", [], |r|r.get::<_,bool>(0))? { return Ok(0) }
+        return Ok(db.query_row("SELECT count(*) FROM observations WHERE capture_ms>=?1 AND capture_ms<?2 AND text<>''",params![a,b],|r|r.get::<_,i64>(0))? as usize);
+    }
+    db.execute_batch("PRAGMA secure_delete=ON")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    observation_schema(&tx)?;
+    guard_queued_speech(&tx)?;
+    tx.execute("INSERT OR IGNORE INTO forgotten_capture VALUES(?,?)",params![a,b])?;
+    let n=tx.execute("UPDATE observations SET text='',settled=1,dropped='forgotten' WHERE capture_ms>=?1 AND capture_ms<?2 AND text<>''",params![a,b])?;
+    // Fire the same guard for deliveries queued before this transaction.
+    tx.execute("UPDATE deliveries SET wire=wire WHERE id IN (SELECT id FROM forgotten_queued_speech)", [])?;
+    tx.commit()?;
+    Ok(n)
+}
+
+#[tokio::test]
+async fn timed_spool_forget_during_rejoin_never_sends_or_rejoins_twice() -> Result<()> {
+    struct During(std::path::PathBuf, usize);
+    #[async_trait::async_trait]
+    impl Harness for During {
+        fn can_rejoin(&self) -> bool { true }
+        async fn rejoin(&mut self) -> Result<bool> {
+            self.1 += 1;
+            assert_eq!(forget_observations(&self.0,200,201,false)?,1);
+            Ok(true)
+        }
+        async fn send(&mut self, _: Value) -> Result<()> { panic!("forgotten wake sent") }
+        async fn next(&mut self) -> Result<Option<crate::protocol::Event>> { Ok(None) }
+        async fn shutdown(&mut self) -> Result<()> { Ok(()) }
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("relay-spool.sqlite");
+    let mut b = Bridge::open(During(path.clone(),0), &path)?;
+    b.db.execute_batch("INSERT INTO observations(id,text,capture_ms) VALUES('cut','secret',200);
+        INSERT INTO wake_instructions VALUES('wake','fixture')")?;
+    let mut wire = message("wake", "fixture", &[], true, false)?;
+    wire["observation_ids"] = serde_json::json!(["cut"]);
+    b.deliver("wake", wire.clone(), true, 1).await?;
+    assert!(b.forgotten_delivery("wake")?);
+    b.deliver("wake", wire, true, 1).await?;
+    assert_eq!(b.harness.1, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_spool_forget_cancels_only_wholly_attributed_queued_wakes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("relay-spool.sqlite");
+    let b = Bridge::dry_run(&path)?;
+    b.db.execute_batch("INSERT INTO observations(id,text,capture_ms) VALUES('cut','secret',200),('keep','outside',201)")?;
+    let queue = |id: &str, ids: &[&str]| -> Result<()> {
+        let mut wire = message(id, "fixture", &[], true, false)?;
+        wire["observation_ids"] = serde_json::json!(ids);
+        b.db.execute("INSERT INTO wake_instructions VALUES(?, 'fixture')", [id])?;
+        b.db.execute("INSERT INTO deliveries VALUES(?,?,1,1,'queued')",params![id,wire.to_string()])?;
+        Ok(())
+    };
+    queue("early",&["cut"])?;
+    queue("mixed",&["cut","keep"])?;
+    queue("untimed",&[])?;
+    forget_observations(&path,200,201,false)?;
+    queue("late",&["cut"])?;
+    assert_eq!(b.db.execute("UPDATE deliveries SET state='submitted' WHERE id='early'",[])?,0);
+    assert_eq!(b.queued_count()?,2);
+    b.db.execute("DELETE FROM deliveries WHERE id IN ('mixed','untimed')",[])?;
+    drop(b);
+    let mut b = Bridge::dry_run(&path)?;
+    b.flush_queued().await?;
+    assert!(b.harness.log.is_empty());
+    let archive: PayloadArchive = std::sync::Arc::new(|_| panic!("forgotten tombstone reached archive"));
+    b.retire(&archive)?;
+    assert_eq!(b.db.query_row("SELECT count(*) FROM deliveries WHERE state='cancelled' AND wire NOT LIKE '%fixture%'",[],|r|r.get::<_,i64>(0))?,2);
+    assert_eq!(b.db.query_row("SELECT count(*) FROM wake_instructions WHERE id IN ('early','late')",[],|r|r.get::<_,i64>(0))?,0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_spool_delayed_wake_after_reopen_is_not_a_delivery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("relay-spool.sqlite");
+    let at = 1_800_000_000_000;
+    drop(Bridge::dry_run(&path)?);
+    assert_eq!(forget_observations(&path, at, at+1, false)?, 0);
+    let mut bridge = Bridge::dry_run(&path)?;
+    let observation = Observation {
+        id: "late-mic".into(), timestamp_ms: at, source: "Mic".into(),
+        speaker: "Fixture".into(), language: "en".into(), text: "private-marker".into(),
+    };
+    assert!(!bridge.observe_local(&observation)?);
+    drop(bridge);
+    let mut bridge = Bridge::dry_run(&path)?;
+    let outcome = bridge.wake_keyed_outcome(None, "wake", &[], false, None,
+        Some(&observation.id), Speaker::Other).await?;
+    assert!(matches!(outcome, WakeOutcome::NothingNew));
+    assert!(bridge.harness.log.is_empty());
+    assert_eq!(bridge.db.query_row("SELECT text FROM observations WHERE id='late-mic'",
+        [], |r|r.get::<_,String>(0))?, "");
+    Ok(())
+}
+
+#[test]
+fn timed_spool_preserves_legacy_and_blocks_delayed_replay() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let path=dir.path().join("relay-spool.sqlite");
+    let db=Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE deliveries(id TEXT PRIMARY KEY,wire TEXT,query INTEGER,state TEXT); CREATE TABLE wake_instructions(id TEXT PRIMARY KEY,instruction TEXT); CREATE TABLE observations(id TEXT PRIMARY KEY, text TEXT, settled INTEGER, dropped TEXT,at_ms INTEGER);
+        INSERT INTO observations VALUES('legacy','undated',1,NULL,200);")?;
+    observation_schema(&db)?;
+    db.execute_batch("INSERT INTO observations(id,text,capture_ms,settled) VALUES('cut','secret',200,0),('keep','neighbor',201,1)")?;
+    assert_eq!(forget_observations(&path,200,201,true)?,1);
+    assert_eq!(db.query_row("SELECT text FROM observations WHERE id='cut'",[],|r|r.get::<_,String>(0))?,"secret");
+    assert_eq!(forget_observations(&path,200,201,false)?,1);
+    drop(db);
+    let db=Connection::open(&path)?;
+    assert_eq!(db.execute("INSERT INTO observations(id,text,capture_ms) VALUES('late','secret',200)",[])?,0);
+    assert!(db.query_row("SELECT text='' AND dropped='forgotten' AND settled FROM observations WHERE id='late'",[],|r|r.get::<_,bool>(0))?);
+    assert_eq!(db.query_row("SELECT count(*) FROM observations WHERE text IN ('undated','neighbor')",[],|r|r.get::<_,i64>(0))?,2);
+    assert!(db.query_row("SELECT text='' AND dropped='forgotten' AND settled FROM observations WHERE id='cut'",[],|r|r.get::<_,bool>(0))?);
+    assert_eq!(forget_observations(&path,200,201,false)?,0);
+    Ok(())
+}
+
 impl<H: Harness> Bridge<H> {
     pub fn open(harness: H, path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_clock(harness, path, clock::system())
@@ -278,6 +451,8 @@ impl<H: Harness> Bridge<H> {
             // When each row was heard (wake lines carry it) and why a row left delivery without reaching the model.
             db.execute_batch("ALTER TABLE observations ADD COLUMN at_ms INTEGER; ALTER TABLE observations ADD COLUMN dropped TEXT;")?;
         }
+        observation_schema(&db)?;
+        guard_queued_speech(&db)?;
         let has_in_history = db.prepare("PRAGMA table_info(observations)")?.query_map([], |r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|name|name=="in_history");
         if !has_in_history {
             // Pi took the words in (a request it read, whatever became of its turn): the conversation holds them, so
@@ -309,7 +484,7 @@ impl<H: Harness> Bridge<H> {
         };
         let last_activity_ms = clock.now_ms();
         let mut bridge = Self { harness, db, session_id: sid, status, active, resolutions: Vec::new(), aborted: Default::default(),
-            clock, awaiting_owner: false, start_pending: false, last_notice_turn_ms: None, start_leftovers: Vec::new(), start_reason: None, start_since: None,
+            clock, awaiting_toby: false, start_pending: false, last_notice_turn_ms: None, start_leftovers: Vec::new(), start_reason: None, start_since: None,
             start_claims: Default::default(), compaction: None, last_activity_ms, maintenance_checked: None, last_real_ms: None, restarts: 0, run_repaired: false, hold: None, hold_compacts: false };
         bridge.coalesce_queued_wakes()?;
         Ok(bridge)
@@ -319,6 +494,7 @@ impl<H: Harness> Bridge<H> {
     fn coalesce_queued_wakes(&mut self) -> Result<()> {
         if !self.harness.serial_wakes() { return Ok(()); }
         loop {
+            let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
             // Find an adjacent ambient pair in delivery order, rather than
             // filtering typed rows out before choosing neighbors. Already
             // coalesced aliases do not split a run; typed entries always do.
@@ -344,8 +520,8 @@ impl<H: Harness> Bridge<H> {
             for id in protocol::observation_ids(&tail) { if !observation_ids.contains(&id) { observation_ids.push(id); } }
             head["observation_ids"] = serde_json::json!(observation_ids);
             head["transcript_attempted"] = serde_json::json!(head["transcript_attempted"] != false || tail["transcript_attempted"] != false);
-            // The user's words in either make the merged wake his (`Speaker`).
-            if tail["from_owner"] != false { head["from_owner"] = serde_json::json!(true); }
+            // Toby's words in either make the merged wake his (`Speaker`).
+            if tail["from_toby"] != false { head["from_toby"] = serde_json::json!(true); }
             head["message"]["content"].as_array_mut().unwrap().extend(tail["message"]["content"].as_array().unwrap().iter().skip(1).cloned());
             let mut overflow = head["screenshot_overflow"].as_array().cloned().unwrap_or_default();
             for id in tail["screenshot_overflow"].as_array().into_iter().flatten() { if !overflow.contains(id) { overflow.push(id.clone()); } }
@@ -354,7 +530,6 @@ impl<H: Harness> Bridge<H> {
                 head["observation_ceiling"]=serde_json::json!(head["observation_ceiling"].as_i64().unwrap().max(tail["observation_ceiling"].as_i64().unwrap()));
             } else {head.as_object_mut().unwrap().remove("observation_ceiling");}
             protocol::bound_wake_images(&mut head);
-            let tx = self.db.unchecked_transaction()?;
             tx.execute("UPDATE deliveries SET wire=?2,last_seq=?3 WHERE id=?1",params![ids[0],head.to_string(),first_seq.max(last_seq)])?;
             tx.execute("UPDATE wake_instructions SET instruction=?2 WHERE id=?1",params![ids[0],instruction])?;
             tx.execute("UPDATE deliveries SET state='coalesced' WHERE id=?1",[&ids[1]])?;
@@ -394,9 +569,9 @@ impl<H: Harness> Bridge<H> {
         }
         Ok(())
     }
-    /// The user's wake or typed text queued after `id`.
-    fn later_from_owner(&self, id: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state='queued' AND query=1 AND json_extract(wire,'$.notice') IS NULL AND json_extract(wire,'$.from_owner') IS NOT 0 AND rowid>(SELECT rowid FROM deliveries WHERE id=?1))", [id], |r| r.get(0))?)
+    /// Toby's wake or typed text queued after `id`.
+    fn later_from_toby(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state='queued' AND query=1 AND json_extract(wire,'$.notice') IS NULL AND json_extract(wire,'$.from_toby') IS NOT 0 AND rowid>(SELECT rowid FROM deliveries WHERE id=?1))", [id], |r| r.get(0))?)
     }
     /// When the delivery `id`, queued after a passing failure, is resent; `None` when it is not waiting for one.
     pub fn retry_due(&self, id: &str) -> Result<Option<u64>> {
@@ -445,6 +620,9 @@ impl<H: Harness> Bridge<H> {
         }
         Ok(DeliveryFate::Waiting)
     }
+    fn forgotten_delivery(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE id=? AND state='cancelled' AND json_extract(wire,'$.forgotten')=1)",[id],|r|r.get(0))?)
+    }
     fn is_queued(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT state='queued' FROM deliveries WHERE id=?1", [id], |r|r.get(0))?)
     }
@@ -482,6 +660,7 @@ impl<H: Harness> Bridge<H> {
         // ---- t3native: journal (heard) ----
         #[cfg(feature = "relay-only")]
         heimdall_journal::hook::heard(&o.id, at, &o.source, &o.speaker, &o.text, o.speaker.eq_ignore_ascii_case(identity::DEFAULT_USER) || o.speaker.eq_ignore_ascii_case(&identity::user()));
+        let captured = (o.timestamp_ms > 1_500_000_000_000).then_some(o.timestamp_ms as i64);
         let labelled = o.labelled();
         // One utterance heard on two microphones (both are "Mic"): the second copy is kept with its reason and never
         // rides a wake, so its wake finds nothing new and starts no second delivery (`wake_keyed_through`).
@@ -492,14 +671,14 @@ impl<H: Harness> Bridge<H> {
         )?;
         if twice {
             self.db.execute(
-                "INSERT OR IGNORE INTO observations(id,text,at_ms,settled,dropped) VALUES(?1,?2,?3,1,?4)",
-                params![o.id, labelled, at as i64, HEARD_TWICE],
+                "INSERT OR IGNORE INTO observations(id,text,at_ms,settled,dropped,capture_ms) VALUES(?1,?2,?3,1,?4,?5)",
+                params![o.id, labelled, at as i64, HEARD_TWICE,captured],
             )?;
             return Ok(false);
         }
         let inserted = self.db.execute(
-            "INSERT OR IGNORE INTO observations(id,text,at_ms) VALUES(?1,?2,?3)",
-            params![o.id, labelled, at as i64],
+            "INSERT OR IGNORE INTO observations(id,text,at_ms,capture_ms) VALUES(?1,?2,?3,?4)",
+            params![o.id, labelled, at as i64,captured],
         )?;
         Ok(inserted != 0)
     }
@@ -523,19 +702,23 @@ impl<H: Harness> Bridge<H> {
             params![id, wire.to_string(), query, last_seq],
         )?;
         self.db.execute("UPDATE deliveries SET wire=?2 WHERE id=?1", params![id,wire.to_string()])?;
-        // The user's words while the running turn has neither acted nor replied restart that turn with them (night pass
+        if self.forgotten_delivery(id)? { return Ok(()); }
+        // Toby's words while the running turn has neither acted nor replied restart that turn with them (night pass
         // H2): a steer waits for the request in flight and then gets an answer of its own, so 19 Oct 18:39 a question
         // said twice was answered twice. Notices never reach a running turn (they wait for settlement); a wake for
         // someone else's line steers; after `MAX_RESTARTS` restarts his words steer too (night review 4). A turn's
         // restarts count from its first wake.
         if query && (self.active.is_empty() || !self.harness.turn_active()) { self.restarts = 0; }
-        if query && wire["notice"].is_null() && wire["from_owner"] != false && self.restarts < MAX_RESTARTS
-            && self.harness.can_rejoin() && self.harness.rejoin().await? {
-            self.restarts += 1;
+        if query && wire["notice"].is_null() && wire["from_toby"] != false && self.restarts < MAX_RESTARTS
+            && self.harness.can_rejoin() {
+            if self.harness.rejoin().await? { self.restarts += 1; }
         }
+        // Keep the payload cancellable throughout rejoin, including the await.
         // Mark BEFORE writing: a broken pipe can still mean bytes reached the harness.
-        self.db
-            .execute("UPDATE deliveries SET state='submitted' WHERE id=?1", [id])?;
+        if self.db.execute("UPDATE deliveries SET state='submitted' WHERE id=?1", [id])? == 0 {
+            // A concurrent Forget may have retired this exact queued delivery.
+            return Ok(());
+        }
         let scoped_notice = wire["delivery_epoch"].is_u64() || (query && self.harness.delivery_epoch().is_some());
         let mut wire = wire;
         let ids = protocol::observation_ids(&wire);
@@ -626,7 +809,7 @@ impl<H: Harness> Bridge<H> {
         urgent: bool,
         permit: Option<delivery::DeliveryPermit>,
     ) -> Result<Option<String>> {
-        self.wake_keyed_through(key,instruction,images,urgent,permit,None,Speaker::Owner).await
+        self.wake_keyed_through(key,instruction,images,urgent,permit,None,Speaker::Toby).await
     }
     /// A background decision owns only the observations in its captured sentence.
     /// Preserve that ceiling through queued delivery and ambient coalescing. `speaker`: whose line the wake was sent
@@ -649,7 +832,12 @@ impl<H: Harness> Bridge<H> {
         &mut self, key:Option<&str>, instruction:&str, images:&[Attachment], urgent:bool,
         permit:Option<delivery::DeliveryPermit>, observation:Option<&str>, speaker:Speaker,
     ) -> Result<WakeOutcome> {
-        let ceiling=observation.map(|id|self.db.query_row("SELECT seq FROM observations WHERE id=?1",[id],|r|r.get::<_,i64>(0))).transpose()?.unwrap_or(i64::MAX);
+        let ceiling=if let Some(id)=observation {
+            let (seq,forgotten)=self.db.query_row("SELECT seq,dropped IS 'forgotten' FROM observations WHERE id=?1",
+                [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?;
+            if forgotten {return Ok(WakeOutcome::NothingNew)}
+            seq
+        } else {i64::MAX};
         let epoch = permit.as_ref().map(|p|p.generation()).or_else(||self.harness.delivery_epoch());
         if let Some(p) = &permit {
             p.check()?;
@@ -662,7 +850,7 @@ impl<H: Harness> Bridge<H> {
         // delivery carries them, or they were the same words heard on a second microphone — with nothing new and no
         // image starts no second delivery (it would restart or steer the running turn with a repeat). Words a start's
         // catch-up holds (a start began between their observation and this wake) are only context: the wake still
-        // goes out, after the start context, so the user's request starts a turn (night 3 review).
+        // goes out, after the start context, so Toby's request starts a turn (night 3 review).
         if let Some(o) = observation.filter(|_| ids.is_empty() && images.is_empty()) {
             let with_agent: bool = self.db.query_row(
                 "SELECT dropped IS ?2 OR EXISTS(SELECT 1 FROM deliveries d,json_each(d.wire,'$.observation_ids') j
@@ -685,12 +873,12 @@ impl<H: Harness> Bridge<H> {
         {
             return Ok(WakeOutcome::NothingNew);
         }
-        // The user addressed Heimdall (a repeated wake is not new input): notices may wake it again (E1.16) and an idle
+        // Toby addressed Heimdall (a repeated wake is not new input): notices may wake it again (E1.16) and an idle
         // compaction gives way. A wake for someone else's line does neither (`Speaker`, night review 9).
-        let from_owner = speaker == Speaker::Owner;
-        if from_owner {
-            self.awaiting_owner = false;
-            self.owner_input().await?;
+        let from_toby = speaker == Speaker::Toby;
+        if from_toby {
+            self.awaiting_toby = false;
+            self.toby_input().await?;
         }
         // ---- t3native: journal (wake; relay mode included) ----
         #[cfg(feature = "relay-only")]
@@ -702,7 +890,7 @@ impl<H: Harness> Bridge<H> {
         let mut wire = message(&id, &text, images, true, urgent)?;
         wire["timestamp_ms"] = serde_json::json!(self.clock.now_ms());
         wire["transcript_attempted"] = serde_json::json!(false);
-        wire["from_owner"] = serde_json::json!(from_owner);
+        wire["from_toby"] = serde_json::json!(from_toby);
         wire["observation_ids"] = serde_json::json!(ids);
         if observation.is_some() { wire["observation_ceiling"]=serde_json::json!(ceiling); }
         // Direct live bridge callers capture the current epoch at the wake
@@ -714,51 +902,67 @@ impl<H: Harness> Bridge<H> {
         // Coalesce only a genuinely unavailable transport's pending ambient run.
         // Active, steerable turns receive new wakes immediately; typed rows remain
         // ordering barriers in any fallback backlog.
-        let pending: Option<(String, String, String)> = if self.harness.serial_wakes() {
-            // Only the tail of the contiguous ambient run is eligible. A
-            // later typed entry (even explicit steering already submitted)
-            // is an ordering barrier, never something to merge across.
-            self.db.query_row("SELECT d.id,d.wire,w.instruction FROM deliveries d JOIN wake_instructions w ON w.id=d.id WHERE d.state='queued' AND json_extract(d.wire,'$.delivery_epoch') IS ?1 AND d.rowid=(SELECT MAX(rowid) FROM deliveries WHERE state!='coalesced')", [epoch.map(|e|e as i64)], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
-        } else { None };
-        if let Some((pending_id, old_wire, old_instruction)) = pending {
-            let instruction = if old_instruction == instruction { old_instruction } else { format!("{old_instruction}\n\n{instruction}") };
-            let mut merged: Value = serde_json::from_str(&old_wire)?;
-            // The user's new words in a wake waiting to be resent make it his new request: it goes now, with resends of
-            // its own, and a start resumes it like any fresh request (`begin_start`) instead of making it history.
-            if from_owner {
-                merged["from_owner"] = serde_json::json!(true);
-                if let Some(o) = merged.as_object_mut() { for k in ["auto_retry", "retries", "retry_at_ms", "failed_at_ms"] { o.remove(k); } }
-                merged["timestamp_ms"] = serde_json::json!(self.clock.now_ms());
+        let merged_into = {
+            // Reserve the writer before selecting the tail. Forget must not retire
+            // it between selection and binding the new wake key. Never await here.
+            let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(source) = observation {
+                if tx.query_row("SELECT dropped IS 'forgotten' FROM observations WHERE id=?", [source], |r| r.get::<_,bool>(0))? {
+                    return Ok(WakeOutcome::NothingNew);
+                }
             }
-            let ceiling=if observation.is_some() {ceiling.max(merged["observation_ceiling"].as_i64().unwrap_or(i64::MAX))} else {i64::MAX};
-            let (text, seq, ids) = self.build_transcript_through(&instruction,ceiling,Some(&pending_id))?;
-            merged["message"]["content"][0]["text"] = Value::String(text);
-            merged["observation_ids"] = serde_json::json!(ids);
-            merged["message"]["content"].as_array_mut().unwrap().extend(wire["message"]["content"].as_array().unwrap().iter().skip(1).cloned());
-            if ceiling<i64::MAX { merged["observation_ceiling"]=serde_json::json!(ceiling); }
-            else {merged.as_object_mut().unwrap().remove("observation_ceiling");}
-            protocol::bound_wake_images(&mut merged);
-            let tx = self.db.unchecked_transaction()?;
-            tx.execute("INSERT INTO wake_keys VALUES(?1,?2)",params![id,pending_id])?;
-            tx.execute("UPDATE wake_instructions SET instruction=?2 WHERE id=?1",params![pending_id,instruction])?;
-            tx.execute("UPDATE deliveries SET wire=?2,last_seq=?3 WHERE id=?1",params![pending_id,merged.to_string(),seq])?;
+            let pending: Option<(String, String, String)> = if self.harness.serial_wakes() {
+                // Only the tail of the contiguous ambient run is eligible. A
+                // later typed entry (even explicit steering already submitted)
+                // is an ordering barrier, never something to merge across.
+                self.db.query_row("SELECT d.id,d.wire,w.instruction FROM deliveries d JOIN wake_instructions w ON w.id=d.id WHERE d.state='queued' AND json_extract(d.wire,'$.delivery_epoch') IS ?1 AND d.rowid=(SELECT MAX(rowid) FROM deliveries WHERE state!='coalesced')", [epoch.map(|e|e as i64)], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
+            } else { None };
+            let target = if let Some((pending_id, old_wire, old_instruction)) = pending {
+                let instruction = if old_instruction == instruction { old_instruction } else { format!("{old_instruction}\n\n{instruction}") };
+                let mut merged: Value = serde_json::from_str(&old_wire)?;
+                // Toby's new words in a wake waiting to be resent make it his new request: it goes now, with resends of
+                // its own, and a start resumes it like any fresh request (`begin_start`) instead of making it history.
+                if from_toby {
+                    merged["from_toby"] = serde_json::json!(true);
+                    if let Some(o) = merged.as_object_mut() { for k in ["auto_retry", "retries", "retry_at_ms", "failed_at_ms"] { o.remove(k); } }
+                    merged["timestamp_ms"] = serde_json::json!(self.clock.now_ms());
+                }
+                let ceiling=if observation.is_some() {ceiling.max(merged["observation_ceiling"].as_i64().unwrap_or(i64::MAX))} else {i64::MAX};
+                let (text, seq, ids) = self.build_transcript_through(&instruction,ceiling,Some(&pending_id))?;
+                merged["message"]["content"][0]["text"] = Value::String(text);
+                merged["observation_ids"] = serde_json::json!(ids);
+                merged["message"]["content"].as_array_mut().unwrap().extend(wire["message"]["content"].as_array().unwrap().iter().skip(1).cloned());
+                if ceiling<i64::MAX { merged["observation_ceiling"]=serde_json::json!(ceiling); }
+                else {merged.as_object_mut().unwrap().remove("observation_ceiling");}
+                protocol::bound_wake_images(&mut merged);
+                tx.execute("INSERT INTO wake_keys VALUES(?1,?2)",params![id,pending_id])?;
+                tx.execute("UPDATE wake_instructions SET instruction=?2 WHERE id=?1",params![pending_id,instruction])?;
+                tx.execute("UPDATE deliveries SET wire=?2,last_seq=?3 WHERE id=?1",params![pending_id,merged.to_string(),seq])?;
+                Some(pending_id)
+            } else {
+                protocol::bound_wake_images(&mut wire);
+                tx.execute(
+                    "INSERT INTO wake_instructions VALUES(?1,?2)",
+                    params![id, instruction],
+                )?;
+                tx.execute(
+                    "INSERT INTO deliveries VALUES(?1,?2,1,?3,'queued')",
+                    params![id, wire.to_string(), last_seq],
+                )?;
+                None
+            };
             tx.commit()?;
+            target
+        };
+        if let Some(pending_id) = merged_into {
             if let Some(reason) = self.queue_reason() { self.record_queue(&pending_id, &reason)?; }
             else { self.flush_queued().await?; }
             return Ok(WakeOutcome::Pending(pending_id));
         }
-        protocol::bound_wake_images(&mut wire);
-        self.db.execute(
-            "INSERT INTO wake_instructions VALUES(?1,?2)",
-            params![id, instruction],
-        )?;
-        self.db.execute(
-            "INSERT INTO deliveries VALUES(?1,?2,1,?3,'queued')",
-            params![id, wire.to_string(), last_seq],
-        )?;
         if let Some(reason) = self.queue_reason() { self.record_queue(&id, &reason)?; return Ok(WakeOutcome::Pending(id)); }
         if self.earlier_queued(&id)? { self.record_queue(&id, "Waiting for an earlier undelivered message")?; self.flush_queued().await?; }
         else { self.deliver_permitted(&id, wire, true, last_seq, permit).await?; }
+        if self.forgotten_delivery(&id)? { return Ok(WakeOutcome::NothingNew); }
         if self.is_queued(&id)? { return Ok(WakeOutcome::Pending(id)); }
         self.status = Status::Working;
         Ok(WakeOutcome::Delivered(id))
@@ -776,7 +980,7 @@ impl<H: Harness> Bridge<H> {
         if let Some(p) = &permit {
             p.check()?;
         }
-        self.owner_input().await?;
+        self.toby_input().await?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut wire = message(&id, text, images, true, false)?;
         if let Some(p) = &permit {
@@ -785,10 +989,10 @@ impl<H: Harness> Bridge<H> {
         self.deliver_permitted(&id, wire, true, 0, permit).await?;
         Ok(Some(id))
     }
-    /// The user addressed Heimdall: compactions wait for quiet again from now. A compaction already running is never
+    /// Toby addressed Heimdall: compactions wait for quiet again from now. A compaction already running is never
     /// cancelled for him ("When the agent is compacting I should not be able to interrupt you"; a cancelled
     /// summary still bills its input): his words queue behind it like any input and go out as it ends.
-    async fn owner_input(&mut self) -> Result<()> {
+    async fn toby_input(&mut self) -> Result<()> {
         self.last_activity_ms = self.clock.now_ms();
         Ok(())
     }
@@ -801,7 +1005,7 @@ impl<H: Harness> Bridge<H> {
     pub fn compaction_policy(&self) -> Option<maintenance::CompactionPolicy> {
         self.compaction
     }
-    /// Starts a compaction while the agent is idle and the user has been quiet, when the history is near Pi's own
+    /// Starts a compaction while the agent is idle and Toby has been quiet, when the history is near Pi's own
     /// threshold or the provider's cache for it has gone cold (`maintenance`). Returns why it started one. Looks at
     /// the history size once per idle moment; call it after every event and on a timer.
     pub async fn maintain(&mut self) -> Result<Option<&'static str>> {
@@ -811,7 +1015,7 @@ impl<H: Harness> Bridge<H> {
         if self.blocked() || self.start_pending || self.harness.turn_active() || self.harness.input_blocked().is_some() {
             return Ok(None);
         }
-        // Queued input goes out first: the user's words and his clicks. Notices that wait for him (a question held until he
+        // Queued input goes out first: Toby's words and his clicks. Notices that wait for him (a question held until he
         // addresses Heimdall) or for the notice gap do not hold a compaction back (night review 9); they go out after it.
         if self.db.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state='queued' AND (json_extract(wire,'$.notice') IS NULL OR json_extract(wire,'$.notice')='answer'))", [], |r| r.get::<_, bool>(0))? {
             return Ok(None);
@@ -839,7 +1043,7 @@ impl<H: Harness> Bridge<H> {
         if self.blocked() || self.start_pending || self.turn_running() || self.harness.input_blocked().is_some() {
             return Ok(None);
         }
-        // Queued input goes first (the same rule as `maintain`); notices waiting for the user or the notice gap do not hold
+        // Queued input goes first (the same rule as `maintain`); notices waiting for Toby or the notice gap do not hold
         // a ping back.
         if self.db.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state='queued' AND (json_extract(wire,'$.notice') IS NULL OR json_extract(wire,'$.notice')='answer'))", [], |r| r.get::<_, bool>(0))? {
             return Ok(None);
@@ -853,18 +1057,18 @@ impl<H: Harness> Bridge<H> {
             return Ok(None);
         }
         let id = format!("cache-ping-{}", uuid::Uuid::new_v4());
-        // After a start, until the user talks, the agent does nothing on its own (the restart message): the ping asks only
+        // After a start, until Toby talks, the agent does nothing on its own (the restart message): the ping asks only
         // for NO_REPLY then.
         let after_start = maintenance::ping_text_after_start();
-        let text = if self.awaiting_owner { after_start.as_str() } else { maintenance::PING_TEXT };
+        let text = if self.awaiting_toby { after_start.as_str() } else { maintenance::PING_TEXT };
         let mut wire = message(&id, text, &[], true, false)?;
         wire["timestamp_ms"] = serde_json::json!(self.clock.now_ms());
         wire["cache_ping"] = serde_json::json!(true);
-        wire["from_owner"] = serde_json::json!(false);
+        wire["from_toby"] = serde_json::json!(false);
         if let Some(epoch) = self.harness.delivery_epoch() { wire["delivery_epoch"] = serde_json::json!(epoch); }
         let status = self.status.clone();
         if let Err(e) = self.deliver(&id, wire, true, 0).await {
-            // A ping that failed to go out is dropped: it never holds the agent in review or reaches the user.
+            // A ping that failed to go out is dropped: it never holds the agent in review or reaches Toby.
             self.db.execute("UPDATE deliveries SET state='failed' WHERE id=?1", [&id])?;
             self.active.retain(|a| a != &id);
             self.status = status;
@@ -925,9 +1129,9 @@ impl<H: Harness> Bridge<H> {
         if let Some(p) = &permit {
             wire["delivery_epoch"] = serde_json::json!(p.generation());
         }
-        // A typed message is the user addressing Heimdall (notices use `notice`).
-        self.awaiting_owner = false;
-        self.owner_input().await?;
+        // A typed message is Toby addressing Heimdall (notices use `notice`).
+        self.awaiting_toby = false;
+        self.toby_input().await?;
         // ---- t3native: journal (typed; relay mode included) ----
         #[cfg(feature = "relay-only")]
         heimdall_journal::hook::typed(&id, text);
@@ -982,7 +1186,7 @@ impl<H: Harness> Bridge<H> {
                 // A pending start's catch-up carries this line; the wake must not repeat it (E6.1).
                 if self.start_claims.contains(&id) { continue; }
                 let t = protocol::compact_transcript(&t);
-                // Every line says when it was heard: `[17:52:38 Mic · User] words` (root cause 4).
+                // Every line says when it was heard: `[17:52:38 Mic · Toby] words` (root cause 4).
                 let t = match at { Some(at) if t.starts_with('[') => notice::timed(&t, at as u64), _ => t };
                 if data_bytes + t.len() > data_limit { break; }
                 data_bytes += t.len() + 1;
@@ -1109,7 +1313,7 @@ impl<H: Harness> Bridge<H> {
                             && delivery_state == "effects_ambiguous";
                         let untouched = matches!(delivery_state.as_str(), "submitted" | "echoed");
                         if *error && (!wake || (untouched && self.is_ping_delivery(id)?)) {
-                            // A failed cache-refresh ping is never resent, queued or reported to the user.
+                            // A failed cache-refresh ping is never resent, queued or reported to Toby.
                             self.db.execute("UPDATE deliveries SET state='failed' WHERE id=?1", [id])?;
                         } else if *error && aborted && (untouched || matches!(delivery_state.as_str(), "effects_possible" | "effects_ambiguous" | "needs_reconciliation")) {
                             // Ended on purpose: never auto-retried, its speech settled with it.
@@ -1252,10 +1456,10 @@ impl<H: Harness> Bridge<H> {
                     .execute("UPDATE deliveries SET state='cancelled' WHERE id=?1", [&id])?;
                 continue;
             }
-            // A wake waiting out its retry delay holds the queue, unless the user has said or typed something since:
+            // A wake waiting out its retry delay holds the queue, unless Toby has said or typed something since:
             // then it goes now, ahead of his newer words.
             let delayed = wire["retry_at_ms"].as_u64();
-            if delayed.is_some_and(|at| self.clock.now_ms() < at) && !self.later_from_owner(&id)? { break; }
+            if delayed.is_some_and(|at| self.clock.now_ms() < at) && !self.later_from_toby(&id)? { break; }
             if query {
                 if let Some(instruction) = self
                     .db
@@ -1285,6 +1489,7 @@ impl<H: Harness> Bridge<H> {
                 }
             }
             self.deliver(&id, wire, query, seq).await?;
+            if self.forgotten_delivery(&id)? { continue; }
             if self.is_queued(&id)? { break; }
             if delayed.is_some() { self.resolutions.push(Resolution { id: id.clone(), outcome: Resolved::Resent, reason: String::new() }); }
             if query {
@@ -1298,7 +1503,7 @@ impl<H: Harness> Bridge<H> {
         std::mem::take(&mut self.resolutions)
     }
     /// A delivery no tool touched: queue a resend (the transcript is marked as repeated), or end it once its resends
-    /// failed too. Most failures get one resend at once. The user's wake that failed for a passing reason
+    /// failed too. Most failures get one resend at once. Toby's wake that failed for a passing reason
     /// (`notice::transient_failure`) gets one after each of `notice::RETRY_DELAYS_MS` (bug notes 26 Oct 00:52:29,
     /// 00:54:39). Its observations stay unsettled either way, so the speech is never lost.
     fn retry(&mut self, id: &str, reason: &str) -> Result<()> {
@@ -1454,7 +1659,7 @@ impl<H: Harness> Bridge<H> {
     }
     /// Archive committed terminal payloads before replacing their hot bodies.
     pub fn retire(&mut self, archive:&PayloadArchive)->Result<()> {
-        let rows=self.db.prepare("SELECT id,wire FROM deliveries WHERE state IN ('completed','failed','cancelled','coalesced') AND json_extract(wire,'$.archive_ref') IS NULL LIMIT 100")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows=self.db.prepare("SELECT id,wire FROM deliveries WHERE state IN ('completed','failed','cancelled','coalesced') AND json_extract(wire,'$.archive_ref') IS NULL AND json_extract(wire,'$.forgotten') IS NOT 1 LIMIT 100")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (id,wire) in rows {
             let instruction:Option<String>=self.db.query_row("SELECT instruction FROM wake_instructions WHERE id=?",[&id],|r|r.get(0)).optional()?;
             let reference=archive(&serde_json::json!({"store":"delivery","id":id,"wire":serde_json::from_str::<Value>(&wire)?,"instruction":instruction}))?;
@@ -1462,9 +1667,14 @@ impl<H: Harness> Bridge<H> {
             tx.execute("UPDATE deliveries SET wire=? WHERE id=?",params![serde_json::json!({"uuid":id,"archive_ref":reference}).to_string(),id])?;
             tx.execute("DELETE FROM wake_instructions WHERE id=?",[&id])?;tx.commit()?;
         }
-        let rows=self.db.prepare("SELECT seq,id,text FROM observations WHERE text NOT LIKE 'archive:%' AND settled=1 LIMIT 100")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        // Keep ids for observation deduplication; only the body is retired.
-        for (seq,id,text) in rows {if !text.starts_with("archive:"){let reference=archive(&serde_json::json!({"store":"observation","id":id,"text":text}))?; self.db.execute("UPDATE observations SET text=? WHERE seq=?",params![format!("archive:{reference}"),seq])?;}}
+        let rows=self.db.prepare("SELECT seq,id,text,capture_ms FROM observations WHERE text NOT LIKE 'archive:%' AND text<>'' AND settled=1 LIMIT 100")?
+            .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (seq,id,text,capture) in rows {
+            let mut value=serde_json::json!({"store":"observation","id":id,"text":text});
+            if let Some(t)=capture {value["capture_ms"]=t.into();}
+            let reference=archive(&value)?;
+            self.db.execute("UPDATE observations SET text=? WHERE seq=? AND text=?",params![format!("archive:{reference}"),seq,text])?;
+        }
         Ok(())
     }
     pub async fn shutdown(&mut self) -> Result<()> {
@@ -1473,11 +1683,11 @@ impl<H: Harness> Bridge<H> {
         Ok(())
     }
     pub fn clock(&self) -> &clock::ClockHandle { &self.clock }
-    /// After a start and before the user's first addressed input (E1.16).
-    pub fn awaiting_owner(&self) -> bool { self.awaiting_owner }
+    /// After a start and before Toby's first addressed input (E1.16).
+    pub fn awaiting_toby(&self) -> bool { self.awaiting_toby }
     /// The start's catch-up and restart message are not in the conversation yet; every wake waits for them.
     pub fn start_pending(&self) -> bool { self.start_pending }
-    /// A turn is running or a delivery still waits on its outcome (a wake restarted by the user's words is running again
+    /// A turn is running or a delivery still waits on its outcome (a wake restarted by Toby's words is running again
     /// when the aborted turn's completions arrive).
     pub fn turn_running(&self) -> bool { !self.active.is_empty() || self.harness.turn_active() }
     const UNRESOLVED_OWNER: &'static str = "EXISTS(SELECT 1 FROM deliveries d,json_each(d.wire,'$.observation_ids') j WHERE d.query=1 AND j.value=o.id
@@ -1490,10 +1700,10 @@ impl<H: Harness> Bridge<H> {
             WHERE settled=0 AND at_ms IS NOT NULL AND at_ms<?1 AND NOT {}", Self::UNRESOLVED_OWNER);
         Ok(self.db.execute(&sql, [cutoff])? as u64)
     }
-    /// A non-the user message to the agent (E1.6–E1.10): durable and deduplicated by its deterministic id (E6.3), and by
+    /// A non-Toby message to the agent (E1.6–E1.10): durable and deduplicated by its deterministic id (E6.3), and by
     /// its words within 24 hours (E6.4). It never steers a turn: it waits for the turn to settle (E2.2), coalesces with
     /// every other waiting notice into one message, answers first (E2.3), and at most one notice-only turn runs per
-    /// 30 s (E1.18). Context kinds are appended without a turn. After a start, until the user addresses Heimdall, worker
+    /// 30 s (E1.18). Context kinds are appended without a turn. After a start, until Toby addresses Heimdall, worker
     /// events are context and questions wait (E4.3). `key` is the delivery id (derived from the notice's identity),
     /// `text` its own words, which the model sees under `[Heimdall notice: <label>]`. False when it was a duplicate.
     pub async fn notice(&mut self, key: &str, label: &str, text: &str, kind: NoticeKind, permit: Option<delivery::DeliveryPermit>) -> Result<bool> {
@@ -1502,24 +1712,29 @@ impl<H: Harness> Bridge<H> {
         let known = self.db.query_row("SELECT 1 FROM deliveries WHERE id=?1 UNION ALL SELECT 1 FROM wake_keys WHERE id=?1", [key], |r| r.get::<_, i64>(0)).optional()?.is_some();
         if known { return Ok(false); }
         let now = self.clock.now_ms();
-        let digest = body_digest(text);
+        // Toby, 15 Dec 2026: a direct worker's result is never suppressed by a routine limit. Its words are judged
+        // within its own milestone (`terminal:{thread}:{run}:{state}`, the heartbeat's `:again` resend the same one):
+        // another run's or another worker's result with the same words is news, never "the same words already
+        // delivered".
+        let digest = if kind == NoticeKind::Result { body_digest(&format!("{}\n{text}", label.strip_suffix(":again").unwrap_or(label))) } else { body_digest(text) };
         let epoch = permit.as_ref().map(|p| p.generation()).or_else(|| self.harness.delivery_epoch());
         // Questions and approvals are judged by their id alone: an approval's words carry no run or request id, so the
         // same words on another run are a new request (E1.8). Other notices repeat-check their words (E6.4).
         let repeated = !matches!(kind, NoticeKind::Answer | NoticeKind::Question) && self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM deliveries WHERE json_extract(wire,'$.notice_digest')=?1 AND json_extract(wire,'$.timestamp_ms')>=?2 AND state!='cancelled')",
             params![digest, now.saturating_sub(notice::REPEAT_WINDOW_MS) as i64], |r| r.get::<_, bool>(0))?;
-        // A run's result withdraws its approval notice still waiting (after a start, questions wait for the user): the run
+        // A run's result withdraws its approval notice still waiting (after a start, questions wait for Toby): the run
         // is over, so nothing waits for him there (bug note 2026-10-28T02-20-08, delivered 11 minutes after the run).
-        // `terminal:{thread}:{run}:{state}`, or `…:failed:auth` for a run that ended on its provider's sign-in.
-        if let Some(run) = label.strip_prefix("terminal:").map(|r| r.strip_suffix(":auth").unwrap_or(r)).and_then(|r| r.rsplit_once(':')).map(|(run, _)| run) {
+        // `terminal:{thread}:{run}:{state}`, or `…:failed:auth` for a run that ended on its provider's sign-in; the same
+        // run's end as progress or as a Report Refresh's own turn (`progress:`, `refresh-turn:`, crates/t3 told.rs).
+        if let Some(run) = label.strip_prefix("terminal:").or_else(|| label.strip_prefix("progress:")).or_else(|| label.strip_prefix("refresh-turn:")).map(|r| r.strip_suffix(":auth").unwrap_or(r)).and_then(|r| r.rsplit_once(':')).map(|(run, _)| run) {
             let stale = format!("[Heimdall notice: approval:{run}]\n");
             let n = self.db.execute("UPDATE deliveries SET state='cancelled' WHERE state='queued' AND substr(json_extract(wire,'$.message.content[0].text'),1,length(?1))=?1", [&stale])?;
             if n > 0 { eprintln!("Notice approval:{run} withdrawn: its run ended before it was delivered"); }
         }
-        // The user's click on Heimdall's question is his input: an idle compaction gives way to it (night review 9).
-        if kind == NoticeKind::Answer { self.awaiting_owner = false; self.owner_input().await?; }
-        let kind = if self.awaiting_owner && kind == NoticeKind::Event { NoticeKind::Context } else { kind };
+        // Toby's click on Heimdall's question is his input: an idle compaction gives way to it (night review 9).
+        if kind == NoticeKind::Answer { self.awaiting_toby = false; self.toby_input().await?; }
+        let kind = if self.awaiting_toby && kind == NoticeKind::Event { NoticeKind::Context } else { kind };
         // ---- t3native: journal (notice: once kept, never a repeat; keyed by its stable id, the label) ----
         #[cfg(feature = "relay-only")]
         if !repeated { heimdall_journal::hook::notice(label, "bridge", text); }
@@ -1545,7 +1760,7 @@ impl<H: Harness> Bridge<H> {
         let held_only = self.blocked() && self.hold_appends();
         if (self.blocked() && !held_only) || self.start_pending || self.harness.input_blocked().is_some() { return Ok(()); }
         if self.turn_running() {
-            // The user's click on Heimdall's own question steers the running turn, in the order he clicked (card answers "should not be queued, they should be steering messages"). Other notices wait.
+            // Toby's click on Heimdall's own question steers the running turn, in the order he clicked (card answers "should not be queued, they should be steering messages"). Other notices wait.
             if self.harness.supports_steering() { self.steer_answers().await?; }
             return Ok(());
         }
@@ -1586,12 +1801,12 @@ impl<H: Harness> Bridge<H> {
                 }
                 continue;
             }
-            if kind == NoticeKind::Question && self.awaiting_owner { continue; }
+            if kind == NoticeKind::Question && self.awaiting_toby { continue; }
             if held_only { continue; }
             wakes.push((kind, id, wire));
         }
         if wakes.is_empty() { return Ok(()); }
-        // An answer to Heimdall's own question is the user's click: it never waits behind the notice gap (E11.3).
+        // An answer to Heimdall's own question is Toby's click: it never waits behind the notice gap (E11.3).
         let answered = wakes.iter().any(|(kind, _, _)| *kind == NoticeKind::Answer);
         if gap_open && !answered { return Ok(()); }
         wakes.sort_by_key(|(kind, _, _)| kind.rank());
@@ -1650,14 +1865,14 @@ impl<H: Harness> Bridge<H> {
     }
     /// A fresh agent process starts serving: app launch with the agent on, Agent on, a model switch, a reload, crash
     /// or supervisor recovery (E4). Everything pending from before is history (E4.4): queued typed text and notices
-    /// (except open questions, which wait for the user) and unsettled spool rows heard within the window become catch-up
+    /// (except open questions, which wait for Toby) and unsettled spool rows heard within the window become catch-up
     /// lines; older rows stay archive-only; nothing is resent. A spool row never reached the model, so it comes back
     /// whatever the conversation's end or its last compaction (night review 21 Oct: a reload after an idle compaction,
     /// or Agent off/on after a failed request, dropped speech the agent never received); only a row whose words Pi
-    /// already took in (`in_history`: a request that then failed) stays out. One exception: the user's own wake or typed
+    /// already took in (`in_history`: a request that then failed) stays out. One exception: Toby's own wake or typed
     /// text queued within `START_RESUME_MS` of the start (it waited for a reload, Pi's compaction or the restart and
     /// never reached the model) stays queued, with its speech, and goes out after the start context (bug note 20 Oct
-    /// 22:12:57). Until the start context is in the conversation every wake waits (E4.1); until the user addresses
+    /// 22:12:57). Until the start context is in the conversation every wake waits (E4.1); until Toby addresses
     /// Heimdall no notice wakes it (E4.3).
     pub fn begin_start(&mut self, reason: Option<String>) -> Result<()> {
         let now = self.clock.now_ms();
@@ -1675,7 +1890,7 @@ impl<H: Harness> Bridge<H> {
             for (id, raw, voice) in queued {
                 let wire: Value = serde_json::from_str(&raw)?;
                 let kind = notice::stored_kind(&wire);
-                // An open question that never reached the model waits for the user; one that was sent and is waiting for
+                // An open question that never reached the model waits for Toby; one that was sent and is waiting for
                 // its resend is history like everything else (never resent across a start, E1.14). A scheduled wake
                 // that never reached the model likewise stays a wake (agent::wakes: it was asked for this moment), and
                 // so does a task's result (pi-exit, 21 Oct: none lost across a restart).
@@ -1694,13 +1909,13 @@ impl<H: Harness> Bridge<H> {
                     }
                     continue;
                 }
-                // The user's own request that queued moments ago because the agent could not take it then (a reload
+                // Toby's own request that queued moments ago because the agent could not take it then (a reload
                 // waiting for its turn, Pi compacting, a restart) never reached the model: it stays queued and goes
                 // out after the start context, so he gets his answer (bug note 20 Oct 22:12:57). Not a resend of a
                 // failed delivery (E1.14), not someone else's line, not from before an Off/On (another epoch).
                 let fresh = wire["timestamp_ms"].as_u64().is_some_and(|at| at <= now && now - at <= notice::START_RESUME_MS);
                 let same_epoch = epoch.is_none_or(|e| wire["delivery_epoch"].as_u64() == Some(e));
-                if kind.is_none() && fresh && same_epoch && wire["from_owner"] != false && wire["auto_retry"] != true {
+                if kind.is_none() && fresh && same_epoch && wire["from_toby"] != false && wire["auto_retry"] != true {
                     resumed = true;
                     continue;
                 }
@@ -1739,9 +1954,9 @@ impl<H: Harness> Bridge<H> {
         self.start_claims = claims.into_iter().collect();
         self.start_pending = true;
         // A request of his still waiting to go out means he has addressed Heimdall (E4.3).
-        self.awaiting_owner = !resumed;
+        self.awaiting_toby = !resumed;
         self.last_notice_turn_ms = None;
-        // Agent on usually means the user is about to talk: a cold-cache compaction waits for quiet like any other, so
+        // Agent on usually means Toby is about to talk: a cold-cache compaction waits for quiet like any other, so
         // his first words go out at once (19 Oct 18:12: they waited 45 s for one).
         self.last_activity_ms = self.clock.now_ms();
         self.maintenance_checked = None;
@@ -1815,9 +2030,9 @@ impl<H: Harness> Bridge<H> {
     /// The start context could not be added: wakes stop waiting for it. Its observations stay unsettled, so the next
     /// start carries them again, and no wake carries them meanwhile.
     pub fn abandon_start_context(&mut self) { self.start_pending = false; self.start_leftovers.clear(); self.start_reason = None; }
-    /// The user's Stop (E3), before the turn is aborted. Waiting notices become context, appended without a turn (E3.4).
-    /// Voice wakes queued before Stop are not delivered; their speech stays pending, context for the user's next wake
-    /// (E3.6, S27). Typed text queued before Stop is added as context. Nothing starts a turn until the user speaks again.
+    /// Toby's Stop (E3), before the turn is aborted. Waiting notices become context, appended without a turn (E3.4).
+    /// Voice wakes queued before Stop are not delivered; their speech stays pending, context for Toby's next wake
+    /// (E3.6, S27). Typed text queued before Stop is added as context. Nothing starts a turn until Toby speaks again.
     pub fn stop(&mut self) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         {
@@ -1831,7 +2046,7 @@ impl<H: Harness> Bridge<H> {
                 }
                 if wire["notice"].is_null() {
                     let text = wire["message"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
-                    wire["message"]["content"][0]["text"] = Value::String(format!("(Sent before User pressed Stop; not a request now.)\n{text}"));
+                    wire["message"]["content"][0]["text"] = Value::String(format!("(Sent before the user pressed Stop; not a request now.)\n{text}"));
                 }
                 wire["notice"] = serde_json::json!(NoticeKind::Context.as_str());
                 wire["shouldQuery"] = serde_json::json!(false);
@@ -1845,13 +2060,13 @@ impl<H: Harness> Bridge<H> {
     /// go to the context and to the Pi agent, they will actually go to it, but they won't wake up the agent. They will
     /// be relayed to the T3 Code instance"). While on, each voice wake, typed message and waking notice is added to the
     /// conversation as context marked `emergency::HELD` and handed to `relay`; nothing starts a turn. Turning it on
-    /// holds what is already queued the same way: the user's queued voice wakes and the words the failed requests left
+    /// holds what is already queued the same way: Toby's queued voice wakes and the words the failed requests left
     /// unanswered become one held wake. Off: input takes the normal path again.
     pub async fn hold_turns(&mut self, relay: Option<emergency::Relay>) -> Result<()> {
         let entering = self.hold.is_none() && relay.is_some();
         self.hold = relay;
         if !entering { return Ok(()); }
-        // The user's queued voice wakes and typed text, then the waking notices.
+        // Toby's queued voice wakes and typed text, then the waking notices.
         self.hold_queued().await?;
         let queued = self.db.prepare("SELECT id,wire FROM deliveries WHERE state='queued' AND json_extract(wire,'$.notice') IS NOT NULL AND json_extract(wire,'$.held') IS NULL ORDER BY rowid")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1861,8 +2076,12 @@ impl<H: Harness> Bridge<H> {
             self.db.execute("UPDATE deliveries SET state='cancelled' WHERE id=?1", [&id])?;
             // A hand-back's "while you were down" a restart left queued is Heimdall's own: a later probe writes a new one.
             if id.starts_with(notice::EMERGENCY_BACK) { continue; }
-            let text = wire["message"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
-            self.hold_input(&format!("{id}:held"), kind.as_str(), &text, &[], &[], 0, wire["delivery_epoch"].as_u64()).await?;
+            // Integrated review, 15 Dec: an older delivery that coalesced several notices (`flush_notices`) goes to the
+            // relay as its notices again, each under its own id and kind. As one input it was a "result" named by its
+            // carrier alone, so a reply about any notice in it settled the carrier's task result (`t3::told`).
+            for (one, kind, text) in self.uncoalesced(&id, &wire, kind)? {
+                self.hold_input(&format!("{one}:held"), kind.as_str(), &text, &[], &[], 0, wire["delivery_epoch"].as_u64()).await?;
+            }
         }
         // What the failed requests left unanswered, every speaker labelled.
         self.drop_stale_context()?;
@@ -1873,16 +2092,60 @@ impl<H: Harness> Bridge<H> {
         }
         Ok(())
     }
+    /// The notices queued delivery `id` carries, each with its own id, kind and words: itself alone, or, for a carrier
+    /// that coalesced several (`coalesced_notices`), its own notice first and each coalesced one after it (those rows
+    /// are cancelled here: they go out as their own held inputs). The carrier's own words are its message less the
+    /// others' (`flush_notices` joins them in that order); a message that no longer splits that way stays one input,
+    /// as an event: it names no single result, so nothing in it is attested by a reply to it.
+    fn uncoalesced(&self, id: &str, wire: &Value, kind: NoticeKind) -> Result<Vec<(String, NoticeKind, String)>> {
+        let text = wire["message"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
+        let ids: Vec<&str> = wire["coalesced_notices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if ids.len() < 2 || ids[0] != id { return Ok(vec![(id.to_owned(), kind, text)]); }
+        let mut others = vec![];
+        for other in &ids[1..] {
+            let raw: Option<String> = self.db.query_row("SELECT wire FROM deliveries WHERE id=?1 AND state='coalesced'", [other], |r| r.get(0)).optional()?;
+            let Some(raw) = raw else { return Ok(vec![(id.to_owned(), NoticeKind::Event, text)]) };
+            let w: Value = serde_json::from_str(&raw)?;
+            let words = w["message"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
+            let kind = notice::stored_kind(&w).unwrap_or(NoticeKind::Event);
+            others.push((other.to_string(), kind, words));
+        }
+        let tail = others.iter().map(|(_, _, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+        let Some(own) = text.strip_suffix(&tail).and_then(|t| t.strip_suffix("\n\n")).filter(|t| !t.trim().is_empty()) else {
+            return Ok(vec![(id.to_owned(), NoticeKind::Event, text)]);
+        };
+        // The carrier's own kind, from its own label and words (it took the strongest kind it carried).
+        let label = own.strip_prefix("[Heimdall notice: ").and_then(|r| r.split_once("]\n")).map(|(l, body)| (l.to_owned(), body.to_owned()));
+        let own_kind = label.map(|(l, body)| NoticeKind::classify(&l, &body)).unwrap_or(NoticeKind::Event);
+        let mut out = vec![(id.to_owned(), own_kind, own.to_owned())];
+        for (other, kind, words) in others {
+            self.db.execute("UPDATE deliveries SET state='cancelled' WHERE id=?1", [&other])?;
+            if kind.wakes() { out.push((other, kind, words)); }
+        }
+        out.retain(|(_, k, _)| k.wakes());
+        Ok(out)
+    }
     /// Every queued turn (voice wake, typed text) becomes held input; a cache-refresh ping is dropped.
     async fn hold_queued(&mut self) -> Result<()> {
         let queued = self.db.prepare("SELECT d.id,d.wire,d.last_seq,EXISTS(SELECT 1 FROM wake_instructions w WHERE w.id=d.id) FROM deliveries d WHERE d.state='queued' AND d.query=1 AND json_extract(d.wire,'$.notice') IS NULL ORDER BY d.rowid")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, raw, seq, voice) in queued {
             let wire: Value = serde_json::from_str(&raw)?;
-            self.db.execute("UPDATE deliveries SET state='cancelled' WHERE id=?1", [&id])?;
-            if is_cache_ping(&wire) { continue; }
-            let text = wire["message"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
-            self.hold_input(&format!("{id}:held"), if voice { "wake" } else { "typed" }, &text, &[], &protocol::observation_ids(&wire), seq, wire["delivery_epoch"].as_u64()).await?;
+            if is_cache_ping(&wire) {
+                self.db.execute("UPDATE deliveries SET state='cancelled' WHERE id=?1", [&id])?;
+                continue;
+            }
+            let mut text = wire["message"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
+            // A typed drop's images (a phone upload, a notch drop) go with it, in order (review 14 Dec: they were
+            // dropped here and the relay got the words alone). The words stay exactly as queued: the relay's phone
+            // image check reads the upload paths in them. Voice wakes keep their old path.
+            let images = if voice { Vec::new() } else {
+                let (images, missing) = queued_images(&wire);
+                if !missing.is_empty() { text.push_str(&format!("\n[{} image(s) of this message could not be read back for the relay (content IDs): {}]", missing.len(), missing.join(", "))); }
+                images
+            };
+            // The original is cancelled in the same transaction that writes its held copy: never cancelled without one.
+            self.hold_input_replacing(&format!("{id}:held"), if voice { "wake" } else { "typed" }, &text, &images, &protocol::observation_ids(&wire), seq, wire["delivery_epoch"].as_u64(), Some(&id)).await?;
         }
         Ok(())
     }
@@ -1893,6 +2156,11 @@ impl<H: Harness> Bridge<H> {
     /// is down), its speech settled with it, and the relay told.
     #[allow(clippy::too_many_arguments)]
     async fn hold_input(&mut self, id: &str, kind: &str, text: &str, images: &[Attachment], observations: &[String], last_seq: i64, epoch: Option<u64>) -> Result<()> {
+        self.hold_input_replacing(id, kind, text, images, observations, last_seq, epoch, None).await
+    }
+    /// `hold_input` for a queued delivery (`replaces`): it is cancelled in the transaction that writes the held copy.
+    #[allow(clippy::too_many_arguments)]
+    async fn hold_input_replacing(&mut self, id: &str, kind: &str, text: &str, images: &[Attachment], observations: &[String], last_seq: i64, epoch: Option<u64>, replaces: Option<&str>) -> Result<()> {
         let Some(relay) = self.hold.clone() else { return Ok(()); };
         let text = if observations.is_empty() { text.to_owned() } else { protocol::compact_transcript(text) };
         let shots = if images.is_empty() { String::new() } else { format!("\n[{} image(s), shown to the cover agent]", images.len()) };
@@ -1904,6 +2172,7 @@ impl<H: Harness> Bridge<H> {
         if let Some(epoch) = epoch { wire["delivery_epoch"] = serde_json::json!(epoch); }
         let tx = self.db.unchecked_transaction()?;
         tx.execute("INSERT OR IGNORE INTO deliveries VALUES(?1,?2,0,?3,'queued')", params![id, wire.to_string(), last_seq])?;
+        if let Some(original) = replaces { tx.execute("UPDATE deliveries SET state='cancelled' WHERE id=?1", [original])?; }
         for o in observations { tx.execute("UPDATE observations SET supplied=1,settled=1 WHERE id=?1", [o])?; }
         tx.commit()?;
         // ---- t3native: journal (handed to the relay: a `sent` record, and the relay thread is read now) ----
@@ -1917,8 +2186,8 @@ impl<H: Harness> Bridge<H> {
     fn hold_appends(&self) -> bool {
         self.hold.is_some() && !matches!(self.status, Status::NeedsReconciliation(_) | Status::ReloadPending)
     }
-    /// Work waits for an answer from the agent: a turn runs, or the user's voice or typed words are queued for one.
-    /// Notices are not counted: a question waits for the user on purpose (`emergency::Detector::tick`).
+    /// Work waits for an answer from the agent: a turn runs, or Toby's voice or typed words are queued for one.
+    /// Notices are not counted: a question waits for Toby on purpose (`emergency::Detector::tick`).
     pub fn awaiting_answer(&self) -> bool {
         self.turn_running() || self.db.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state='queued' AND query=1 AND json_extract(wire,'$.notice') IS NULL AND json_extract(wire,'$.cache_ping') IS NOT 1)", [], |r| r.get::<_, bool>(0)).unwrap_or(false)
     }
@@ -1930,6 +2199,31 @@ impl<H: Harness> Bridge<H> {
         self.resolutions.push(Resolution { id: id.into(), outcome: Resolved::Rejected, reason: notice::provider_rejection(error, self.run_repaired).unwrap_or_default() });
         Ok(())
     }
+}
+/// The inline images a queued delivery carries, in order, rebuilt for the relay: deduplicated by content and bounded to
+/// `protocol::WAKE_IMAGES` as queuing left them, each checked again as a wire block (`Attachment::block`). Those that
+/// cannot be rebuilt, and those queuing left in the archive only (`screenshot_overflow`), are named by content id,
+/// never by their data.
+fn queued_images(wire: &Value) -> (Vec<Attachment>, Vec<String>) {
+    use base64::Engine;
+    let (mut images, mut missing, mut seen) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
+    for part in wire["message"]["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "image") {
+        let source = &part["source"];
+        let bytes = source["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
+        let id = source["archive_image_id"].as_str().map(str::to_owned)
+            .or_else(|| bytes.as_ref().map(|b| { use sha2::Digest; format!("{:x}", sha2::Sha256::digest(b)) }))
+            .unwrap_or_else(|| "unknown".into());
+        if !seen.insert(id.clone()) { continue; }
+        let image = bytes.map(|bytes| Attachment { media_type: source["media_type"].as_str().unwrap_or("").to_owned(), bytes }).filter(|a| a.block().is_ok());
+        match image {
+            Some(image) if images.len() < protocol::WAKE_IMAGES => images.push(image),
+            _ => missing.push(id),
+        }
+    }
+    for id in wire["screenshot_overflow"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if seen.insert(id.to_owned()) { missing.push(id.to_owned()); }
+    }
+    (images, missing)
 }
 impl Bridge<harness::DryRun> {
     pub fn dry_run(path: impl AsRef<Path>) -> Result<Self> {
@@ -1977,5 +2271,74 @@ mod delivery_fate_tests {
         assert_eq!(b.delivery_fate("merged").unwrap(), DeliveryFate::Moved("q".into()));
         assert_eq!(b.delivery_fate("key").unwrap(), DeliveryFate::Moved("q".into()), "a key through a coalesced wake");
         assert_eq!(b.delivery_fate("unknown").unwrap(), DeliveryFate::Waiting);
+    }
+}
+
+#[cfg(test)]
+mod held_queue_image_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    /// A tiny distinct PNG (its width is `n`).
+    fn png(n: u8) -> Attachment {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0".to_vec();
+        b.extend([n, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        Attachment { media_type: "image/png".into(), bytes: b }
+    }
+    const PHONE: &str = "[Heimdall typed message]\nlook at these\n[Phone attachments: 7]\n- image: /data/phone-attachments/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/6f1c2b9e-4d5a-4e3b-9c1d-2a3b4c5d6e7f/f/1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d/IMG_0001.png (image/png)";
+
+    /// Typed input queued while the agent cannot take it, then the hold begins: it reaches the relay once, as
+    /// `<id>:held`, with its words exactly as queued and `images` in order; the original is cancelled, never sent.
+    async fn queue_then_hold(images: &[Attachment]) -> (Bridge<harness::DryRun>, Vec<emergency::Relayed>) {
+        let mut b = Bridge::dry_run(":memory:").unwrap();
+        b.status = Status::AuthBlocked("sign in again".into());
+        assert_eq!(b.send_text_with_images(Some("turn-1"), PHONE, images, false, None).await.unwrap(), None);
+        assert_eq!(b.db.query_row("SELECT state FROM deliveries WHERE id='turn-1'", [], |r| r.get::<_, String>(0)).unwrap(), "queued");
+        let got: Arc<Mutex<Vec<emergency::Relayed>>> = Arc::new(Mutex::new(Vec::new()));
+        let relay = |got: &Arc<Mutex<Vec<emergency::Relayed>>>| -> emergency::Relay { let sink = got.clone(); Arc::new(move |r: emergency::Relayed| sink.lock().unwrap().push(r)) };
+        b.hold_turns(Some(relay(&got))).await.unwrap();
+        // The hold ending and beginning again relays nothing twice.
+        b.hold_turns(None).await.unwrap();
+        b.hold_turns(Some(relay(&got))).await.unwrap();
+        let got = got.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "relayed once: {:?}", got.iter().map(|r| (&r.id, &r.kind)).collect::<Vec<_>>());
+        assert_eq!((got[0].id.as_str(), got[0].kind.as_str()), ("turn-1:held", "typed"));
+        assert_eq!(got[0].text, PHONE, "the words and the upload paths exactly as queued");
+        assert_eq!(b.db.query_row("SELECT state FROM deliveries WHERE id='turn-1'", [], |r| r.get::<_, String>(0)).unwrap(), "cancelled");
+        assert_eq!(b.db.query_row("SELECT count(*) FROM deliveries WHERE id='turn-1:held'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(b.delivery_fate("turn-1").unwrap(), DeliveryFate::Waiting, "re-filed for the relay");
+        let sent = b.harness.log.iter().filter(|l| l.get("would_send").is_some()).count();
+        assert_eq!(sent, 0, "never sent to the agent: {:?}", b.harness.log);
+        (b, got)
+    }
+
+    #[tokio::test]
+    async fn a_queued_typed_drop_keeps_its_seven_images_in_order_when_held() {
+        let images: Vec<Attachment> = (1..=7).map(png).collect();
+        let (b, got) = queue_then_hold(&images).await;
+        let relayed: Vec<&[u8]> = got[0].images.iter().map(|a| a.bytes.as_slice()).collect();
+        let sent: Vec<&[u8]> = images.iter().map(|a| a.bytes.as_slice()).collect();
+        assert_eq!(relayed, sent, "every image, in order");
+        assert!(got[0].images.iter().all(|a| a.media_type == "image/png"));
+        // The held context names the count, never the data.
+        let held: String = b.db.query_row("SELECT wire FROM deliveries WHERE id='turn-1:held'", [], |r| r.get(0)).unwrap();
+        assert!(held.contains("[7 image(s), shown to the cover agent]") && !held.contains("\"data\""), "{held}");
+    }
+
+    #[tokio::test]
+    async fn a_queued_typed_message_without_images_is_held_as_before() {
+        let (_, got) = queue_then_hold(&[]).await;
+        assert!(got[0].images.is_empty());
+    }
+
+    /// Repeated bytes stay one image, as queuing left them; an image that cannot be read back is named by content id.
+    #[test]
+    fn queued_images_dedups_and_names_what_it_cannot_rebuild() {
+        let mut wire = message("x", "hi", &[png(1), png(2), png(1)], true, false).unwrap();
+        protocol::bound_wake_images(&mut wire);
+        wire["message"]["content"].as_array_mut().unwrap().push(serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","archive_image_id":"broken","data":"%%%"}}));
+        wire["screenshot_overflow"] = serde_json::json!(["later"]);
+        let (images, missing) = queued_images(&wire);
+        assert_eq!(images.iter().map(|a| a.bytes.clone()).collect::<Vec<_>>(), vec![png(1).bytes, png(2).bytes]);
+        assert_eq!(missing, ["broken", "later"]);
     }
 }

@@ -88,7 +88,7 @@ fn table(taps: Vec<(usize, Vec<i64>)>) -> Table {
 fn lanes() -> usize { std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8)) }
 
 /// The calling thread's QoS class, which the resize threads take on: a background embedding pass stays background
-/// (scoped threads otherwise start at the default class and would compete with the user's foreground work).
+/// (scoped threads otherwise start at the default class and would compete with Toby's foreground work).
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct Qos(libc::qos_class_t, i32);

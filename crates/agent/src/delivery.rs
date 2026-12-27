@@ -31,7 +31,7 @@ pub struct DeliveryGate {
     writes: AtomicUsize,
 }
 /// Agent off lets crucial work finish before the harness stops, never longer than these ("When
-/// the user turns the Agent toggle off, Heimdall must first let crucial in-flight work finish, then stop"; 22 Oct 16:02: a
+/// Toby turns the Agent toggle off, Heimdall must first let crucial in-flight work finish, then stop"; 22 Oct 16:02: a
 /// compaction must never be interrupted, he cut two and paid for both). A state write takes milliseconds.
 ///
 /// `COMPACTION_WAIT` is also how long a running compaction may stay silent before the harness ends it

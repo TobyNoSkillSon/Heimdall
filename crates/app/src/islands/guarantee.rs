@@ -1,9 +1,9 @@
-//! "Nothing ignored": a guarantee, not a list (`docs/one-system.md`). One line on top of Scheduled,
+//! "Nothing ignored": a guarantee, not a list (Toby, 2 Nov; `docs/one-system.md`). One line on top of Scheduled,
 //! written by Heimdall's sweep into `scheduled.json` as `guarantee: {checked, waiting, unsure}` and drawn by the
 //! islands app, which says "Not sure" by itself when `checked` is older than 30 min (Heimdall stopped sweeping).
-//! Only real blocks wait on the user, each read from a fact on disk: an open ask in Goals, a job island waiting on him or
+//! Only real blocks wait on Toby, each read from a fact on disk: an open ask in Goals, a job island waiting on him or
 //! failed, a promise in Scheduled whose time passed 30 min ago unticked. Proposals never wait. Unsure: a running job
-//! island not heard from for 15 min. The sweep runs every minute (`run`) with the two-day archive of proposals.
+//! island not heard from for 15 min. The sweep runs every minute (`run`) and first retires any old proposal queue.
 
 use super::files::Root;
 use super::plan;
@@ -25,34 +25,26 @@ fn s<'a>(o: &'a Map<String, Value>, k: &str) -> &'a str { o.get(k).and_then(Valu
 fn is_plan(id: &str, o: &Map<String, Value>) -> bool { plan::list_of(id, Some(o)).is_some() || s(o, "list") == "todo" || id == "todo" }
 
 /// A job island: on the right, a state, not a plan list, viewer or note.
-fn is_job(id: &str, o: &Map<String, Value>) -> bool {
-    !is_plan(id, o) && !matches!(s(o, "preset"), "viewer" | "note" | "todo" | "list") && !s(o, "state").is_empty()
+/// A nested worker's island hidden in place (`surface`) is no job of Toby's: it neither waits on him nor is unsure.
+pub(crate) fn is_job(id: &str, o: &Map<String, Value>) -> bool {
+    !super::surface::nested(o) && !is_plan(id, o) && !matches!(s(o, "preset"), "viewer" | "note" | "todo" | "list") && !s(o, "state").is_empty()
 }
 
 fn epoch(o: &Map<String, Value>, k: &str) -> Option<i64> { o.get(k).and_then(Value::as_f64).map(|f| f as i64) }
 
-/// What waits on the user and what is unsure, from the islands on disk at `now`.
+/// What waits on Toby and what is unsure, from the islands on disk at `now`.
 pub fn compute(all: &[(String, Map<String, Value>)], now: i64) -> (Vec<Value>, Vec<Value>) {
     let mut waiting = Vec::new();
     let mut unsure = Vec::new();
     let get = |id: &str| all.iter().find(|(i, _)| i == id).map(|(_, o)| o);
-    // Goals' open asks: something only he can do now.
-    if let Some(g) = get("goals") {
-        for a in plan::items(g) {
-            let open = a.get("done").and_then(Value::as_bool) != Some(true) && s(&a, "chosen").is_empty() && matches!(s(&a, "next"), "" | "owner");
-            if !open { continue }
-            let choices: Vec<Value> = a.get("proposal").and_then(|p| p.get("actions")).and_then(Value::as_array).cloned()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| if a.get("proposal").is_some() { vec![json!({"label": "Yes", "action": "yes"}), json!({"label": "No", "action": "no"})] } else { vec![] });
-            let line = s(&a, "detail").lines().next().unwrap_or("").trim().to_owned();
-            waiting.push(json!({"id": format!("ask:{}", s(&a, "id")), "title": s(&a, "title"), "line": line, "goal": s(&a, "goal"),
-                                "choices": choices, "source": {"list": "goals", "id": s(&a, "id")}}));
-        }
-    }
+    // Goals retired (23 Dec 2026 audit): only active job islands and missed Schedule reminders wait on Toby.
     // Job islands blocked on him or failed; running ones gone silent.
     for (id, o) in all.iter().filter(|(id, o)| is_job(id, o)) {
         let title = s(o, "title");
         match s(o, "state") {
+            // Bug note 2026-12-13T00-19-34: a job that asks Heimdall does not wait on Toby, under a stage the island
+            // agent renamed too (review of fa3ed5fb3).
+            "waiting" if super::binding::asks_heimdall(o) => {}
             "waiting" => waiting.push(json!({"id": format!("job:{id}"), "title": format!("{title} waits on you"),
                 "line": s(o, "stage"), "goal": s(o, "goal"), "choices": [], "source": {"island": id}})),
             "failed" => waiting.push(json!({"id": format!("job:{id}"), "title": format!("{title} failed"),
@@ -69,10 +61,17 @@ pub fn compute(all: &[(String, Map<String, Value>)], now: i64) -> (Vec<Value>, V
     // Promises whose time passed unticked.
     if let Some(sc) = get("scheduled") {
         for i in plan::items(sc) {
-            let Some(due) = i.get("due").and_then(Value::as_f64).map(|d| d as i64) else { continue };
+            use super::wake_items::schedule;
+            if schedule::group(&i, now as f64) != schedule::Group::Overdue || schedule::linked(&i) { continue }
+            let Some(due) = schedule::due(&i).map(|d| d as i64) else { continue };
             if i.get("done").and_then(Value::as_bool) == Some(true) || now - due < MISSED_S { continue }
-            let at = chrono::DateTime::from_timestamp(due, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %H:%M").to_string()).unwrap_or_default();
-            waiting.push(json!({"id": format!("missed:{}", s(&i, "id")), "title": format!("Missed: {}", s(&i, "title")), "line": format!("was due {at}"),
+            // The waiting header replaces the ordinary Scheduled row. Keep its
+            // plan marker and date, especially for old titles containing "tonight".
+            let date = "%d %b %Y %H:%M";
+            let at = chrono::DateTime::from_timestamp(due, 0).map(|d| d.with_timezone(&chrono::Local).format(date).to_string()).unwrap_or_default();
+            // An Apple Reminders item is a set reminder, not a plan.
+            let prefix = if schedule::plan(&i) { "Plan · " } else { "" };
+            waiting.push(json!({"id": format!("missed:{}", s(&i, "id")), "title": format!("Missed: {prefix}{}", s(&i, "title")), "line": format!("was due {at}"),
                 "goal": s(&i, "goal"), "choices": [{"label": "Done", "action": "done"}, {"label": "Drop", "action": "drop"}],
                 "source": {"list": "scheduled", "id": s(&i, "id")}}));
         }
@@ -83,6 +82,8 @@ pub fn compute(all: &[(String, Map<String, Value>)], now: i64) -> (Vec<Value>, V
 /// One sweep's write: the guarantee into Scheduled when what it says changed, or every `REFRESH_S` (under the lock).
 /// Returns true when it wrote.
 pub fn write(root: &Root, now: i64) -> Result<bool> {
+    // Never fails: an unreadable wake store leaves the wake states as they were, and the sweep still runs.
+    super::wake_items::refresh(root)?;
     root.locked(|| {
         let (waiting, mut unsure) = compute(&root.all(), now);
         // The islands worker out of every account says so here, first (night 1111, lane I).
@@ -98,7 +99,7 @@ pub fn write(root: &Root, now: i64) -> Result<bool> {
     })
 }
 
-/// The user's click on a choice of the guarantee line (`kind: "waiting"`): applied to its source. Returns the line the
+/// Toby's click on a choice of the guarantee line (`kind: "waiting"`): applied to its source. Returns the line the
 /// agent hears.
 pub fn choose(root: &Root, waiting_id: &str, action: &str) -> Result<String> {
     let who = super::user_cap();
@@ -152,19 +153,15 @@ impl Stop {
     }
 }
 
-/// The sweep, every `PERIOD` until `stop`: proposals past two days go to the record (the next one shows, and
-/// Heimdall hears of it), then the guarantee. Runs on its own thread in the live app (`islands::live::start`).
+/// The sweep, every `PERIOD` until `stop`: an old proposal queue goes to the record (no list takes proposals since
+/// 14 Dec), then the guarantee. Runs on its own thread in the live app (`islands::live::start`).
 pub fn run(host: std::sync::Arc<super::Host>, stop: std::sync::Arc<Stop>) {
     while !stop.stopped() {
         let now = crate::islands::tools::now_s() as i64;
         match super::proposals::sweep(&host.root, now) {
+            // Toby, 14 Dec 22:42: no queued suggestions anywhere. An old queue is retired silently: nobody is told.
             Ok(moved) => for (list, w) in moved {
-                for t in &w.archived { eprintln!("islands: proposal '{t}' in {list} archived after two days unanswered") }
-                for t in &w.stale {
-                    if list == "goals" { eprintln!("islands: old Goals proposal '{t}' retired into the record (Goals take no proposals)") }
-                    else { eprintln!("islands: proposal '{t}' in {list} left: it no longer fits (its time passed, or it is there or removed)") }
-                }
-                if let Some(p) = &w.shown { host.deliver(super::Class::Context, &super::proposals::notice(list, p)) }
+                for t in &w.retired { eprintln!("islands: old {list} proposal '{t}' retired into the record (no list takes proposals)") }
             },
             Err(e) => eprintln!("islands: proposal sweep: {}", super::short_error(&e)),
         }
@@ -217,7 +214,7 @@ mod tests {
                  "proposal": {"text": "", "actions": [{"label": "Allow", "action": "yes"}, {"label": "Not now", "action": "later"}]}},
                 {"id": "a-2", "title": "Answered", "chosen": "yes"},
                 {"id": "a-3", "title": "Ania's", "next": "ania"}]}))),
-            ("scheduled".to_owned(), o(json!({"list": "scheduled", "items": [{"id": "s-1", "title": "Dentist", "due": 0}, {"id": "s-2", "title": "Ticked", "due": 0, "done": true}]}))),
+            ("scheduled".to_owned(), o(json!({"list": "scheduled", "items": [{"id": "s-1", "title": "Dentist", "due": 1}, {"id": "s-2", "title": "Ticked", "due": 0, "done": true}]}))),
             ("task-a".to_owned(), o(json!({"title": "Arsenal 1.0", "state": "failed", "stage": "Build broke", "goal": "g-arsenal"}))),
             ("task-b".to_owned(), o(json!({"title": "Picks", "state": "running", "updated": 100.0}))),
             ("task-c".to_owned(), o(json!({"title": "Fresh", "state": "running", "updated": 3000.0}))),
@@ -225,11 +222,41 @@ mod tests {
         ];
         let (w, u) = compute(&all, 3000);
         let ids: Vec<&str> = w.iter().map(|x| x["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["ask:a-1", "job:task-a", "missed:s-1"]);
-        assert_eq!(w[0]["choices"][0]["label"], "Allow");
-        assert_eq!(w[0]["line"], "blocks Arsenal 1.0");
+        assert_eq!(ids, ["job:task-a", "missed:s-1"]);
         assert_eq!(u.len(), 1);
         assert_eq!((u[0]["title"].as_str(), u[0]["since"].as_i64()), (Some("Picks"), Some(100)));
+    }
+
+    /// A missed plan says "Plan"; a missed Apple reminder does not; a linked wake, a delivered or cancelled one and
+    /// old history never wait.
+    #[test]
+    fn missed_plans_are_marked_and_settled_or_linked_rows_never_wait() {
+        let now = 1_797_263_406;
+        let all = vec![("scheduled".to_owned(), o(json!({"list": "scheduled", "items": [
+            {"id": "plan", "title": "Gym", "due": now - 7200},
+            {"id": "apple", "title": "Dentist", "due": now - 7200, "source": "reminders"},
+            {"id": "linked", "title": "Quota", "due": now - 7200, "wake": "wake-1", "wake_state": "pending"},
+            {"id": "sent", "title": "Delivered", "due": now - 7200, "wake": "wake-2", "wake_state": "delivered"},
+            {"id": "off", "title": "Cancelled", "due": now - 7200, "wake": "wake-3", "wake_state": "cancelled"},
+            {"id": "old", "title": "Tonight's GPU chain", "due": now - 30 * 86400}]})))];
+        let (w, _) = compute(&all, now);
+        let got: Vec<(&str, &str)> = w.iter().map(|x| (x["id"].as_str().unwrap(), x["title"].as_str().unwrap())).collect();
+        assert_eq!(got, [("missed:plan", "Missed: Plan · Gym"), ("missed:apple", "Missed: Dentist")]);
+    }
+
+    /// Review of fa3ed5fb3 (bug note 2026-12-13T00-19-34): a worker's question under a stage the island agent renamed
+    /// ("Picking a voice") is still the relay's, never "waits on you"; a secret card's "Needs you" still waits on Toby.
+    #[test]
+    fn a_question_under_a_renamed_stage_asks_heimdall_not_toby() {
+        let all = vec![
+            ("task-q".to_owned(), o(json!({"title": "Voices", "state": "waiting", "stage": "Picking a voice",
+                "parts": [{"type": "text", "value": "Which voice?", "t3q": true}]}))),
+            ("task-s".to_owned(), o(json!({"title": "Sign-in", "state": "waiting", "stage": "Needs you", "attention": "waiting",
+                "parts": [{"type": "openButton", "target": "t3code://threads/e/t", "t3q": true}]}))),
+        ];
+        let (w, _) = compute(&all, 3000);
+        let ids: Vec<&str> = w.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["job:task-s"], "{w:?}");
     }
 
     #[test]
@@ -237,15 +264,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let r = Root(d.path().to_path_buf());
         r.ensure().unwrap();
-        crate::goals::ops::write_list(&r, "goals", &o(json!({"id": "goals", "list": "goals", "goals": [], "items": [
-            {"id": "a-1", "title": "Pick the cut", "proposal": {"text": "", "actions": [{"label": "Yes", "action": "yes"}]}}]}))).unwrap();
-        assert!(write(&r, 100).unwrap());
-        assert!(!write(&r, 160).unwrap());
-        assert!(write(&r, 100 + REFRESH_S).unwrap());
-        let line = choose(&r, "ask:a-1", "yes").unwrap();
-        assert!(line.contains("The user chose Yes on 'Pick the cut'"), "{line}");
-        assert!(plan::items(&r.read("goals").unwrap()).is_empty(), "the answered ask leaves");
+        let now = 10_000i64;
+        crate::goals::ops::write_list(&r, "scheduled", &o(json!({"id": "scheduled", "list": "scheduled", "items": [
+            {"id": "s-1", "title": "Pick the cut", "due": now - 3600}]}))).unwrap();
+        assert!(write(&r, now).unwrap());
+        assert!(!write(&r, now + 60).unwrap());
+        assert!(write(&r, now + REFRESH_S).unwrap());
+        let line = choose(&r, "missed:s-1", "drop").unwrap();
+        assert!(line.contains("dropped the missed promise"), "{line}");
+        assert!(plan::items(&r.read("scheduled").unwrap()).is_empty(), "the dropped item leaves");
         assert!(r.read("scheduled").unwrap()["guarantee"]["waiting"].as_array().unwrap().is_empty());
-        assert!(choose(&r, "ask:gone", "yes").unwrap().contains("no longer waits"));
+        assert!(choose(&r, "missed:gone", "drop").unwrap().contains("no longer waits"));
     }
 }

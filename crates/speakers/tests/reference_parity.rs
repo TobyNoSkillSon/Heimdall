@@ -2,7 +2,10 @@
 use std::{path::PathBuf, process::Command};
 #[test]
 fn checkpoint_frontend_and_first_chunk_match_nemo() {
-    let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/speakers");
+    let repo_root = std::env::var_os("HEIMDALL_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let models = repo_root.join("models/speakers");
     if !models.join("ami-480.wav").is_file() {
         eprintln!("skipped: speaker test data missing; fetch it with `python3 crates/speakers/scripts/fetch_models.py --test-data`");
         return;

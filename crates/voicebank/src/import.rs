@@ -576,8 +576,8 @@ mod tests {
         old.insert(
             &ClipMeta {
                 voice: "M1".into(),
-                generator: crate::SUPERTONIC_ID.into(),
-                settings: crate::supertonic_settings("cpu"),
+                generator: "supertonic-3".into(),
+                settings: serde_json::json!({"denoising_steps":5,"speed":1.05,"language":"en","backend":"cpu"}),
                 ..meta("sure", "Sure.")
             },
             &audio(0.3),

@@ -81,6 +81,10 @@ impl Cal {
         self.cal.dateFromComponents(&c).map(|d| d.timeIntervalSince1970())
     }
 
+    pub fn year(&self, t: f64) -> i64 {
+        self.cal.component_fromDate(NSCalendarUnit::Year, &Self::date(t)) as i64
+    }
+
     /// Day and short month in the locale's order ("26 Oct", "Oct 26").
     pub fn day_month(&self, t: f64) -> String {
         let f = NSDateFormatter::new();
@@ -163,7 +167,7 @@ impl Due {
     }
 
     /// The ids of a Scheduled island's items that are due at `now` (not ticked): they stay in Scheduled, drawn as due
-    /// now (what has to be done because it is scheduled lives in Scheduled; they no longer move to
+    /// now (Toby 31 Oct 17:58: what has to be done because it is scheduled lives in Scheduled; they no longer move to
     /// To do or Goals). The app writes one `due` response for each, once.
     pub fn due_now(scheduled: &Json, now: f64) -> Vec<String> {
         Plan::items(scheduled).into_iter().filter(|i| !i.done && i.due.is_some_and(|d| d <= now)).map(|i| i.id.unwrap_or(i.key)).collect()
@@ -179,6 +183,9 @@ impl Due {
             .into_iter()
             .filter(|i| !i.done)
             .filter_map(|i| {
+                if let Some(item) = raw.get(i.index).and_then(Value::as_object) {
+                    if super::schedule::group(item, now) != super::schedule::Group::Overdue { return None }
+                }
                 let due = i.due.filter(|d| *d <= now)?;
                 let told = raw.get(i.index).and_then(|v| Self::seconds(v.get("told")));
                 (told != Some(due)).then(|| (i.id.unwrap_or(i.key), due))
@@ -334,6 +341,16 @@ mod tests {
         // Rescheduled: told again when the new time comes.
         s["items"][0]["due"] = serde_json::json!(now + 9000.0);
         assert_eq!(Due::untold(&s, now + 9000.0).len(), 2, "a again, and b now due");
+    }
+
+    #[test]
+    fn history_and_failed_reminders_are_not_reannounced_at_startup() {
+        let now = 1797263406.0;
+        let s = jobj! {"items":[
+            {"id":"old","title":"GPU","due":1794693600},
+            {"id":"failed","title":"Call","due":now-60.0,"wake_state":"failed"},
+            {"id":"recent","title":"Gym","due":now-60.0}]};
+        assert_eq!(Due::untold(&s, now), [("recent".to_string(), now-60.0)]);
     }
 
     #[test]

@@ -53,7 +53,7 @@ impl AgentHealth {
         }
         let cues: Vec<ui::HealthCue> = match status {
             // Never a recovery claim without a successful turn since the fault (E6.6). An idle Pi that has not answered
-            // yet (no turn can succeed until the user speaks, E1.16) ends the held restart or review cue without an "OK".
+            // yet (no turn can succeed until Toby speaks, E1.16) ends the held restart or review cue without an "OK".
             agent::Status::Idle if self.unproven => self.health.clear(KEY).into_iter().collect(),
             agent::Status::Working if self.unproven => vec![],
             agent::Status::Idle | agent::Status::Working => self
@@ -72,7 +72,7 @@ impl AgentHealth {
                 .dropped(KEY, part, reason)
                 .into_iter()
                 .collect(),
-            // An interrupted reply is decided by the restart's session check (agent::Bridge::recover_receipts); the user
+            // An interrupted reply is decided by the restart's session check (agent::Bridge::recover_receipts); Toby
             // is asked only if recovery itself keeps failing, or when no restart is under way to decide it.
             agent::Status::NeedsReconciliation(_) if failures <= 3 && self.restarting => self
                 .health
@@ -192,7 +192,7 @@ mod tests {
     }
 
     /// Crash → restart → Idle: the held "Restarting the agent…" cue clears, and "Agent OK" waits for a turn that
-    /// settles successfully (E6.6, E1.16: no turn can succeed until the user speaks).
+    /// settles successfully (E6.6, E1.16: no turn can succeed until Toby speaks).
     #[test]
     fn a_held_restart_cue_clears_when_the_new_pi_idles_without_an_ok() {
         let settings = live();

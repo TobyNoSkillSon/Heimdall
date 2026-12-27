@@ -1,5 +1,5 @@
-//! Instant acknowledgements: when d1 sends the user's line to the agent, Heimdall says a short line in
-//! Jarvis's voice ("On it.", "Will do.") once the user is quiet (the app's `ack_delay_ms`), before the agent has answered. The lines are compiled in
+//! Instant acknowledgements: when d1 sends Toby's line to the agent, Heimdall says a short line in
+//! Jarvis's voice ("On it.", "Will do.") once Toby is quiet (the app's `ack_delay_ms`), before the agent has answered. The lines are compiled in
 //! as `acks.json`, written by `lab/acks-1024/make_acks.py`. English only (the Polish takes "sound
 //! so weird, especially with the accent"): a Polish turn finds no line in its language and gets no ack, never an
 //! English one; a decider's Polish line is unknown and plays nothing either.
@@ -123,7 +123,7 @@ pub fn takes(ack: &Ack, bank: &BTreeMap<String, Vec<i64>>) -> Vec<i64> {
 
 /// The language to acknowledge a turn in. Polish needs real evidence: a Polish word (Parakeet often writes "Dobra,
 /// odpal build" without any letters), or Polish letters in at least two words; and such words make up at least a
-/// fifth of the turn. One accented word is not enough: ASR heard "Halló Morgan?" (23 Oct). English otherwise.
+/// fifth of the turn. One accented word is not enough: ASR heard "Halló Foster?" (23 Oct). English otherwise.
 pub fn language(text: &str) -> &'static str {
     const LETTERS: &str = "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ";
     const POLISH: &[&str] = &[
@@ -261,7 +261,7 @@ mod tests {
         let acks = catalogue();
         let ids: std::collections::BTreeSet<_> = acks.iter().map(|a| &a.id).collect();
         assert_eq!(ids.len(), acks.len(), "ids are unique");
-        // After the user's ratings (23 Oct 22:25): two plain lines and two deliveries cut.
+        // After Toby's ratings (23 Oct 22:25): two plain lines and two deliveries cut.
         assert_eq!(acks.iter().filter(|a| a.rule_pick()).count(), 30);
         assert_eq!(acks.iter().filter(|a| a.variant_of.is_some()).count(), 18);
         assert_eq!(acks.iter().filter(|a| a.retired()).count(), 10);
@@ -315,7 +315,7 @@ mod tests {
                 assert_eq!(situations.entry(s.id.clone()).or_insert(s.situation.clone()), &s.situation, "{}", s.id);
             }
             if let Some(base) = &a.variant_of {
-                // Its base may be retired (the user cut the plain "Let me take a look." but kept its attentive take).
+                // Its base may be retired (Toby cut the plain "Let me take a look." but kept its attentive take).
                 let b = by_id(base).expect("variant's base exists");
                 assert!(b.variant_of.is_none() && b.text == a.text && b.lang == a.lang && b.pool == a.pool, "{}", a.id);
                 let d = a.delivery.as_ref().expect("a variant has a delivery");
@@ -372,10 +372,10 @@ mod tests {
         assert_eq!(language("Heimdall"), "en");
     }
 
-    /// 23 Oct: ASR wrote "Halló Morgan?" and the ack was "Sprawdzam.". One accented word is not Polish.
+    /// 23 Oct: ASR wrote "Halló Foster?" and the ack was "Sprawdzam.". One accented word is not Polish.
     #[test]
     fn one_accented_word_does_not_make_a_turn_polish() {
-        assert_eq!(language("Halló Morgan?"), "en");
+        assert_eq!(language("Halló Foster?"), "en");
         assert_eq!(language("Halló"), "en");
         assert_eq!(language("Can you ask Łukasz about the build?"), "en");
         for pl in ["Sprawdź pogodę", "co tam słychać", "co tam slychac", "zrób to", "zrob to", "Cześć", "Dzięki!", "Włącz światło"] {
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn choice_keeps_the_language_varies_and_falls_back_to_shared_english_takes() {
-        // Only the reply bank's English takes (as on the user's Mac today): English acks play, Polish ones don't.
+        // Only the reply bank's English takes (as on Toby's Mac today): English acks play, Polish ones don't.
         let mut bank = BTreeMap::new();
         for (line, clip) in [("on_it", 1), ("will_do", 2), ("okay", 3), ("got_it", 4), ("let_me_check", 5)] {
             bank.insert(line.to_string(), vec![clip]);
@@ -437,7 +437,7 @@ mod tests {
         only_special.insert("en_right_away__urgent".to_string(), vec![20]);
         only_special.insert("en_okay".to_string(), vec![21]);
         assert!(choose("en", Pool::Action, &only_special, &[], 0).is_none());
-        // A Polish turn gets no ack, even with last night's Polish takes still in the user's store.
+        // A Polish turn gets no ack, even with last night's Polish takes still in Toby's store.
         bank.insert("pl_sprawdzam".into(), vec![9]);
         for pool in [Pool::Action, Pool::Question, Pool::Look, Pool::Note] {
             assert!(choose("pl", pool, &bank, &[], 0).is_none());

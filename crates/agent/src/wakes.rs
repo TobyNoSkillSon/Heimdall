@@ -1,4 +1,4 @@
-//! Scheduled wakes and the delivery heartbeat (night 21 Oct). The user, 01:38: "You should be able to put a schedule on
+//! Scheduled wakes and the delivery heartbeat (night 21 Oct). Toby, 01:38: "You should be able to put a schedule on
 //! yourself, when to wake yourself up … we should always have a timer in the background that can wake you … When I
 //! tell you 'at seven, do this', you receive that notification later."
 //!
@@ -278,7 +278,7 @@ impl Wakes {
     fn now(&self) -> u64 {
         self.clock.now_ms()
     }
-    // ---- wakes for the user's requests (bug note 2026-11-14T16-58-00) ----
+    // ---- wakes for Toby's requests (bug note 2026-11-14T16-58-00) ----
     /// Call `hook(id, state)` when a wake is delivered to the agent or cancelled: the app clears the Scheduled item a
     /// wake carrying the user's request made (`islands::wake_items`).
     pub fn on_settled(&self, hook: SettledHook) {
@@ -290,11 +290,11 @@ impl Wakes {
             hook(id, state);
         }
     }
-    /// A wake's state (`pending`, `sent`, `delivered`, `cancelled`), `None` when there is no such wake.
+    /// A wake's state (`pending`, `sent`, `delivered`, `rejected`, `cancelled`), `None` when there is no such wake.
     pub fn state(&self, id: &str) -> Result<Option<String>> {
         Ok(self.select("id=?1", [id])?.into_iter().next().map(|w| w.state))
     }
-    // ---- end wakes for the user's requests ----
+    // ---- end wakes for Toby's requests ----
     /// Schedule a wake once per `operation`: a replay returns the same wake; the same operation with another
     /// request is a `REPLAY_CONFLICT`. Returns the wake and the one-line confirmation.
     pub fn schedule(&self, operation: &str, when: &When, message: &str, source: Source) -> Result<(Wake, String)> {
@@ -359,6 +359,7 @@ impl Wakes {
                 repeat_phrase(wake.repeat_ms)
             ),
             "cancelled" => format!("Wake {} was cancelled.", wake.id),
+            "rejected" => format!("Wake {} failed because the agent rejected both notice lengths.", wake.id),
             _ => format!("Wake {} already fired at {}.", wake.id, label(wake.due_ms, now, self.zone.as_ref())),
         };
         Ok((wake, line))
@@ -439,6 +440,7 @@ impl Wakes {
         let at = label(wake.due_ms, self.now(), self.zone.as_ref());
         Ok(match wake.state.as_str() {
             "cancelled" => format!("Wake {id} for {at} cancelled."),
+            "rejected" => format!("Wake {id} failed because the agent rejected both notice lengths."),
             _ => format!("Wake {id} already fired at {at}; nothing to cancel."),
         })
     }
@@ -452,12 +454,14 @@ impl Wakes {
         } else {
             format!("Scheduled wake {}: you set it at {set} for {due}", w.id)
         };
-        let late = if late { format!(". Late: it came due while Heimdall or the agent was off; it is now {}", z.local(now).format("%H:%M")) } else { String::new() };
-        let tail = if w.source == "cli" { "Its message" } else { "Your note, your own instruction to act on now" };
+        let late_notice = if late { format!(". Late: it came due while Heimdall or the agent was off; it is now {}", z.local(now).format("%H:%M")) } else { String::new() };
+        let tail = if w.source == "cli" { "Its message" }
+            else if late { "Check this occurrence first. Skip completed work and follow any active run. Your note" }
+            else { "Your note, your own instruction to act on now" };
         let next = self.select("operation=?1", [repeat_operation(&w.id)]).ok().and_then(|v| v.into_iter().next())
             .map(|n| format!(" It repeats{}: the next is {} at {} (cancel_wake {} stops it).", repeat_phrase(w.repeat_ms).trim_start_matches(", repeating"), n.id, label(n.due_ms, now, z), n.id))
             .unwrap_or_default();
-        format!("{head}{late}.{next}\n{tail}: {}", w.message)
+        format!("{head}{late_notice}.{next}\n{tail}: {}", w.message)
     }
     /// One heartbeat pass (see the module comment). Blocking: the outbox drain waits for the agent's acknowledgement.
     pub fn pass(&self, actions: &Actions, permit: &DeliveryPermit) -> Result<Pass> {
@@ -522,7 +526,17 @@ impl Wakes {
         }
         // 4. Bookkeeping: delivered wakes, stuck notices.
         for w in &sent {
-            if matches!(actions.outbox_state(&outbox_id(&w.id))?, Some((1 | -2, _))) {
+            let id = outbox_id(&w.id);
+            let state = actions.outbox_state(&id)?;
+            if matches!(state, Some((-2, _))) {
+                let changed = self.db.lock().unwrap().execute(
+                    "UPDATE wakes SET state='rejected',done_ms=?2 WHERE id=?1 AND state='sent'",
+                    params![w.id, now as i64],
+                )?;
+                if changed == 1 {
+                    eprintln!("Scheduled wake {} failed: the agent rejected both notice lengths.", w.id);
+                }
+            } else if matches!(state, Some((1, _))) {
                 let done = self.db.lock().unwrap().execute("UPDATE wakes SET state='delivered',done_ms=?2 WHERE id=?1 AND state='sent'", params![w.id, now as i64])?;
                 if done == 1 {
                     eprintln!("Scheduled wake {} delivered to the agent.", w.id);
@@ -536,7 +550,7 @@ impl Wakes {
         seen.retain(|id, (first, stuck)| {
             let still = undelivered.contains(id);
             if !still && *stuck {
-                eprintln!("Heartbeat: notice {id} delivered after {}.", span(now.saturating_sub(*first)));
+                eprintln!("Heartbeat: notice {id} left the retry queue after {}.", span(now.saturating_sub(*first)));
             }
             still
         });
@@ -565,16 +579,23 @@ impl Wakes {
     }
     /// How long the heartbeat sleeps: until the next future wake, at most `TICK_MS`.
     pub fn next_wait_ms(&self) -> u64 {
+        self.wait_after_scan_ms(false)
+    }
+
+    // A due time can cross between the pass's SELECT and this query. After
+    // a successful scan that row needs a prompt pass. While off or retrying,
+    // skip overdue rows here so they cannot defeat the sleep or backoff.
+    fn wait_after_scan_ms(&self, scanned: bool) -> u64 {
         let tick = self.tick_ms.load(std::sync::atomic::Ordering::Relaxed);
         let now = self.now();
         let next: Option<i64> = self
             .db
             .lock()
             .unwrap()
-            .query_row("SELECT min(due_ms) FROM wakes WHERE state='pending' AND due_ms>?", [now as i64], |r| r.get(0))
+            .query_row("SELECT min(due_ms) FROM wakes WHERE state='pending' AND due_ms>?", [if scanned { -1 } else { now as i64 }], |r| r.get(0))
             .ok()
             .flatten();
-        next.map_or(tick, |due| (due as u64 - now).min(tick))
+        next.map_or(tick, |due| (due as u64).saturating_sub(now).min(tick))
     }
     /// The heartbeat: a pass now, then at each due time or every `TICK_MS`, and at once after a schedule or cancel.
     /// Passes run only while the agent is on (a permit exists); a wake due while it is off fires, late, once it is on.
@@ -588,6 +609,7 @@ impl Wakes {
             }
             let epoch = READY_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
             let mut failed = false;
+            let mut scanned = false;
             if let Ok(permit) = gate.permit() {
                 let (this, actions) = (self.clone(), actions.clone());
                 let pass = tokio::task::spawn_blocking(move || this.pass(&actions, &permit));
@@ -598,7 +620,10 @@ impl Wakes {
                     result = pass => result,
                 };
                 match result {
-                    Ok(Ok(pass)) => failed = pass.error.is_some(),
+                    Ok(Ok(pass)) => {
+                        failed = pass.error.is_some();
+                        scanned = !failed;
+                    }
                     Ok(Err(e)) => {
                         failed = true;
                         let line = format!("{e:#}");
@@ -620,7 +645,7 @@ impl Wakes {
             if READY_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
                 continue;
             }
-            let next = self.next_wait_ms();
+            let next = self.wait_after_scan_ms(scanned);
             let wait = std::time::Duration::from_millis(retry.map_or(next, |r| r.min(next)).max(50));
             tokio::select! {
                 biased;
@@ -806,12 +831,18 @@ mod tests {
         got: Mutex<Vec<(String, String)>>,
         known: Mutex<std::collections::HashSet<String>>,
         fail: AtomicUsize,
+        reject: AtomicUsize,
+        attempts: AtomicUsize,
     }
     impl ActionSink for Agent {
         fn notice(&self, _: &Notice, _: &DeliveryPermit) -> Result<()> { Ok(()) }
         fn question(&self, _: &Question, _: &DeliveryPermit) -> Result<()> { Ok(()) }
         fn question_closed(&self, _: &str, _: &str, _: &DeliveryPermit) -> Result<()> { Ok(()) }
         fn deliver(&self, id: &str, text: &str, _: &DeliveryPermit) -> Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.reject.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(crate::MessageRejected.into());
+            }
             if self.fail.load(Ordering::SeqCst) > 0 {
                 self.fail.fetch_sub(1, Ordering::SeqCst);
                 bail!("Agent notice was not durably acknowledged");
@@ -873,6 +904,59 @@ mod tests {
         let long = "x".repeat(MESSAGE_CHARS + 1);
         let e = a.wakes.schedule("op-l", &When::In { ms: 60_000 }, &long, Source::Agent).unwrap_err().to_string();
         assert!(e.contains("the limit is 8000") && e.contains("in a file"), "{e}");
+    }
+
+    #[test]
+    fn only_an_accepted_wake_settles_even_after_restart() -> Result<()> {
+        for rejected in [1, 2] {
+            let d = tempfile::tempdir()?;
+            let clock = SimClock::at(utc(2026, 10, 20, 23, 52));
+            let agent = Arc::new(Agent::default());
+            agent.reject.store(rejected, Ordering::SeqCst);
+            let a = app(d.path(), &clock, &agent);
+            let (_g, p) = gate();
+            let settled = Arc::new(Mutex::new(Vec::new()));
+            let calls = settled.clone();
+            a.wakes.on_settled(Arc::new(move |_, state| calls.lock().unwrap().push(state.to_owned())));
+            let (w, _) = a.wakes.schedule_repeating("repeat", &When::In { ms: 1 }, &"x".repeat(2000), Source::Agent, 900_000)?;
+            clock.advance(1);
+            let pass = a.wakes.pass(&a.actions, &p)?;
+            if rejected == 2 {
+                assert!(pass.delivered.is_empty());
+                assert!(settled.lock().unwrap().is_empty());
+                assert!(agent.got.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(pass.delivered, [w.id.clone()]);
+                assert_eq!(*settled.lock().unwrap(), ["delivered"]);
+                assert_eq!(agent.got.lock().unwrap().len(), 1);
+            }
+            drop(a);
+            let reopened = app(d.path(), &clock, &agent);
+            assert_eq!(reopened.wakes.pass(&reopened.actions, &p)?, Pass::default());
+            assert_eq!(reopened.wakes.state(&w.id)?.as_deref(), Some(if rejected == 2 { "rejected" } else { "delivered" }));
+            assert_eq!(reopened.wakes.pending()?.len(), 1);
+            assert_eq!(agent.attempts.load(Ordering::SeqCst), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wake_becoming_due_between_claim_and_sleep_does_not_wait_a_tick() {
+        let d = tempfile::tempdir().unwrap();
+        let clock = SimClock::at(utc(2026, 10, 20, 23, 52));
+        let agent = Arc::new(Agent::default());
+        let a = app(d.path(), &clock, &agent);
+        let (_g, p) = gate();
+        a.wakes.schedule("near", &When::In { ms: 1 }, "near", Source::Agent).unwrap();
+        a.wakes.schedule("far", &When::In { ms: 8001 }, "far", Source::Agent).unwrap();
+        assert_eq!(a.wakes.pass(&a.actions, &p).unwrap(), Pass::default());
+        clock.advance(1);
+        assert_eq!(a.wakes.wait_after_scan_ms(true), 0);
+        assert_eq!(a.wakes.wait_after_scan_ms(false), 8000);
+        clock.advance(1);
+        assert_eq!(a.wakes.wait_after_scan_ms(true), 0);
+        assert_eq!(a.wakes.pass(&a.actions, &p).unwrap().fired.len(), 1);
+        assert_eq!(a.wakes.wait_after_scan_ms(true), 7999);
     }
 
     #[test]
@@ -947,10 +1031,10 @@ mod tests {
         assert_eq!(a.wakes.cancel(&w2.id).unwrap(), format!("Wake {} already fired at 01:54; nothing to cancel.", w2.id));
         let got = agent.got.lock().unwrap().clone();
         assert_eq!(got.len(), 1, "the cancelled wake never fires");
-        assert!(got[0].1.starts_with(&format!("Scheduled message {} from a local agent (not the user), set at 01:52 for 01:54. Late: it came due", w2.id)), "{}", got[0].1);
+        assert!(got[0].1.starts_with(&format!("Scheduled message {} from a local agent (not Toby), set at 01:52 for 01:54. Late: it came due", w2.id)), "{}", got[0].1);
     }
 
-    // ---- wakes for the user's requests (bug note 2026-11-14T16-58-00) ----
+    // ---- wakes for Toby's requests (bug note 2026-11-14T16-58-00) ----
     #[test]
     fn the_settled_hook_hears_each_delivery_and_cancel_once() {
         let d = tempfile::tempdir().unwrap();
@@ -973,7 +1057,7 @@ mod tests {
         assert_eq!(a.wakes.state(&w1.id).unwrap().as_deref(), Some("delivered"));
         assert_eq!(a.wakes.state("wake-nope").unwrap(), None);
     }
-    // ---- end wakes for the user's requests ----
+    // ---- end wakes for Toby's requests ----
 
     #[test]
     fn a_wake_due_while_heimdall_was_down_arrives_once_at_startup_marked_late() {
@@ -983,7 +1067,7 @@ mod tests {
         let (_g, p) = gate();
         let id = {
             let a = app(d.path(), &clock, &agent);
-            a.wakes.schedule("op", &hm(7, 0), "Tell the user the build is ready", Source::Agent).unwrap().0.id
+            a.wakes.schedule("op", &hm(7, 0), "Tell Toby the build is ready", Source::Agent).unwrap().0.id
         }; // Heimdall quits.
         clock.set(utc(2026, 10, 21, 6, 13)); // starts again at 08:13
         let a = app(d.path(), &clock, &agent);
@@ -992,6 +1076,8 @@ mod tests {
         let got = agent.got.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
         assert!(got[0].1.contains("you set it at 01:52 for 07:00. Late: it came due while Heimdall or the agent was off; it is now"), "{}", got[0].1);
+        assert!(got[0].1.ends_with("Skip completed work and follow any active run. Your note: Tell Toby the build is ready"));
+        assert!(!got[0].1.contains("instruction to act on now"));
         drop(a);
         // Another restart: never again.
         for _ in 0..2 {
@@ -1131,7 +1217,7 @@ mod tests {
         assert_eq!(got.len(), 40, "every wake once");
         let ids: std::collections::HashSet<_> = got.iter().map(|g| g.0.clone()).collect();
         assert_eq!(ids.len(), 40);
-        assert!(got.iter().all(|g| g.1.contains("from a local agent (not the user)")));
+        assert!(got.iter().all(|g| g.1.contains("from a local agent (not Toby)")));
         // Bad command lines say what is wrong in one line.
         let bad = |args: &[&str]| cli(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), || Ok(data.clone())).unwrap_err().to_string();
         assert!(bad(&["--message", "x"]).starts_with("give --in or --at"));
@@ -1213,7 +1299,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap().unwrap();
     }
 
-    /// The agent's side (`Bridge::notice`): after a start, before the user speaks, a T3 update is only context (E4.3)
+    /// The agent's side (`Bridge::notice`): after a start, before Toby speaks, a T3 update is only context (E4.3)
     /// but a scheduled wake starts a turn; the same wake id twice is one delivery; one that waits behind a turn longer
     /// than the 30-minute context window still starts a turn.
     #[test]
@@ -1221,7 +1307,7 @@ mod tests {
         use crate::sim::{fake_pi::Step, Sim, EVENING_MS, MIN};
         let mut sim = Sim::new(EVENING_MS);
         sim.restart(None);
-        assert!(sim.bridge.awaiting_owner());
+        assert!(sim.bridge.awaiting_toby());
         sim.advance(MIN);
         sim.notice("t3:mcp:w:r:done", "T3 update:\n- 'w' (yours) completed: Worker w run r completed.");
         assert!(sim.notice("selfwake:wake-1a2b3c", "Scheduled wake wake-1a2b3c: you set it at 01:52 for 07:00.\nYour note, your own instruction to act on now: check the build"));
@@ -1243,15 +1329,15 @@ mod tests {
         sim.world.lock().unwrap().replies.push_back(vec![Step::Think(10 * MIN)]);
         sim.say("another long job");
         sim.advance(MIN);
-        sim.notice("selfwake:wake-7a8b9c", "Scheduled wake wake-7a8b9c: you set it at 01:52 for 09:00.\nYour note, your own instruction to act on now: tell the user the result");
+        sim.notice("selfwake:wake-7a8b9c", "Scheduled wake wake-7a8b9c: you set it at 01:52 for 09:00.\nYour note, your own instruction to act on now: tell Toby the result");
         sim.restart(None);
         sim.advance(MIN);
         sim.settle();
-        assert_eq!(carrying(&sim, "tell the user the result"), 1, "{:#?}", sim.wakes());
+        assert_eq!(carrying(&sim, "tell Toby the result"), 1, "{:#?}", sim.wakes());
         sim.restart(None);
         sim.advance(MIN);
         sim.settle();
-        assert_eq!(carrying(&sim, "tell the user the result"), 1);
+        assert_eq!(carrying(&sim, "tell Toby the result"), 1);
         sim.check_global();
     }
 

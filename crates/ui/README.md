@@ -61,9 +61,12 @@ ui::run(ui::Options::default(), move |action| { /* UiAction, on the main thread 
 - The menu stays open for every setting. Tiles and Launch at Login are views that take their own clicks
   (`mac/controls.rs`); submenu radio and checkbox rows use the whole row as the click target. Rows that open a window
   or Finder, and Quit, close the menu.
-- Menu sync (`mac/mod.rs`, `mac/menu.rs`): while the menu is closed nothing syncs and `menu_stale` is set; the next open
-  rebuilds it (`menuNeedsUpdate:`), or syncs it in `menuWillOpen:` if the rebuild could not take the state. While it is
-  open, a state change syncs rows in place. A model added or removed shows at once in Agent ▸ Model (only the rows
+- Menu sync (`mac/mod.rs`, `mac/menu.rs`): while the menu is closed nothing syncs and a change of values marks nothing;
+  every open syncs its rows in place (`menuNeedsUpdate:`, or `menuWillOpen:` if that could not take the state). An open
+  rebuilds only when `menu_stale` is set (Friends, the voice rows, a picker or Engine/Decider rows laid again, or what
+  an open left behind: an unconfirmed pick, an armed trash, a search's filter) or the device and update lists differ
+  from the build (`menu::ListShape`); a close that leaves either builds it 600 ms later. While it is open, a state
+  change syncs rows in place. A model added or removed shows at once in Agent ▸ Model (only the rows
   above Providers are laid again, so an open picker stays open) and in Background Tasks ▸ Model; a provider connected
   while open appears on the next open.
 - Optimistic state: tiles, App Audio checkboxes, Launch at Login, voice rows and Name & Icon change at the click; the

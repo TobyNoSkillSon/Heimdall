@@ -1,4 +1,4 @@
-//! Replies never put AirPods into call mode (the user confirmed this on 23 Oct, and it must stay so). macOS switches a
+//! Replies never put AirPods into call mode (Toby confirmed this on 23 Oct, and it must stay so). macOS switches a
 //! Bluetooth headset to hands-free (24 kHz, call quality, other audio silenced) when a process records from it or runs
 //! Apple voice processing on it. Heimdall's voice is a plain cpal output stream on the default output device: this
 //! guard fails if any speak source starts reading an input or creates a voice-processing unit. (Capture owns the

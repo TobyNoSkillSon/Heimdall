@@ -47,7 +47,7 @@ pub struct Model {
 }
 impl Model {
     pub fn quant(&self, quant: &str) -> Option<&Quant> { self.quants.iter().find(|q| q.quant == quant) }
-    /// The precision the user chose (`choice`), else the default when he chose none or one no longer offered.
+    /// The precision Toby chose (`choice`), else the default when he chose none or one no longer offered.
     pub fn chosen(&self, choice: Option<&str>) -> &Quant {
         choice.and_then(|c| self.quant(c)).or_else(|| self.quant(&self.quant)).unwrap_or(&self.quants[0])
     }
@@ -130,7 +130,7 @@ impl Config {
         Ok(config)
     }
     /// The configuration the app runs: `<data>/splash/engine.json` when it is valid, else the bundled default.
-    /// The second value says why an override was set aside (for the log); Heimdall never asks the user to edit it.
+    /// The second value says why an override was set aside (for the log); Heimdall never asks Toby to edit it.
     pub fn effective(data: &Path) -> (Self, Option<String>) {
         match Self::load(data) {
             Ok(config) => (config, None),
@@ -831,7 +831,7 @@ impl Worker {
             Ok(())
         })();
         if let Err(e) = logged { eprintln!("Could not save inference engine error: {e:#}"); }
-        // The reason shows in the menu's Engine section ("failed, with the reason visible"), the
+        // The reason shows in the menu's Engine section (Toby, 30 Oct: "failed, with the reason visible"), the
         // error's own words, short.
         self.publish(EngineState::Error(failure_reason(&error)), None, None);
         if let Some(cue) = self.health.problem(

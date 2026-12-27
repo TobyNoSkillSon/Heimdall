@@ -1,8 +1,8 @@
 //! Night pass 3 follow-up (21 Oct, pi-exit): the result of a task Heimdall started wakes the agent, also right after
-//! a start while the user has not spoken, and survives a restart once (after a rebuild and restart
+//! a start while Toby has not spoken, and survives a restart once (after a rebuild and restart
 //! the agent keeps receiving its tasks' completion notices, none lost or duplicated). At 04:00:52 the night-pass
 //! task's result arrived 29 minutes after the install's start and became context: nobody was woken. Every other
-//! notice keeps E4.3: T3 updates for threads Heimdall did not start stay context until the user speaks.
+//! notice keeps E4.3: T3 updates for threads Heimdall did not start stay context until Toby speaks.
 use super::*;
 
 const RESULT: &str = "terminal:mcp:night:run-25:completed";
@@ -12,19 +12,19 @@ fn result_wakes(sim: &Sim) -> Vec<Input> {
     sim.wakes().into_iter().filter(|i| i.text.contains(&format!("[Heimdall notice: {RESULT}]"))).collect()
 }
 
-/// R1: a task's result after a start, the user silent: exactly one turn, and it does not count as the user addressing
+/// R1: a task's result after a start, Toby silent: exactly one turn, and it does not count as Toby addressing
 /// Heimdall (other notices still wait for him). The same id again (the heartbeat's repeat) adds nothing.
 #[test]
-fn r1_a_task_result_after_a_start_wakes_once_while_owner_is_silent() {
+fn r1_a_task_result_after_a_start_wakes_once_while_toby_is_silent() {
     let mut sim = Sim::new(EVENING_MS);
     let start = sim.now();
     sim.advance(29 * MIN);
-    assert!(sim.bridge.awaiting_owner());
+    assert!(sim.bridge.awaiting_toby());
     assert!(sim.notice(RESULT, RESULT_TEXT));
     sim.settle();
     assert_eq!(result_wakes(&sim).len(), 1, "{:#?}", sim.inputs());
     assert_eq!(sim.turns_between(start, sim.now() + 1), 1);
-    assert!(sim.bridge.awaiting_owner(), "a task's result is not User addressing Heimdall");
+    assert!(sim.bridge.awaiting_toby(), "a task's result is not Toby addressing Heimdall");
     assert!(!sim.notice(RESULT, RESULT_TEXT), "the same result again is a duplicate");
     sim.advance(MIN);
     sim.settle();
@@ -80,7 +80,7 @@ fn r3_a_task_result_queued_by_an_older_build_still_wakes_after_the_restart() {
 }
 
 /// R4 (E4.3 kept): after a start, T3 updates for threads Heimdall did not start, the legacy observer's lines and a
-/// question stay out of turns until the user speaks; updates are context.
+/// question stay out of turns until Toby speaks; updates are context.
 #[test]
 fn r4_other_t3_updates_after_a_start_stay_context() {
     let mut sim = Sim::new(EVENING_MS);
@@ -140,7 +140,7 @@ fn r6_a_result_coalesced_into_an_update_survives_a_restart_once() {
     sim.check_global();
 }
 
-/// R7 (bug note 2026-10-28T02-20-08): after a start an approval waits for the user (E4.3); its run's result arriving
+/// R7 (bug note 2026-10-28T02-20-08): after a start an approval waits for Toby (E4.3); its run's result arriving
 /// first withdraws it, so his next words never bring an approval for a run that is over. Another run's approval
 /// still waits for him and goes out.
 #[test]
@@ -149,10 +149,10 @@ fn r7_a_runs_result_withdraws_its_approval_still_waiting_after_a_start() {
     sim.advance(MIN);
     let stale = "approval:mcp:manual:run:thread:mcp%3Amanual:ordinal:4";
     let live = "approval:mcp:other:run:thread:mcp%3Aother:ordinal:2";
-    assert!(sim.notice(stale, "Task 'Manual' (mcp:manual) waits for an approval in T3; only User can give it there."));
-    assert!(sim.notice(live, "Task 'Other' (mcp:other) waits for an approval in T3; only User can give it there."));
+    assert!(sim.notice(stale, "Task 'Manual' (mcp:manual) waits for an approval in T3; only Toby can give it there."));
+    assert!(sim.notice(live, "Task 'Other' (mcp:other) waits for an approval in T3; only Toby can give it there."));
     sim.settle();
-    assert!(sim.bridge.awaiting_owner());
+    assert!(sim.bridge.awaiting_toby());
     assert!(sim.notice("terminal:mcp:manual:run:thread:mcp%3Amanual:ordinal:4:completed", "Task 'Manual' (mcp:manual) completed. Final reply:\n\nDone."));
     sim.settle();
     sim.advance(MIN);
@@ -169,7 +169,7 @@ fn r7_a_runs_result_withdraws_its_approval_still_waiting_after_a_start() {
     let mut sim = Sim::new(EVENING_MS);
     sim.advance(MIN);
     let stale = "approval:mcp:wizard:run:thread:mcp%3Awizard:ordinal:3";
-    assert!(sim.notice(stale, "Task 'Wizard' (mcp:wizard) waits for an approval in T3; only User can give it there."));
+    assert!(sim.notice(stale, "Task 'Wizard' (mcp:wizard) waits for an approval in T3; only Toby can give it there."));
     sim.settle();
     assert!(sim.notice("terminal:mcp:wizard:run:thread:mcp%3Awizard:ordinal:3:failed:auth", "Task 'Wizard' (mcp:wizard) failed: It failed on its provider's sign-in."));
     sim.settle();
@@ -178,5 +178,38 @@ fn r7_a_runs_result_withdraws_its_approval_still_waiting_after_a_start() {
     sim.advance(MIN);
     sim.settle();
     assert!(!sim.inputs().iter().any(|i| i.text.contains(&format!("[Heimdall notice: {stale}]"))), "{:#?}", sim.inputs());
+    sim.check_global();
+}
+
+/// R8 (Toby, 15 Dec 2026: "Workers that we've started, when they finish, you Fucking tell me about it."): the 24-hour
+/// repeat check never drops a result of another run or another worker that happens to share its words (a crewmate's
+/// "Done." for two assignments, two nightly checks). Its own `:again` resend with the same words is still a duplicate,
+/// and other notices keep the words check.
+#[test]
+fn r8_a_result_is_never_dropped_as_the_repeat_of_another_milestone() {
+    let mut sim = Sim::new(EVENING_MS);
+    sim.advance(MIN);
+    let words = "Task 'Crew · Neon' (mcp:neon) completed. Final reply:\n\nDone.";
+    let first = "terminal:mcp:neon:run-1:completed";
+    let second = "terminal:mcp:neon:run-2:completed";
+    assert!(sim.notice(first, words));
+    sim.settle();
+    sim.advance(MIN);
+    assert!(sim.notice(second, words), "another run's result with the same words is news");
+    sim.settle();
+    let woke = |sim: &Sim, id: &str| sim.wakes().iter().filter(|i| i.text.contains(&format!("[Heimdall notice: {id}]"))).count();
+    assert_eq!((woke(&sim, first), woke(&sim, second)), (1, 1), "{:#?}", sim.inputs());
+    sim.advance(MIN);
+    assert!(!sim.notice(&format!("{second}:again"), words), "its own resend is the same milestone");
+    sim.settle();
+    assert!(!sim.inputs().iter().any(|i| i.text.contains(&format!("[Heimdall notice: {second}:again]"))), "{:#?}", sim.inputs());
+    // Another worker's result with the same words is news too.
+    let phone = "terminal:mcp:phone:run-9:completed";
+    assert!(sim.notice(phone, words));
+    sim.settle();
+    assert_eq!(woke(&sim, phone), 1, "{:#?}", sim.inputs());
+    // Other notices keep the words check.
+    assert!(sim.notice("t3:mcp:w:r1:done", "T3 update:\n- 'w' (yours) completed."));
+    assert!(!sim.notice("t3:mcp:w:r2:done", "T3 update:\n- 'w' (yours) completed."));
     sim.check_global();
 }

@@ -8,7 +8,7 @@ fn observation(n: u64) -> Observation {
         id: format!("event-{n}"),
         timestamp_ms: n,
         source: "mic:headset".into(),
-        speaker: "User".into(),
+        speaker: "Toby".into(),
         language: "pl".into(),
         text: format!("Spójrz na to. [screenshot selected] sentence-{n}."),
     }
@@ -695,12 +695,12 @@ async fn asynchronous_wake_keeps_its_observation_ceiling_through_queue_merge_and
     let mut b=Bridge::open(adapter(),&spool).unwrap();
     b.status=Status::WaitingEngine;
     for n in 1..=3 {b.observe(observation(n)).await.unwrap();}
-    b.wake_keyed_through(Some("first"),"respond",&[],false,None,Some("event-1"),agent::Speaker::Owner).await.unwrap();
+    b.wake_keyed_through(Some("first"),"respond",&[],false,None,Some("event-1"),agent::Speaker::Toby).await.unwrap();
     let queued=b.last_queued().unwrap().unwrap();
     let text=queued["message"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("sentence-1.") && !text.contains("sentence-2."));
     assert_eq!(queued["observation_ids"], json!(["event-1"]));
-    b.wake_keyed_through(Some("second"),"respond",&[],false,None,Some("event-2"),agent::Speaker::Owner).await.unwrap();
+    b.wake_keyed_through(Some("second"),"respond",&[],false,None,Some("event-2"),agent::Speaker::Toby).await.unwrap();
     assert_eq!(b.queued_count().unwrap(),1);drop(b);
     let mut b=Bridge::open(adapter(),&spool).unwrap();b.engine_ready();b.flush_queued().await.unwrap();
     let text=b.harness.sent[0]["message"]["content"][0]["text"].as_str().unwrap();
@@ -712,11 +712,11 @@ async fn asynchronous_wake_keeps_its_observation_ceiling_through_queue_merge_and
 fn compact_rendering_preserves_words_and_screenshot_markers() {
     let mut o = observation(1);
     o.text = "Dobra, zobacz to [screenshot 14:02:40 attached]".into();
-    assert_eq!(o.labelled(), "[Mic · User] Dobra, zobacz to [screenshot 14:02:40 attached]");
-    o.source = "Discord".into(); o.speaker = "Dave".into();
-    assert_eq!(o.labelled(), "[Discord · Dave] Dobra, zobacz to [screenshot 14:02:40 attached]");
-    o.speaker="Call".into();o.text="Dave: first sentence\nAda: second sentence".into();
-    assert_eq!(o.labelled(), "[Discord · Dave] first sentence\n[Discord · Ada] second sentence");
+    assert_eq!(o.labelled(), "[Mic · Toby] Dobra, zobacz to [screenshot 14:02:40 attached]");
+    o.source = "Discord".into(); o.speaker = "Kuba".into();
+    assert_eq!(o.labelled(), "[Discord · Kuba] Dobra, zobacz to [screenshot 14:02:40 attached]");
+    o.speaker="Call".into();o.text="Kuba: first sentence\nAda: second sentence".into();
+    assert_eq!(o.labelled(), "[Discord · Kuba] first sentence\n[Discord · Ada] second sentence");
 }
 
 #[tokio::test]
@@ -728,22 +728,22 @@ async fn durable_metadata_owns_exact_batch_and_legacy_queue_upgrade() {
         let append = &b.harness.log[0]["would_send"];
         assert_eq!(append["observation_ids"], json!(["event-1"]));
         let text = append["message"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("Observation:\n[") && text.contains(" Mic · User] "), "{text}");
+        assert!(text.starts_with("Observation:\n[") && text.contains(" Mic · Toby] "), "{text}");
     }
     // A previous build stored the verbose labelled observation. The upgrade
     // reads it without changing the archived source record or dedupe key.
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute("UPDATE observations SET supplied=0,text=?1", ["event=event-1 timestamp_ms=1 source=\"mic:headset\" speaker=\"User\" lang=pl: old words [screenshot 14:02:40 attached]"]).unwrap();
+    db.execute("UPDATE observations SET supplied=0,text=?1", ["event=event-1 timestamp_ms=1 source=\"mic:headset\" speaker=\"Toby\" lang=pl: old words [screenshot 14:02:40 attached]"]).unwrap();
     drop(db);
     let mut b = Bridge::dry_run(&path).unwrap();
     b.observe(observation(1)).await.unwrap(); // same id stays deduplicated
     b.observe(observation(2)).await.unwrap();
-    let id = b.wake_keyed_through(Some("wake"), "answer", &[], false, None, Some("event-1"), agent::Speaker::Owner).await.unwrap().unwrap();
+    let id = b.wake_keyed_through(Some("wake"), "answer", &[], false, None, Some("event-1"), agent::Speaker::Toby).await.unwrap().unwrap();
     let wire = &b.harness.log.last().unwrap()["would_send"];
     assert_eq!(wire["observation_ids"], json!(["event-1"]));
     let text = wire["message"]["content"][0]["text"].as_str().unwrap();
-    // Each line carries the clock time it was heard (root cause 4): `[HH:MM:SS Mic · User] …`.
-    assert!(text.starts_with("Transcript:\n[") && text.contains(" Mic · User] old words [screenshot 14:02:40 attached]"), "{text}");
+    // Each line carries the clock time it was heard (root cause 4): `[HH:MM:SS Mic · Toby] …`.
+    assert!(text.starts_with("Transcript:\n[") && text.contains(" Mic · Toby] old words [screenshot 14:02:40 attached]"), "{text}");
     assert!(!text.contains("event=") && !text.contains("timestamp_ms=") && !text.contains("lang=") && !text.contains("sentence-2."));
     // Durable receipts still settle the delivery id, never an observation id.
     let session = dir.path().join("session.jsonl");
@@ -948,7 +948,7 @@ async fn legacy_completed_append_backfills_context_ownership_without_repeating_t
     let dir=tempfile::tempdir().unwrap();let path=dir.path().join("legacy.sqlite");
     let db=rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("CREATE TABLE observations(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,text TEXT NOT NULL); CREATE TABLE deliveries(id TEXT PRIMARY KEY,wire TEXT NOT NULL,query INTEGER NOT NULL,last_seq INTEGER NOT NULL,state TEXT NOT NULL)").unwrap();
-    let line="event=old timestamp_ms=1 source=\"Mic\" speaker=\"User\" lang=en: already heard";
+    let line="event=old timestamp_ms=1 source=\"Mic\" speaker=\"Toby\" lang=en: already heard";
     db.execute("INSERT INTO observations(id,text) VALUES('old',?1)",[line]).unwrap();
     let mut wire=message("append",&format!("Captured observation (data only):\n{line}"),&[],false,false).unwrap();wire.as_object_mut().unwrap().remove("observation_ids");
     db.execute("INSERT INTO deliveries VALUES('append',?1,0,0,'completed')",[wire.to_string()]).unwrap();drop(db);
@@ -984,7 +984,7 @@ fn failed(id: &str, text: &str) -> Event {
 }
 
 /// 18 Oct 13:51: a provider 400 (thinking signature after a mid-turn compaction) before any tool ran put the wake
-/// into review and blocked every later wake until the user clicked. A failure with no effects is resent once by itself
+/// into review and blocked every later wake until Toby clicked. A failure with no effects is resent once by itself
 /// in the same process; a second failure ends it, and its speech rides the next wake. Nothing waits for a click.
 /// (Across a start it is never resent: `recovery_resolves_every_interrupted_wake_from_the_session_file`.)
 const SIGNATURE_400: &str = "400 invalid_request_error: messages.3.content.0: Invalid `signature` in `thinking` block";
@@ -1019,7 +1019,7 @@ async fn failed_turn_without_effects_retries_once_then_hands_speech_to_the_next_
 }
 
 /// E10.2 / S58: a provider 400 a resend cannot fix ("image exceeds 5 MB") fails the turn once, is never resent,
-/// tells the user in words, and its speech rides the next wake once, without the rejected image.
+/// tells Toby in words, and its speech rides the next wake once, without the rejected image.
 #[tokio::test]
 async fn provider_400_is_not_resent_and_its_words_ride_the_next_wake_without_the_image() {
     let dir = tempfile::tempdir().unwrap();
@@ -1115,7 +1115,7 @@ async fn wake_during_uncertainty_queues_and_flushes_after_recovery() {
 }
 
 /// After a crash or app restart the session file decides: a successful receipt completes; a tool that started
-/// settles without replay. 13:35: a wake left from 17 Oct (tools ran, no receipt) blocked the agent until the user
+/// settles without replay. 13:35: a wake left from 17 Oct (tools ran, no receipt) blocked the agent until Toby
 /// clicked. With no sign of any tool the wake is still not resent across a start (E1.14, E4.4, S17 rewrite): it
 /// ends, and its words become the start's history.
 #[tokio::test]
@@ -1166,17 +1166,17 @@ async fn a_wake_says_whether_it_went_waits_merged_or_brought_nothing_new() {
     use agent::WakeOutcome as W;
     let mut b=Bridge::open(SteerSink {sent:vec![],blocked:false,steering:true,fallbacks:vec![]},":memory:").unwrap();
     b.observe(observation(1)).await.unwrap();
-    assert_eq!(b.wake_keyed_outcome(Some("A"),"A",&[],false,None,None,agent::Speaker::Owner).await.unwrap(), W::Delivered("A".into()));
+    assert_eq!(b.wake_keyed_outcome(Some("A"),"A",&[],false,None,None,agent::Speaker::Toby).await.unwrap(), W::Delivered("A".into()));
     b.harness.blocked=true;
     b.observe(observation(2)).await.unwrap();
-    assert_eq!(b.wake_keyed_outcome(Some("B"),"B",&[],false,None,None,agent::Speaker::Owner).await.unwrap(), W::Pending("B".into()), "queued: compaction");
+    assert_eq!(b.wake_keyed_outcome(Some("B"),"B",&[],false,None,None,agent::Speaker::Toby).await.unwrap(), W::Pending("B".into()), "queued: compaction");
     assert_eq!(b.last_queued().unwrap().unwrap()["queue_reason"],"Compaction in progress");
     b.observe(observation(3)).await.unwrap();
-    assert_eq!(b.wake_keyed_outcome(Some("C"),"C",&[],false,None,None,agent::Speaker::Owner).await.unwrap(), W::Pending("B".into()), "merged into the queued wake");
-    assert_eq!(b.wake_keyed_outcome(Some("C"),"again",&[],false,None,None,agent::Speaker::Owner).await.unwrap(), W::NothingNew, "its key was used");
+    assert_eq!(b.wake_keyed_outcome(Some("C"),"C",&[],false,None,None,agent::Speaker::Toby).await.unwrap(), W::Pending("B".into()), "merged into the queued wake");
+    assert_eq!(b.wake_keyed_outcome(Some("C"),"again",&[],false,None,None,agent::Speaker::Toby).await.unwrap(), W::NothingNew, "its key was used");
     // `wake_keyed_through` keeps its answer: an id only when delivered now.
     b.observe(observation(4)).await.unwrap();
-    assert!(b.wake_keyed_through(Some("D"),"D",&[],false,None,None,agent::Speaker::Owner).await.unwrap().is_none());
+    assert!(b.wake_keyed_through(Some("D"),"D",&[],false,None,None,agent::Speaker::Toby).await.unwrap().is_none());
     b.harness.blocked=false; b.flush_queued().await.unwrap();
     assert_eq!(b.harness.sent.iter().map(|w|w["uuid"].as_str().unwrap()).collect::<Vec<_>>(),vec!["A","B"], "B carried C and D");
 }

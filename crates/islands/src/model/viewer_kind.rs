@@ -81,7 +81,7 @@ impl ViewerKind {
         }
     }
 
-    /// Whether Heimdall's viewer island can show `path` (every image and every file a job island
+    /// Whether Heimdall's viewer island can show `path` (Toby, 30 Oct 07:48: every image and every file a job island
     /// opens goes to the viewer; only what it cannot show goes to the system app): Markdown, text and code, pictures,
     /// PDFs, audio, video, HTML pages, and any other file type macOS declares (QuickLook draws it). Not a folder (an
     /// app is one), a missing file, or a file of no known type that is not text.

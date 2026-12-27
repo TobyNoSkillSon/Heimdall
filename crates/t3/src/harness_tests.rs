@@ -7,7 +7,7 @@ use std::sync::Mutex;
 const NOW: u64 = 1_795_000_000_000;
 const MIN: u64 = 60_000;
 const MAIN: &str = "claudeAgent";
-const TWO: &str = "claudeAgent_2";
+const TWO: &str = "claudeAgent_claude_code_2";
 
 struct Fake {
     up: Mutex<bool>,
@@ -36,7 +36,7 @@ struct Fake {
 }
 
 fn provider(instance: &str, models: &[&str], enabled: bool) -> Provider {
-    Provider { instance: instance.into(), enabled, models: models.iter().map(|m| m.to_string()).collect(), default_model: models.first().map(|m| m.to_string()) }
+    Provider { instance: instance.into(), enabled, models: models.iter().map(|m| m.to_string()).collect(), default_model: models.first().map(|m| m.to_string()), model_options: BTreeMap::new() }
 }
 fn all_providers() -> Vec<Provider> {
     vec![
@@ -151,6 +151,7 @@ impl Port for Fake {
         self.calls.lock().unwrap().push("unbind".into());
         heimdall_emergency::binding::clear(self.data.path());
     }
+    fn answered_binding(&self, thread: &str) -> bool { heimdall_emergency::binding::answered_binding(self.data.path(), thread) }
     fn binding(&self, thread: &str, now_ms: u64) -> Health { heimdall_emergency::binding::health(self.data.path(), thread, now_ms) }
     fn answered(&self, thread: &str, since_ms: u64) -> Option<Client> {
         self.answered.lock().unwrap().clone().filter(|(t, at, _)| t == thread && *at >= since_ms).map(|(_, _, c)| c)
@@ -164,6 +165,9 @@ impl Port for Fake {
     async fn evacuate(&self, dead: &str, to: &str, _: &str, _: u64) -> Vec<String> {
         self.calls.lock().unwrap().push(format!("evacuate {dead} {to}"));
         vec!["crewmate Hub (t-hub)".into()]
+    }
+    fn asked_move_failed(&self, thread: &str, to: &str, why: &str) {
+        self.calls.lock().unwrap().push(format!("asked_move_failed {thread} {to}: {why}"));
     }
 }
 fn harness(f: &Fake) -> Harness { Harness::open(f.data.path()) }
@@ -320,7 +324,7 @@ fn with_both_claude_accounts_spent_the_relay_goes_to_codex_with_a_binding_only_i
 
 /// Review 20 Nov (B2, sol 6): the bound Codex session goes away (its harness restarted the MCP session) and the new one
 /// is refused: Heimdall issues a fresh binding into the relay's thread, at most once per binding lifetime. A token
-/// someone else presented twice ends the binding and the user is told.
+/// someone else presented twice ends the binding and Toby is told.
 #[test]
 fn a_lost_binding_is_issued_again_and_a_twice_contested_one_ends_and_is_said() {
     rt().block_on(async {
@@ -353,7 +357,7 @@ fn a_lost_binding_is_issued_again_and_a_twice_contested_one_ends_and_is_said() {
         binding::consume(f.data.path(), "t-relay", &third, "intruder", Some("codex-mcp-client"), 1, NOW + 5 * MIN).unwrap();
         let _ = binding::consume(f.data.path(), "t-relay", &third, "s-2", Some("codex-mcp-client"), 1, NOW + 5 * MIN);
         let out = h.step(&f, "t-relay", Role::Relay, &[], NOW + 5 * MIN).await.unwrap();
-        assert!(matches!(&out[..], [Outcome::TellOwner(l)] if l.contains("twice")), "{out:?}");
+        assert!(matches!(&out[..], [Outcome::TellUser(l)] if l.contains("twice")), "{out:?}");
         assert!(!binding::holds(f.data.path(), "t-relay", "intruder"));
     });
 }
@@ -476,7 +480,7 @@ fn no_move_while_work_a_move_would_kill_still_runs() {
 }
 
 #[test]
-fn one_move_per_reset_window_and_owner_is_told_once_when_nothing_is_left() {
+fn one_move_per_reset_window_and_toby_is_told_once_when_nothing_is_left() {
     rt().block_on(async {
         let mut f = Fake::new(MAIN);
         f.providers.retain(|p| p.instance == MAIN || p.instance == TWO);
@@ -486,10 +490,10 @@ fn one_move_per_reset_window_and_owner_is_told_once_when_nothing_is_left() {
         f.answer("t-relay", NOW + MIN, "claude-code");
         h.step(&f, "t-relay", Role::Relay, &[], NOW + MIN).await.unwrap();
         assert_eq!(f.instance(), TWO);
-        // Account 2 also runs out an hour later, before the main one resets: no second move, the user told once.
+        // Account 2 also runs out an hour later, before the main one resets: no second move, Toby told once.
         f.fail("r2", "You've hit your 5-hour limit · resets in 4h");
         let out = h.step(&f, "t-relay", Role::Relay, &[], NOW + 60 * MIN).await.unwrap();
-        assert!(matches!(&out[..], [Outcome::TellOwner(line)] if line.starts_with("Heimdall's agent stopped because Claude code 2 hit its 5-hour limit") && line.contains("no other account or harness is left")), "{out:?}");
+        assert!(matches!(&out[..], [Outcome::TellUser(line)] if line.starts_with("Heimdall's agent stopped because Claude code 2 hit its 5-hour limit") && line.contains("no other account or harness is left")), "{out:?}");
         assert_eq!(f.instance(), TWO);
         f.fail("r3", "You've hit your 5-hour limit · resets in 3h");
         assert!(h.step(&f, "t-relay", Role::Relay, &[], NOW + 70 * MIN).await.unwrap().is_empty(), "said once per window");
@@ -513,7 +517,7 @@ fn a_stuck_thread_is_resumed_when_the_first_account_is_back_by_the_live_reading(
         f.fail("r1", "You've hit your weekly limit · resets in 72h");
         let out = h.step(&f, "t-relay", Role::Relay, &accounts, NOW).await.unwrap();
         let at = agent::limits::when(NOW + 20 * MIN, NOW);
-        assert!(matches!(&out[..], [Outcome::TellOwner(l)] if l.contains(&format!("free at {at}"))), "{out:?}");
+        assert!(matches!(&out[..], [Outcome::TellUser(l)] if l.contains(&format!("free at {at}"))), "{out:?}");
         // Before then: nothing; at its reset: moved there, without any new failure.
         assert!(h.step(&f, "t-relay", Role::Relay, &accounts, NOW + 10 * MIN).await.unwrap().is_empty());
         let out = h.step(&f, "t-relay", Role::Relay, &accounts, NOW + 20 * MIN).await.unwrap();
@@ -524,7 +528,7 @@ fn a_stuck_thread_is_resumed_when_the_first_account_is_back_by_the_live_reading(
         f.providers.retain(|p| p.instance == MAIN);
         let mut h = harness(&f);
         f.fail("r1", "You've hit your 5-hour limit · resets in 2h");
-        assert!(matches!(&h.step(&f, "t-relay", Role::Relay, &[], NOW).await.unwrap()[..], [Outcome::TellOwner(_)]));
+        assert!(matches!(&h.step(&f, "t-relay", Role::Relay, &[], NOW).await.unwrap()[..], [Outcome::TellUser(_)]));
         // Its own account reset: continued there.
         let out = h.step(&f, "t-relay", Role::Relay, &[], NOW + 121 * MIN).await.unwrap();
         assert_eq!(out, [Outcome::Retried]);
@@ -686,7 +690,7 @@ fn a_dead_sign_in_with_nowhere_to_go_keeps_retrying_where_it_is() {
         assert_eq!(h.step(&f, "t-crew", Role::Crew, &[], NOW + RETRY).await.unwrap(), [Outcome::Retried]);
         f.fail("r2", DEAD);
         let out = h.step(&f, "t-crew", Role::Crew, &[], NOW + RETRY + MIN).await.unwrap();
-        assert!(matches!(&out[..], [Outcome::TellOwner(_)]), "{out:?}");
+        assert!(matches!(&out[..], [Outcome::TellUser(_)]), "{out:?}");
         let sends = |f: &Fake| f.calls().iter().filter(|c| c.as_str() == "send t-crew").count();
         assert_eq!(sends(&f), 1);
         assert!(h.step(&f, "t-crew", Role::Crew, &[], NOW + RETRY + 2 * MIN).await.unwrap().is_empty(), "waits");
@@ -694,7 +698,7 @@ fn a_dead_sign_in_with_nowhere_to_go_keeps_retrying_where_it_is() {
         let out = h.step(&f, "t-crew", Role::Crew, &[], NOW + 2 * RETRY + 2 * MIN).await.unwrap();
         assert_eq!(out, [Outcome::Retried], "{:?}", f.calls());
         assert_eq!(sends(&f), 2);
-        // Fails again: tried again later, the user not told twice.
+        // Fails again: tried again later, Toby not told twice.
         f.fail("r3", DEAD);
         let out = h.step(&f, "t-crew", Role::Crew, &[], NOW + 2 * RETRY + 3 * MIN).await.unwrap();
         assert!(out.is_empty(), "{out:?}");
@@ -848,7 +852,7 @@ fn t3_reads_become_views_and_providers() {
 #[test]
 fn a_failure_is_read_from_its_own_run_its_notice_and_never_from_prose() {
     let reset_s = NOW / 1000 + 6 * 3600;
-    let read = json!({"thread":{"providerInstanceId":"claudeAgent_2","status":"failed","latestRunId":"r3","model":"claude-opus-5-5","modelSelection":{"options":{"effort":"high"}}},
+    let read = json!({"thread":{"providerInstanceId":"claudeAgent_claude_code_2","status":"failed","latestRunId":"r3","model":"claude-opus-5-5","modelSelection":{"options":{"effort":"high"}}},
         "recentRuns":[{"runId":"r3","status":"failed","ordinal":3,"startedAt":"x"}],
         "items":[
             {"type":"error","runId":"r1","text":"You've hit your weekly limit · resets in 72h"},
@@ -1004,9 +1008,9 @@ fn a_recorded_move_t3_never_applied_is_made_before_its_message() {
     });
 }
 
-/// Review r3 (sol B10): while another Heimdall listens, Heimdall T3 wakes its agent only on the user's own input. A failed
+/// Review r3 (sol B10): while another Heimdall listens, Heimdall T3 wakes its agent only on Toby's own input. A failed
 /// relay run is then neither retried nor moved with a message, a move's resend waits, and nothing is said into the
-/// relay; once the quiet ends, the same failed run is continued as before. A new turn the user started there meanwhile
+/// relay; once the quiet ends, the same failed run is continued as before. A new turn Toby started there meanwhile
 /// replaces the failed one, and nothing is sent for it.
 #[test]
 fn a_failed_relay_run_waits_for_the_quiet_to_end_before_anything_wakes_the_agent() {
@@ -1031,14 +1035,14 @@ fn a_failed_relay_run_waits_for_the_quiet_to_end_before_anything_wakes_the_agent
         let started = h.take_started();
         assert_eq!((started.len(), started[0].after.as_deref()), (1, Some("r2")));
     });
-    // The user's own new turn while quiet replaces the failed one: nothing is ever sent for the old failure.
+    // Toby's own new turn while quiet replaces the failed one: nothing is ever sent for the old failure.
     rt().block_on(async {
         let f = Fake::new(MAIN);
         let mut h = harness(&f);
         *f.quiet.lock().unwrap() = true;
         f.fail("r1", "Process exited with code 1");
         h.step(&f, "t-relay", Role::Relay, &[], NOW).await.unwrap();
-        f.run("r-owner", "completed");
+        f.run("r-toby", "completed");
         h.step(&f, "t-relay", Role::Relay, &[], NOW + MIN).await.unwrap();
         *f.quiet.lock().unwrap() = false;
         assert!(h.step(&f, "t-relay", Role::Relay, &[], NOW + 2 * MIN).await.unwrap().is_empty());
@@ -1138,7 +1142,7 @@ fn a_lost_binding_waits_for_the_quiet_to_end() {
 
 // ---- n1122/misc: moves asked for by name (bug note 2026-11-20T09-01-25) ----
 
-/// 20 Nov: the second Claude account had its weekly quota back and the user's rule is to move the crew to it first, with no
+/// 20 Nov: the second Claude account had its weekly quota back and Toby's rule is to move the crew to it first, with no
 /// way to ask. A move asked for by name is made by the engine: in place through T3, the effort carried between Claude
 /// accounts, journaled as a harness switch, the account counted free again; never during a turn or while work a move
 /// would kill runs, and shown waiting until then, over a restart too; a run stopped on a limit is resumed there, a
@@ -1220,11 +1224,66 @@ fn a_move_asked_by_name_goes_through_the_engine() {
     let mut h = harness(&f);
     ask_move("t-asked-3", to("cursor"));
     let out = rt().block_on(h.step(&f, "t-asked-3", Role::Crew, &[], NOW)).unwrap();
-    assert!(matches!(&out[..], [Outcome::TellOwner(l)] if l.contains("cursor") && l.contains("no enabled provider")), "{out:?}");
+    assert!(matches!(&out[..], [Outcome::TellUser(l)] if l.contains("cursor") && l.contains("no enabled provider")), "{out:?}");
     assert!(f.instance() == MAIN && asked_move("t-asked-3").is_none());
     ask_move("t-asked-3r", to("codex"));
     let out = rt().block_on(h.step(&f, "t-asked-3r", Role::Relay, &[], NOW)).unwrap();
-    assert!(matches!(&out[..], [Outcome::TellOwner(_)]) && f.instance() == MAIN, "{out:?}");
+    assert!(matches!(&out[..], [Outcome::TellUser(_)]) && f.instance() == MAIN, "{out:?}");
+}
+
+/// Bug note 2026-12-15T23-06-43: moving a crewmate to Antigravity gemini-4-neon with effort="high" maps effort
+/// to `thought_level`, rejects invalid levels cleanly, and notifies the port via `asked_move_failed` on failure.
+#[test]
+fn asked_move_maps_effort_to_thought_level_for_neon_and_reports_failures() {
+    let caps = json!({"providers":[
+        {"providerInstanceId":"codex","driverKind":"codex","runtimeModes":null,"constraints":[],
+         "models":[{"id":"gpt-6.3-astra","options":[{"id":"reasoningEffort","values":["low","medium","high"],"default":"medium"}]}]},
+        {"providerInstanceId":"antigravity","driverKind":"antigravity","runtimeModes":null,"constraints":[],
+         "models":[{"id":"gemini-4-neon","options":[{"id":"thought_level","type":"select","options":[{"id":"low"},{"id":"medium"},{"id":"high","isDefault":true},{"id":"xhigh"}]}]}]},
+    ]});
+    let providers = providers_of(&caps);
+    let neon = providers.iter().find(|p| p.instance == "antigravity").unwrap();
+    assert!(neon.model_options.contains_key("gemini-4-neon"));
+
+    let mut f = Fake::new("codex");
+    f.providers = providers.clone();
+    f.view.lock().unwrap().model = "gpt-6.3-astra".into();
+    f.run("r1", "completed");
+    let mut h = harness(&f);
+    ask_move("t-neon-ok", Asked { instance: "antigravity".into(), model: Some("gemini-4-neon".into()), effort: Some("high".into()), at_ms: NOW });
+    let out = rt().block_on(h.step(&f, "t-neon-ok", Role::Crew, &[], NOW)).unwrap();
+    assert_eq!(out, vec![Outcome::Switched {
+        from: Selection { instance: "codex".into(), model: "gpt-6.3-astra".into() },
+        to: Selection { instance: "antigravity".into(), model: "gemini-4-neon".into() },
+    }]);
+    assert_eq!(f.calls(), vec!["configure t-neon-ok antigravity gemini-4-neon {\"thought_level\":\"high\"}"]);
+    assert!(asked_move("t-neon-ok").is_none());
+
+    // Invalid option value: settled, reported via asked_move_failed and TellToby, configure never called.
+    let mut f = Fake::new("codex");
+    f.providers = providers.clone();
+    f.view.lock().unwrap().model = "gpt-6.3-astra".into();
+    f.run("r1", "completed");
+    let mut h = harness(&f);
+    ask_move("t-neon-bad", Asked { instance: "antigravity".into(), model: Some("gemini-4-neon".into()), effort: Some("ultrathink".into()), at_ms: NOW });
+    let out = rt().block_on(h.step(&f, "t-neon-bad", Role::Crew, &[], NOW)).unwrap();
+    assert!(matches!(&out[..], [Outcome::TellUser(l)] if l.contains("thought_level takes one of")), "{out:?}");
+    assert!(f.calls().iter().any(|c| c.starts_with("asked_move_failed t-neon-bad antigravity:") && c.contains("OPTION_INVALID")), "{:?}", f.calls());
+    assert!(!f.calls().iter().any(|c| c.starts_with("configure ")), "{:?}", f.calls());
+    assert!(asked_move("t-neon-bad").is_none());
+
+    // T3 rejecting configure: settled and reported via asked_move_failed (never stuck in moving to Antigravity).
+    let mut f = Fake::new("codex");
+    f.providers = providers;
+    f.view.lock().unwrap().model = "gpt-6.3-astra".into();
+    f.run("r1", "completed");
+    f.fail.lock().unwrap().push("configure");
+    let mut h = harness(&f);
+    ask_move("t-neon-err", Asked { instance: "antigravity".into(), model: Some("gemini-4-neon".into()), effort: Some("high".into()), at_ms: NOW });
+    let out = rt().block_on(h.step(&f, "t-neon-err", Role::Crew, &[], NOW)).unwrap();
+    assert!(matches!(&out[..], [Outcome::TellUser(l)] if l.contains("Antigravity") && l.contains("transport failed")), "{out:?}");
+    assert!(f.calls().iter().any(|c| c.starts_with("asked_move_failed t-neon-err antigravity:") && c.contains("transport failed")), "{:?}", f.calls());
+    assert!(asked_move("t-neon-err").is_none());
 }
 
 // ---- night1126 crew-switchover (bug note 2026-11-24T08-09-51) ----
@@ -1266,7 +1325,7 @@ fn an_account_at_its_limit_is_left_by_everyone_on_it() {
 }
 
 /// 24 Nov 08:08: crew_change account asked EU4 to move; T3 refused once ("still running background agents or
-/// commands") and the ask was dropped with a "could not move" line to the user. T3's refusal for live work is a wait: the
+/// commands") and the ask was dropped with a "could not move" line to Toby. T3's refusal for live work is a wait: the
 /// ask stays (crew_status shows it), journaled once, and the move goes through on a later step.
 #[test]
 fn a_move_t3_refuses_for_background_work_waits_and_keeps_the_ask() {
@@ -1276,7 +1335,7 @@ fn a_move_t3_refuses_for_background_work_waits_and_keeps_the_ask() {
     let mut h = harness(&f);
     ask_move("t-busy", to.clone());
     f.fail.lock().unwrap().push("configure-busy");
-    assert_eq!(rt().block_on(h.step(&f, "t-busy", Role::Crew, &[], NOW)).unwrap(), vec![], "nothing said to User");
+    assert_eq!(rt().block_on(h.step(&f, "t-busy", Role::Crew, &[], NOW)).unwrap(), vec![], "nothing said to Toby");
     assert_eq!(f.instance(), TWO);
     assert_eq!(asked_move("t-busy"), Some(to.clone()), "the ask still waits");
     assert_eq!(h.journal.records().iter().filter(|r| r["type"] == "harness deferred").count(), 1);
@@ -1303,6 +1362,7 @@ fn what_takes_an_account_down_is_told_apart() {
         ("Your organization does not have access to Claude. Please login again or contact your administrator.", Down::Ended),
         ("You've hit your weekly limit · resets Nov 30 at 1pm", Down::Quota),
         ("Claude Code process exited with code 127 before it started", Down::CannotStart),
+        ("run failed: Provider session failed to open: Failed to open antigravity provider session provider-session:provider-instance:antigravity:thread:mcp%3Aexample:fixture", Down::CannotStart),
         ("API Error: 529 overloaded", Down::Failing),
         ("Process exited with code 1", Down::Failing),
     ] { assert_eq!(down(text), want, "{text}"); }
@@ -1337,7 +1397,7 @@ fn an_old_state_bars_and_silences_nothing() {
         old(&f);
         let mut h = harness(&f);
         f.fail("r1", EXPIRED);
-        assert!(matches!(&h.step(&f, "t-old", Role::Relay, &[], NOW).await.unwrap()[..], [Outcome::TellOwner(_)]));
+        assert!(matches!(&h.step(&f, "t-old", Role::Relay, &[], NOW).await.unwrap()[..], [Outcome::TellUser(_)]));
         f.fail("r2", EXPIRED);
         assert_eq!(h.step(&f, "t-old", Role::Relay, &[], NOW + MIN).await.unwrap(), vec![]);
         // With the app asking: down within the one failed turn, no turn wasted there.
@@ -1629,7 +1689,7 @@ fn a_check_in_through_the_cli_counts_and_the_move_asks_for_it_first() {
     });
 }
 
-/// Claude Code's accounts and models are one app; Codex, Grok and Antigravity are each another.
+/// Toby, 30 Nov 07:33: Claude Code's accounts and models are one app; Codex, Grok and Antigravity are each another.
 #[test]
 fn claude_accounts_are_one_app_and_every_other_harness_its_own() {
     assert!(same_app(MAIN, TWO) && same_app("codex", "codex_work"));
@@ -1638,7 +1698,7 @@ fn claude_accounts_are_one_app_and_every_other_harness_its_own() {
 // ---- end night1130 relay-switch ----
 
 // ---- night1130 accounts-routing ----
-/// and 12:02: the crew moves only to accounts he allowed, never to one seen dead on the list.
+/// Toby, 30 Nov 10:05 and 12:02: the crew moves only to accounts he allowed, never to one seen dead on the list.
 #[test]
 fn the_crew_moves_only_to_allowed_accounts_that_answer() {
     agent::accounts::isolate_this_thread();
@@ -2111,3 +2171,44 @@ fn a_sign_in_or_start_failure_while_offline_is_the_networks_never_the_accounts()
     });
 }
 // ---- end fix1203 review ----
+
+#[test]
+fn relay_can_check_in_when_binding_is_not_listed() {
+    let line=super::bind_line("fixture");
+    assert!(line.contains("omits bind_session, check in directly with islands_list"));
+    assert!(line.contains("On refusal stop"));
+    assert_eq!(line.matches("fixture").count(),1);
+}
+
+#[test]
+fn repeated_opencode_idle_detach_needs_a_checked_in_holder_inside_cooldown() {
+    rt().block_on(async {
+        use heimdall_emergency::{binding, mcp};
+        let f = Fake::new("opencode_ultra");
+        let mut h = harness(&f);
+        let view = f.view.lock().unwrap().clone();
+        let data = f.data.path();
+        let thread = "t-relay";
+        let initial = binding::issue(data,thread,&view.instance,NOW).unwrap();
+        binding::consume(data,thread,&initial,"old",Some("opencode"),99_999_999,NOW).unwrap();
+        let at = NOW + 150_000;
+        binding::want(data,thread,Some("opencode"),at);
+        h.binding_care(&f,thread,&view,true,at).await.unwrap();
+        assert!(f.sent.lock().unwrap().is_empty());
+        h.binding_care(&f,thread,&view,false,at+1).await.unwrap();
+        let first = token_in(&f.last_sent());
+        assert_ne!(initial,first);
+        binding::consume(data,thread,&first,"replacement",Some("opencode"),99_999_999,at+2).unwrap();
+        let next = at + 150_000;
+        binding::want(data,thread,Some("opencode"),next);
+        for (session, timestamp) in [("old",at+3),("replacement",at),("replacement",at+3)] {
+            std::fs::write(data.join(mcp::CLIENT_FILE),serde_json::json!({"thread":thread,"session":session,"last_ms":timestamp}).to_string()).unwrap();
+            h.binding_care(&f,thread,&view,false,next).await.unwrap();
+            assert_eq!(f.sent.lock().unwrap().len(), if session=="replacement" && timestamp>at {2} else {1});
+        }
+        let second = token_in(&f.last_sent());
+        assert_ne!(first,second);
+        h.binding_care(&f,thread,&view,false,next+1).await.unwrap();
+        assert_eq!(f.sent.lock().unwrap().len(),2);
+    });
+}

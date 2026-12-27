@@ -25,13 +25,63 @@ pub fn step(h: &Host, last: &mut Option<Vec<(String, Map<String, Value>)>>, publ
         publish(&IslandsEvent::Changed(all.clone()));
         *last = Some(all);
     }
-    for r in h.root.take_responses() {
-        h.journal_response(&r);
+    h.root.consume_responses(|r| {
+        // The helper uses nanosecond request IDs. An old file left after a
+        // crash must not dispatch again once a newer attempt has finished.
+        if r.get("kind").and_then(Value::as_str) == Some("boundAction") {
+            let previous = r.get("island").and_then(Value::as_str).and_then(|id| h.root.read(id))
+                .filter(|card| card.get("path") == r.get("path"))
+                .and_then(|card| card.get("actionReceipt")?["request"].as_str()?.parse::<u128>().ok());
+            let request = r.get("request").and_then(Value::as_str).and_then(|s| s.parse::<u128>().ok());
+            if previous.zip(request).is_some_and(|(old, new)| old >= new) { return }
+        }
+        // An owner's Refresh receipt is journaled without its one-use key (`refresh.rs`).
+        if r.get("kind").and_then(Value::as_str) == Some(super::refresh::RECEIPT_KIND) {
+            let mut kept = r.clone();
+            kept.remove("key");
+            h.journal_response(&kept);
+        } else {
+            h.journal_response(&r);
+        }
         if let Some((class, line)) = super::responses::handle(h, &r) {
-            h.deliver(class, &line);
+            let delivery = h.dispatch(class, &line);
+            if class == super::Class::Answer && r.get("kind").and_then(Value::as_str) == Some("report")
+                && r.get("action").and_then(Value::as_str).is_some_and(super::responses::is_refresh)
+            {
+                // The viewer receives only (action, status). Publish the request
+                // key after dispatch so a fast file watcher cannot acknowledge
+                // the reservation before a definite delivery failure.
+                if let (Some(id), Some(envelope)) = (r.get("island").and_then(Value::as_str), r.get("value")) {
+                    if let Some(request) = envelope["request"].as_str() {
+                        if let Err(e) = h.root.patch(id, |card| {
+                            if card.get("path") != envelope.get("path") { return }
+                            let Some(receipt) = card.get_mut("actionReceipt") else { return };
+                            if receipt["request"] != request || receipt["action"] != format!("html-pending:{request}") { return }
+                            receipt["action"] = Value::from(format!("html-refresh:{request}"));
+                            if matches!(delivery, super::Delivery::Unsent) && receipt["status"] == "queued" {
+                                receipt["status"] = Value::from("failed");
+                            }
+                        }) { eprintln!("islands: failed to record HTML refresh delivery: {e:#}") }
+                    }
+                }
+            }
+            if class == super::Class::Answer && r.get("kind").and_then(Value::as_str) == Some("boundAction")
+                && matches!(delivery, super::Delivery::Unsent)
+            {
+                if let Some(id) = r.get("island").and_then(Value::as_str) {
+                    if let Err(e) = h.root.patch(id, |card| {
+                        if card.get("path") != r.get("path") { return }
+                        let Some(receipt) = card.get_mut("actionReceipt") else { return };
+                        if receipt.get("request") == r.get("request") && receipt.get("action") == r.get("action")
+                            && receipt["status"] == "queued" {
+                            receipt["status"] = Value::from("failed");
+                        }
+                    }) { eprintln!("islands: failed to record undelivered action: {e:#}") }
+                }
+            }
         }
         publish(&IslandsEvent::Response(r));
-    }
+    });
 }
 
 pub struct Watcher {
@@ -137,12 +187,53 @@ mod tests {
     }
 
     #[test]
+    fn html_refresh_retries_only_after_definite_failure_and_survives_restart() {
+        use super::super::Delivery;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let host = || Host::new(Root(d.path().to_path_buf()), None);
+        let h = host();
+        h.root.ensure().unwrap();
+        let path = "/fixture/report.html";
+        h.root.put("view-report", json!({"path":path,"preset":"viewer"}).as_object().unwrap()).unwrap();
+        let click = |h: &Host, request: &str, source: &str| {
+            let r = json!({"kind":"report","island":"view-report","action":"refresh","label":"Refresh",
+                "value":{"path":source,"request":request,"payload":{"period":"today"}}});
+            std::fs::write(h.root.responses().join("view-report-100-1-1.json"), r.to_string()).unwrap();
+            step(h, &mut None, &|_| {});
+            h.root.read("view-report").unwrap()["actionReceipt"].clone()
+        };
+        assert_eq!(click(&h, "11", path), json!({"request":"11","action":"html-refresh:11","status":"failed"}));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attach = |h: &Host| {
+            let calls = calls.clone();
+            h.set_deliver(Arc::new(move |class, line| {
+                assert_eq!(class, Class::Answer);
+                assert!(line.contains("today") && line.contains("/fixture/report.html"));
+                calls.fetch_add(1, Ordering::SeqCst);
+                Delivery::Uncertain
+            }));
+        };
+        attach(&h);
+        assert_eq!(click(&h, "11", path)["status"], "failed");
+        assert_eq!(click(&h, "12", "/other/report.html")["request"], "11");
+        let queued = click(&h, "12", path);
+        assert_eq!(queued, json!({"request":"12","action":"html-refresh:12","status":"queued"}));
+        drop(h);
+        let reopened = host();
+        attach(&reopened);
+        assert_eq!(click(&reopened, "12", path), queued);
+        assert_eq!(click(&reopened, "13", path), queued);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn publishes_changes_and_consumed_responses_from_a_temp_folder() {
         let d = tempfile::tempdir().unwrap();
         let h = Arc::new(Host::new(Root(d.path().to_path_buf()), None));
         let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
         let l = lines.clone();
-        h.set_deliver(Arc::new(move |c: Class, t: &str| l.lock().unwrap().push((c, t.to_string()))));
+        h.set_deliver(Arc::new(move |c: Class, t: &str| { l.lock().unwrap().push((c, t.to_string())); super::super::Delivery::Queued }));
         // A click from before the start is handled at once.
         h.root.ensure().unwrap();
         std::fs::write(h.root.responses().join("notes-100-1-1.json"), r#"{"island":"notes","kind":"open","value":"/tmp/x"}"#).unwrap();
@@ -162,8 +253,8 @@ mod tests {
         w.stop();
         assert!(std::fs::read_dir(h.root.responses()).unwrap().flatten().all(|e| e.file_name().to_string_lossy().starts_with('.')));
         let lines = lines.lock().unwrap();
-        assert!(lines.contains(&(Class::Context, "The user opened /tmp/x from the island 'notes'.".into())), "{lines:?}");
-        assert!(lines.contains(&(Class::Answer, "The user clicked 'Go' on the island 'Tests' (action go).".into())), "{lines:?}");
+        assert!(lines.contains(&(Class::Context, "Toby opened /tmp/x from the island 'notes'.".into())), "{lines:?}");
+        assert!(lines.contains(&(Class::Answer, "Toby clicked 'Go' on the island 'Tests' (action go).".into())), "{lines:?}");
     }
 
     #[test]

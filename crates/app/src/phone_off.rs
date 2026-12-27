@@ -1,12 +1,8 @@
-//! The phone (its bridge, its endpoint, the phone's microphone, presence and reports) is not part of
-//! this source release; it comes in a later one. Like Friends (friends.rs), the shared code keeps its calls and they
-//! land here as no-ops with the same names: no listener opens, no bridge starts, nothing is ever sent to a phone, and
-//! no line is ever the phone's (docs/editions.md).
+//! Public edition adapters for shared Mac code. There is no phone transport or listener.
 
 pub mod remote {
     use anyhow::Result;
     use serde_json::{json, Value};
-
 
     /// Nobody listens: no phone is ever connected.
     pub struct Hub;
@@ -20,13 +16,36 @@ pub mod remote {
 
     pub fn chat_capped(day: Value, rows: Vec<Value>, older: u64) -> Value { json!({"day": day, "rows": rows, "older": older}) }
     pub fn with_image_data(args: Value, _load: impl Fn(&str) -> Option<Vec<u8>>) -> Value { args }
+    pub fn phone_route() -> bool { false }
+    pub fn reply_to() -> &'static str { "mac" }
+    pub fn set_reply_to(_: &str) -> Result<String> { anyhow::bail!("NOT_CHANGED: only Mac output is available") }
+    pub fn cancel_phone_speech() {}
+    pub fn speaking_off_stop() {}
+    pub fn relay_early_reply<R>(_: &str, send: impl FnOnce() -> R) -> R { send() }
+    pub fn relay_input_bound_run(_: &str, _: Option<&str>) {}
+    pub fn relay_input_ended(_: &str) {}
+    pub fn relay_reply_said_with(_: Option<&str>, _: Option<&str>, _: bool) {}
+    pub fn is_live_phone_delivery(_: &str) -> bool { false }
+    pub fn mark_chat_read(at: u64, _: &str) { crate::chat_read::mark_read(at); }
+    pub fn publish_individual(text: &str, individual: &str, origin: &[String]) -> Option<String> {
+        crate::chat_read::record_reply(if individual.is_empty() { text } else { individual }, agent::now_ms(), false, origin)
+    }
+    pub mod speech_route { pub fn mac_stop() {} }
+    pub mod attachments {
+        pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+        pub fn phone_safe(text: &str) -> &str {
+            text.split_once("[Phone attachments:").map_or(text, |(words, _)| words.trim_end())
+        }
+    }
+    pub mod phone_told {
+        pub fn take_settled() -> Vec<(String, crate::bridge::speech_gate::Reach, String)> { Vec::new() }
+    }
     pub fn publish(_kind: &str, _args: Value) {}
     pub fn answered(_request_id: &str, _answers: &[ui::agent_notice::QuestionAnswer]) {}
     pub fn said_on_phone(_text: &str) -> Option<&str> { None }
     pub fn phone_speaker() -> String { agent::identity::DEFAULT_USER.into() }
     pub fn phone_speaking() -> bool { false }
     pub fn phone_owns_output() -> bool { false }
-    pub fn phone_turn_id() -> Option<String> { None }
     pub fn phone_turn_failed() {}
     pub fn phone_holds_mic() -> bool { false }
     pub fn phone_mic_wake(_observation: Option<&str>) -> String { String::new() }
@@ -40,12 +59,8 @@ pub mod remote {
     pub fn spoken_wake_delivered(_observation: Option<&str>, _outcome: &agent::WakeOutcome) {}
     pub fn relay_input_run(_input: &str, _run: Option<&str>) {}
     pub fn relay_reply_begins(_input: Option<&str>, _run: Option<&str>) {}
-    pub fn relay_reply_said(_input: Option<&str>, _run: Option<&str>) {}
     pub fn agent_event(_event: &agent::protocol::Event, _settled: bool) {}
-    pub fn speak_on_phone(_text: &str, _language: &str) -> bool { false }
-    pub fn reply_speech_on_phone(_text: &str, _language: &str) -> bool { false }
     pub fn audio_on_phone(_text: &str, _language: &str, _wav: Vec<u8>) -> bool { false }
-    pub fn speak_args(text: &str, language: &str, _wav: Option<&[u8]>) -> Value { json!({"text": text, "language": language}) }
     pub fn wav_bytes(_samples: &[f32], _sample_rate: u32) -> Result<Vec<u8>> { Ok(Vec::new()) }
     pub fn lend_asr(_worker: Option<std::sync::Arc<listen::ListenWorker>>) {}
     pub fn asr_ready() -> bool { false }
@@ -58,6 +73,14 @@ pub mod remote {
 }
 
 pub mod remote_jobs {
+    use serde_json::{Map, Value};
+    pub const DIRECT: &str = "direct";
+    pub fn ownership_changed() {}
+    pub use crate::islands::names::thread_of;
+    pub(crate) use crate::islands::guarantee::is_job;
+    pub fn shown(o: &Map<String, Value>) -> bool {
+        !o.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+    }
     pub fn card_update(_update: &ui::UiUpdate) {}
 }
 
@@ -66,13 +89,20 @@ pub mod remote_listen {
 }
 
 pub mod remote_settings {
+    pub fn notify_engine_changed() {}
+    pub fn run_capability(_: &crate::mcp_actions::MenuCallback, _: &str) -> anyhow::Result<String> {
+        anyhow::bail!("This action is unavailable in the public edition")
+    }
     use crate::speech_voice::Route;
     /// A voice's title as the Mac's menu names it (the voice speaking now, `voice_now`).
     pub fn route_title(route: &Route, state: &ui::speech_voice::SpeechVoiceState) -> String {
         use ui::speech_voice::LocalVoice;
         match route {
             Route::Jarvis => LocalVoice::Drama3.title().into(),
-            Route::Supertonic => LocalVoice::Supertonic.title().into(),
+            Route::Mini => LocalVoice::Mini.title().into(),
+            Route::PokkaMini(p) => format!("{} · {p}", LocalVoice::PokkaMini.title()),
+            Route::PokkaFull(p) => format!("{} · {p}", LocalVoice::PokkaFull.title()),
+            Route::None => LocalVoice::None.title().into(),
             Route::Phonon(p) => format!("{} · {p}", LocalVoice::Phonon.title()),
             Route::ElevenLabs(id) => format!("{} · {}", ui::speech_voice::ELEVENLABS_NAME,
                 state.elevenlabs.selected.as_ref().filter(|(i, _)| i == id).map_or(id.as_str(), |(_, n)| n.as_str())),

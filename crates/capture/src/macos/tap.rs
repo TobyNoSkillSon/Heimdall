@@ -359,7 +359,7 @@ unsafe fn push_buffers(
     });
 }
 /// The echo mux's only touch point: while a session is live, listen gets cleaned audio frame for frame and the archive
-/// still gets the raw samples (the user's decision, 23 Oct); the frame count and the IOProc's own host time `ns` pass through
+/// still gets the raw samples (Toby's decision, 23 Oct); the frame count and the IOProc's own host time `ns` pass through
 /// unchanged.
 fn push_mixed(
     raw: &RawQueue,
@@ -398,7 +398,7 @@ mod echo_mux_tests {
         let packets = raw.take_packets_with_clean();
         assert_eq!(packets.iter().map(|p| p.0).collect::<Vec<_>>(), ns, "host times are the IOProc's own");
         assert!(packets.iter().all(|p| p.1.len() == 1024), "frame for frame, every channel");
-        // The user's decision (23 Oct): the archive holds the raw microphone, even while echo cancellation runs.
+        // Toby's decision (23 Oct): the archive holds the raw microphone, even while echo cancellation runs.
         assert!(packets.iter().all(|p| p.1.iter().all(|&v| v == -0.5)), "cleaned audio reached the archive's samples");
         let clean: Vec<&Vec<f32>> = packets.iter().map(|p| p.2.as_ref().expect("listen's cleaned copy")).collect();
         assert!(clean.iter().all(|c| c.len() == 512), "one mono sample per frame");
@@ -418,7 +418,7 @@ mod echo_mux_tests {
 /// A microphone's IOProc reads input only. On a device that also has outputs (the Shure MV7i has a headphone jack)
 /// the HAL otherwise runs this process's output on it too, and macOS counts Heimdall as recording and playing at
 /// once: a call (Smart Routing audio score 501, measured 22 Oct while Heimdall was silent) that outranks a video on
-/// the user's iPhone, so his AirPods are pulled back to the Mac whenever Heimdall makes a sound. Returns how many output
+/// Toby's iPhone, so his AirPods are pulled back to the Mac whenever Heimdall makes a sound. Returns how many output
 /// streams were switched off.
 fn mic_outputs_off(device: u32, io: AudioDeviceIOProcID) -> Result<usize> {
     let Some(proc_) = io else { return Ok(0) };

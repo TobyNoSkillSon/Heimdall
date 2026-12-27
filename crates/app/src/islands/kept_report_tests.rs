@@ -41,12 +41,12 @@ fn a_final_reply_names_its_page_first_then_any_deliverable() {
     assert_eq!(named_in("Done. Notes in /tmp/a/notes.md; the report is /tmp/a/report.html.").as_deref(), Some("/tmp/a/report.html"));
     assert_eq!(named_in("Rendered `/tmp/shot.png` and wrote /tmp/x.rs").as_deref(), Some("/tmp/shot.png"));
     assert_eq!(named_in("Page: file:///tmp/My%20Page.html").as_deref(), Some("/tmp/My Page.html"));
-    assert_eq!(named_in("Written to ~/Work/Assistant/Research/jarvis.html.").as_deref(), Some(format!("{home}/Work/Assistant/Research/jarvis.html").as_str()));
+    assert_eq!(named_in("Written to ~/Workspace/Assistant/Research/jarvis.html.").as_deref(), Some(format!("{home}/Workspace/Assistant/Research/jarvis.html").as_str()));
     // Code, logs and folders are not deliverables; a URL is not a file here.
     assert_eq!(named_in("Fixed crates/app/src/x.rs and /tmp/x.rs; log /tmp/run.log; see https://a.b/c.html; folder /tmp/out/"), None);
     // Night 1112 fresh review: a bug note, a skill or a repo doc the reply cites is not what the job made.
-    assert_eq!(named_in("Closed /Users/t/Work/Projects/Heimdall/bugs/notes/2026-11-11T12-05-15.md; see /Users/t/Work/System/skills/job-search/SKILL.md and /Users/t/Work/Projects/JobBoard/docs/links.md"), None);
-    assert_eq!(named_in("Read /Users/t/Work/Projects/Heimdall/AGENTS.md, wrote /Users/t/Work/Assistant/Research/x.md").as_deref(), Some("/Users/t/Work/Assistant/Research/x.md"));
+    assert_eq!(named_in("Closed /Users/t/Workspace/Projects/Heimdall/bugs/inbox/2026-11-11T12-05-15.md; see /Users/t/Workspace/System/skills/job-search/SKILL.md and /Users/t/Workspace/Projects/JobRadar/docs/links.md"), None);
+    assert_eq!(named_in("Read /Users/t/Workspace/Projects/Heimdall/AGENTS.md, wrote /Users/t/Workspace/Assistant/Research/x.md").as_deref(), Some("/Users/t/Workspace/Assistant/Research/x.md"));
 }
 
 #[test]
@@ -86,6 +86,7 @@ async fn a_self_closed_job_leaves_its_report_on_screen_and_in_settled() {
     assert!(h.bindings.get(id).is_none(), "never adopted back");
     let rows = settled_rows(&h.root);
     assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["proof"]["thread"],"th");
     assert_eq!((rows[0]["proof"]["kind"].as_str(), rows[0]["proof"]["value"].as_str()), (Some("file"), Some(page.as_str())));
     // Another pass changes nothing (the report island is nobody's job).
     assert!(!sync_one(&h.root, &h.bindings, &fake, id).await.unwrap());
@@ -143,16 +144,16 @@ async fn a_job_with_no_deliverable_leaves_a_minute_after_its_result_was_told() {
 }
 
 /// The other way a done island leaves (two minutes seen, `Retire`) keeps its report the same way; one whose file
-/// The user already opened from it goes (he read it; the viewer is its own island and stays).
+/// Toby already opened from it goes (he read it; the viewer is its own island and stays).
 #[test]
-fn a_retired_done_island_keeps_its_report_unless_owner_opened_it() {
+fn a_retired_done_island_keeps_its_report_unless_toby_opened_it() {
     let (d, h) = host();
     let (a, b) = (report(&d, "a.html"), report(&d, "b.pdf"));
     h.root.put("task-a", &obj(json!({"title": "Bench", "state": "done", "open": a, "thread": "th-a"}))).unwrap();
     h.root.put("task-b", &obj(json!({"title": "Costs", "state": "done", "open": b, "thread": "th-b"}))).unwrap();
     h.bindings.bind("task-a", "th-a");
     h.bindings.bind("task-b", "th-b");
-    // The user opened task-b's file from it after it finished.
+    // Toby opened task-b's file from it after it finished.
     opened(&h.root, "task-b").unwrap();
     assert_eq!(h.root.read("task-b").unwrap()["opened"], true);
     let state = json!({"islands": {"task-a": {"open": false}, "task-b": {"open": false}}});
@@ -164,22 +165,21 @@ fn a_retired_done_island_keeps_its_report_unless_owner_opened_it() {
     assert_eq!(settled_rows(&h.root).len(), 2, "both files are in Settled");
 }
 
-/// "I want them to disappear only when I close them or I tell you to close them." Opening a report
-/// island keeps it.
+/// Opening a report island does not mark it: it is `linger`'s, which keeps it while open.
 #[test]
 fn a_report_island_stays_once_opened_and_a_running_island_does_not_remember_an_open() {
     let (d, h) = host();
     let a = report(&d, "a.html");
     h.root.put("task-a", &obj(json!({"preset": "result", "title": "Bench", "open": a, "report": {"thread": "th", "at": 1}}))).unwrap();
     opened(&h.root, "task-a").unwrap();
-    assert_eq!(h.root.read("task-a").unwrap()["preset"], "result", "opened, it stays until closed");
+    assert_eq!(h.root.read("task-a").unwrap()["preset"], "result", "opened, it is still a report island");
     // A draft opened while the job still runs is not the final report.
     h.root.put("task-r", &obj(json!({"title": "R", "state": "running", "open": a}))).unwrap();
     opened(&h.root, "task-r").unwrap();
     assert!(h.root.read("task-r").unwrap().get("opened").is_none());
 }
 
-/// Report islands never leave by themselves; no cap sends the oldest away (it was three).
+/// No count cap sends the oldest report island away (it was three); they leave by time (`linger`).
 #[test]
 fn every_report_island_stays_and_a_job_coming_back_takes_its_own() {
     let (d, h) = host();
@@ -188,8 +188,8 @@ fn every_report_island_stays_and_a_job_coming_back_takes_its_own() {
     for (k, id) in ["r1", "r2", "r3", "r4"].iter().enumerate() {
         let o = obj(json!({"title": format!("Job {k}"), "state": "done", "open": f}));
         let at = 10_000 + 2_400 * k as i64;
-        h.root.locked(|| leave_locked(&h.root, id, &o, &format!("th-{id}"), at)).unwrap();
-        settled(&h.root, &o, &f, at);
+        h.root.locked(|| leave_locked(&h.root, id, &o, &format!("th-{id}"), at, false)).unwrap();
+        settled(&h.root, &o, &f, at, "th");
     }
     let left: Vec<String> = h.root.all().into_iter().filter(|(_, o)| is_report(o)).map(|(id, _)| id).collect();
     assert_eq!(left, ["r1", "r2", "r3", "r4"], "none is sent away, the oldest neither");
@@ -239,7 +239,7 @@ fn the_goals_row_written_after_takes_over_the_jobs_row() {
 }
 
 #[test]
-fn a_settled_row_owner_removed_is_not_written_back() {
+fn a_settled_row_toby_removed_is_not_written_back() {
     let (d, h) = host();
     let f = report(&d, "x.html");
     let mut list = crate::goals::settled::fresh();
@@ -279,3 +279,60 @@ fn a_web_address_or_an_existing_open_target_is_never_replaced() {
     assert!(!open_free(&obj(json!({"open": r}))));
 }
 
+#[test]
+fn midnight_proof_survives_report_expiry_and_reopen() {
+    use crate::islands::linger::{Linger, REPORT_SHOWN_FOR};
+    let (d, h) = host();
+    let path = report(&d, "night report.html");
+    let at = 1_797_202_799; // 13 Dec 2026, 23:59:59 Warsaw
+    let job = obj(json!({"title":"Night report", "state":"done", "open":path}));
+    let id = "task-night";
+    h.root.put(id, &job).unwrap();
+    let file = h.root.locked(|| leave_locked(&h.root, id, &job, "night", at, false)).unwrap().unwrap();
+    settled(&h.root, &job, &file, at, "night");
+    crate::islands::files::write_atomic(&h.root.state(), &json!({"islands":{"task-night":{"open":false}}})).unwrap();
+    let mut linger = Linger::default();
+    assert!(linger.tick(&h.root, &h.bindings, || false, std::time::Duration::ZERO).is_empty());
+    assert_eq!(linger.tick(&h.root, &h.bindings, || false, REPORT_SHOWN_FOR), [id]);
+    assert!(h.root.read(id).is_none());
+    drop(h);
+
+    let root = Root(d.path().join("fi"));
+    let disk = root.read("settled").unwrap();
+    let rows = disk["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["at"], at);
+    assert_eq!(rows[0]["proof"]["value"], path);
+    assert_eq!(rows[0]["proof"]["thread"], "night");
+    assert_eq!(file_of(&file).as_deref(), Some(path.as_str()));
+    let kept = crate::islands::files::read_object(&crate::goals::ops::kept_file(&root, "settled")).unwrap();
+    assert_eq!(kept["items"], disk["items"]);
+    settle_owned(&root, "Night report", "", &path, at + 601, "night").unwrap();
+    assert_eq!(settled_rows(&root), *rows);
+}
+
+#[test]
+fn midnight_proof_redelivery_after_a_week_keeps_the_new_link_and_refuses_owner_changes() {
+    let (d, h) = host();
+    let path = report(&d, "weekly.html");
+    let at = 1_797_202_799;
+    settle_owned(&h.root, "Weekly report", "", &path, at - 7 * 86400, "first").unwrap();
+    settle_owned(&h.root, "Weekly report", "", &path, at, "second").unwrap();
+    settle_owned(&h.root, "Weekly report", "", &path, at + 2, "second").unwrap();
+    let rows = settled_rows(&h.root);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["at"], at);
+    assert_eq!(rows[1]["proof"]["value"], path);
+    assert_eq!(rows[1]["proof"]["thread"], "", "a reused path cannot reassign the original worker");
+}
+
+#[test]
+fn fragment_and_query_links_resolve_to_their_report_file() {
+    let d = tempfile::tempdir().unwrap();
+    let page = report(&d, "v10.html");
+    assert_eq!(named_in(&format!("Open [V10](file://{page}#section-2) or file://{page}?v=1")).as_deref(), Some(page.as_str()));
+    assert_eq!(named_in(&format!("See {page}#summary and /tmp/shot.png")).as_deref(), Some(page.as_str()));
+    assert_eq!(file_of(&format!("file://{page}#section-2")).as_deref(), Some(page.as_str()));
+    assert_eq!(file_of(&format!("file://{page}?t=5")).as_deref(), Some(page.as_str()));
+    assert_eq!(all_named_in(&format!("Shot /tmp/s.png, page {page}#top, notes /tmp/n.md")), vec![page, "/tmp/s.png".into(), "/tmp/n.md".into()]);
+}

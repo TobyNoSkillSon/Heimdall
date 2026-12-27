@@ -245,6 +245,10 @@ fn grant_batches(run: &mut Run) {
             GrantItem::Delete("~/Backups/T3 Code (Nightly).app".into()),
             GrantItem::Delete("/Volumes/Archive/old-renders/2026-10".into()),
         ]), 120.0),
+        // night1213 grant-tcc (bug note 2026-12-12T19-52-07): one app's privacy entry.
+        ("grant-tcc-reset", card("tcc", "Clear Vella's broken Accessibility entry?", "Yes, clear it", vec![
+            GrantItem::TccReset { service: "Accessibility".into(), bundle: "dev.vella.dictation".into() },
+        ]), 0.0),
     ];
     for (name, notice, scroll) in cases {
         let id = notice.id.clone();
@@ -371,7 +375,7 @@ fn agent_window(run: &mut Run, mtm: MainThreadMarker) {
             (w.composer_text(), w.send.title().to_string())
         })
         .unwrap();
-        run.check("Edit puts User's words in the composer and Send becomes Resend", text == "Can you check out the resampler branch and run its tests?" && title == "Resend");
+        run.check("Edit puts Toby's words in the composer and Send becomes Resend", text == "Can you check out the resampler branch and run its tests?" && title == "Resend");
         run.window("agent-edit");
         set_text("Can you check out the resampler branch and run only the capture tests?");
         press(&button(|w| w.send.clone()));
@@ -487,7 +491,7 @@ fn agent_window(run: &mut Run, mtm: MainThreadMarker) {
     pump(0.3);
     run.window("agent-kinds");
     let text = with_state_now(|s| s.agent_window.as_ref().unwrap().text.string().to_string()).unwrap();
-    for word in ["History compacted", "Reloaded", "Thinking…", "Screenshot · failed", "Bash · running", "You · queued", "Stopped"] {
+    for word in ["History compacted", "Reloaded", "Thinking…", "Screenshot · failed", "Bash · running", "Toby · queued", "Stopped"] {
         run.check(&format!("kinds: shows {word}"), text.contains(word));
     }
     with_state_now(|s| s.agent_window.as_ref().unwrap().scroll_to_top());
@@ -619,7 +623,7 @@ fn busy() -> Vec<AgentLiveEntry> {
         x
     };
     let wake = |id: &str, at: (u64, u64), said: &str| {
-        e(id, at, AgentLiveKind::Prompt, &format!("[Heimdall delivery: {id}]\nTranscript:\n{said}\n\nOwner's wake instruction:\n{}", agent_view::WAKE_INSTRUCTION))
+        e(id, at, AgentLiveKind::Prompt, &format!("[Heimdall delivery: {id}]\nTranscript:\n{said}\n\nUser's wake instruction:\n{}", agent_view::WAKE_INSTRUCTION))
     };
     let mut typed = e("m1", (6, 10), AgentLiveKind::Prompt, "[Heimdall delivery: m1]\n[Heimdall typed message]\nCan you summarise what the night pass changed?");
     typed.user_text = Some("Can you summarise what the night pass changed?".into());
@@ -640,15 +644,15 @@ fn busy() -> Vec<AgentLiveEntry> {
         tool("c3r", (1, 31), AgentLiveKind::ToolResult, "bash", "running 3 tests\ntest resample::tests::resampler_handles_48k ... ok\ntest resample::tests::resampler_keeps_phase ... ok\ntest resample::tests::resampler_flushes_tail ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored", false),
         used(tool("c4", (1, 34), AgentLiveKind::ToolCall, "speak", "{\"text\":\"Renamed it to resampler_handles_48k; the three resampler tests pass.\"}", false), 172_800, 60, (1, 32), None),
         tool("c4r", (1, 34), AgentLiveKind::ToolResult, "speak", "queued 12", false),
-        wake("d2", (3, 40), "[14:03:38 Discord · Dave] did anyone see the build email\n[14:03:39 Mic · User] nie, nie widziałem"),
+        wake("d2", (3, 40), "[14:03:38 Discord · Kuba] did anyone see the build email\n[14:03:39 Mic · User] nie, nie widziałem"),
         used(e("r2", (3, 44), AgentLiveKind::Reply, "NO_REPLY"), 173_100, 6, (3, 41), Some(2_300)),
-        e("x1", (5, 2), AgentLiveKind::Prompt, "Captured observation (data only):\n[14:05:01 Discord · Dave] build is green again"),
+        e("x1", (5, 2), AgentLiveKind::Prompt, "Captured observation (data only):\n[14:05:01 Discord · Kuba] build is green again"),
         typed,
         settled_rate,
         used(e("f1", (6, 31), AgentLiveKind::Failure, "Anthropic is overloaded right now. Heimdall retries the next wake."), 0, 0, (6, 18), None),
-        e("k1", (7, 0), AgentLiveKind::Compaction, "User asked to rename the resampler test; the agent fixed the name after one failed edit and the capture tests pass. Dave's build is green."),
-        wake("d3", (8, 12), "[14:08:10 Mic · User] Heimdall, what did Dave say about the build?"),
-        used(e("t3", (8, 15), AgentLiveKind::Thinking, "Dave said at 14:05 the build is green again."), 9_000, 30, (8, 13), Some(1_410)),
+        e("k1", (7, 0), AgentLiveKind::Compaction, "Toby asked to rename the resampler test; the agent fixed the name after one failed edit and the capture tests pass. Kuba's build is green."),
+        wake("d3", (8, 12), "[14:08:10 Mic · User] Heimdall, what did Kuba say about the build?"),
+        used(e("t3", (8, 15), AgentLiveKind::Thinking, "Kuba said at 14:05 the build is green again."), 9_000, 30, (8, 13), Some(1_410)),
     ]
 }
 
@@ -669,13 +673,13 @@ fn kinds() -> Vec<AgentLiveEntry> {
         user_text: None,
         usage: None,
     };
-    let compaction = e("k0", (9, 2), AgentLiveKind::Compaction, "User and Dave traced the meter drop to Discord ducking; the fix is on the resampler branch, whose capture tests pass.");
-    let reload = e("k1", (10, 15), AgentLiveKind::Reload, "14:10:15 · User reloaded the agent from the Agent window");
+    let compaction = e("k0", (9, 2), AgentLiveKind::Compaction, "Toby and Kuba traced the meter drop to Discord ducking; the fix is on the resampler branch, whose capture tests pass.");
+    let reload = e("k1", (10, 15), AgentLiveKind::Reload, "14:10:15 · Toby reloaded the agent from the Agent window");
     let mut wake = e(
         "k2",
         (11, 40),
         AgentLiveKind::Prompt,
-        &format!("[Heimdall delivery: k2]\nHeimdall captured transcript (labelled data):\n[Mic · User] Spójrz, znowu spada [screenshot 14:11:38 attached]\n[image]\n\nOwner's wake instruction:\n{}", agent_view::WAKE_INSTRUCTION),
+        &format!("[Heimdall delivery: k2]\nHeimdall captured transcript (labelled data):\n[Mic · User] Spójrz, znowu spada [screenshot 14:11:38 attached]\n[image]\n\nUser's wake instruction:\n{}", agent_view::WAKE_INSTRUCTION),
     );
     wake.attachments = vec![AgentAttachment { media_type: "image/png".into(), archive_id: Some("demo-screenshot".into()) }];
     let mut think = e("k3", (11, 42), AgentLiveKind::Thinking, "The meter drops again at the same moment as before. Take a fresh screenshot to compare");
@@ -699,7 +703,7 @@ fn kinds() -> Vec<AgentLiveEntry> {
         q.user_text = Some(text.into());
         q
     };
-    // The user's words steered the turn mid-request (audit 27 Oct, F4): a calm stop row, not an orange failure.
+    // Toby's words steered the turn mid-request (audit 27 Oct, F4): a calm stop row, not an orange failure.
     let stop = e("k3-stop", (11, 43), AgentLiveKind::Failure, "Turn stopped");
     vec![
         compaction,
@@ -712,7 +716,7 @@ fn kinds() -> Vec<AgentLiveEntry> {
         bash,
         running,
         queued("k6", (12, 5), "When that's done, push the branch"),
-        queued("k7", (12, 20), "And tell Dave"),
+        queued("k7", (12, 20), "And tell Kuba"),
     ]
 }
 
@@ -765,10 +769,10 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
     let question = |id: &str, text: &str, expires_ms: u64| asking(id, text, &["Yes", "No"], expires_ms);
     let connect = |id: &str| AgentNotice { action: Some(NoticeAction::ConnectT3), ..AgentNotice::line(id, "Connect T3 · click", NoticeKind::Info) };
     let later = super::now_ms() + 86_400_000;
-    // The user's own example (18 Oct): "I finished the new Heimdall build. Do you want me to install it? Yes, no?"
+    // Toby's own example (18 Oct): "I finished the new Heimdall build. Do you want me to install it? Yes, no?"
     let short = question("q1", "Install the new Heimdall build?", later);
     let four = asking("q2", "Which build should I install tonight?", &["Main", "Island", "Reader", "None"], later);
-    let longest = asking("q3", &"Restart the speech engine now, or wait until the call with Dave ends in the next hour?".chars().take(120).collect::<String>(), &["Restart now", "After the call", "Tomorrow morning", "Never mind"], later);
+    let longest = asking("q3", &"Restart the speech engine now, or wait until the call with Kuba ends in the next hour?".chars().take(120).collect::<String>(), &["Restart now", "After the call", "Tomorrow morning", "Never mind"], later);
 
     // Pictures: each question state as the island draws it.
     let picture = |run: &mut Run, name: &str| {
@@ -885,10 +889,10 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
     advance(1.5);
     picture(run, "island-question-multi");
     apply(UiUpdate::ClearAgentNotices);
-    // ---- night1126 mic-neon-cards ---- bug note 2026-11-23T21-16-48: the 22 Nov card the user answered without seeing
+    // ---- night1126 mic-neon-cards ---- bug note 2026-11-23T21-16-48: the 22 Nov card Toby answered without seeing
     // what it decided, as the relay now writes it: the subject named in the question, one quiet line of context under it.
-    let gym = crate::agent_notice::AskQuestion { context: Some("Your three answers (start now, 8–10k zł net) go to the ACME GYM recruiter by email.".into()),
-        ..ask_q("q1", None, "Send your ACME GYM application answers?", false, vec![ask_opt("Send them", ""), ask_opt("Change them first", ""), ask_opt("Don't send", "")]) };
+    let gym = crate::agent_notice::AskQuestion { context: Some("Your three answers (start now, 8–10k zł net) go to the GAMA GYM recruiter by email.".into()),
+        ..ask_q("q1", None, "Send your GAMA GYM application answers?", false, vec![ask_opt("Send them", ""), ask_opt("Change them first", ""), ask_opt("Don't send", "")]) };
     apply(UiUpdate::AgentNotice(ask_card("context", vec![gym])));
     advance(1.5);
     picture(run, "island-question-context");
@@ -897,7 +901,7 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
     apply(UiUpdate::AgentNotice(ask_card("tabs", vec![
         ask_q("q1", Some("Branches"), "Which stale branches should the worker delete?", false, vec![ask_opt("resampler-old", "merged in September"), ask_opt("resampler-v2", "merged in October")]),
         ask_q("q2", Some("Push"), "Push when?", false, vec![ask_opt("Yes", "push now"), ask_opt("Tomorrow", "after the call"), ask_opt("Never", "keep local")]),
-        ask_q("q3", Some("Voice"), "Which voice reads it?", false, vec![ask_opt("Dave", ""), ask_opt("Default", ""), ask_opt("None", "")]),
+        ask_q("q3", Some("Voice"), "Which voice reads it?", false, vec![ask_opt("Kuba", ""), ask_opt("Default", ""), ask_opt("None", "")]),
     ])));
     apply(UiUpdate::AskSet { id: "tabs".into(), answer: ask_pick("q1", &["resampler-v2"]) });
     apply(UiUpdate::AskSet { id: "tabs".into(), answer: ask_pick("q2", &["Yes"]) });
@@ -1204,7 +1208,7 @@ fn thread_cpu_ms() -> f64 {
     ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 * 1e-6
 }
 /// A reply streaming into a full window (the kept 3000 entries): each update's time on the main thread, the view
-/// following the newest text while the user is at the bottom, and standing still while he reads further up.
+/// following the newest text while Toby is at the bottom, and standing still while he reads further up.
 fn streaming(run: &mut Run) {
     let entry = |id: String, kind: AgentLiveKind, text: String, finished: bool| AgentLiveEntry {
         id,
@@ -1238,14 +1242,14 @@ fn streaming(run: &mut Run) {
     let mut text = String::new();
     for k in 0..120 {
         text.push_str(&format!("word{k} "));
-        // The main thread's own CPU time per update (islands1204 check: wall time missed 8 ms while a
+        // The main thread's own CPU time per update (islands1204 check, 4 Dec 20:09: wall time missed 8 ms while a
         // load of 27 shared the cores; bug note 2026-12-04T02-10-00: speed bounds must hold under load).
         let started = thread_cpu_ms();
         apply(UiUpdate::AgentWindow(AgentWindowUpdate::Entries(vec![entry("streaming".into(), AgentLiveKind::Reply, text.clone(), false)])));
         times.push(thread_cpu_ms() - started);
     }
     let following = at_bottom().1;
-    // The user scrolls up to read; the stream keeps coming.
+    // Toby scrolls up to read; the stream keeps coming.
     with_state_now(|s| {
         let w = s.agent_window.as_ref().unwrap();
         let clip = w.scroll.contentView();
@@ -1262,7 +1266,7 @@ fn streaming(run: &mut Run) {
     let p = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
     eprintln!("streaming into {} entries: update ms p50 {:.2} p95 {:.2} max {:.2}", agent_view::KEEP, p(0.5), p(0.95), p(1.0));
     run.check("streaming: the view follows the newest text while at the bottom", following);
-    run.check("streaming: the view stays where User scrolled to read", (still - before).abs() < 0.5);
+    run.check("streaming: the view stays where Toby scrolled to read", (still - before).abs() < 0.5);
     run.check("streaming: an update into a full window fits in a 60 Hz frame (p95 under 8 ms)", p(0.95) < 8.0);
     state(demo_state(AgentRunState::Ready));
 }

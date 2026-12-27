@@ -32,7 +32,7 @@ fn blob_of(roots: &Roots, repo: &str, name: &str) -> PathBuf {
 }
 use std::collections::BTreeSet;
 
-/// "i want all of these options in the splash engine picker" — six models, 24 precisions, each from
+/// Toby, 28 Oct: "i want all of these options in the splash engine picker" — six models, 24 precisions, each from
 /// its uncensored repository with its download size and derived memory; the ones over the 48 GB ceiling are listed.
 #[test]
 fn the_catalog_lists_six_models_and_24_precisions_with_sizes_and_memory() {
@@ -537,7 +537,7 @@ fn concurrent_manifest_writes_never_collide() {
 }
 
 /// Night 28 Nov (lane F, model home): pulls land in Heimdall's own hub beside its models root, `<data>/splash/hub`,
-/// so the shared Hugging Face cache stays clear ("the cache, it should always be clear").
+/// so the shared Hugging Face cache stays clear (Toby, 17 Nov: "the cache, it should always be clear").
 #[test]
 fn pulls_put_the_weights_in_heimdalls_own_hub() {
     let t = TempDir::new().unwrap();

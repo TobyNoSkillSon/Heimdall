@@ -19,7 +19,6 @@ fn message(error: ImageError) -> String {
 }
 
 #[test]
-#[ignore = "needs the JPEG and .bin image fixtures that are not in the public repository"]
 fn images_golden_prepare_matches_python() {
     let golden = golden();
     let mut failures = Vec::new();

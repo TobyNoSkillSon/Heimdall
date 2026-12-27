@@ -70,12 +70,12 @@ pub struct ProviderInfo {
     /// Keys not scoped to a workspace (Anthropic's `sk-ant-usr-…`) must name one on every request: the organisation's
     /// workspace list, the header that names it, and the environment variable lab binaries take it from.
     pub workspaces: Option<Workspaces>,
-    /// The endpoint is the user's: its base URL is kept beside the key, the model list is `<base>/models`, and every added
+    /// The endpoint is Toby's: its base URL is kept beside the key, the model list is `<base>/models`, and every added
     /// model carries the base for Pi (`ApiModel::base_url`).
     pub custom_url: bool,
     /// Whether Connect needs a key (a local engine usually takes none).
     pub key_required: bool,
-    /// [providers] A plan the user signs in to (ChatGPT, OpenCode Go): listed first.
+    /// [providers] A plan Toby signs in to (ChatGPT, OpenCode Go): listed first.
     pub subscription: bool,
 }
 
@@ -340,7 +340,7 @@ pub struct ApiModel {
     /// The thinking selector's choice, in Pi's level names (`thinking_levels`). `None` is `DEFAULT_THINKING`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
-    /// [providers] The endpoint of a model on the user's own URL (OpenAI-compatible, own engine), captured when added.
+    /// [providers] The endpoint of a model on Toby's own URL (OpenAI-compatible, own engine), captured when added.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// The reasoning efforts the provider's own model list names for this model, least first, in the provider's words
@@ -353,7 +353,7 @@ pub struct ApiModel {
 /// The thinking levels the menu offers, least first, in Pi's names. Pi's "minimal" (Pi sends it as low to Claude) and
 /// "xhigh" are not offered.
 pub const THINKING_ORDER: [&str; 5] = ["off", "low", "medium", "high", "max"];
-/// Every model's thinking until the user picks another ("think less and just answer right away").
+/// Every model's thinking until Toby picks another ("think less and just answer right away").
 pub const DEFAULT_THINKING: &str = "low";
 /// The local engine's levels: Pi maps off to `reasoning_effort: none` and the rest to the same effort names.
 pub const LOCAL_THINKING: [&str; 4] = ["off", "low", "medium", "high"];
@@ -516,11 +516,11 @@ impl ApiModel {
         }
     }
     /// The context slider's stops: evenly spaced from 128K to the model's window (one stop when the window is smaller),
-    /// plus the user's saved budget when it falls between them (a window that grew: Sol's 272K inside 500K stays 272K).
+    /// plus Toby's saved budget when it falls between them (a window that grew: Sol's 272K inside 500K stays 272K).
     pub fn context_steps(&self) -> Vec<u64> {
         self.steps(true)
     }
-    /// A slider value the user moved to: the nearest of the stops the slider shows, his saved in-between budget included.
+    /// A slider value Toby moved to: the nearest of the stops the slider shows, his saved in-between budget included.
     pub fn snap(&self, tokens: u64) -> u64 {
         self.context_steps().into_iter().min_by_key(|s| s.abs_diff(tokens)).unwrap_or(self.context)
     }
@@ -538,8 +538,8 @@ impl ApiModel {
         }
         steps
     }
-    /// The budget requests stay inside: the slider's stop nearest the choice, the model's whole window until the user
-    /// moves it (bug note 2026-10-28T19-41-00, the user 19:45: "by default we should set all the models and all the
+    /// The budget requests stay inside: the slider's stop nearest the choice, the model's whole window until Toby
+    /// moves it (bug note 2026-10-28T19-41-00, Toby 19:45: "by default we should set all the models and all the
     /// providers to the maximum level"; it was 500K, the stop nearest it: 501,714 on a 1M window). A saved choice stays.
     pub fn budget(&self) -> u64 {
         let want = self.context_budget.unwrap_or(self.context);
@@ -595,7 +595,7 @@ impl ApiModel {
         }).collect();
         if levels.is_empty() { vec!["off"] } else { levels }
     }
-    /// The level this model runs: the user's choice, else Low, clamped to what the model takes.
+    /// The level this model runs: Toby's choice, else Low, clamped to what the model takes.
     pub fn thinking_level(&self, pi: Option<&Value>) -> &'static str {
         clamp_thinking(&self.thinking_levels(pi), self.thinking.as_deref().unwrap_or(DEFAULT_THINKING))
     }
@@ -637,8 +637,8 @@ impl ApiModel {
         Ok(def)
     }
     /// This added row with the catalog's newer metadata (`fresh`: window, output limit, images, reasoning, efforts,
-    /// format, price), keeping what the user chose: the name he saw, the thinking level, the endpoint, and the context
-    /// budget, which a refresh never changes (the user decides how much of his plan a request may use): it stays exactly
+    /// format, price), keeping what Toby chose: the name he saw, the thinking level, the endpoint, and the context
+    /// budget, which a refresh never changes (Toby decides how much of his plan a request may use): it stays exactly
     /// where it is, as its own stop when it falls between the new ones (Sol's 272K in a 500K window), and only a window
     /// that shrank below it lowers it to the largest stop that fits. Rows are captured when added (`SetApiModelAdded`), so a listing that grows (ChatGPT's Sol and Terra:
     /// 500K, audit 27 Oct F2) reaches them only through this.
@@ -663,7 +663,7 @@ impl ApiModel {
         row
     }
     /// The placeholder Heimdall stored for a ChatGPT model Pi's catalog lacked (before 27 Oct: 128K, no output limit,
-    /// no images; gpt-6.1-terra in the user's settings).
+    /// no images; gpt-6.1-terra in Toby's settings).
     pub fn is_chatgpt_placeholder(&self) -> bool {
         self.provider == CHATGPT && self.context <= MIN_CONTEXT && self.max_output == 0
     }
@@ -1153,7 +1153,7 @@ pub fn merge_catalog(p: &ProviderInfo, listed: &[Value], pi: Option<&Value>, mod
     merge_catalog_at(p, listed, pi, models_dev, None)
 }
 
-/// `merge_catalog` for a provider on the user's own URL: every row it describes from the listing carries `base`.
+/// `merge_catalog` for a provider on Toby's own URL: every row it describes from the listing carries `base`.
 pub fn merge_catalog_at(p: &ProviderInfo, listed: &[Value], pi: Option<&Value>, models_dev: Option<&Value>, base: Option<&str>) -> Vec<ApiModel> {
     let npm = models_dev.and_then(|d| d["npm"].as_str());
     listed
@@ -1267,14 +1267,14 @@ fn from_openai_listing(p: &ProviderInfo, id: &str, m: &Value, base: Option<&str>
     }
 }
 
-// [providers] Endpoints on the user's own URL: kept beside the key, like Anthropic's workspace.
+// [providers] Endpoints on Toby's own URL: kept beside the key, like Anthropic's workspace.
 
 /// The Keychain account of the base URL a custom provider's requests go to: "<provider id>-base".
 fn base_account(p: &ProviderInfo) -> String {
     format!("{}-base", p.id)
 }
 
-/// A base URL as the user typed it, trimmed to "http(s)://host[:port]/path" without a trailing slash or `/models`.
+/// A base URL as Toby typed it, trimmed to "http(s)://host[:port]/path" without a trailing slash or `/models`.
 pub fn normalize_base_url(url: &str) -> Result<String> {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix("/models").unwrap_or(url).trim_end_matches('/');
@@ -1397,26 +1397,26 @@ mod tests;
 #[cfg(test)]
 mod installed_tests {
     use std::path::Path;
-    /// The user's install keeps its Keychain access; another user's install (either Applications folder) gets it too,
+    /// Toby's install keeps its Keychain access; another user's install (either Applications folder) gets it too,
     /// and build, test and lab copies never do (they would raise a Keychain prompt).
     #[test]
     fn the_installed_app_is_either_applications_folder_and_nothing_else() {
-        let owner = Path::new("/Users/user");
+        let toby = Path::new("/Users/user");
         // The edition's own bundle name (Heimdall.app, or Heimdall Alpha.app in the public edition).
         let app = |p: &str| p.replace("Heimdall.app", super::APP_BUNDLE);
         let at = |p: &str, home: Option<&Path>| super::installed_at(Path::new(&app(p)), home);
-        assert!(at("/Users/user/Applications/Heimdall.app/Contents/MacOS/Heimdall", Some(owner)));
+        assert!(at("/Users/user/Applications/Heimdall.app/Contents/MacOS/Heimdall", Some(toby)));
         assert!(at("/Applications/Heimdall.app/Contents/MacOS/Heimdall", Some(Path::new("/Users/ana"))));
         assert!(at("/Users/ana/Applications/Heimdall.app/Contents/MacOS/Heimdall", Some(Path::new("/Users/ana"))));
         for other in ["/Users/user/Code/Heimdall/dist/Heimdall.app/Contents/MacOS/Heimdall",
                       "/Users/user/Code/Heimdall/target/release/heimdall",
                       "/Users/ana/Applications/Heimdall.app/Contents/MacOS/Heimdall"] {
-            assert!(!at(other, Some(owner)), "{other}");
+            assert!(!at(other, Some(toby)), "{other}");
         }
         assert!(!at("/Users/ana/Applications/Heimdall.app/Contents/MacOS/Heimdall", None));
         // The other edition's bundle is never this one's.
         let other = if super::APP_BUNDLE == "Heimdall.app" { "Heimdall Alpha.app" } else { "Heimdall.app" };
-        assert!(!super::installed_at(&Path::new("/Applications").join(other).join("Contents/MacOS/Heimdall"), Some(owner)));
+        assert!(!super::installed_at(&Path::new("/Applications").join(other).join("Contents/MacOS/Heimdall"), Some(toby)));
     }
 }
 

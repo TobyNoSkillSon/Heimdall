@@ -1,6 +1,6 @@
 ---
 name: report-bug
-description: Offering the user a report of a bug in Heimdall itself to its developer, through their own GitHub account, at one of three depths and only with their yes. Use when you find a bug in Heimdall (a tool that fails or misleads, a wrong wake, a broken island or menu) or the user says Heimdall itself is broken.
+description: Use to offer and file a Heimdall bug report via the user's GitHub account at three depths, only with their explicit yes.
 metadata:
   class: public
 ---

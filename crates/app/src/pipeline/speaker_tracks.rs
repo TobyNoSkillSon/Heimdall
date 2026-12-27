@@ -18,7 +18,7 @@ impl Pipeline {
                 source: self.sources.get(s).map_or_else(|| display_name_from_id(s), display_name),
                 speaker: speaker.unwrap_or_else(|| {
                     if self.user_source(s) {
-                        "User".into()
+                        self.partial_mic_label(s)
                     } else if self.is_call(s) {
                         "Speaker ?".into()
                     } else {
@@ -148,23 +148,30 @@ impl Pipeline {
         if let Ok(store) = self.load_store() {
             *self.speakers_sent.lock().unwrap() = Some(stamp);
             // The listened guests follow the file whoever wrote it (pipeline/listen_to.rs).
-            *self.listened.lock().unwrap() = store.listened();
-            self.tools.speech_policy.set_listening_guests(!self.listened.lock().unwrap().is_empty());
+            let listened = store.listened();
+            crate::word_fixes::guests(&listened);
+            {
+                let mut current = self.listened.lock().unwrap();
+                if *current != listened {
+                    self.tools.speech_policy.set_listening_guests(!listened.is_empty());
+                    *current = listened;
+                }
+            }
             // The barge-in on his microphone knows the listened people's voices (room voices, night 1128).
             *self.heimdall_voice.room.lock().unwrap() = super::heimdall_voice::RoomPrints::of(&store);
-            let owner = |name: &str| name.eq_ignore_ascii_case("User");
+            let toby = |name: &str| name.eq_ignore_ascii_case("User");
             self.ui(ui::UiUpdate::Speakers(
-                // The user first: always listened to, his switch locked on.
+                // Toby first: always listened to, his switch locked on.
                 std::iter::once(ui::KnownSpeaker {
                     id: "User".into(),
                     name: "User".into(),
                     heard_in: "Mic".into(),
-                    clips: store.names.iter().find(|(n, _)| owner(n)).map_or(0, |(_, e)| e.embeddings.len() as u32),
+                    clips: store.names.iter().find(|(n, _)| toby(n)).map_or(0, |(_, e)| e.embeddings.len() as u32),
                     last_heard: String::new(),
                     ignored: false,
                     listen: ui::Listen::Always,
                 })
-                .chain(store.names.iter().filter(|(n, _)| !owner(n)).map(|(name, e)| ui::KnownSpeaker {
+                .chain(store.names.iter().filter(|(n, _)| !toby(n)).map(|(name, e)| ui::KnownSpeaker {
                         id: name.clone(),
                         name: name.clone(),
                         heard_in: "Discord".into(),
@@ -174,7 +181,7 @@ impl Pipeline {
                         listen: if speakers::identity::NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(name)) { ui::Listen::None }
                             else if e.listening { ui::Listen::On } else { ui::Listen::Off },
                     }))
-                    // Voices the user chose not to be asked about, after the named ones (Ask Again undoes it).
+                    // Voices Toby chose not to be asked about, after the named ones (Ask Again undoes it).
                     .chain(store.ignored.iter().map(|(id, v)| ui::KnownSpeaker {
                         id: id.clone(),
                         name: ignored_title(&v.quote),
@@ -184,7 +191,7 @@ impl Pipeline {
                         ignored: true,
                         listen: ui::Listen::None,
                     }))
-                    // Coded voices the user chose Forget for on the voice card, by their code (Ask Again undoes it).
+                    // Coded voices Toby chose Forget for on the voice card, by their code (Ask Again undoes it).
                     .chain(store.voices.iter().filter(|(_, v)| v.irrelevant).map(|(code, v)| ui::KnownSpeaker {
                         id: code.clone(),
                         name: code.clone(),
@@ -196,6 +203,8 @@ impl Pipeline {
                     }))
                     .collect(),
             ));
+        } else {
+            listen::vocabulary::set_guest_words(Vec::new());
         }
     }
 }
@@ -253,7 +262,7 @@ fn ignored_date(at_ms: u64) -> String {
     format!("{} {}", tm.tm_mday, MONTHS[tm.tm_mon.clamp(0, 11) as usize])
 }
 
-/// "If you're not sure… then you can just ask me verbally" (~08:15). A new voice in a call that sounds
+/// "If you're not sure… then you can just ask me verbally" (Toby, 12 Nov ~08:15). A new voice in a call that sounds
 /// somewhat like a person he named (speakers::identity `NearMiss::Ask`) is put to the agent as a notice, at most once
 /// per call source per `ASK_EVERY`: the agent may ask him at a pause who it was, and `name_voice` joins the voice to
 /// that person's set on his answer. Nothing is said by the app itself.

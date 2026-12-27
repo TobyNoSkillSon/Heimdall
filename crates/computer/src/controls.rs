@@ -174,12 +174,12 @@ pub fn search<T>(points: &[[f64; 2]], budget: Duration, mut probe: impl FnMut([f
     let mut found = vec![];
     for &p in points {
         if began.elapsed() >= budget {
-            break;
+            return vec![];
         }
         match probe(p) {
             Probe::Found(t) => found.push(t),
             Probe::Nothing => {}
-            Probe::TimedOut => break,
+            Probe::TimedOut => return vec![],
         }
     }
     found
@@ -192,15 +192,18 @@ pub fn distance_to(frame: [f64; 4], p: [f64; 2]) -> f64 {
     dx.hypot(dy)
 }
 
-/// The candidate to press: the frame nearest the gaze's centre within the circle, the smaller one on a tie (a button
-/// inside a pressable row). Frames with no size are none.
+/// A direct hit beats a nearby control. Snap across a gap only if exactly one candidate is in reach.
+/// A nested button is more specific than its containing row. Overlapping peers are ambiguous.
 pub fn best(frames: &[[f64; 4]], at: [f64; 2], radius: f64) -> Option<usize> {
-    frames
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f[2] >= 1. && f[3] >= 1. && distance_to(**f, at) <= radius)
-        .min_by(|(_, a), (_, b)| distance_to(**a, at).total_cmp(&distance_to(**b, at)).then((a[2] * a[3]).total_cmp(&(b[2] * b[3]))))
-        .map(|(i, _)| i)
+    if !at.iter().all(|v| v.is_finite()) || !radius.is_finite() || radius < 0. { return None }
+    let candidates: Vec<_> = frames.iter().enumerate()
+        .filter(|(_, f)| f.iter().all(|v| v.is_finite()) && f[2] >= 1. && f[3] >= 1. && distance_to(**f, at) <= radius)
+        .collect();
+    if candidates.len() == 1 { return Some(candidates[0].0) }
+    let direct: Vec<_> = candidates.into_iter().filter(|(_, f)| distance_to(**f, at) == 0.).collect();
+    direct.iter().find(|(i, f)| direct.iter().all(|(j, outer)| i == j || (f != outer &&
+        f[0] >= outer[0] && f[1] >= outer[1] && f[0]+f[2] <= outer[0]+outer[2] && f[1]+f[3] <= outer[1]+outer[3])))
+        .map(|(i, _)| *i)
 }
 
 #[cfg(all(target_os = "macos", feature = "hand-bar"))]
@@ -247,7 +250,7 @@ mod tests {
             asked += 1;
             if asked == 3 { Probe::TimedOut } else { Probe::Found(asked) }
         });
-        assert_eq!((found, asked), (vec![1, 2], 3), "the first app that does not answer ends it");
+        assert_eq!((found, asked), (vec![], 3), "a partial search cannot establish an unambiguous target");
         let t = std::time::Instant::now();
         let found = search(&points, Duration::from_millis(60), |_| {
             std::thread::sleep(Duration::from_millis(25));
@@ -265,6 +268,9 @@ mod tests {
         assert_eq!(best(&[row, subscribe, far], at, 100.), Some(1), "both contain it: the button, not the row");
         assert_eq!(best(&[far], at, 100.), None, "out of the circle");
         let near = [560., 280., 40., 40.];
+        assert_eq!(best(&[near, [431., 280., 40., 40.]], at, 100.), None, "two snap targets");
+        assert_eq!(best(&[subscribe, subscribe], at, 100.), None, "two controls at one point");
+        assert_eq!(best(&[near], [f64::NAN, 300.], 100.), None);
         assert_eq!(best(&[far, near], at, 100.), Some(1));
         assert_eq!(best(&[[500., 300., 0., 0.]], at, 100.), None, "no size");
         assert!(pressable("AXLink", &[]) && pressable("AXGroup", &["AXPress".into()]) && !pressable("AXStaticText", &[]));

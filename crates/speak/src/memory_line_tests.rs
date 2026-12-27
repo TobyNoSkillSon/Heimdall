@@ -11,7 +11,7 @@ const QUIET_NOW: Option<Duration> = Some(Duration::from_secs(30));
 
 #[test]
 fn a_declared_need_over_the_105_gb_line_unloads_jarvis_for_phonon() {
-    // 3 Nov 22:36: Jarvis (~22 GB) resident, the user's Mac about 70 GB in use, the Arsenal restore needs 30 GB more. Under
+    // 3 Nov 22:36: Jarvis (~22 GB) resident, Toby's Mac about 70 GB in use, the Arsenal restore needs 30 GB more. Under
     // the 105 GB line (6 Nov) that fits; 80 GB in use with the same need passes it.
     let mut p = Policy::default();
     let t = Instant::now();
@@ -206,19 +206,17 @@ fn holds_that_follow_a_return_double_up_to_16_minutes_and_calm_resets_them() {
 #[test]
 fn he_returns_only_when_the_sidecar_would_admit_him() {
     // The sidecar's own numbers (crates/drama-engine/src/memory.rs): RESIDENT 27 GB + 2 GB, MARGIN 2 GiB.
-    // The sidecar's source is not part of every checkout: compare when it is there.
-    let engine = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../drama-engine/src/memory.rs")).unwrap_or_default();
+    let engine = include_str!("../../drama-engine/src/memory.rs");
     for line in ["pub const DRAMA_RESIDENT: u64 = 27_000_000_000;", "pub const VERIFICATION_RESERVE: u64 = 2_000_000_000;",
         "pub const RESIDENT: u64 = DRAMA_RESIDENT + VERIFICATION_RESERVE;", "pub const MARGIN: u64 = 2 * (1 << 30);",
         "let required = need + MARGIN + retained;"] {
-        assert!(engine.is_empty() || engine.contains(line), "the sidecar's admission changed: update ADMISSION ({line})");
+        assert!(engine.contains(line), "the sidecar's admission changed: update ADMISSION ({line})");
     }
     // And the engine's own floor after it (heimdall-drama3-engine.rs and engine.py): the stricter one counts.
-    // Like the sidecar's source, the engine's is not in every checkout: compare when it is there.
-    let bin = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../drama-engine/src/bin/heimdall-drama3-engine.rs")).unwrap_or_default();
-    assert!(bin.is_empty() || bin.contains("if available < 55_000_000_000 {"), "the engine's floor changed: update ENGINE_FLOOR");
-    let py = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/drama3/engine/speed/integrate/engine.py")).unwrap_or_default();
-    assert!(py.is_empty() || py.contains("available < 55e9"), "the Python engine's floor changed: update ENGINE_FLOOR");
+    let bin = include_str!("../../drama-engine/src/bin/heimdall-drama3-engine.rs");
+    assert!(bin.contains("if available < 55_000_000_000 {"), "the engine's floor changed: update ENGINE_FLOOR");
+    let py = include_str!("../drama3/engine/speed/integrate/engine.py");
+    assert!(py.contains("available < 55e9"), "the Python engine's floor changed: update ENGINE_FLOOR");
     assert_eq!(ADMISSION, ENGINE_FLOOR.max(SIDECAR_ADMISSION));
     let with = |free: u64| Sample { available: Some(free), ..sample(40, 0) };
     assert!(back(&with(ADMISSION), JARVIS_BYTES));
@@ -371,11 +369,11 @@ fn an_until_in_the_past_releases_the_need_at_the_next_reading() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let needs = Needs::new(dir.path().join(NEEDS_DIR));
     std::fs::create_dir_all(&needs.dir)?;
-    let file = needs.dir.join("robin-nemotron-wer.json");
+    let file = needs.dir.join("angel-nemotron-wer.json");
     let now = SystemTime::now();
     let secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
     std::fs::write(&file, format!(r#"{{"gb": 62, "why": "Vella Nemotron", "until": {}}}"#, secs + 2700))?;
-    assert_eq!(needs.live(now), [(62 * GB, "Vella Nemotron (robin-nemotron-wer.json)".to_owned())]);
+    assert_eq!(needs.live(now), [(62 * GB, "Vella Nemotron (angel-nemotron-wer.json)".to_owned())]);
     std::fs::write(&file, format!(r#"{{"gb": 0, "why": "expired", "until": {}}}"#, secs - 60))?;
     assert!(needs.live(now).is_empty());
     std::fs::write(&file, format!(r#"{{"gb": 62, "until": {}}}"#, secs - 1))?;
@@ -515,7 +513,7 @@ fn his_own_stopped_worker_still_leaving_never_holds_his_reload() {
     assert!(matches!(p.decide_exiting(&sample(106, 0), true, true, QUIET_NOW, t), Action::GiveWay(_)));
 }
 
-// ---- night1208 voice: the user's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
+// ---- night1208 voice: Toby's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
 
 /// 7 Dec 23:04:32: Drama chosen with 48.1 GB in use but too little free + inactive for the engine; the line let the
 /// load start and the engine refused it ("Need 55 GB available"). A load the engine would refuse is not started: the
@@ -536,11 +534,11 @@ fn a_load_the_engines_admission_would_refuse_is_held_with_its_reason() {
     assert_eq!(p.decide_exiting(&with(ADMISSION - JARVIS_BYTES), false, true, QUIET_NOW, t), Action::Stay);
 }
 
-/// 23:05:06: the user clicked Drama again while Jarvis was held; memory had room by then (Splash unloaded), but nothing
+/// 23:05:06: Toby clicked Drama again while Jarvis was held; memory had room by then (Splash unloaded), but nothing
 /// happened until the hold had been waited out at 23:05:51, and the lines between came in Phonon S. His pick ends a
 /// hold at once when there is room by the return rule; with no room it stays and says why; with no hold it does nothing.
 #[test]
-fn owner_picking_jarvis_ends_a_hold_at_once_when_there_is_room() {
+fn toby_picking_jarvis_ends_a_hold_at_once_when_there_is_room() {
     let t = Instant::now();
     let room = Sample { available: Some(80 * GB), ..sample(29, 0) };
     let tight = Sample { available: Some(40 * GB), ..sample(48, 0) };

@@ -3,8 +3,8 @@
 //! The real UI without its menu-bar item or ⌃⌘M, and the real island at the real notch, driven by a scripted scenario:
 //! the `UiUpdate`s the app sends for a workflow (agent health from the app's own `AgentHealth`), and taps, strokes and
 //! Send through the island's and the overlay's own AppKit event path. Nothing else starts: no capture, no models, no
-//! agent or Pi, no T3, no Keychain, no network. Drawing's Send composites onto a synthetic page, never the user's screen.
-//! Honoured only with an explicit isolated `--data-dir` (main.rs refuses the user's profile).
+//! agent or Pi, no T3, no Keychain, no network. Drawing's Send composites onto a synthetic page, never Toby's screen.
+//! Honoured only with an explicit isolated `--data-dir` (main.rs refuses Toby's profile).
 //!
 //! Writes into the data directory: `frames.jsonl` (the island's every event and painted frame), `steps.jsonl` (each
 //! step, action and check on CLOCK_UPTIME_RAW), `result.json` (checks, CPU, frame cost), `drawing-sent-N.png`.
@@ -427,7 +427,6 @@ mod scenario_tests {
     /// Every post-install scenario parses, each tap names a known target and each step makes its updates (a typo
     /// would only show as a failed check in a lab run).
     #[test]
-    #[ignore = "needs the lab/ folder (post-install scenarios), which is not in the public repository"]
     fn every_postinstall_scenario_parses() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/postinstall/scenarios");
         let mut n = 0;

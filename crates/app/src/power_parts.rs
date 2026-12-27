@@ -1,5 +1,6 @@
-//! Heimdall's power and disk writes by part (bug note 2026-12-05T15-54-06; bug note 2026-12-07T22-26-50
-//! item 5: bytes written per day by component, to spare the SSD).
+//! Heimdall's power and disk writes by part (bug note 2026-12-05T15-54-06: "Heimdall's embedding and Heimdall should
+//! be the same thing, just broken down inside of it"; bug note 2026-12-07T22-26-50 item 5: bytes written per day by
+//! component, Toby: "I don't want to destroy my SSD quickly").
 //!
 //! Every `WINDOW` (10 min) the resource watch reads two snapshots' worth of kernel counters, rootless and without
 //! TCC: for Heimdall's own process and every process under it (`ui::memory::tree`, the Memory row's grouping),
@@ -215,7 +216,7 @@ pub fn breakdown(before: &Snapshot, now: &Snapshot) -> Breakdown {
         w.1 += grew(c.logical_written, prior.map(|b| b.logical_written));
         if let (Some(g_now), Some(g_before)) = (&now.gpu, &before.gpu) {
             if let Some(ns) = g_now.get(pid) {
-                // The app's own GPU work is its models (Parakeet, the decider, Smart Turn, Supertonic).
+                // The app's own GPU work is its models (Parakeet, the decider, Smart Turn).
                 let part = if *pid == now.root { "Speech & decider models" } else { p.part };
                 // A GPU client closed and reopened inside the window (a model reload) can make the total fall:
                 // counted as nothing rather than as the whole total (review 1208 #3). A new process counts from zero.
@@ -279,8 +280,6 @@ pub fn append_jsonl(logs: &std::path::Path, line: &Value) -> std::io::Result<()>
 /// The latest window's breakdown, for anything that wants to show it.
 static LATEST: std::sync::Mutex<Option<Breakdown>> = std::sync::Mutex::new(None);
 pub fn set_latest(b: Breakdown) { *LATEST.lock().unwrap() = Some(b); }
-#[allow(dead_code)]
-pub fn latest() -> Option<Breakdown> { LATEST.lock().unwrap().clone() }
 
 // ---- macOS readers ----
 

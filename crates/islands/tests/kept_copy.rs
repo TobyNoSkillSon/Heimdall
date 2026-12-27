@@ -2,7 +2,7 @@
 //! starts a missing list from its closed or kept copy, never from nothing (review 31 Oct: a fresh goals.json lost every
 //! goal). The only test in this binary: it sets FLOATING_ISLANDS_DIR.
 
-use islands::model::{Goals, IslandFile, Json, Paths};
+use islands::model::{IslandFile, Json, Paths};
 use serde_json::{json, Value};
 
 fn obj(v: Value) -> Json {
@@ -19,9 +19,13 @@ fn every_write_keeps_a_copy_and_a_missing_list_comes_back_from_it() {
     let goals = json!([{"id": "g-ship", "title": "Ship Heimdall publicly", "about": "not drawn", "tasks": [{"title": "Film", "state": "done"}]}]);
     IslandFile::locked(|| IslandFile::write_island("goals", &obj(json!({"id": "goals", "list": "goals", "items": [{"id": "a", "title": "Ask"}], "goals": goals})))).unwrap();
     let kept_first = IslandFile::read(&isl.join(".kept-goals.json"));
-    // A patch (the goal toggle) refreshes it.
+    // A patch refreshes the kept copy.
     IslandFile::patch("goals", |o| {
-        Goals::toggle_expanded(o, "g-ship");
+        if let Some(Value::Array(gs)) = o.get_mut("goals") {
+            if let Some(g) = gs.iter_mut().find(|g| g.get("id").and_then(Value::as_str) == Some("g-ship")) {
+                if let Some(obj) = g.as_object_mut() { obj.insert("expanded".into(), Value::Bool(true)); }
+            }
+        }
     });
     let kept_toggle = IslandFile::read(&isl.join(".kept-goals.json")).unwrap();
     // Deleted later: a writer starts from the copy, with the newest ask and the toggle.

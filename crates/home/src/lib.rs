@@ -23,6 +23,8 @@ use std::sync::OnceLock;
 pub mod relocate;
 // ---- rename (pub1204/rename): `Heimdall T3`'s data folder becomes `Heimdall Data` at the first start ----
 pub mod rename;
+mod recovery;
+use recovery::*;
 
 /// The folder inside home that holds Heimdall's own files.
 pub const DIR: &str = ".heimdall";
@@ -36,7 +38,7 @@ pub const PUBLIC_ID: &str = "com.tobynoskillson.heimdall";
 pub const T3_ID: &str = "dev.heimdall.t3app";
 /// The t3 edition's data folder until a home is picked: its own, never `~/.heimdall` (the public edition's fresh profile)
 /// and never the personal app's legacy folder `Heimdall`, which the personal pointer still names. Named `Heimdall T3`
-/// until the rename of 4 Dec (the user, 09:58: "It should be just Heimdall"): the app renames that folder to this one at its
+/// until the rename of 4 Dec (Toby, 09:58: "It should be just Heimdall"): the app renames that folder to this one at its
 /// first start and leaves a link at the old name (`rename`, docs/editions.md).
 pub const T3_DATA: &str = "Library/Application Support/Heimdall Data";
 /// Heimdall T3's folder inside a picked home (review 20 Nov, F02): never `<home>/.heimdall`, which the public edition
@@ -106,7 +108,7 @@ fn test_binary_data() -> Option<PathBuf> {
 }
 /// A test binary sits in a `deps` folder, and either a folder above it is named `target` or its name ends in cargo's
 /// 16-hex-digit hash (`app-0123456789abcdef`). Review 1203 #6: the first rule alone let a test built in a differently
-/// named build folder (`CARGO_TARGET_DIR=…/target-lane`) resolve the user's live profile.
+/// named build folder (`CARGO_TARGET_DIR=…/target-lane`) resolve Toby's live profile.
 fn test_folder(exe: &Path) -> Option<PathBuf> {
     let deps = exe.parent()?;
     if deps.file_name()? != "deps" { return None; }
@@ -162,9 +164,15 @@ pub struct Pointer {
 pub struct Move {
     pub from: PathBuf,
     pub to_home: PathBuf,
-    /// Leave a link at `from` pointing at the new folder (the legacy personal profile: other tools still name it).
+    /// On same-volume rename, leave a link at `from` pointing at the new folder (the legacy personal profile: other tools still name it).
     #[serde(default)]
     pub leave_link: bool,
+    #[serde(default)]
+    pub source_id: Option<DirectoryId>,
+    #[serde(default)]
+    pub copy_id: Option<DirectoryId>,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,19 +204,50 @@ impl Location {
 }
 
 pub fn read_pointer(env: &Env) -> Option<Pointer> {
-    let bytes = fs::read(env.pointer_path()).ok()?;
-    serde_json::from_slice::<Pointer>(&bytes).ok().filter(|p| p.home.is_absolute())
+    checked_pointer(env).ok().flatten()
 }
 
-/// Writes the pointer atomically (temp file, fsync, rename).
+fn checked_pointer(env: &Env) -> Result<Option<Pointer>, String> {
+    let path = env.pointer_path();
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(md) if !md.is_file() => return Err(format!("Invalid pointer at {}", path.display())),
+        Ok(_) => {}
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let p: Pointer = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !p.home.is_absolute() || p.data.as_ref().is_some_and(|d| !d.is_absolute())
+        || p.pending.as_ref().is_some_and(|m| !m.to_home.is_absolute() || !m.from.is_absolute()
+            || p.data.as_ref() != Some(&m.from) || (m.fresh && (m.source_id.is_some() || m.copy_id.is_some()))) {
+        return Err(format!("Invalid home pointer at {}", path.display()));
+    }
+    Ok(Some(p))
+}
+
+/// Call after applying a pending move and before startup creates any profile files.
+/// An unavailable volume must not be replaced with a new directory at its mount point.
+pub fn ensure_available(env: &Env) -> Result<(), String> {
+    if let Some(m) = checked_pointer(env)?.and_then(|p| p.pending) {
+        let expected = m.source_id.ok_or("Pending move lacks a source identity.")?;
+        if directory(&m.from)? != Some(expected) {
+            return Err(format!("The original profile at {} is unavailable or changed.", m.from.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Writes the pointer atomically (exclusive temp file, fsync, rename).
 pub fn write_pointer(env: &Env, pointer: &Pointer) -> Result<(), String> {
     let dir = env.pointer_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".{POINTER}.{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(pointer).map_err(|e| e.to_string())?;
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    f.write_all(&bytes).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, env.pointer_path()).map_err(|e| format!("{}: {e}", env.pointer_path().display()))
+    let (tmp, mut f) = exclusive(&dir, |path| fs::OpenOptions::new().write(true).create_new(true).open(path))?;
+    let result = f.write_all(&bytes).and_then(|_| f.sync_all()).and_then(|_| fs::rename(&tmp, env.pointer_path()));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("{}: {e}", env.pointer_path().display()))
 }
 
 /// Where home and the data folder are for `env`. Never touches the disk beyond reading the pointer.
@@ -220,8 +259,8 @@ pub fn resolve_in(env: &Env) -> Location {
     if let Some(p) = read_pointer(env) {
         let mut data = p.data.clone().unwrap_or_else(|| p.home.join(dir_for(env)));
         // A move whose files moved but whose pointer was not rewritten: the files are at the new place.
-        if let Some(m) = p.pending.as_ref().filter(|_| !data.exists()) {
-            if m.to_home.join(dir_for(env)).is_dir() {
+        if let Some(m) = p.pending.as_ref() {
+            if data == m.from && directory(&data) == Ok(None) && renamed(m, &m.to_home.join(dir_for(env))) {
                 data = m.to_home.join(dir_for(env));
             }
         }
@@ -273,10 +312,11 @@ pub struct MovePlan {
     pub from: PathBuf,
     pub to: PathBuf,
     pub to_home: PathBuf,
-    /// One rename on the same volume; otherwise a copy, a check and then removal of the old folder.
+    /// One rename on the same volume; otherwise a verified copy with the original retained in place.
     pub same_volume: bool,
     /// Measured size of `from` in bytes (0 when it does not exist yet).
     pub bytes: u64,
+    pub source_id: Option<DirectoryId>,
     pub leave_link: bool,
 }
 
@@ -291,7 +331,14 @@ pub fn plan_move(env: &Env, current: &Location, new_home: &Path) -> Result<MoveP
     }
     let to = new_home.join(dir_for(env));
     // A data folder that is a link moves the folder it points at.
-    let from_real = fs::canonicalize(&current.data).unwrap_or_else(|_| current.data.clone());
+    let (from_real, source_id) = match fs::canonicalize(&current.data) {
+        Ok(path) => {
+            let id = directory(&path)?.ok_or("The current profile is unavailable.")?;
+            (path, Some(id))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && current.source == Source::Fresh && directory(&current.data)?.is_none() => (current.data.clone(), None),
+        Err(e) => return Err(format!("{}: {e}", current.data.display())),
+    };
     let from = from_real.clone();
     if to == from_real || to == from {
         return Err("Heimdall already lives there.".into());
@@ -303,10 +350,11 @@ pub fn plan_move(env: &Env, current: &Location, new_home: &Path) -> Result<MoveP
         return Err(format!("{} already has a {} folder; move or remove it first.", new_home.display(), dir_for(env)));
     }
     let probe = new_home.join(format!(".heimdall-probe-{}", std::process::id()));
-    fs::write(&probe, b"").map_err(|_| format!("Heimdall can't write in {}.", new_home.display()))?;
+    fs::OpenOptions::new().write(true).create_new(true).open(&probe).map_err(|_| format!("Heimdall can't write in {}.", new_home.display()))?;
     let _ = fs::remove_file(&probe);
     let same_volume = !from.exists() || device(&from) == device(&new_home);
     Ok(MovePlan {
+        source_id,
         bytes: size_of(&from),
         same_volume,
         leave_link: current.source == Source::Legacy && env.personal(),
@@ -316,24 +364,37 @@ pub fn plan_move(env: &Env, current: &Location, new_home: &Path) -> Result<MoveP
     })
 }
 
+/// Recheck the planned source before choosing between a move and a fresh home.
+pub fn source_present(plan: &MovePlan) -> Result<bool, String> {
+    if directory(&plan.from)? != plan.source_id {
+        return Err("The profile changed since the move was planned.".into());
+    }
+    Ok(plan.source_id.is_some())
+}
+
 /// Records the move in the pointer; it happens at the next start (`apply_pending`). The caller restarts the app.
 pub fn request_move(env: &Env, current: &Location, plan: &MovePlan) -> Result<(), String> {
+    source_present(plan)?;
     let pointer = Pointer {
         home: current.home.clone(),
         data: Some(plan.from.clone()),
-        pending: Some(Move { from: plan.from.clone(), to_home: plan.to_home.clone(), leave_link: plan.leave_link }),
+        pending: Some(Move { from: plan.from.clone(), to_home: plan.to_home.clone(), leave_link: plan.leave_link, source_id: plan.source_id, copy_id: None, fresh: plan.source_id.is_none() }),
     };
     write_pointer(env, &pointer)
 }
 
 /// Records a home with nothing to move (a fresh profile whose folder doesn't exist yet).
 pub fn set_home(env: &Env, home: &Path) -> Result<(), String> {
+    if env.pointer_path().try_exists().map_err(|e| e.to_string())? {
+        return Err("An existing profile requires a move.".into());
+    }
     write_pointer(env, &Pointer { home: home.to_path_buf(), data: None, pending: None })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Applied {
     Renamed { from: PathBuf, to: PathBuf },
+    /// The original stays in place, including legacy profiles. Writers may still use it during commit.
     Copied { from: PathBuf, to: PathBuf, bytes: u64 },
     /// A move interrupted after the files moved: only the pointer was left to write.
     Finished { to: PathBuf },
@@ -341,86 +402,9 @@ pub enum Applied {
     Empty { to: PathBuf },
 }
 
-/// Performs a pending move. Call once at start, before anything opens a file in the data folder. On failure the
-/// pending move is dropped, the files stay where they were and the pointer keeps the old location.
+/// Keep the pending request on I/O failure so an unavailable volume can return.
 pub fn apply_pending(env: &Env) -> Result<Option<Applied>, String> {
-    let Some(pointer) = read_pointer(env) else { return Ok(None) };
-    let Some(m) = pointer.pending.clone() else { return Ok(None) };
-    let to = m.to_home.join(dir_for(env));
-    let done = |env: &Env| write_pointer(env, &Pointer { home: m.to_home.clone(), data: None, pending: None });
-    let abandon = |env: &Env, why: String| -> Result<Option<Applied>, String> {
-        let _ = write_pointer(env, &Pointer { pending: None, ..pointer.clone() });
-        Err(why)
-    };
-    let from_present = fs::symlink_metadata(&m.from).is_ok_and(|md| !md.file_type().is_symlink());
-    if !from_present {
-        done(env)?;
-        if to.exists() {
-            if m.leave_link && fs::symlink_metadata(&m.from).is_err() {
-                let _ = std::os::unix::fs::symlink(&to, &m.from);
-            }
-            repoint_legacy_link(env, &m.from, &to);
-            return Ok(Some(Applied::Finished { to }));
-        }
-        return Ok(Some(Applied::Empty { to }));
-    }
-    if fs::read_dir(&to).map(|mut d| d.next().is_some()).unwrap_or(false) {
-        // A copy across volumes interrupted after the copy was checked and renamed into place: finish it.
-        if tree_stats(&to).ok().is_some() && tree_stats(&to).ok() == tree_stats(&m.from).ok() && device(&m.from) != device(&m.to_home) {
-            done(env)?;
-            finish_copied(&m, &to)?;
-            return Ok(Some(Applied::Finished { to }));
-        }
-        return abandon(env, format!("{} is not empty; nothing was moved.", to.display()));
-    }
-    let _ = fs::remove_dir(&to);
-    let applied = if device(&m.from) == device(&m.to_home) {
-        if let Err(e) = fs::rename(&m.from, &to) {
-            return abandon(env, format!("Moving {} failed: {e}", m.from.display()));
-        }
-        Applied::Renamed { from: m.from.clone(), to: to.clone() }
-    } else {
-        let partial = m.to_home.join(format!("{}.partial", dir_for(env)));
-        let _ = fs::remove_dir_all(&partial);
-        let copied = copy_tree(&m.from, &partial).and_then(|bytes| {
-            let (want, got) = (tree_stats(&m.from)?, tree_stats(&partial)?);
-            if want != got {
-                return Err(format!("the copy differs from the original ({want:?} vs {got:?})"));
-            }
-            Ok(bytes)
-        });
-        let bytes = match copied.and_then(|b| fs::rename(&partial, &to).map(|_| b).map_err(|e| e.to_string())) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&partial);
-                return abandon(env, format!("Copying to {} failed: {e}", to.display()));
-            }
-        };
-        // The pointer moves first, so a crash here leaves a usable copy rather than none.
-        done(env)?;
-        finish_copied(&m, &to)?;
-        repoint_legacy_link(env, &m.from, &to);
-        return Ok(Some(Applied::Copied { from: m.from, to, bytes }));
-    };
-    done(env)?;
-    if m.leave_link {
-        let _ = std::os::unix::fs::symlink(&to, &m.from);
-    }
-    repoint_legacy_link(env, &m.from, &to);
-    Ok(Some(applied))
-}
-
-/// After a checked copy across volumes: the legacy profile is kept beside a link until its owner removes it; any
-/// other old folder is removed.
-fn finish_copied(m: &Move, to: &Path) -> Result<(), String> {
-    if m.leave_link {
-        let kept = m.from.with_file_name(format!("{}-before-move", m.from.file_name().unwrap_or_default().to_string_lossy()));
-        let _ = fs::rename(&m.from, kept);
-        let _ = std::os::unix::fs::symlink(to, &m.from);
-        Ok(())
-    } else {
-        fs::remove_dir_all(&m.from).map_err(|e| format!("{} was copied but not removed: {e}", m.from.display()))
-    }
+    apply_with(env, |path| fs::symlink_metadata(path), device, write_pointer)
 }
 
 /// The legacy link from an earlier move keeps pointing at the files when they move again.
@@ -434,11 +418,7 @@ fn repoint_legacy_link(env: &Env, from: &Path, to: &Path) {
         return;
     }
     if fs::read_link(&legacy).is_ok_and(|t| t == from) {
-        let tmp = legacy.with_file_name(".Heimdall-link");
-        let _ = fs::remove_file(&tmp);
-        if std::os::unix::fs::symlink(to, &tmp).is_ok() {
-            let _ = fs::rename(&tmp, &legacy);
-        }
+        let _ = replace_link(&legacy, to);
     }
 }
 
@@ -488,6 +468,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64, String> {
         fs::set_permissions(to, md.permissions()).map_err(|e| e.to_string())?;
         return Ok(bytes);
     }
+    if !md.is_file() { return Err(format!("Unsupported file: {}", from.display())); }
     let bytes = fs::copy(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
     fs::File::open(to).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
     Ok(bytes)

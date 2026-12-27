@@ -147,6 +147,12 @@ pub(crate) fn snapshot(pb: &NSPasteboard) -> Snapshot {
             s.urls = listed;
         }
     }
+    if s.image.is_none() {
+        let (png_t, tiff_t) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+        s.image = [(png_t, "png"), (tiff_t, "tiff")]
+            .into_iter()
+            .find_map(|(t, ext)| pb.dataForType(t).map(|d| ImageData { bytes: d.to_vec(), ext }));
+    }
     s.files.dedup();
     s.urls.dedup();
     s
@@ -188,7 +194,7 @@ pub(crate) fn promises(pb: &NSPasteboard) -> Vec<Retained<NSFilePromiseReceiver>
 mod tests {
     #[test]
     fn a_file_reference_url_is_a_path() {
-        assert_eq!(super::path_of("file:///Users/owner/Desktop/a%20b.png"), Some(std::path::PathBuf::from("/Users/owner/Desktop/a b.png")));
+        assert_eq!(super::path_of("file:///Users/toby/Desktop/a%20b.png"), Some(std::path::PathBuf::from("/Users/toby/Desktop/a b.png")));
         assert_eq!(super::path_of("not a url"), None);
     }
 }

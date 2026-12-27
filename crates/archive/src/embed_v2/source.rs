@@ -1167,7 +1167,7 @@ mod tests {
         assert!(matches!(&memory_input(&wide).unwrap().parts[0], Part::Pixels { width, height, rgb } if (*width, *height) == again && rgb.len() == again.0 * again.1 * 3));
     }
     /// The per-item reads of the backfill use the primary key, never the kind index with a temp sort (8 Dec: 47 ms a
-    /// span and 505 ms a mic chunk on the user's archive).
+    /// span and 505 ms a mic chunk on Toby's archive).
     #[test]
     fn per_item_reads_use_the_primary_key() {
         let t = tempfile::tempdir().unwrap();

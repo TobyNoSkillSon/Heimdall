@@ -12,7 +12,9 @@ pub fn now_s() -> f64 {
     (t * 10.0).round() / 10.0
 }
 
-fn words(s: &str) -> usize { s.split_whitespace().count() }
+/// Words, not separators: names1215, "Training · Jarvis & mmBERT" is three words (a token with no letter or digit, such
+/// as `·`, `&` or `—`, is none).
+fn words(s: &str) -> usize { s.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count() }
 
 /// The checkable half of island-style.md for what this call sets.
 pub fn style_problem(id: &str, over: &Map<String, Value>, new: bool) -> Option<String> {
@@ -117,10 +119,20 @@ pub fn put(h: &super::Host, a: &Value) -> Result<String> {
     }
     let sent = a.get("sent").and_then(Value::as_str).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
     if let Some(s) = &sent { ensure!(s.chars().count() <= 110, "sent is one line: what it was sent to do (110 characters at most)"); }
+    // ---- names1215 ---- `pin_title`: true pins the title given (or the island's current one), false frees it.
+    let pin = a.get("pin_title").and_then(Value::as_bool);
     // Who named it (`names`): a title Heimdall gives is the agent's and sticks; code passes its own `titleBy`.
     if over.contains_key("title") {
-        let by = match a.get("titleBy").and_then(Value::as_str) { Some(b @ (super::names::BY_TASK | super::names::BY_WORKER)) => b, _ => super::names::BY_AGENT };
+        let by = match a.get("titleBy").and_then(Value::as_str) {
+            _ if pin == Some(true) => super::names::BY_PINNED,
+            Some(b @ (super::names::BY_TASK | super::names::BY_WORKER | super::names::BY_PINNED)) => b,
+            _ => super::names::BY_AGENT,
+        };
         over.insert("titleBy".into(), json!(by));
+        // When Heimdall named it: the name holds until its thread is sent newer work (bug note 2026-12-12T15-17-44).
+        // A name code carries over (a re-made island's kept name) has no time: any follow-up frees it.
+        let at = (by == super::names::BY_AGENT && a.get("titleBy").is_none()).then(|| json!(now_s())).unwrap_or(Value::Null);
+        over.insert(super::names::TITLE_AT.into(), at);
     }
     let thread = a["thread"].as_str().map(str::to_owned);
     let (out, new, newly_bound) = h.root.locked(|| {
@@ -131,6 +143,24 @@ pub fn put(h: &super::Host, a: &Value) -> Result<String> {
         if over.get("titleBy").and_then(Value::as_str) == Some(super::names::BY_AGENT) && old.as_ref().is_some_and(same) {
             over.remove("title");
             over.remove("titleBy");
+            over.remove(super::names::TITLE_AT);
+        }
+        // ---- names1215 ---- a pinned title stays through any call that does not say `pin_title`; `pin_title` with
+        // no title pins (or, false, frees) the island's current one.
+        let was_pinned = old.as_ref().is_some_and(|o| o.get("titleBy").and_then(Value::as_str) == Some(super::names::BY_PINNED));
+        if was_pinned && pin.is_none() {
+            over.remove("title");
+            over.remove("titleBy");
+            over.remove(super::names::TITLE_AT);
+        }
+        if !over.contains_key("title") {
+            if let (Some(p), Some(t)) = (pin, old.as_ref().and_then(|o| o.get("title")).and_then(Value::as_str)) {
+                if p || was_pinned {
+                    over.insert("titleBy".into(), json!(if p { super::names::BY_PINNED } else { super::names::BY_AGENT }));
+                    over.insert(super::names::TITLE_AT.into(), json!(now_s()));
+                    over.insert("title".into(), json!(t));
+                }
+            }
         }
         if let Some(p) = style_problem(&id, &over, old.is_none()) { bail!("{p}. See islands/docs/island-style.md.") }
         let mut o = old.clone().unwrap_or_default();
@@ -154,9 +184,18 @@ pub fn put(h: &super::Host, a: &Value) -> Result<String> {
         h.t3_job(super::binding::Job::Sync(id.clone()));
     }
     // The agent's name for a thread's island outlives the island (bug note 2026-11-10T18-32-39).
-    if over.get("titleBy").and_then(Value::as_str) == Some(super::names::BY_AGENT) {
-        if let (Some(th), Some(t)) = (super::names::thread_of(&out), out.get("title").and_then(Value::as_str)) { super::names::remember(&h.root, th, t, super::names::BY_AGENT) }
+    // pins1215: a pin is kept for the thread, as a crew pin when the crew store verifies the thread a crewmate's body,
+    // and then for that crewmate too (`names::pin`), so the island of a replacement body takes it and no later owner of
+    // the thread does; `pin_title: false` frees both (`names::unpin_all`).
+    if let (Some(th), Some(t)) = (super::names::thread_of(&out), out.get("title").and_then(Value::as_str)) {
+        match over.get("titleBy").and_then(Value::as_str) {
+            Some(super::names::BY_PINNED) => super::names::pin(&h.root, th, t),
+            by if pin == Some(false) => super::names::unpin_all(&h.root, th, t, by == Some(super::names::BY_AGENT)),
+            Some(super::names::BY_AGENT) => super::names::remember(&h.root, th, t, super::names::BY_AGENT),
+            _ => {}
+        }
     }
+
     let title = title_of(&out, &id);
     let line = match (new, newly_bound) {
         // Night1201 viewer: written, not seen; islands_list says what is on screen.
@@ -201,9 +240,25 @@ pub fn goal_for(root: &super::files::Root, title: &str) -> Option<String> {
     if hits.len() == 1 { hits.into_iter().next() } else { None }
 }
 
-/// The line that tells Heimdall the next proposal is on screen now.
-fn next_line(list: &str, next: Option<Map<String, Value>>) -> String {
-    next.map(|p| format!(" Next on screen: {}", super::proposals::notice(list, &p))).unwrap_or_default()
+/// Mirror available_viewer_id in crates/islands/src/model/file.rs under the shared write lock.
+/// Find an existing path before filling a gap left by a closed viewer.
+fn available_viewer_id(root: &super::files::Root, path: &std::path::Path, name: &str) -> Result<String> {
+    let base = format!("view-{}", safe_id(name));
+    let folder = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+        .map(|dir| format!("view-{}-{}", safe_id(dir), safe_id(name))).unwrap_or_else(|| base.clone());
+    let prefix = format!("{folder}-");
+    for id in root.ids() {
+        if id == base || id == folder || id.strip_prefix(&prefix).is_some_and(|s| s.parse::<u64>().is_ok()) {
+            if root.read(&id).is_some_and(|o| o.get("path").and_then(Value::as_str) == path.to_str()) {
+                return Ok(id)
+            }
+        }
+    }
+    // Check the actual filename too, including aliases on case-insensitive volumes.
+    for id in [base, folder].into_iter().chain((2u64..).map(|n| format!("{prefix}{n}"))) {
+        if !root.file(&id).try_exists()? { return Ok(id) }
+    }
+    unreachable!()
 }
 
 /// `islands_view`: any file in a viewer island, with optional proposed-action buttons. The answer says what the
@@ -213,35 +268,62 @@ pub fn view(h: &super::Host, a: &Value) -> Result<String> { view_with(h, a, &Loa
 pub fn view_with(h: &super::Host, a: &Value, wait: &LoadWait) -> Result<String> {
     let path = std::path::Path::new(a["path"].as_str().context("path: required")?);
     ensure!(path.is_absolute(), "path: use an absolute path");
-    ensure!(path.exists(), "no file at {}", path.display());
+    if a.get("status").is_none() {ensure!(path.exists(), "no file at {}", path.display());}
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    // Bug note 2026-11-21T21-07-15: another file of the same name (ten `report.html` on 21 Nov) gets its own viewer
-    // instead of taking the open one's place (the helper's `viewer_id`, crates/islands/src/model/file.rs).
-    let id = {
-        let base = format!("view-{}", safe_id(name));
-        let shown = h.root.read(&base).and_then(|o| o.get("path").and_then(Value::as_str).map(str::to_owned));
-        match (shown, path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())) {
-            (Some(s), Some(folder)) if s != path.to_string_lossy() => format!("view-{}-{}", safe_id(folder), safe_id(name)),
-            _ => base,
-        }
-    };
+    // Report Refresh (15 Dec): `owner` binds this exact file's Refresh to its owner and opens nothing (`refresh::bind`).
+    if a.get("owner").is_some() { return super::refresh::bind(h, a) }
+    if a.get("status").is_some() || a.get("request").is_some() {
+        let request=a["request"].as_str().context("missing request id")?;
+        let status=a["status"].as_str().context("missing status")?;
+        ensure!(matches!(status,"accepted"|"failed"|"done"),"unknown report status");
+        // A request that went straight to its owner is the owner's to complete (`refresh::receipt`).
+        if let Some(refused) = super::refresh::relay_ack_refused(h, &path.to_string_lossy(), request) { bail!("{refused}") }
+        h.root.locked(|| {
+            let id = available_viewer_id(&h.root, path, name)?;
+            let stale = "stale or unknown report action";
+            let mut o = h.root.read(&id).context(stale)?;
+            ensure!(o.get("path").and_then(Value::as_str) == path.to_str(), "{stale}");
+            let receipt = o.get_mut("actionReceipt").context(stale)?;
+            ensure!(receipt["request"] == request, "{stale}");
+            if receipt["status"] == status { return Ok(()) }
+            ensure!(matches!(receipt["status"].as_str(), Some("queued" | "accepted")), "{stale}");
+            // A worker reply can arrive before the dispatch bookkeeping, or
+            // after a restart that left only the reservation on disk.
+            if receipt["action"] == format!("html-pending:{request}") {
+                receipt["action"] = json!(format!("html-refresh:{request}"));
+            }
+            receipt["status"] = json!(status);
+            write_atomic(&h.root.file(&id), &Value::Object(o))?;
+            Ok(())
+        })?;
+        return Ok(format!("Report action {request} marked {status}"))
+    }
     let title = a["title"].as_str().map(str::to_owned)
         .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string());
-    if a.get("title").is_some() {
-        if let Some(p) = style_problem(&id, json!({"title": title}).as_object().unwrap(), false) { bail!("{p}. See islands/docs/island-style.md.") }
-    }
     let mut over = json!({"preset": "viewer", "path": path.to_string_lossy(), "title": title, "expanded": true, "hidden": false});
+    let mut ids = std::collections::BTreeSet::new();
+    for button in a["actions"].as_array().into_iter().flatten() {
+        ensure!(ids.insert(button["action"].as_str().context("missing action")?), "Duplicate action");
+        if button.get("target").is_some() || button.get("prompt").is_some() {
+            ensure!(matches!(button["target"].as_str(),Some("original"|"heimdall"|"fresh")) &&
+                button["prompt"].as_str().is_some_and(|p| !p.trim().is_empty() && p.chars().count()<=1600), "An AI button needs a target and a scoped prompt");
+        }
+    }
     over["actions"] = a.get("actions").filter(|v| v.as_array().is_some_and(|l| !l.is_empty())).cloned().unwrap_or(Value::Null);
     // ---- night1202 islands (bug note 2026-11-30T23-00-00) ----
-    // A viewer the user asked to see must appear: with every island hidden (Show Islands off), islands_view turns them back
+    // A viewer Toby asked to see must appear: with every island hidden (Show Islands off), islands_view turns them back
     // on before it writes the viewer, and says so. The menu's setting follows in `mcp_actions` (islands_view).
     let reshown = (wait.all_hidden)();
-    if reshown { (wait.show_all)() }
     let said = |line: String| if reshown { format!("Show Islands turned back on (every island was hidden). {line}") } else { line };
     // ---- end night1202 islands ----
 
     h.root.locked(|| {
+        let id = available_viewer_id(&h.root, path, name)?;
+        if a.get("title").is_some() {
+            if let Some(p) = style_problem(&id, json!({"title": title}).as_object().unwrap(), false) { bail!("{p}. See islands/docs/island-style.md.") }
+        }
         let old = h.root.read(&id);
+        ensure!(old.as_ref().is_none_or(|o| o.get("path").and_then(Value::as_str) == path.to_str()), "viewer path changed");
         let mut o = old.clone().unwrap_or_default();
         super::files::merge(&mut o, over.as_object().unwrap());
         o.insert("id".into(), json!(id));
@@ -252,9 +334,10 @@ pub fn view_with(h: &super::Host, a: &Value, wait: &LoadWait) -> Result<String> 
         let before = old.as_ref().and_then(|o| o.get("updated")).and_then(Value::as_f64).unwrap_or(0.0);
         let updated = if now_s() > before { now_s() } else { ((before + 0.1) * 10.0).round() / 10.0 };
         o.insert("updated".into(), json!(updated));
+        if reshown { (wait.show_all)() }
         write_atomic(&h.root.file(&id), &Value::Object(o))?;
-        Ok(updated)
-    }).map(|updated| said(load_answer(&h.root, &id, &title, updated, wait)))
+        Ok((id, updated))
+    }).map(|(id, updated)| said(load_answer(&h.root, &id, &title, updated, wait)))
 }
 
 // ---- load report (night 1120): islands_view says what the viewer actually loaded ----
@@ -276,7 +359,8 @@ pub struct LoadWait {
 impl LoadWait {
     pub fn live() -> LoadWait {
         // Night1201 viewer: the helper waits up to a second for the window to be on screen before it reports.
-        LoadWait { timeout: std::time::Duration::from_millis(2500), poll: std::time::Duration::from_millis(50), helper_running: helper_running, all_hidden: super::visibility::hidden, show_all: || super::visibility::set(false), dark: super::visibility::displays_dark }
+        // The helper also looks at the page's paint before it reports (bug note 2026-12-15T00-36-27): up to ~1.5 s more.
+        LoadWait { timeout: std::time::Duration::from_millis(4000), poll: std::time::Duration::from_millis(50), helper_running: helper_running, all_hidden: super::visibility::hidden, show_all: || super::visibility::set(false), dark: super::visibility::displays_dark }
     }
 }
 
@@ -305,12 +389,18 @@ fn short_name(url: &str) -> String {
     name.replace("%20", " ")
 }
 
-/// The one line `view` answers with, from the report. Night1201 viewer (bug note 2026-11-30T18-23-55; the user, 30 Nov
+/// The one line `view` answers with, from the report. Night1201 viewer (bug note 2026-11-30T18-23-55; Toby, 30 Nov
 /// 18:23: "No, it's not fucking open on my screen."): "Showing" only when the helper says the viewer's window is on
 /// screen (`visible`); a load alone is "loaded but not visible", with the helper's reason.
 pub fn report_line(title: &str, r: &Map<String, Value>) -> String {
     let failed: Vec<String> = r.get("failed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(short_name).collect();
     let js = r.get("js_errors").and_then(Value::as_u64).unwrap_or(0);
+    // Bug note 2026-12-15T00-36-27 (Toby, 15 Dec 00:35: "it's just black, I see nothing."): the helper looked at
+    // the page and found nothing drawn. Never "Showing"; say why, so the page can be moved or rebuilt.
+    if let Some(why) = r.get("blank").and_then(Value::as_str) {
+        let seen = if r.get("visible").and_then(Value::as_bool) == Some(true) { " The viewer shows that on screen instead of a black page." } else { "" };
+        return format!("Not shown: '{title}' opened blank: {why}.{seen}");
+    }
     if r.get("ok").and_then(Value::as_bool) != Some(true) {
         let kind = r.get("kind").and_then(Value::as_str).unwrap_or("file");
         let what = if failed.is_empty() { String::new() } else { format!(": {}", failed.join(", ")) };
@@ -363,6 +453,14 @@ pub fn load_answer(root: &super::files::Root, id: &str, title: &str, updated: f6
 }
 // ---- end load report ----
 
+/// What an island is, in the words islands_list uses: a viewer, a job's report island, a job island, else an island.
+fn kind_of(o: &Map<String, Value>) -> &'static str {
+    if o.get("preset").and_then(Value::as_str) == Some("viewer") { "viewer" }
+    else if super::kept_report::is_report(o) { "report island" }
+    else if super::names::thread_of(o).is_some() { "job island" }
+    else { "island" }
+}
+
 /// `islands_remove`: islands by id (thread bindings go with them); a plan list is hidden instead.
 pub fn remove(h: &super::Host, a: &Value) -> Result<String> {
     let mut gone = Vec::new();
@@ -379,18 +477,27 @@ pub fn remove(h: &super::Host, a: &Value) -> Result<String> {
             match plan::hide(&h.root, list)? { Some(t) => hid.push(t), None => missing.push(id.to_string()) }
             continue;
         }
-        let title = h.root.read(id).map(|o| title_of(&o, id));
+        let read = h.root.read(id);
         h.bindings.unbind(&safe_id(id));
-        match (h.root.remove(id)?, title) {
-            (true, t) => gone.push(t.unwrap_or_else(|| id.to_string())),
+        match (h.root.remove(id)?, read) {
+            (true, o) => gone.push((o.as_ref().map_or_else(|| id.to_string(), |o| title_of(o, id)), safe_id(id), o.as_ref().map_or("island", kind_of))),
             (false, _) => missing.push(id.to_string()),
         }
     }
+    // Bug note 2026-12-12T17-51-44: "Removed 'Konin offer'" was the finished job's report island, titled like the
+    // viewer of the same page, and Heimdall took it for the viewer and opened the page again. The answer names each
+    // removed island's kind and id, and any island of the same title that stays on screen.
     let mut line = match gone.len() {
         0 => String::new(),
-        1 => format!("Removed '{}'.", gone[0]),
-        n => format!("Removed {n} islands."),
+        1 => format!("Removed the {} '{}' ({}).", gone[0].2, gone[0].0, gone[0].1),
+        n => format!("Removed {n} islands: {}.", gone.iter().map(|(t, id, k)| format!("the {k} '{t}' ({id})")).collect::<Vec<_>>().join(", ")),
     };
+    let all = h.root.all();
+    for (t, _, _) in &gone {
+        for (id, o) in all.iter().filter(|(_, o)| o.get("title").and_then(Value::as_str).is_some_and(|x| x.trim().eq_ignore_ascii_case(t.trim()))) {
+            line.push_str(&format!(" The {} '{t}' ({id}) stays on screen.", kind_of(o)));
+        }
+    }
     for t in hid {
         if !line.is_empty() { line.push(' ') }
         line.push_str(&format!("Hid '{t}' (a plan list is hidden, never removed; plan_edit show brings it back)."));
@@ -404,12 +511,12 @@ pub fn remove(h: &super::Host, a: &Value) -> Result<String> {
 
 /// The one answer to a promise refused at Scheduled's door: both ways in, by field name, so an agent with an older tool
 /// list still finds them (bug note 2026-11-02T23-28-44).
-fn scheduled_door() -> String { format!("a promise enters Scheduled on {}'s yes. If they asked for it, add it with their own words in the quote field (action add, list scheduled, item, due, quote: \"<their exact words>\"), never words they did not say. If they did not, use action propose (list scheduled, item, due, why) and they say yes or click it", super::user()) }
+fn scheduled_door() -> String { format!("a promise enters Scheduled only on {}'s own words. If they asked for it or agreed to it, add it with their words in the quote field (action add, list scheduled, item, due, quote: \"<their exact words>\"), never words they did not say. If they did not, say the time you suggest in one short line and wait for their words: Scheduled takes no proposals, cards or clicks", super::user()) }
 
 /// The same for a move into Scheduled: the move itself takes his words (an add would leave the original behind).
-fn scheduled_move() -> String { format!("a promise enters Scheduled on {}'s yes. If they asked for it, move it with their own words in the quote field (action move, list scheduled, item, due, quote: \"<their exact words>\"), never words they did not say. If they did not, use action propose (list scheduled, item, due, why) and they say yes or click it", super::user()) }
+fn scheduled_move() -> String { format!("a promise enters Scheduled only on {}'s own words. If they asked for it or agreed to it, move it with their words in the quote field (action move, list scheduled, item, due, quote: \"<their exact words>\"), never words they did not say. If they did not, say the time you suggest in one short line and wait for their words: Scheduled takes no proposals, cards or clicks", super::user()) }
 
-/// A quoted span that opens `s` (straight or curly double quotes), trimmed: the user's words written at the head of a detail.
+/// A quoted span that opens `s` (straight or curly double quotes), trimmed: Toby's words written at the head of a detail.
 fn leading_quote(s: &str) -> Option<&str> {
     let s = s.trim_start();
     let (open, close) = [('"', '"'), ('\u{201c}', '\u{201d}')].into_iter().find(|(o, _)| s.starts_with(*o))?;
@@ -418,12 +525,13 @@ fn leading_quote(s: &str) -> Option<&str> {
     Some(rest[..end].trim()).filter(|q| !q.is_empty())
 }
 
-/// `plan_edit` (one system, `docs/one-system.md`; Goals reworked 15 Nov). A goal is added at once from his
-/// own words (`add`, list goals, `quote`): never proposed ("you don't propose it, you just actually
-/// just add it when I say something"). `propose` drafts a promise with a time for Scheduled; `accept` is his yes by
-/// voice (`quote` his words; `due` when he named another time), `decline` his no. `add` with `kind` puts an ask in
-/// Goals (something only he can do now; it shows on Scheduled's guarantee line), a promise in Scheduled only with a
-/// time and his own words asking for it (`quote`), and something in Settled only with its proof. Move, tick, undo, remove change what is there; `show` puts
+/// `plan_edit` (one system, Toby 2 Nov, `docs/one-system.md`; Goals reworked 15 Nov). A goal is added at once from his
+/// own words (`add`, list goals, `quote`): never proposed (Toby, 15 Nov 20:52: "you don't propose it, you just actually
+/// just add it when I say something"). Scheduled takes no proposals either (Toby, 14 Dec 22:42: no schedule proposal
+/// cards, queued suggestions or clickable acceptance anywhere): `propose`, `accept` and `decline` are refused with the
+/// way in, which is a time said aloud and `add` once he agrees. `add` with `kind` puts an ask in Goals (something only
+/// he can do now; it shows on Scheduled's guarantee line), a promise in Scheduled only with a time and his own words
+/// asking for or agreeing to it (`quote`), and something in Settled only with its proof. Move, tick, undo, remove change what is there; `show` puts
 /// a list on screen again and returns what it holds, proposals included. "todo" is Goals (old callers).
 pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
     let root = &h.root;
@@ -437,7 +545,11 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
     let list = a["list"].as_str().map(plan::canonical);
     if action == "show" {
         let list = list.unwrap_or("goals");
-        let o = plan::show(root, list)?;
+        let mut o = plan::show(root, list)?;
+        if list == "scheduled" {
+            super::wake_items::refresh(root)?;
+            o = root.read(list).unwrap_or(o);
+        }
         return Ok(list_text(list, &o));
     }
     let item = a["item"].as_str().context("item: required")?.trim();
@@ -451,34 +563,10 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
         .or_else(|| a.get("detail").and_then(Value::as_str).and_then(leading_quote)).unwrap_or("");
     let due_at = a.get("due").and_then(Value::as_str).map(plan::due_seconds).transpose()?;
     match action {
-        "propose" => {
-            let list = list.unwrap_or("scheduled");
-            ensure!(list != "goals", "{}", super::proposals::NO_GOALS);
-            ensure!(!item.contains('\n') && item.chars().count() <= 64, "item: one short line naming the thing (\"Release: check model licences\")");
-            let goal = a.get("goal").and_then(Value::as_str).unwrap_or("").to_owned();
-            let d = super::proposals::Draft {
-                list: list.into(),
-                kind: String::new(),
-                title: item.into(), goal, due: due_at,
-                icon: a.get("icon").and_then(Value::as_str).unwrap_or("").into(),
-                about: a.get("about").and_then(Value::as_str).unwrap_or("").into(),
-                why: a.get("why").and_then(Value::as_str).or_else(|| a.get("detail").and_then(Value::as_str)).unwrap_or(quote).into(),
-                by: "heimdall".into(),
-                ongoing: false,
-            };
-            let (id, shown) = super::proposals::propose(root, &d, now)?;
-            return Ok(format!("Proposed '{item}' in {} [{id}]{}; say it to {} in one short line. Their yes: accept; their no: decline; unanswered, it is archived in two days.",
-                plan::list_title(list), if shown { ", on screen" } else { ", queued behind the one on screen" }, super::user()));
-        }
-        "accept" => {
-            ensure!(!quote.is_empty(), "accept is {}'s yes: quote their words", super::user());
-            let (title, l, next) = super::proposals::accept(root, list, item, super::proposals::Yes::Voice(quote.into()), due_at, now)?;
-            return Ok(format!("'{title}' is in {} on {}'s yes.{}", plan::list_title(l), super::user(), next_line(l, next)));
-        }
-        "decline" => {
-            let (title, l, next) = super::proposals::decline(root, list, item, now)?;
-            return Ok(format!("Declined '{title}': it left {} and is not proposed again.{}", plan::list_title(l), next_line(l, next)));
-        }
+        // Toby, 14 Dec 22:42: nothing proposes, queues or accepts a suggestion; old relay threads that still list these
+        // actions hear the way in instead.
+        "propose" => bail!("{}", if list == Some("goals") { super::proposals::NO_GOALS } else { super::proposals::NO_SCHEDULED }),
+        "accept" | "decline" => bail!("{}", super::proposals::NO_SCHEDULED),
         // A goal, from his words (15 Nov): `add` naming Goals itself (`list: "goals"`, as the tool text says), without
         // `kind` (an ask carries one) and without `due`. With no list (or the old "todo"), `add` is an ask as before (review n16: a quote
         // alone made a goal of what was an ask).
@@ -541,8 +629,8 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
             // A due time is a Scheduled item's.
             let list = list.unwrap_or(if changes.get("due").is_some_and(|d| !d.is_null()) { "scheduled" } else { "goals" });
             if list == "scheduled" {
-                // No time, no promise; and only his own words put one there (else: propose it).
-                ensure!(changes.get("due").is_some_and(|d| !d.is_null()), "Scheduled holds promises with a time: give due (or propose it)");
+                // No time, no promise; and only his own words put one there (else: say the time and wait for them).
+                ensure!(changes.get("due").is_some_and(|d| !d.is_null()), "Scheduled holds promises with a time: give due");
                 ensure!(!promise_quote.is_empty(), "{}", scheduled_door());
                 changes.insert("yes".into(), json!({"by": "voice", "at": now, "quote": crate::goals::ops::cap(promise_quote, 200)}));
                 changes.remove("when");
@@ -550,7 +638,7 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
             if list == "settled" {
                 // Nothing settles without proof.
                 // What code can check, never the agent's word: a commit that exists in a repo, an output file that
-                // exists; or the user's own words (quote) for a decision. "Tests pass" said by the agent is a claim.
+                // exists; or Toby's own words (quote) for a decision. "Tests pass" said by the agent is a claim.
                 let p = a.get("proof").and_then(Value::as_str).unwrap_or("").trim();
                 let checked = crate::goals::proof::find(p).filter(|v| match v["kind"].as_str() {
                     Some("commit") => crate::goals::proof::commit_exists(v["value"].as_str().unwrap_or("")),
@@ -559,6 +647,14 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
                 });
                 let proof = checked.or_else(|| (!quote.is_empty()).then(|| crate::goals::proof::quote(quote, now)))
                     .with_context(|| format!("Settled takes proof code can check: a commit hash in a repo or an output file's path (proof), or {}'s own words (quote)", super::user()))?;
+                if let Some(id) = a.get("scheduled_id").and_then(Value::as_str) {
+                    ensure!(matches!(proof["kind"].as_str(),Some("commit"|"file")), "Link a promise only to checked work");
+                    let scheduled = root.read("scheduled").context("No Scheduled list")?;
+                    ensure!(!id.is_empty() && plan::items(&scheduled).iter().any(|i| i.get("id").and_then(Value::as_str)==Some(id)
+                        && i.get("done").and_then(Value::as_bool)!=Some(true) && i.get("wake").is_none()), "No open promise with this id");
+                    changes.insert("scheduled_id".into(),json!(id));
+                    changes.insert("kind".into(),json!("shipped"));
+                }
                 changes.insert("proof".into(), proof);
                 changes.insert("done".into(), json!(true));
                 changes.insert("at".into(), json!(now));
@@ -614,8 +710,8 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
             let f = plan::find(root, item)?;
             let id = f.item["id"].as_str().unwrap_or_default().to_string();
             plan::edit_list(root, f.list, |its| { its.retain(|i| i.get("id").and_then(Value::as_str) != Some(id.as_str())); Ok(()) })?;
-            // Removed stays removed ("remember I didn't want them"): the Goals shadow never writes it again,
-            // and nobody proposes it there again (`proposals::removed_here`; bug note 2026-11-01T12-48-26).
+            // Removed stays removed (Toby, 1 Nov: "remember I didn't want them"): the Goals shadow never writes it again,
+            // and the Goals job never writes it again (bug note 2026-11-01T12-48-26).
             // Written with the kept copy (`write_list`), so a closed or lost file keeps the memory (review 2 Nov).
             if let (Some(t), true) = (f.item.get("title").and_then(Value::as_str), matches!(f.list, "goals" | "scheduled" | "settled")) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -628,14 +724,14 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
             }
             Ok(format!("Removed '{}' from {}.", f.item["title"].as_str().unwrap_or(item), plan::list_title(f.list)))
         }
-        other => bail!("action: {other} is not add, propose, accept, decline, move, tick, undo, remove, complete or show"),
+        other => bail!("action: {other} is not add, move, tick, undo, remove, complete or show"),
     }
 }
 
 // ---- plan_edit on goals and their steps (bug note 2026-11-06T11-42-43) ----
 
 /// `plan_edit` tick, undo, remove, move or complete when `item` names a goal or a step under one (`None`: an item of
-/// a list, handled as before). A goal finishes only on the user's words (`quote`; no "done?" card since 15 Nov: Goals take
+/// a list, handled as before). A goal finishes only on Toby's words (`quote`; no "done?" card since 15 Nov: Goals take
 /// no proposals); undo makes it active again; move sets its `status` line (where it stands), its `about`, or with
 /// `ongoing` marks it open-ended or gives it an end; a goal is never removed by the agent. A step is ticked, unticked or removed (a finished one stays; a removed one is not written
 /// again).
@@ -694,12 +790,13 @@ fn goal_edit(h: &super::Host, a: &Value, action: &str, item: &str, quote: &str, 
 
 // ---- end plan_edit on goals and their steps ----
 
-/// What a list holds, for `plan_edit` show: Goals as the shadow reads them (goals, their tasks, the asks), the other
+/// What a list holds, for `plan_edit` show: Goals as the shadow reads them (goal summaries and asks), the other
 /// lists one item a line.
 fn list_text(list: &str, o: &Map<String, Value>) -> String {
+    if list == "scheduled" { return super::wake_items::agenda_text(o, now_s() as i64); }
     let props = super::proposals::text(o, now_s() as i64);
     let props = if props.is_empty() { String::new() } else { format!("\nProposals (waiting for {}'s yes):\n{}", super::user(), props.trim_end()) };
-    if list == "goals" { return format!("Goals (on screen):\n{}", crate::goals::ops::compact(o, true).trim_end()) }
+    if list == "goals" { return format!("Goals (on screen):\n{}", crate::goals::ops::compact(o).trim_end()) }
     let lines: Vec<String> = plan::items(o).iter().map(|i| {
         let mut l = format!("- {} · {}", i.get("id").and_then(Value::as_str).unwrap_or(""), i.get("title").and_then(Value::as_str).unwrap_or(""));
         if i.get("done").and_then(Value::as_bool) == Some(true) { l.push_str(" · done") }
@@ -728,15 +825,309 @@ mod tests {
         (d, h)
     }
 
-    /// Goals as the user's file held them on 6 Nov 11:40 (ids and states copied, titles shortened): a goal whose aim was
+    /// names1215 (Toby, 15 Dec): the training island keeps "Training · Jarvis & mmBERT" through every update. Separators
+    /// are no words; a pinned title stays through calls without `pin_title`, the island agent's rule and a re-made
+    /// island; only `pin_title` changes or frees it.
+    #[test]
+    fn a_pinned_title_holds_through_every_update() {
+        let (_d, h) = host();
+        let title = |h: &Host| h.root.read("task-train").unwrap()["title"].as_str().unwrap().to_owned();
+        let by = |h: &Host| h.root.read("task-train").unwrap()["titleBy"].as_str().unwrap_or("").to_owned();
+        put(&h, &json!({"id": "task-train", "title": "Decider plan", "thread": "mcp:t1"})).unwrap();
+        put(&h, &json!({"id": "task-train", "title": "Training · Jarvis & mmBERT", "pin_title": true})).unwrap();
+        assert_eq!((title(&h), by(&h)), ("Training · Jarvis & mmBERT".to_owned(), "pinned".to_owned()));
+        // Per-subtask updates, with and without a title of their own: the pinned one stays.
+        put(&h, &json!({"id": "task-train", "title": "mmBERT eval", "stage": "Evaluating"})).unwrap();
+        put(&h, &json!({"id": "task-train", "title": "Jarvis data", "titleBy": "task"})).unwrap();
+        put(&h, &json!({"id": "task-train", "summary": "Epoch 3 of 5"})).unwrap();
+        assert_eq!((title(&h), by(&h)), ("Training · Jarvis & mmBERT".to_owned(), "pinned".to_owned()));
+        assert!(!h.root.read("task-train").unwrap().contains_key("pin_title"), "the switch is no island key");
+        let o = h.root.read("task-train").unwrap();
+        assert!(!crate::islands::names::worker_may_name(&o, "Decider V10 plan", Some(f64::MAX)), "never the island agent's");
+        assert_eq!(crate::islands::names::named(&h.root, "mcp:t1"), Some(("Training · Jarvis & mmBERT".into(), "pinned".into())));
+        // Unpinned on purpose: an ordinary agent name again, which later calls may change.
+        put(&h, &json!({"id": "task-train", "pin_title": false})).unwrap();
+        assert_eq!((title(&h), by(&h)), ("Training · Jarvis & mmBERT".to_owned(), "agent".to_owned()));
+        put(&h, &json!({"id": "task-train", "title": "Training runs"})).unwrap();
+        assert_eq!(title(&h), "Training runs");
+        // Pinning the current title needs no title.
+        put(&h, &json!({"id": "task-train", "pin_title": true})).unwrap();
+        assert_eq!((title(&h), by(&h)), ("Training runs".to_owned(), "pinned".to_owned()));
+        assert!(style_problem("x", json!({"title": "Training · Jarvis & mmBERT"}).as_object().unwrap(), false).is_none());
+        assert!(style_problem("x", json!({"title": "One two three four"}).as_object().unwrap(), false).is_some());
+    }
+
+    /// pins1215 (Toby, 15 Dec: "Use 'Heimdall iPhone' for the permanent phone crew island, 'Heimdall Mac' for the Mac
+    /// crew and 'Training Jarvis mmBERT' for training. Current activity belongs in the stage."). Real cases: the phone
+    /// crew island came back as "Mac mic hotfix" and training as "Decider V10". Every writer that refreshes or re-makes
+    /// the island keeps the pin: Heimdall's own later titles, the island agent (also with a newer follow-up), a second
+    /// island on the thread, a re-made island whose name another island shows, a restart, a crewmate's replaced body
+    /// (verified as the same crewmate by the crew store, never by an id or a title), and old kept names ageing out.
+    #[test]
+    fn pinned_crew_and_training_titles_survive_refresh_restart_and_re_creation() {
+        use crate::islands::{binding::task_island, names};
+        use crate::island_agent::{apply, Checked};
+        let d = tempfile::tempdir().unwrap();
+        let (root, bound) = (Root(d.path().join("fi")), d.path().join("bindings.json"));
+        let h = Host::new(root.clone(), Some(bound.clone()));
+        let named = |t: &str| Checked { title: Some(t.into()), ..Default::default() };
+        let of_thread = |h: &Host, th: &str| -> Vec<(String, Map<String, Value>)> {
+            h.root.all().into_iter().filter(|(_, o)| names::thread_of(o) == Some(th)).collect()
+        };
+        let shown = |h: &Host, th: &str| -> (String, String) {
+            let all = of_thread(h, th);
+            assert_eq!(all.len(), 1, "one island on {th}: {all:?}");
+            (all[0].1["title"].as_str().unwrap_or("").to_owned(), all[0].1["titleBy"].as_str().unwrap_or("").to_owned())
+        };
+        let pinned = |t: &str| (t.to_owned(), names::BY_PINNED.to_owned());
+        // Two crewmates' bodies as the crew store verifies them, and a training task that is no crewmate's.
+        names::set_crewmate("mcp:phone-1", Some("phone"));
+        names::set_crewmate("mcp:mac-1", Some("mac"));
+        for (th, task, title) in [("mcp:phone-1", "Crew · phone", "Heimdall iPhone"), ("mcp:mac-1", "Crew · mac", "Heimdall Mac"),
+                                  ("mcp:train-1", "Training: Jarvis and mmBERT runs", "Training Jarvis mmBERT")] {
+            task_island(&h, th, task, "").unwrap();
+            let (id, _) = of_thread(&h, th).remove(0);
+            put(&h, &json!({"id": id, "title": title, "pin_title": true})).unwrap();
+            assert_eq!(shown(&h, th), pinned(title));
+        }
+        let id_of = |h: &Host, th: &str| of_thread(h, th).remove(0).0;
+        // Current activity goes to the stage; Heimdall's own later titles and the island agent's (after a newer
+        // follow-up too) leave the name.
+        for (th, task, activity) in [("mcp:phone-1", "Crew · phone", "Mac mic hotfix"), ("mcp:train-1", "Training: Jarvis and mmBERT runs", "Decider V10")] {
+            let id = id_of(&h, th);
+            put(&h, &json!({"id": id, "title": activity, "stage": "Hotfix"})).unwrap();
+            apply(&h.root, &id, "run-2", "Building", task, Some(f64::MAX), &named(activity)).unwrap();
+            assert_eq!(h.root.read(&id).unwrap()["stage"], "Hotfix", "the activity is the stage's");
+            // A second island Heimdall puts on the same thread under the activity's name never replaces the kept pin.
+            put(&h, &json!({"id": format!("{id}-extra"), "title": activity, "thread": th})).unwrap();
+            h.root.remove(&format!("{id}-extra")).unwrap();
+            h.bindings.unbind(&format!("{id}-extra"));
+        }
+        assert_eq!(shown(&h, "mcp:phone-1"), pinned("Heimdall iPhone"));
+        assert_eq!(shown(&h, "mcp:train-1"), pinned("Training Jarvis mmBERT"));
+        // Restart: a new host on the same folder and bindings; the islands retire, and a new run re-makes each while a
+        // stale island of another thread still shows the same name. The pin comes back, not the run's errand.
+        drop(h);
+        let h = Host::new(root.clone(), Some(bound.clone()));
+        for (th, title, errand) in [("mcp:phone-1", "Heimdall iPhone", "Mac mic hotfix"), ("mcp:mac-1", "Heimdall Mac", "Mac mic hotfix"),
+                                    ("mcp:train-1", "Training Jarvis mmBERT", "Decider V10")] {
+            let id = id_of(&h, th);
+            h.root.remove(&id).unwrap();
+            h.bindings.unbind(&id);
+            h.root.put(&format!("stale-{}", th.replace(':', "-")), json!({"title": title, "state": "done"}).as_object().unwrap()).unwrap();
+            task_island(&h, th, errand, "").unwrap();
+            assert_eq!(shown(&h, th), pinned(title), "{th}");
+            let id = id_of(&h, th);
+            apply(&h.root, &id, "run-3", "Building", errand, Some(f64::MAX), &named(errand)).unwrap();
+            assert_eq!(shown(&h, th), pinned(title), "{th}: the island agent after the re-make");
+        }
+        // A crewmate's body is lost and replaced: the store verifies the new thread as the same crewmate, and its island
+        // takes that crewmate's pin under a fresh id; the old body's island and id are left as they are.
+        let old_phone = id_of(&h, "mcp:phone-1");
+        names::set_crewmate("mcp:phone-1", None);
+        names::set_crewmate("mcp:phone-2", Some("phone"));
+        names::set_crewmate("mcp:mac-2", Some("mac"));
+        task_island(&h, "mcp:phone-2", "Crew · phone", "").unwrap();
+        task_island(&h, "mcp:mac-2", "Mac mic hotfix", "").unwrap();
+        assert_eq!(shown(&h, "mcp:phone-2"), pinned("Heimdall iPhone"));
+        assert_eq!(shown(&h, "mcp:mac-2"), pinned("Heimdall Mac"), "never the other crewmate's pin");
+        assert_ne!(id_of(&h, "mcp:phone-2"), old_phone, "an unrelated island's id is not reused");
+        assert_eq!(h.root.read(&old_phone).unwrap()["thread"]["id"], "mcp:phone-1");
+        // Identity is the crew store's word alone: an unverified thread, a padded id or a thread whose task title is the
+        // pinned name gets no pin.
+        task_island(&h, "mcp:stranger", "Crew · phone", "").unwrap();
+        assert_ne!(shown(&h, "mcp:stranger").1, names::BY_PINNED);
+        assert_eq!(names::crewmate_of(" mcp:phone-2"), None);
+        assert_eq!(names::pinned(&h.root, " mcp:phone-2"), None);
+        // Pinned names never age out of the kept names, and the island agent's or Heimdall's names never replace them.
+        let kept = h.root.0.join("titles.json");
+        let mut all: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+        all["mcp:train-1"]["at"] = json!(0);
+        all["mcp:old"] = json!({"title": "Old name", "by": "agent", "at": 0});
+        std::fs::write(&kept, serde_json::to_vec(&all).unwrap()).unwrap();
+        names::remember(&h.root, "mcp:other", "Other", names::BY_AGENT);
+        names::remember(&h.root, "mcp:train-1", "Decider V10", names::BY_WORKER);
+        names::remember(&h.root, "mcp:train-1", "Decider V10", names::BY_AGENT);
+        assert_eq!(names::pinned(&h.root, "mcp:train-1").as_deref(), Some("Training Jarvis mmBERT"));
+        assert_eq!(names::named(&h.root, "mcp:old"), None, "an ordinary name still ages out");
+        // Only `pin_title: false` frees it: for the thread and for the crewmate, so the next body starts unpinned.
+        let id = id_of(&h, "mcp:phone-2");
+        put(&h, &json!({"id": id, "pin_title": false})).unwrap();
+        assert_eq!(shown(&h, "mcp:phone-2"), ("Heimdall iPhone".to_owned(), names::BY_AGENT.to_owned()));
+        assert_eq!((names::pinned(&h.root, "mcp:phone-2"), names::crew_pinned(&h.root, "phone")), (None, None));
+        assert_eq!(names::crew_pinned(&h.root, "mac").as_deref(), Some("Heimdall Mac"));
+        names::set_crewmate("mcp:phone-3", Some("phone"));
+        task_island(&h, "mcp:phone-3", "Crew · phone", "").unwrap();
+        assert_ne!(shown(&h, "mcp:phone-3").1, names::BY_PINNED);
+
+        // talkie1215: the exact island of the bug, `task-mac-mic-hotfix`, made under the errand's name on a thread the
+        // crew store verifies as the phone crewmate's body and then pinned "Heimdall iPhone". A stale title update,
+        // "Talkie bench" (Heimdall's, a worker's and the island agent's alike), never replaces the pin: not on refresh
+        // (the crew store's reconcile, the task hook again) and not after a restart on the same folder and bindings.
+        // The current activity is the stage's.
+        drop(h);
+        let d = tempfile::tempdir().unwrap();
+        let (root, bound) = (Root(d.path().join("fi")), d.path().join("bindings.json"));
+        let h = Host::new(root.clone(), Some(bound.clone()));
+        let (th, id) = ("mcp:talkie-phone-1", "task-mac-mic-hotfix");
+        names::set_crewmate(th, Some("phone"));
+        task_island(&h, th, "Mac mic hotfix", "").unwrap();
+        assert_eq!(id_of(&h, th), id, "the exact island");
+        put(&h, &json!({"id": id, "title": "Heimdall iPhone", "pin_title": true, "stage": "Mic hotfix"})).unwrap();
+        assert_eq!(shown(&h, th), pinned("Heimdall iPhone"));
+        assert_eq!(names::crew_pinned(&h.root, "phone").as_deref(), Some("Heimdall iPhone"));
+        let stale_update = |h: &Host, run: &str| {
+            put(h, &json!({"id": id, "title": "Talkie bench", "stage": "Talkie bench"})).unwrap();
+            put(h, &json!({"id": id, "title": "Talkie bench", "titleBy": names::BY_WORKER})).unwrap();
+            apply(&h.root, id, run, "Building", "Talkie bench", Some(f64::MAX), &named("Talkie bench")).unwrap();
+            names::remember(&h.root, th, "Talkie bench", names::BY_AGENT);
+            // Refresh: the crew store's word changes nothing, and the task hook finds the same island.
+            assert!(!names::reconcile(&h.root, id, th).unwrap(), "{run}: already its crewmate's pin");
+            task_island(h, th, "Talkie bench", "").unwrap();
+            assert_eq!(id_of(h, th), id, "{run}: the same island");
+            assert_eq!(shown(h, th), pinned("Heimdall iPhone"), "{run}");
+            assert_eq!(h.root.read(id).unwrap()["stage"], "Talkie bench", "{run}: the activity is the stage's");
+            assert_eq!(names::pinned_for(&h.root, th).as_deref(), Some("Heimdall iPhone"), "{run}");
+            assert_eq!(names::crew_pinned(&h.root, "phone").as_deref(), Some("Heimdall iPhone"), "{run}");
+        };
+        stale_update(&h, "run-talkie-1");
+        // Restart: a new host on the same folder and bindings; the island is still there and still bound.
+        drop(h);
+        let h = Host::new(root.clone(), Some(bound.clone()));
+        assert_eq!(shown(&h, th), pinned("Heimdall iPhone"), "after the restart");
+        stale_update(&h, "run-talkie-2");
+    }
+
+    /// pins1215, the crew store's word after the island is made. `t3::crew` launches a crewmate's new body
+    /// (`delegate_task`), the task hook makes its island, and only then does the store record the thread: the island is
+    /// reconciled from the store afterwards (`names::reconcile`, every sync), keeping its stage. `crew_adopt` hands a
+    /// released or retired body to another crewmate, and a released body goes on as an ordinary job: the old crewmate's
+    /// pin never reaches either, on a new island or on one that still shows it. No store's word: a crew pin is not shown
+    /// on a new island and a shown one is left alone until the store answers; a pin given then is settled by that answer.
+    /// A standalone training pin is no crewmate's and holds throughout.
+    #[test]
+    fn crew_pins_follow_the_crew_store_after_the_island_is_made_and_never_outlive_the_owner() {
+        use crate::islands::{binding::task_island, names};
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().join("fi"));
+        let h = Host::new(root.clone(), Some(d.path().join("bindings.json")));
+        let id_of = |th: &str| -> String {
+            let all: Vec<String> = h.root.all().into_iter().filter(|(_, o)| names::thread_of(o) == Some(th)).map(|(id, _)| id).collect();
+            assert_eq!(all.len(), 1, "one island on {th}: {all:?}");
+            all[0].clone()
+        };
+        let shown = |th: &str| -> (String, String) {
+            let o = h.root.read(&id_of(th)).unwrap();
+            (o["title"].as_str().unwrap_or("").to_owned(), o["titleBy"].as_str().unwrap_or("").to_owned())
+        };
+        let pinned = |t: &str| (t.to_owned(), names::BY_PINNED.to_owned());
+        let reconcile = |th: &str| names::reconcile(&h.root, &id_of(th), th).unwrap();
+        // Pinned while each thread is what the store says: two crewmates' bodies and a standalone training job.
+        names::set_crewmate("mcp:phone-1", Some("phone"));
+        names::set_crewmate("mcp:mac-1", Some("mac"));
+        for (th, task, title) in [("mcp:phone-1", "Crew · phone", "Heimdall iPhone"), ("mcp:mac-1", "Crew · mac", "Heimdall Mac"),
+                                  ("mcp:train", "Training: Jarvis and mmBERT runs", "Training Jarvis mmBERT")] {
+            task_island(&h, th, task, "").unwrap();
+            put(&h, &json!({"id": id_of(th), "title": title, "pin_title": true})).unwrap();
+        }
+
+        // 1. Production order: the phone's body is lost; the new body's island is made while the store still has no
+        // record of it, so it starts under the task title. The store then records it: the next sync pins it, the
+        // stage and state it reached stay, and a second pass changes nothing.
+        names::set_crewmate("mcp:phone-1", None);
+        task_island(&h, "mcp:phone-2", "Crew · phone", "").unwrap();
+        assert_ne!(shown("mcp:phone-2").1, names::BY_PINNED, "not the store's word yet");
+        // Meanwhile it is named after its current work (Heimdall's title here; the island agent's alike).
+        put(&h, &json!({"id": id_of("mcp:phone-2"), "title": "Mac mic hotfix", "stage": "Reading brief"})).unwrap();
+        assert!(!reconcile("mcp:phone-2"), "still no record: nothing to change");
+        names::set_crewmate("mcp:phone-2", Some("phone"));
+        assert!(reconcile("mcp:phone-2"));
+        assert_eq!(shown("mcp:phone-2"), pinned("Heimdall iPhone"));
+        let o = h.root.read(&id_of("mcp:phone-2")).unwrap();
+        assert_eq!((o["stage"].as_str(), o["state"].as_str()), (Some("Reading brief"), Some("running")), "the activity stays the stage's");
+        assert!(!reconcile("mcp:phone-2"));
+
+        // 2. Change of owner. The phone's released old body goes on as an ordinary job: its island, still showing the
+        // pin, loses it, and nothing of it is kept for the thread.
+        assert!(reconcile("mcp:phone-1"));
+        assert_eq!(shown("mcp:phone-1"), ("Task".to_owned(), names::BY_TASK.to_owned()), "code's placeholder, for the island agent to name");
+        assert_eq!((names::pinned(&h.root, "mcp:phone-1"), names::named(&h.root, "mcp:phone-1")), (None, None));
+        assert_eq!(names::crew_pinned(&h.root, "phone").as_deref(), Some("Heimdall iPhone"), "the crewmate keeps its pin");
+        // The Mac crewmate retires and `crew_adopt` gives its body to another crewmate with no pin: the existing island
+        // and a re-made one show that crewmate's placeholder, never "Heimdall Mac".
+        names::set_crewmate("mcp:mac-1", Some("notes"));
+        assert!(reconcile("mcp:mac-1"));
+        let (t, by) = shown("mcp:mac-1");
+        assert_eq!(by, names::BY_TASK);
+        assert!(!t.contains("Mac") && !t.is_empty(), "the new owner's placeholder, not the old pin: {t}");
+        let id = id_of("mcp:mac-1");
+        h.root.remove(&id).unwrap();
+        h.bindings.unbind(&id);
+        task_island(&h, "mcp:mac-1", "Crew · notes", "").unwrap();
+        assert_ne!(shown("mcp:mac-1"), pinned("Heimdall Mac"));
+        // An ordinary job started on a thread that once was a body takes no crew pin either.
+        assert!(names::pinned_for(&h.root, "mcp:phone-1").is_none());
+
+        // 3. Missing proof: after a restart no crew store answers yet. A crew body's re-made island is not pinned (the
+        // pin is not shown on the store's silence), an island showing a pin is left alone, the training pin holds, and
+        // a pin Heimdall gives now is kept pending.
+        names::set_crew_store(false);
+        let id = id_of("mcp:phone-2");
+        h.root.remove(&id).unwrap();
+        h.bindings.unbind(&id);
+        task_island(&h, "mcp:phone-2", "Crew · phone", "").unwrap();
+        assert_ne!(shown("mcp:phone-2").1, names::BY_PINNED, "no word, no crew pin");
+        assert!(!reconcile("mcp:phone-2"));
+        assert!(!reconcile("mcp:train"));
+        assert_eq!(shown("mcp:train"), pinned("Training Jarvis mmBERT"));
+        assert_eq!(names::pinned_for(&h.root, "mcp:train").as_deref(), Some("Training Jarvis mmBERT"));
+        for (th, title) in [("mcp:notes-1", "Notes desk"), ("mcp:job-1", "Side job")] {
+            task_island(&h, th, "Crew · notes", "").unwrap();
+            put(&h, &json!({"id": id_of(th), "title": title, "pin_title": true})).unwrap();
+            assert_eq!(names::pinned_for(&h.root, th).as_deref(), Some(title), "pending: the thread's own pin");
+        }
+
+        // 4. Later proof: the store answers. The crew body's island takes its crewmate's pin, keeping its stage; the
+        // pending pins settle by the answer (a crewmate's body: that crewmate's pin; no crewmate's: an ordinary pin).
+        names::set_crew_store(true);
+        put(&h, &json!({"id": id_of("mcp:phone-2"), "stage": "Building"})).unwrap();
+        assert!(reconcile("mcp:phone-2"));
+        assert_eq!(shown("mcp:phone-2"), pinned("Heimdall iPhone"));
+        assert_eq!(h.root.read(&id_of("mcp:phone-2")).unwrap()["stage"], "Building");
+        names::set_crewmate("mcp:notes-1", Some("notes"));
+        assert!(!reconcile("mcp:notes-1"), "already showing its pin");
+        assert_eq!(names::crew_pinned(&h.root, "notes").as_deref(), Some("Notes desk"));
+        assert!(!reconcile("mcp:job-1"));
+        assert_eq!(names::pinned_for(&h.root, "mcp:job-1").as_deref(), Some("Side job"));
+        // Settled: the crew pin now follows the store, the ordinary one does not.
+        names::set_crewmate("mcp:notes-1", None);
+        assert!(reconcile("mcp:notes-1"));
+        assert_ne!(shown("mcp:notes-1").1, names::BY_PINNED);
+        assert_eq!(names::pinned_for(&h.root, "mcp:job-1").as_deref(), Some("Side job"));
+
+        // 5. Unpin frees the thread's pin and its crewmate's; the name left behind is the crewmate's ordinary one, which
+        // no later owner of the thread gets.
+        put(&h, &json!({"id": id_of("mcp:phone-2"), "pin_title": false})).unwrap();
+        assert_eq!(shown("mcp:phone-2"), ("Heimdall iPhone".to_owned(), names::BY_AGENT.to_owned()));
+        assert_eq!((names::pinned(&h.root, "mcp:phone-2"), names::crew_pinned(&h.root, "phone")), (None, None));
+        assert!(!reconcile("mcp:phone-2"), "no pin: nothing to change");
+        assert_eq!(names::named(&h.root, "mcp:phone-2").map(|(_, by)| by).as_deref(), Some(names::BY_AGENT));
+        names::set_crewmate("mcp:phone-2", Some("mac"));
+        assert_eq!(names::named(&h.root, "mcp:phone-2"), None, "the old crewmate's name is not the new owner's");
+        // The training pin held through everything.
+        assert_eq!(names::pinned_for(&h.root, "mcp:train").as_deref(), Some("Training Jarvis mmBERT"));
+        assert_eq!(shown("mcp:train"), pinned("Training Jarvis mmBERT"));
+    }
+
+    /// Goals as Toby's file held them on 6 Nov 11:40 (ids and states copied, titles shortened): a goal whose aim was
     /// met, a stale step in hand, a finished step, an open-ended goal, and a step proposal under the finished goal.
     fn goals_of_6_nov(h: &Host) {
         h.root.ensure().unwrap();
         h.root.put("goals", json!({"preset": "todo", "list": "goals", "title": "Goals", "items": [], "goals": [
             {"id": "g-get-a-job", "title": "Get a job", "state": "active", "icon": "briefcase", "tasks": [
                 {"id": "t-728cec13", "title": "Apply to mechanic-parts startup job", "state": "now"},
-                {"id": "t-90baf5e3", "title": "NOVUM CV beauty climb to 9.5", "state": "now"},
-                {"id": "t-e05a1507", "title": "NOVUM CV PDF and cover letter drafted", "state": "done"}]},
+                {"id": "t-90baf5e3", "title": "RINVO CV beauty climb to 9.5", "state": "now"},
+                {"id": "t-e05a1507", "title": "RINVO CV PDF and cover letter drafted", "state": "done"}]},
             {"id": "g-ship-arsenal", "title": "Ship Arsenal", "state": "active", "icon": "shippingbox", "tasks": [
                 {"id": "t-1fb75168", "title": "Arsenal 1.0.2 published", "state": "done"}]},
             {"id": "g-improve-heimdall-and-arsenal", "title": "Improve Heimdall and Arsenal", "state": "active", "tasks": []}],
@@ -762,7 +1153,7 @@ mod tests {
         let o = h.root.read("goals").unwrap();
         assert!(o["removed"].as_array().unwrap().iter().any(|r| r["title"] == "Apply to mechanic-parts startup job"));
         // By title, and a tick: done, his.
-        assert!(plan_edit(&h, &json!({"action": "tick", "item": "NOVUM CV beauty climb to 9.5"})).unwrap().starts_with("Ticked"));
+        assert!(plan_edit(&h, &json!({"action": "tick", "item": "RINVO CV beauty climb to 9.5"})).unwrap().starts_with("Ticked"));
         let t = goal_of(&h, "g-get-a-job")["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "t-90baf5e3").cloned().unwrap();
         assert_eq!((t["state"].as_str(), t["ticked"].as_bool()), (Some("done"), Some(true)));
         plan_edit(&h, &json!({"action": "undo", "item": "t-90baf5e3"})).unwrap();
@@ -779,13 +1170,13 @@ mod tests {
         assert!(plan_edit(&h, &json!({"action": "tick", "item": "Arsenal: pick the icon"})).unwrap().starts_with("Answered"));
     }
 
-    /// A goal finishes only on the user's words (15 Nov: no "done?" card; Goals take no proposals); undo opens it again.
+    /// A goal finishes only on Toby's words (15 Nov: no "done?" card; Goals take no proposals); undo opens it again.
     #[test]
-    fn a_goal_completes_only_on_owners_words() {
+    fn a_goal_completes_only_on_tobys_words() {
         let (_d, h) = host();
         goals_of_6_nov(&h);
         let e = plan_edit(&h, &json!({"action": "complete", "item": "g-ship-arsenal", "why": "Arsenal 1.0.3 is out and installed"})).unwrap_err().to_string();
-        assert!(e.contains("only on the user's own words"), "{e}");
+        assert!(e.contains("only on Toby's own words"), "{e}");
         assert_eq!(goal_of(&h, "g-ship-arsenal")["state"], "active", "not closed without his words");
         let line = plan_edit(&h, &json!({"action": "complete", "item": "Ship Arsenal", "quote": "Arsenal is shipped, close that goal"})).unwrap();
         assert!(line.starts_with("Finished the goal 'Ship Arsenal'"), "{line}");
@@ -794,7 +1185,7 @@ mod tests {
         assert_eq!(goal_of(&h, "g-ship-arsenal")["state"], "active");
     }
 
-    /// "you don't propose it, you just actually just add it when I say something". A goal he points
+    /// Toby, 15 Nov 20:52: "you don't propose it, you just actually just add it when I say something". A goal he points
     /// at is added at once from his words (active, his quote as its yes, about and icon kept); without his words it is
     /// refused; propose on Goals (a goal or a step) is refused; nothing queues.
     #[test]
@@ -823,7 +1214,7 @@ mod tests {
         // show lists goals by name, about and status, never steps or proposals.
         let shown = plan_edit(&h, &json!({"action": "show", "list": "goals"})).unwrap();
         assert!(shown.contains("g-ship-the-website · Ship the website · active · about: The new product site, live"), "{shown}");
-        assert!(!shown.contains("NOVUM") && !shown.contains("Arsenal 1.0.4 release notes") && !shown.contains("Proposal"), "{shown}");
+        assert!(!shown.contains("RINVO") && !shown.contains("Arsenal 1.0.4 release notes") && !shown.contains("Proposal"), "{shown}");
     }
 
     /// Review n16: only `add` naming Goals itself (`list: "goals"`) adds a goal. `add` with his words and no list (or the
@@ -884,24 +1275,25 @@ mod tests {
         assert!(e.to_string().contains("islands_put"), "{e}");
     }
 
-    /// Bug note 2026-11-02T23-28-44 (2 Nov 23:28): the user typed "cool, lets schedule a website work tomorrow" and the relay,
+    /// Bug note 2026-11-02T23-28-44 (2 Nov 23:28): Toby typed "cool, lets schedule a website work tomorrow" and the relay,
     /// whose tool list predated `quote`, put his words in detail, then tried a proposal object: both were refused, and
-    /// neither refusal named a way in. His words opening detail count as the quote; every refusal names both doors.
+    /// neither refusal named a way in. His words opening detail count as the quote; every refusal names the way in,
+    /// which since 14 Dec is his own words only (a time suggested aloud first; no proposal, card or click).
     #[test]
-    fn a_scheduled_promise_owner_asked_for_goes_in_and_every_refusal_names_the_way_in() {
+    fn a_scheduled_promise_toby_asked_for_goes_in_and_every_refusal_names_the_way_in() {
         let (_d, h) = host();
         h.root.ensure().unwrap();
         let due = "2099-11-03T15:00";
-        // No words: refused, and the answer names the quote field and the propose action.
+        // No words: refused, and the answer names the quote field and says to suggest the time aloud, never propose it.
         let e = plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: website work", "due": due})).unwrap_err().to_string();
-        assert!(e.contains("quote field") && e.contains("action propose"), "{e}");
+        assert!(e.contains("quote field") && e.contains("say the time you suggest") && !e.contains("action propose"), "{e}");
         // A proposal object on Scheduled: the same guidance, not "belong to Goals".
         let e = plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: website work", "due": due,
             "proposal": {"text": "Arsenal website work, tomorrow at 15:00?"}})).unwrap_err().to_string();
-        assert!(e.contains("action propose") && !e.contains("belong to Goals"), "{e}");
+        assert!(e.contains("say the time you suggest") && !e.contains("belong to Goals"), "{e}");
         // His words at the head of detail, as the relay wrote them at 23:28: in, with his yes recorded.
         let line = plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: website work", "due": due,
-            "detail": "\"cool, lets scheadule a website work tomorrow\" (User, typed 2 Nov; he picked Arsenal's site and 15:00 on the card)"})).unwrap();
+            "detail": "\"cool, lets scheadule a website work tomorrow\" (Toby, typed 2 Nov; he picked Arsenal's site and 15:00 on the card)"})).unwrap();
         assert!(line.contains("Scheduled"), "{line}");
         let item = h.root.read("scheduled").unwrap()["items"].as_array().unwrap().iter()
             .find(|i| i["title"] == "Arsenal: website work").cloned().unwrap();
@@ -909,18 +1301,14 @@ mod tests {
         // The quote field itself, and curly quotes in detail, work too; detail without a leading quote does not.
         plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: icon pick", "due": due, "quote": "pick the icon at three"})).unwrap();
         plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: README", "due": due, "detail": "\u{201c}do the readme then\u{201d}"})).unwrap();
-        assert!(plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: docs", "due": due, "detail": "User wants docs"})).is_err());
-        // The detail form is Scheduled's only: Settled's proof and accept take the quote field alone (fresh review, 3 Nov).
+        assert!(plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Arsenal: docs", "due": due, "detail": "Toby wants docs"})).is_err());
+        // The detail form is Scheduled's only: Settled's proof takes the quote field alone (fresh review, 3 Nov).
         let e = plan_edit(&h, &json!({"action": "add", "list": "settled", "item": "Release notes", "detail": "\"Release notes\" draft"})).unwrap_err().to_string();
         assert!(e.contains("Settled takes proof"), "{e}");
-        assert!(plan_edit(&h, &json!({"action": "accept", "item": "Arsenal: release notes", "detail": "\"yes\""})).unwrap_err().to_string().contains("quote their words"));
         // A refused move into Scheduled names move, not add; the example is a placeholder, never words to copy.
         plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Arsenal: pick a date", "kind": "decide"})).unwrap();
         let e = plan_edit(&h, &json!({"action": "move", "list": "scheduled", "item": "Arsenal: pick a date", "due": due})).unwrap_err().to_string();
-        assert!(e.contains("action move") && e.contains("<their exact words>"), "{e}");
-        // And the propose door the refusal names exists for Scheduled.
-        let line = plan_edit(&h, &json!({"action": "propose", "list": "scheduled", "item": "Arsenal: release notes", "due": due, "why": "talked about it"})).unwrap();
-        assert!(line.starts_with("Proposed 'Arsenal: release notes' in Scheduled"), "{line}");
+        assert!(e.contains("action move") && e.contains("<their exact words>") && !e.contains("action propose"), "{e}");
     }
 
     #[test]
@@ -980,6 +1368,28 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_report_island_says_which_and_leaves_the_viewer_of_the_same_title() {
+        // Bug note 2026-12-12T17-51-44: the Konin job turned into its report island 'Konin offer' (task-best-client)
+        // while a viewer of the same page, also 'Konin offer', was open. Removing the job's id answered "Removed 'Konin
+        // offer'" and Heimdall opened the page again, thinking the viewer was gone.
+        let (d, h) = host();
+        let page = d.path().join("konin-premium-offer-2026-12-12");
+        std::fs::create_dir_all(&page).unwrap();
+        let f = page.join("index.html");
+        std::fs::write(&f, "<p>offer</p>").unwrap();
+        let job = json!({"title": "Konin offer", "icon": "doc.text", "open": f.to_str().unwrap(), "state": "done"});
+        let report = super::super::kept_report::report_island("task-best-client", job.as_object().unwrap(), f.to_str().unwrap(), "mcp:f5f2", 1);
+        h.root.put("task-best-client", &report).unwrap();
+        view(&h, &json!({"path": f.to_str().unwrap(), "title": "Konin offer"})).unwrap();
+        let viewer = "view-index.html";
+        assert!(h.root.read(viewer).is_some());
+        let line = remove(&h, &json!({"ids": ["task-best-client"]})).unwrap();
+        assert_eq!(line, format!("Removed the report island 'Konin offer' (task-best-client). The viewer 'Konin offer' ({viewer}) stays on screen."));
+        assert!(h.root.read("task-best-client").is_none());
+        assert_eq!(h.root.read(viewer).unwrap()["path"], f.to_str().unwrap(), "the viewer is untouched");
+    }
+
+    #[test]
     fn view_and_remove() {
         let (d, h) = host();
         let f = d.path().join("notes.md");
@@ -993,9 +1403,9 @@ mod tests {
         assert!(view(&h, &json!({"path": "relative.md"})).unwrap_err().to_string().contains("absolute"));
         assert!(view(&h, &json!({"path": "/nonexistent/x.md"})).unwrap_err().to_string().contains("no file"));
         put(&h, &json!({"id": "a", "title": "Alpha", "thread": "t"})).unwrap();
-        assert_eq!(remove(&h, &json!({"ids": ["a", "zzz"]})).unwrap(), "Removed 'Alpha'. No island zzz.");
+        assert_eq!(remove(&h, &json!({"ids": ["a", "zzz"]})).unwrap(), "Removed the job island 'Alpha' (a). No island zzz.");
         assert!(h.bindings.get("a").is_none());
-        assert_eq!(remove(&h, &json!({"ids": ["view-notes.md", "zzz"]})).unwrap(), "Removed 'notes'. No island zzz.");
+        assert_eq!(remove(&h, &json!({"ids": ["view-notes.md", "zzz"]})).unwrap(), "Removed the viewer 'notes' (view-notes.md). No island zzz.");
         // Bug note 2026-11-21T21-07-15: two reports named alike get two viewers; the same one again reuses its own.
         let (a, b) = (d.path().join("jobs"), d.path().join("poland"));
         for p in [&a, &b] { std::fs::create_dir_all(p).unwrap(); std::fs::write(p.join("report.html"), "<p>r</p>").unwrap() }
@@ -1020,12 +1430,13 @@ mod tests {
     }
 
     #[test]
-    fn plan_edit_schedules_only_with_a_time_and_owners_words() {
+    fn plan_edit_schedules_only_with_a_time_and_tobys_words() {
         let (_d, h) = host();
         let later = chrono::Local::now() + chrono::Duration::days(2);
         let text = later.format("%Y-%m-%dT%H:%M").to_string();
-        // No yes, no promise: his words asking for it, or a proposal.
-        assert!(plan_edit(&h, &json!({"action": "add", "item": "Heimdall: menu revamp", "list": "scheduled", "due": text})).unwrap_err().to_string().contains("yes"));
+        // No words of his, no promise (14 Dec: never a proposal, a card or a click).
+        let e = plan_edit(&h, &json!({"action": "add", "item": "Heimdall: menu revamp", "list": "scheduled", "due": text})).unwrap_err().to_string();
+        assert!(e.contains("own words") && e.contains("quote field") && !e.contains("action propose"), "{e}");
         assert!(plan_edit(&h, &json!({"action": "add", "item": "Arsenal: tap", "list": "scheduled", "when": "Fri", "quote": "do the tap friday"})).unwrap_err().to_string().contains("time"));
         assert_eq!(plan_edit(&h, &json!({"action": "add", "item": "Heimdall: menu revamp", "list": "scheduled", "due": text, "quote": "menu revamp on Saturday"})).unwrap(), "Added 'Heimdall: menu revamp' to Scheduled.");
         let it = &h.root.read("scheduled").unwrap()["items"][0];
@@ -1034,23 +1445,30 @@ mod tests {
         assert!(plan_edit(&h, &json!({"action": "add", "item": "X", "list": "todo", "due": text})).unwrap_err().to_string().contains("Scheduled"));
         // A promise moves to another time; a word without a time is refused (no time, no promise).
         let sooner = (later - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M").to_string();
-        plan_edit(&h, &json!({"action": "move", "item": "menu revamp", "due": sooner})).unwrap();
+        plan_edit(&h, &json!({"action": "move", "item": "menu revamp", "due": sooner, "quote": "move the menu revamp a day earlier"})).unwrap();
         assert_eq!(h.root.read("scheduled").unwrap()["items"][0]["due"].as_i64(), Some(plan::due_seconds(&sooner).unwrap()));
         assert!(plan_edit(&h, &json!({"action": "move", "item": "menu revamp", "when": "Sat"})).is_err());
     }
 
+    /// Toby, 14 Dec 22:42: no schedule proposal cards, queued suggestions or clickable acceptance. propose, accept and
+    /// decline are refused with the way in and write nothing; the promise goes in only on his words (add with quote).
     #[test]
-    fn proposals_wait_for_his_yes_and_settled_takes_only_proof() {
+    fn scheduled_takes_no_proposals_only_his_words_and_settled_takes_only_proof() {
         let (_d, h) = host();
+        h.root.ensure().unwrap();
         let later = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M").to_string();
-        let line = plan_edit(&h, &json!({"action": "propose", "item": "Release: check model licences", "due": later, "why": "Licences before release"})).unwrap();
-        assert!(line.starts_with("Proposed 'Release: check model licences' in Scheduled") && line.contains("on screen"), "{line}");
-        assert!(plan::items(&h.root.read("scheduled").unwrap()).is_empty(), "a proposal is not a promise");
-        let shown = plan_edit(&h, &json!({"action": "show", "list": "scheduled"})).unwrap();
-        assert!(shown.contains("proposal s-") && shown.contains("on screen"), "{shown}");
-        assert!(plan_edit(&h, &json!({"action": "accept", "item": "licences"})).is_err(), "a yes quotes him");
-        assert_eq!(plan_edit(&h, &json!({"action": "accept", "item": "licences", "quote": "yes"})).unwrap(), "'Release: check model licences' is in Scheduled on the user's yes.");
-        assert_eq!(plan::items(&h.root.read("scheduled").unwrap()).len(), 1);
+        for a in [json!({"action": "propose", "item": "Release: check model licences", "due": later, "why": "Licences before release"}),
+                  json!({"action": "propose", "list": "scheduled", "item": "Release: check model licences", "due": later}),
+                  json!({"action": "accept", "item": "licences", "quote": "yes"}),
+                  json!({"action": "decline", "item": "licences"})] {
+            assert_eq!(plan_edit(&h, &a).unwrap_err().to_string(), crate::islands::proposals::NO_SCHEDULED, "{a}");
+        }
+        assert!(h.root.read("scheduled").is_none(), "nothing written, nothing queued");
+        assert_eq!(plan_edit(&h, &json!({"action": "add", "list": "scheduled", "item": "Release: check model licences", "due": later, "quote": "yes, do the licences tomorrow"})).unwrap(),
+            "Added 'Release: check model licences' to Scheduled.");
+        let o = h.root.read("scheduled").unwrap();
+        assert_eq!((plan::items(&o).len(), o["items"][0]["yes"]["quote"].as_str()), (1, Some("yes, do the licences tomorrow")));
+        assert!(crate::islands::proposals::queue(&o).is_empty());
         // A goal comes from his words, at once; a step under it is never proposed.
         plan_edit(&h, &json!({"action": "add", "item": "Get a job", "list": "goals", "icon": "briefcase", "quote": "getting a job is my goal"})).unwrap();
         let gid = h.root.read("goals").unwrap()["goals"][0]["id"].as_str().unwrap().to_owned();
@@ -1067,7 +1485,7 @@ mod tests {
         // Moving into Settled is refused; into Scheduled it needs his words.
         plan_edit(&h, &json!({"action": "add", "item": "Arsenal: pick the icon", "kind": "pick", "goal": gid})).unwrap();
         assert!(plan_edit(&h, &json!({"action": "move", "item": "pick the icon", "list": "settled"})).is_err());
-        assert!(plan_edit(&h, &json!({"action": "move", "item": "pick the icon", "list": "scheduled", "due": later})).unwrap_err().to_string().contains("yes"));
+        assert!(plan_edit(&h, &json!({"action": "move", "item": "pick the icon", "list": "scheduled", "due": later})).unwrap_err().to_string().contains("own words"));
     }
 
     #[test]
@@ -1092,7 +1510,7 @@ mod tests {
         assert_eq!(plan_edit(&h, &json!({"action": "remove", "item": "Arsenal: pick the icon"})).unwrap(), "Removed 'Arsenal: pick the icon' from Scheduled.");
         assert!(plan_edit(&h, &json!({"action": "tick", "item": "nothing"})).unwrap_err().to_string().contains("no item"));
         assert!(plan_edit(&h, &json!({"action": "add", "item": "X", "list": "settled", "kind": "pick"})).unwrap_err().to_string().contains("Goals"));
-        // show: the agent reads Goals (ids included), and a list the user closed comes back on screen.
+        // show: the agent reads Goals (ids included), and a list Toby closed comes back on screen.
         h.root.patch("goals", |o| { o.insert("hidden".into(), json!(true)); }).unwrap();
         let shown = plan_edit(&h, &json!({"action": "show", "list": "goals"})).unwrap();
         assert!(shown.starts_with("Goals (on screen):") && shown.contains("g-arsenal · Ship Arsenal") && !shown.contains("Homebrew tap"), "{shown}");
@@ -1119,11 +1537,19 @@ mod tests {
         assert_eq!(h.root.read(&id).unwrap()["goal"], "g-pub");
     }
 
+    #[test]
+    fn goals_show_includes_open_asks_without_step_history() {
+        let list = json!({"goals":[{"id":"g","title":"Ship","about":"Release","now":"Review",
+            "tasks":[{"title":"Old step","state":"done"}]}],"items":[{"id":"a","title":"Ready?","goal":"g"}]});
+        assert_eq!(list_text("goals", list.as_object().unwrap()),
+            "Goals (on screen):\n- g · Ship · active · about: Release · now: Review\nAsks:\n- a · Ready? · goal: g");
+    }
+
     /// Review 31 Oct: "todo" names no list; removing it must not hide Goals.
     #[test]
     fn removing_todo_is_refused_and_goals_stay_shown() {
         let (_d, h) = host();
-        crate::goals::ops::ensure(&h.root, 1, true).unwrap();
+        h.root.put("goals", &crate::goals::ops::fresh()).unwrap();
         let line = remove(&h, &json!({"ids": ["todo"]})).unwrap();
         assert!(line.contains("no such list"), "{line}");
         assert!(!h.root.read("goals").unwrap().contains_key("hidden"));
@@ -1158,7 +1584,7 @@ mod tests {
         assert_eq!(names.matches("' (").count(), 3, "{e}");
         // One word shared: that item first, two more by spelling after it.
         let e = plan_edit(&h, &json!({"action": "remove", "item": "Beauty of the cover"})).unwrap_err().to_string();
-        assert!(e.contains("closest: 'NOVUM CV beauty climb to 9.5' (t-90baf5e3), "), "{e}");
+        assert!(e.contains("closest: 'RINVO CV beauty climb to 9.5' (t-90baf5e3), "), "{e}");
         assert_eq!(e.matches("' (").count(), 3, "{e}");
         // Nothing in the lists at all.
         let (_d2, h2) = host();
@@ -1216,15 +1642,15 @@ mod tests {
     #[test]
     fn view_never_says_showing_when_the_helper_cannot_see_the_viewer() {
         let (d, h) = host();
-        let f = d.path().join("Fabrikam CV.pdf");
+        let f = d.path().join("Trichopartner CV.pdf");
         std::fs::write(&f, b"%PDF-1.4").unwrap();
-        let a = json!({"path": f.to_str().unwrap(), "title": "Fabrikam CV"});
-        let id = format!("view-{}", safe_id("Fabrikam CV.pdf"));
+        let a = json!({"path": f.to_str().unwrap(), "title": "Trichopartner CV"});
+        let id = format!("view-{}", safe_id("Trichopartner CV.pdf"));
         let t = fake_helper(&h, &id, json!({"ok": true, "kind": "pdf", "failed": [], "js_errors": 0, "visible": false, "why": "it is closed to a pill"}));
         let line = view_with(&h, &a, &quick(true)).unwrap();
         t.join().unwrap();
         assert!(!line.contains("Showing"), "{line}");
-        assert_eq!(line, "'Fabrikam CV' loaded but not visible: it is closed to a pill. Call islands_view again, or tell the user it is not on screen.");
+        assert_eq!(line, "'Trichopartner CV' loaded but not visible: it is closed to a pill. Call islands_view again, or tell Toby it is not on screen.");
         // A helper from before the visibility report (no `visible`): not claimed either. The first round's report goes
         // too: a new island stamped in the same millisecond would otherwise match it (night 1201, a flaky full check).
         std::fs::remove_file(h.root.file(&id)).unwrap();
@@ -1232,11 +1658,152 @@ mod tests {
         let t = fake_helper(&h, &id, json!({"ok": true, "kind": "pdf", "failed": [], "js_errors": 0}));
         let line = view_with(&h, &a, &quick(true)).unwrap();
         t.join().unwrap();
-        assert!(line.starts_with("'Fabrikam CV' loaded but not visible: this Islands helper does not report whether it is on screen."), "{line}");
+        assert!(line.starts_with("'Trichopartner CV' loaded but not visible: this Islands helper does not report whether it is on screen."), "{line}");
+    }
+
+    #[test]
+    fn applications_refresh_reserves_retries_and_finishes_only_on_matching_receipt() {
+        use super::super::{watch, Delivery};
+        use std::sync::{Arc, Mutex};
+        let (d, h) = host();
+        let file = d.path().join("a");
+        std::fs::write(&file, b"prior tracker").unwrap();
+        view_with(&h, &json!({"path":file}), &quick(false)).unwrap();
+        let click = |request: &str| {
+            let response = json!({"kind":"report","island":"view-a","action":"applications.refresh",
+                "label":"Refresh applications","value":{"path":file,"request":request,"payload":"/fixture/REFRESH.md"}});
+            write_atomic(&h.root.responses().join("view-a-100-1-1.json"), &response).unwrap();
+            watch::step(&h, &mut None, &|_| {});
+            h.root.read("view-a").unwrap()["actionReceipt"].clone()
+        };
+        assert_eq!(click("11")["status"], "failed");
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let copy = lines.clone();
+        h.set_deliver(Arc::new(move |_, line| {
+            copy.lock().unwrap().push(line.to_owned());
+            Delivery::Queued
+        }));
+        let queued = click("12");
+        assert_eq!(queued, json!({"request":"12","action":"html-refresh:12","status":"queued"}));
+        assert_eq!(click("12"), queued);
+        let reply = |request: &str, status: &str| view_with(&h, &json!({"path":file,"request":request,"status":status}), &quick(false));
+        assert!(reply("11", "done").is_err());
+        // Simulate interruption between delivery and publishing the dispatch result.
+        h.root.patch("view-a", |card| {
+            card.get_mut("actionReceipt").unwrap()["action"] = json!("html-pending:12");
+        }).unwrap();
+        reply("12", "accepted").unwrap();
+        assert_eq!(click("13"), json!({"request":"12","action":"html-refresh:12","status":"accepted"}));
+        reply("12", "done").unwrap();
+        assert_eq!(click("12")["status"], "done");
+        let sent = lines.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("applications.refresh") && sent[0].contains("/fixture/REFRESH.md"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "prior tracker");
     }
 
     /// Whatever state the viewer island was in (closed, hidden by an old write, never made), islands_view writes it
     /// open and shown with a new stamp, so the helper opens it and reports on this version.
+    #[test]
+    fn report_delivery_survives_reopen_without_replaying_uncertain_work() {
+        use super::super::{watch, Delivery};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let (d, h) = host();
+        let file = d.path().join("a");
+        std::fs::write(&file, b"fixture").unwrap();
+        let button = json!({"action":"go","label":"Refresh","target":"heimdall","prompt":"Check fixture"});
+        let view = json!({"path":file,"actions":[button]});
+        view_with(&h, &view, &quick(false)).unwrap();
+        let click = |host: &Host, request: &str| {
+            let response = json!({"request":request,"kind":"boundAction","island":"view-a","path":file,"binding":button,"action":"go"});
+            write_atomic(&host.root.responses().join("view-a-100-1-1.json"), &response).unwrap();
+            watch::step(host, &mut None, &|_| {});
+        };
+        let receipt = |host: &Host| host.root.read("view-a").unwrap()["actionReceipt"].clone();
+        click(&h, "11");
+        assert_eq!(receipt(&h)["status"], "failed");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attach = |host: &Host| {
+            let calls = calls.clone();
+            host.set_deliver(Arc::new(move |_, line| {
+                assert!(line.contains("Check fixture"));
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 { Delivery::Uncertain } else { Delivery::Queued }
+            }));
+        };
+        attach(&h);
+        click(&h, "12");
+        drop(h);
+        let reopened = Host::new(Root(d.path().join("fi")), None);
+        attach(&reopened);
+        view_with(&reopened, &view, &quick(false)).unwrap();
+        click(&reopened, "12");
+        click(&reopened, "13");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(receipt(&reopened)["status"], "queued");
+        let reply = |request: &str, status: &str| view_with(&reopened, &json!({"path":file,"request":request,"status":status}), &quick(false));
+        reply("12", "failed").unwrap();
+        click(&reopened, "14");
+        reply("14", "accepted").unwrap();
+        reply("14", "done").unwrap();
+        click(&reopened, "12");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(receipt(&reopened)["status"], "done");
+        assert!(reply("12", "failed").is_err());
+    }
+
+    #[test]
+    fn same_named_views_keep_actions_and_receipts_after_base_closes() {
+        let (d, h) = host();
+        let paths = ["a/report.html", "b/run/report.html", "c/run/report.html"].map(|p| d.path().join(p));
+        let ids = ["view-report.html", "view-run-report.html", "view-run-report.html-2"];
+        let open = |i: usize| view_with(&h, &json!({"path":paths[i], "actions":[{
+            "action":"go", "label":"Refresh", "target":"heimdall", "prompt":format!("Check {i}")
+        }]}), &quick(false)).unwrap();
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fixture").unwrap();
+            open(i);
+            h.root.patch(ids[i], |o| {
+                o.insert("actionReceipt".into(), json!({"request":i.to_string(), "status":"queued"}));
+            }).unwrap().unwrap();
+        }
+        let reply = |i: usize, request: &str| view_with(&h,
+            &json!({"path":paths[i], "request":request, "status":"done"}), &quick(false));
+        assert!(reply(1, "2").is_err());
+        reply(0, "0").unwrap();
+        assert!(h.root.remove(ids[0]).unwrap());
+        reply(2, "2").unwrap();
+        open(2);
+        assert!(h.root.read(ids[0]).is_none());
+        for i in [1, 2] {
+            let card = h.root.read(ids[i]).unwrap();
+            assert_eq!(card["path"], json!(paths[i]));
+            assert_eq!(card["actions"][0]["prompt"], format!("Check {i}"));
+            assert_eq!(card["actionReceipt"]["request"], i.to_string());
+            assert_eq!(card["actionReceipt"]["status"], if i == 2 { "done" } else { "queued" });
+        }
+    }
+
+    #[test]
+    fn report_receipts_are_scoped_terminal_and_retryable() {
+        let (d,h)=host();
+        let file=d.path().join("a");
+        std::fs::write(&file,b"fixture").unwrap();
+        let button=json!({"action":"go","label":"Refresh","target":"heimdall","prompt":"Check fixture"});
+        let view=json!({"path":file,"actions":[button]});
+        view_with(&h,&view,&quick(false)).unwrap();
+        let click=|id:&str| super::super::responses::handle(&h,json!({"request":id,"kind":"boundAction","island":"view-a","path":file,"binding":button,"action":"go"}).as_object().unwrap());
+        let reply=|id:&str,status:&str| view_with(&h,&json!({"path":file,"request":id,"status":status}),&quick(false));
+        assert!(click("11").is_some());
+        assert!(reply("11","accepted").is_ok());
+        assert!(reply("12","done").is_err());
+        assert!(reply("11","failed").is_ok());
+        assert!(reply("11","done").is_err());
+        assert!(click("12").is_some());
+        assert!(reply("12","done").is_ok());
+        assert!(reply("12","done").is_ok());
+        assert!(reply("11","failed").is_err());
+    }
     #[test]
     fn view_opens_the_island_from_any_state() {
         let (d, h) = host();
@@ -1264,7 +1831,7 @@ mod tests {
     static HIDDEN_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
     /// 30 Nov 22:59: with Show Islands off, islands_view answered "Showing 'Applications' on screen" though every island
-    /// was hidden. A viewer the user asked for must appear: islands_view shows the islands again first, and says so.
+    /// was hidden. A viewer Toby asked for must appear: islands_view shows the islands again first, and says so.
     #[test]
     fn view_with_every_island_hidden_shows_them_again_and_says_so() {
         use std::sync::atomic::Ordering;
@@ -1302,7 +1869,7 @@ mod tests {
         let line = view_with(&h, &a, &LoadWait { dark: || Some("the display is asleep or dark".into()), ..quick(true) }).unwrap();
         t.join().unwrap();
         assert!(!line.contains("Showing"), "{line}");
-        assert_eq!(line, "'Round 6 data' loaded but not visible: the display is asleep or dark. Call islands_view again, or tell the user it is not on screen.");
+        assert_eq!(line, "'Round 6 data' loaded but not visible: the display is asleep or dark. Call islands_view again, or tell Toby it is not on screen.");
         // Awake again: the same report is "Showing".
         std::fs::remove_file(h.root.file(&id)).unwrap();
         let t = fake_helper(&h, &id, json!({"ok": true, "kind": "html", "failed": [], "js_errors": 0, "visible": true}));
@@ -1317,13 +1884,20 @@ mod tests {
         assert_eq!(report_line("X", &r(json!({"ok": true, "visible": true, "failed": ["file:///p/one%20two.mp3"], "js_errors": 1}))),
             "Showing 'X' on screen: loaded; 1 resource failed: one two.mp3 (outside the page's folder or missing); 1 script error.");
         assert_eq!(report_line("X", &r(json!({"ok": true, "visible": true, "js_errors": 3}))), "Showing 'X' on screen: loaded; 3 script errors.");
+        // Bug note 2026-12-15T00-36-27: loaded but nothing drawn is never "Showing".
+        let scripted = "it builds its content with scripts, and the viewer runs scripts only for pages in a report folder";
+        assert_eq!(report_line("X", &r(json!({"ok": false, "kind": "html", "blank": scripted, "painted": false, "visible": true}))),
+            format!("Not shown: 'X' opened blank: {scripted}. The viewer shows that on screen instead of a black page."));
+        assert_eq!(report_line("X", &r(json!({"ok": false, "kind": "html", "blank": "the page has nothing visible to show", "visible": false, "why": "it is closed to a pill"}))),
+            "Not shown: 'X' opened blank: the page has nothing visible to show.");
+        assert!(report_line("X", &r(json!({"ok": true, "visible": true, "painted": true}))).starts_with("Showing 'X' on screen: loaded"));
         assert_eq!(report_line("X", &r(json!({"ok": false, "kind": "pdf", "visible": true}))), "Not shown: the viewer could not open 'X' (pdf).");
         assert_eq!(report_line("X", &r(json!({"ok": false, "kind": "html", "failed": ["file:///p/x.html"]}))), "Not shown: the viewer could not open 'X' (html): x.html.");
         assert_eq!(report_line("X", &r(json!({"ok": true, "kept": true, "visible": true}))), "Showing 'X' on screen: an earlier version is still shown while the new one loads.");
         assert_eq!(report_line("X", &r(json!({"ok": true, "kept": true, "visible": false, "why": "every island is hidden"}))),
-            "'X' loaded but not visible: every island is hidden. Call islands_view again, or tell the user it is not on screen.");
+            "'X' loaded but not visible: every island is hidden. Call islands_view again, or tell Toby it is not on screen.");
         assert_eq!(report_line("X", &r(json!({"ok": true, "visible": false, "why": "its window is not on screen", "js_errors": 1}))),
-            "'X' loaded but not visible: its window is not on screen; 1 script error. Call islands_view again, or tell the user it is not on screen.");
+            "'X' loaded but not visible: its window is not on screen; 1 script error. Call islands_view again, or tell Toby it is not on screen.");
     }
 
     /// The report the helper writes (`islands::model::viewer_loaded::report`) parses here, by its stamp only.
@@ -1341,7 +1915,7 @@ mod tests {
     }
     // ---- end load report ----
 
-    /// A goal named by its title where its id is expected: a promise proposed for "Get a job" names g-get-a-job.
+    /// A goal named by its title where its id is expected: an ask added for "Get a job" names g-get-a-job.
     #[test]
     fn a_goal_title_stands_for_its_id() {
         let (_d, h) = host();
@@ -1349,11 +1923,10 @@ mod tests {
         assert_eq!(goal_id(&h.root, "ship arsenal"), "g-ship-arsenal");
         assert_eq!(goal_id(&h.root, "g-get-a-job"), "g-get-a-job");
         assert_eq!(goal_id(&h.root, "No such goal"), "No such goal");
-        let later = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M").to_string();
-        plan_edit(&h, &json!({"action": "propose", "list": "scheduled", "goal": "Get a job", "item": "Jobs: send the NOVUM application", "due": later})).unwrap();
-        let o = h.root.read("scheduled").unwrap();
-        let p = crate::islands::proposals::queue(&o).into_iter().find(|p| p["title"] == "Jobs: send the NOVUM application").unwrap();
-        assert_eq!(p["goal"], "g-get-a-job");
+        plan_edit(&h, &json!({"action": "add", "list": "goals", "kind": "send", "goal": "Get a job", "item": "Jobs: send the RINVO application"})).unwrap();
+        let o = h.root.read("goals").unwrap();
+        let ask = plan::items(&o).into_iter().find(|i| i["title"] == "Jobs: send the RINVO application").unwrap();
+        assert_eq!(ask["goal"], "g-get-a-job");
         put(&h, &json!({"id": "job-1", "title": "Release notes", "goal": "Ship Arsenal"})).unwrap();
         assert_eq!(h.root.read("job-1").unwrap()["goal"], "g-ship-arsenal");
     }

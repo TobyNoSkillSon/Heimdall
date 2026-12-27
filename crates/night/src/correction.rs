@@ -47,10 +47,16 @@ pub fn run(models: &Path, input: &Input) -> Result<Output> {
 /// well inside the helper's own 3 GiB cap.
 #[derive(Default)]
 pub struct Models {
+    diar: Option<speakers::diar::Diarizer>,
     separator: Option<crate::separator::Separator>,
     encoder: Option<speakers::embedding::ReDimNet>,
     loads: usize,
 }
+/// Only microphone PCM sent directly from the ring may request detection.
+/// Zero is not evidence that an archived call has two sources.
+pub const DETECT_MIC: usize = 0;
+pub const FAILED_MIC_PAIR: &str = "microphone pair processing failed";
+pub const AMBIGUOUS_MIC: &str = "ambiguous speaker count or invalid diarization";
 impl Models {
     /// How many model loads this owner has done (two per helper life when it is working as intended).
     pub fn loads(&self) -> usize {
@@ -59,29 +65,80 @@ impl Models {
     /// Separate the region into two tracks, then identify each.
     pub fn run(&mut self, models: &Path, input: &Input) -> Result<Output> {
         ensure!(
-            input.region.speakers == 2
+            (input.region.speakers == 2 || (input.region.speakers == DETECT_MIC
+                && input.region.source.starts_with("mic:")
+                && input.region.utterance_ids.len() == 1
+                && input.start_ns == input.region.start_ns
+                && (8000..=96000).contains(&input.samples.len())
+                && input.region.end_ns.checked_sub(input.start_ns) == Some(input.samples.len() as u64 * 62500)
+                && input.samples.iter().all(|v| v.is_finite())))
                 && input.region.end_ns > input.region.start_ns
                 && input.region.end_ns - input.region.start_ns <= 6_000_000_000,
             "unsupported correction region"
         );
         let cpu = cpu_seconds();
         let start = Instant::now();
-        let separator = loaded(&mut self.separator, &mut self.loads, || {
-            crate::separator::Separator::load(&models.join("night/model.int8.onnx"))
-        })?;
-        let separating = Instant::now();
-        let tracks = separator.separate(&input.samples)?;
-        let separation_seconds = separating.elapsed().as_secs_f64();
+        let mut masked = None;
+        if input.region.speakers == DETECT_MIC {
+            use crate::overlap::{self, Plan};
+            let diar = loaded(&mut self.diar, &mut self.loads, || {
+                speakers::diar::Diarizer::load(&models.join("speakers/Nemotron-3-Diarization.q8_0.gguf"), -1)
+            })?;
+            let mut stream = diar.stream(16000)?;
+            for samples in input.samples.chunks(7680) { stream.push_f32(samples)?; }
+            stream.finish()?;
+            let segments = stream.segments()?;
+            match overlap::plan(&segments, input.samples.len() as f64 / 16000.) {
+                Plan::Single => return Ok(Output { tracks: vec![], cpu_seconds: cpu_seconds()-cpu,
+                    separation_seconds: 0., total_seconds: start.elapsed().as_secs_f64() }),
+                Plan::Ambiguous => anyhow::bail!(AMBIGUOUS_MIC),
+                Plan::Turns(pair) => masked = Some(overlap::turns(&input.samples, &segments, pair)),
+                Plan::Separate => (),
+            }
+        }
+        let result = self.process_pair(models, input, masked, cpu, start);
+        if input.region.speakers == DETECT_MIC {
+            result.context(FAILED_MIC_PAIR)
+        } else {
+            result
+        }
+    }
+
+    fn process_pair(&mut self, models: &Path, input: &Input, masked: Option<[Vec<f32>; 2]>,
+                    cpu: f64, start: Instant) -> Result<Output> {
+        let (tracks, separation_seconds) = if let Some(pair) = masked {
+            (pair, 0.)
+        } else {
+            let separator = loaded(&mut self.separator, &mut self.loads, || {
+                crate::separator::Separator::load(&models.join("night/model.int8.onnx"))
+            })?;
+            let separating = Instant::now();
+            (separator.separate(&input.samples)?, separating.elapsed().as_secs_f64())
+        };
         release_cpu_pages();
         let encoder = loaded(&mut self.encoder, &mut self.loads, || {
             speakers::embedding::ReDimNet::load(&models.join("speakers/ReDimNet2B6.onnx"))
         })?;
         let mut output = vec![];
         for samples in tracks {
-            let identity = if samples.len() >= 32000 {
-                serde_json::to_value(input.enrollments.identify(&encoder.embed(&samples)?))?
+            // The context belongs to the separator. It can contain an unrelated
+            // voice, so it cannot identify the speaker of a short overlap.
+            let lo = input.region.start_ns.saturating_sub(input.start_ns).div_ceil(62500) as usize;
+            let hi = (input.region.end_ns.saturating_sub(input.start_ns) / 62500) as usize;
+            let owned = samples.get(lo..hi.min(samples.len())).unwrap_or_default();
+            let identity = if !owned.iter().all(|x| x.is_finite()) || !owned.iter().any(|x| x.abs() > 0.0001) {
+                serde_json::json!({"Unknown":{"reason":"no_signal"}})
+            } else if input.region.speakers == DETECT_MIC && !crate::overlap::enough_signal(owned) {
+                serde_json::json!({"Unknown":{"reason":"insufficient_active_audio"}})
+            } else if owned.len() >= 32000 {
+                let embedding = encoder.embed(owned)?;
+                serde_json::to_value(input.enrollments.identify(&embedding))?
+            } else if owned.len() >= 8000 {
+                let embedding = encoder.embed_short(owned)?;
+                serde_json::json!({"Unknown":{"reason":"short_context_uncalibrated",
+                    "candidate":input.enrollments.identify(&embedding)}})
             } else {
-                serde_json::json!({"Unknown":{"reason":"short_context_uncalibrated"}})
+                serde_json::json!({"Unknown":{"reason":"insufficient_speech"}})
             };
             output.push(Track { samples, identity });
         }

@@ -1,5 +1,5 @@
-//! The one CoreGraphics routine that draws the user's strokes, and the image helpers built on it. The overlay's stroke
-//! layers take `path` and `styles`; the screenshot composite calls `draw` with the same path, so what the user sees is
+//! The one CoreGraphics routine that draws Toby's strokes, and the image helpers built on it. The overlay's stroke
+//! layers take `path` and `styles`; the screenshot composite calls `draw` with the same path, so what Toby sees is
 //! what the agent receives. Thread-safe: every call owns its bitmap context.
 
 use std::io::Cursor;
@@ -180,23 +180,9 @@ pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((info.width, info.height, rgb))
 }
 
-/// A PNG screenshot of `marks.display` with the user's strokes composited, re-encoded.
+/// A PNG screenshot of `marks.display` with Toby's strokes composited, re-encoded.
 pub(crate) fn mark_png(bytes: &[u8], marks: &Marks) -> Result<Vec<u8>, String> {
     let (w, h, rgb) = decode_png(bytes)?;
     let marked = composite_rgb(&rgb, w, h, marks.view, &marks.strokes)?;
     encode_png(w, h, &marked)
-}
-
-/// A CGImage from PNG bytes (renders and checks).
-#[allow(dead_code)]
-pub(crate) fn png_image(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
-    let (w, h, rgb) = decode_png(bytes).ok()?;
-    rgb_image(&rgb, w, h).ok()
-}
-
-/// Reads one pixel (RGB) of a packed buffer; y counts from the top row, as in the PNG.
-#[allow(dead_code)]
-pub(crate) fn pixel(rgb: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
-    let i = (y as usize * w as usize + x as usize) * 3;
-    [rgb[i], rgb[i + 1], rgb[i + 2]]
 }

@@ -257,7 +257,7 @@ fn the_disk_floor_is_red_until_space_returns_and_a_stronger_recovery_is_never_do
         ui::HealthCue::Problem { label, control: ui::HealthControl::ShowArchive, .. },
         ui::HealthCue::Recovered { label: ok, .. },
     ] if label == "Disk almost full · not recording" && ok == "Recording again"), "{cues:?}");
-    // A damaged database says so in the user's words; the SQLite error stays in the log and the journal.
+    // A damaged database says so in Toby's words; the SQLite error stays in the log and the journal.
     a.disk_health(Some("Archive stopped: database disk image is malformed (code 11)"));
     assert!(matches!(health(&a).last(), Some(ui::HealthCue::Problem { label, action, control: ui::HealthControl::ShowArchive, .. })
         if label == "Archive database is damaged" && action == "Click to show it in Finder"));
@@ -433,7 +433,7 @@ fn mics_seen(devices: &[&capture::SourceInfo], chosen: &str) -> capture::Microph
     capture::MicrophoneState { devices, chosen: Some(chosen.into()), in_use: Some(chosen.into()), extras: vec![], open: vec![chosen.into()] }
 }
 
-/// Bug note 2026-11-24T13-33-01: the user picked the Continuity iPhone Microphone; it delivered nothing, the restart failed
+/// Bug note 2026-11-24T13-33-01: Toby picked the Continuity iPhone Microphone; it delivered nothing, the restart failed
 /// ("HAL discovery startup failed: Err(Timeout)"), listening sat at "input: none open", and two picks during the
 /// recovery did nothing. Now the next start opens the last mic that worked (said in a note), a failed start is tried
 /// again, a pick with no capture is kept and said, and a pick or a Listening toggle ends the fallback.

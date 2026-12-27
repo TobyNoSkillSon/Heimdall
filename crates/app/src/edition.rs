@@ -1,5 +1,5 @@
 //! The build's edition (docs/editions.md). `public` is the clean build for other people: Phonon S is the only built-in
-//! voice, and Drama 3, Jarvis, Supertonic and the owner's tuned Smart Turn stay out of the bundle. `personal` is the
+//! voice, and Drama 3, Jarvis and the owner's tuned Smart Turn stay out of the bundle. `personal` is the
 //! owner's install and the night pass, unchanged. `t3` (the `t3native` feature) is Heimdall T3: the personal edition's
 //! voice and data rules, no built-in agent loop, engine or provider settings, the agent always the T3 relay thread.
 //! Chosen at build time by the `public` / `t3native` features (`scripts/bundle.sh --edition`). From 0.2 the public
@@ -26,10 +26,10 @@ pub const T3_EDITION: bool = cfg!(feature = "t3native");
 // ---- end public-t3 ----
 // ---- t3native ----
 /// The app's name as macOS shows it (Info.plist `CFBundleName`, `scripts/bundle.sh`). Heimdall T3 (`t3-identity`) is
-/// plain "Heimdall" since 4 Dec 2026: its bundle is `Heimdall.app`, its app ID stays `dev.heimdall.t3app`
-/// (docs/editions.md).
+/// plain "Heimdall" since 4 Dec (Toby, 09:58: "It should be just Heimdall… the application name"): its bundle is
+/// `Heimdall.app`, its app ID stays `dev.heimdall.t3app` (docs/editions.md).
 pub const APP_NAME: &str = if PUBLIC { "Heimdall Alpha" } else { "Heimdall" };
-/// Whether this build can drive the user's phone (HeimdallPhone's bridge, its microphone and presence): the personal
+/// Whether this build can drive Toby's phone (HeimdallRemote's bridge, its microphone and presence): the personal
 /// edition and Heimdall T3. Heimdall T3 takes the phone only while no other Heimdall runs (parity gap 1, 21 Nov:
 /// `t3native_daily::when_daily`), so the phone's one bridge has one owner.
 pub const PHONE: bool = !PUBLIC;

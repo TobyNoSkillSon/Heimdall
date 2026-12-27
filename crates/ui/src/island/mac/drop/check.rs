@@ -1,7 +1,7 @@
 //! `heimdall-ui-demo --drop <dir>`: the drop target checked in process, offscreen. Synthetic pasteboards (files, a
 //! folder, a screenshot as data, a link, text, several items) go through a fake drag session sent to the view's own
 //! drag callbacks (`draggingEntered:`, `draggingUpdated:`, `performDragOperation:`) on the catcher; the items the app receives, the
-//! island's confirmation, the window's properties and rest are checked; the motion's frames are rendered over the user's
+//! island's confirmation, the window's properties and rest are checked; the motion's frames are rendered over Toby's
 //! desktop crop into a contact sheet (`drop-sheet.png`, Reduce Motion in its last row). Over the island while it shows
 //! (speaking, a line, the conversation) the swell and glow are checked to be the island's own and the catcher to
 //! cover its frame, also as it resizes mid-drag (`drop-island-sheet.png`). Nothing reaches the screen.
@@ -242,7 +242,7 @@ pub(crate) fn run(dir: &Path) -> Vec<String> {
     std::fs::remove_dir_all(&lab).ok();
     std::fs::create_dir_all(lab.join("Folder/inner")).ok();
     let drops = lab.join("drops");
-    // The drops folder of this run alone (never the user's).
+    // The drops folder of this run alone (never Toby's).
     std::env::set_var("HEIMDALL_DROPS_DIR", &drops);
     let mut c = Checks::new();
     let actions: std::rc::Rc<RefCell<Vec<UiAction>>> = Default::default();
@@ -251,7 +251,7 @@ pub(crate) fn run(dir: &Path) -> Vec<String> {
     super::super::island::install_offscreen(mtm);
     super::install(mtm, false);
 
-    // The user's display and desktop.
+    // Toby's display and desktop.
     let d = super::super::gallery::notch_display(mtm);
     let Ok((bg, source)) = super::super::gallery::render_background(&d, true) else {
         c.check(false, "a desktop to render over");
@@ -455,7 +455,7 @@ fn sent(actions: &RefCell<Vec<UiAction>>) -> Vec<UiAction> {
     std::mem::take(&mut *actions.borrow_mut()).into_iter().filter(|a| matches!(a, UiAction::Dropped(_) | UiAction::TypedWithDrop { .. } | UiAction::AgentWindow(_))).collect()
 }
 
-/// `heimdall-ui-demo --pulldown-drop <dir>` (30 Oct 03:00, the user: "With the pull-down open, I can't drop an
+/// `heimdall-ui-demo --pulldown-drop <dir>` (30 Oct 03:00, Toby: "With the pull-down open, I can't drop an
 /// image/screenshot onto it"): the open pull-down, offscreen, through the real island, its click target and composer
 /// field, and the drop target's catcher. While a drag is armed the click target lets drags through (it sat over the
 /// catcher in the overlay space and took none, so the catcher was never offered the drag); a drop far below the notch's
@@ -471,7 +471,7 @@ pub(crate) fn run_pulldown(dir: &Path) -> Vec<String> {
     let lab = dir.join("pulldown-drop-lab");
     std::fs::remove_dir_all(&lab).ok();
     std::fs::create_dir_all(&lab).ok();
-    // The drops folder of this run alone (never the user's).
+    // The drops folder of this run alone (never Toby's).
     std::env::set_var("HEIMDALL_DROPS_DIR", lab.join("drops"));
     let mut c = Checks::new();
     let actions: std::rc::Rc<RefCell<Vec<UiAction>>> = Default::default();
@@ -507,7 +507,7 @@ pub(crate) fn run_pulldown(dir: &Path) -> Vec<String> {
     let is = |i: &crate::island::drop::DropItem, f: &Path| i.kind == DropKind::Image && i.path.as_ref().zip(f.file_name()).is_some_and(|(p, n)| p.to_string_lossy().ends_with(&*n.to_string_lossy()));
     let thumbs = || with_host(|h| h.island.frame(h.clock.unwrap_or(0.0)).slots.iter().filter(|s| !s.id.contains('~') && matches!(&*s.content, Content::Thumb { image: true, .. })).count()).unwrap_or(0);
 
-    // The user's conversation pulled down by a click on the notch (not focused, empty composer).
+    // Toby's conversation pulled down by a click on the notch (not focused, empty composer).
     super::super::island::apply(Event::Chat(gallery::chat_day()));
     super::super::island::apply(Event::LastReply(gallery::CHAT_REPLY.into()));
     advance(0.5);
@@ -603,7 +603,7 @@ fn view_of() -> Retained<super::DropView> {
     with_target(|t| t.catcher().1).expect("the drop target")
 }
 
-/// `heimdall-ui-demo --drop-links <dir>` (bug note 2026-11-22T02-15-35, the user: "I'm just trying to drop you a link"),
+/// `heimdall-ui-demo --drop-links <dir>` (bug note 2026-11-22T02-15-35, Toby: "I'm just trying to drop you a link"),
 /// offscreen, on private pasteboards only (never the general or the drag pasteboard): each drag gets a catcher of its
 /// own, registered and on every Space; several links arrive whole in each shape browsers write; a link is taken late
 /// only from the pasteboard of the drag offered over the notch, and never twice. Returns the failed checks.
@@ -719,7 +719,7 @@ pub(crate) fn run_links(dir: &Path) -> Vec<String> {
 /// `heimdall-ui-demo --drop-live <seconds>`: the real drop target and island in this process, watching real drags for
 /// `seconds`, the drawn window in the overlay space as in the installed app and shared (a screenshot shows it). Every
 /// drop is printed, never sent anywhere; dropped data goes to a temporary folder. `lab/drop-on-notch-live/` drives a
-/// Finder drag onto it. It is a second Heimdall over the notch: only while the user is away from the Mac.
+/// Finder drag onto it. It is a second Heimdall over the notch: only while Toby is away from the Mac.
 pub(crate) fn live(seconds: f64) -> ! {
     let mtm = MainThreadMarker::new().expect("--drop-live runs on the main thread");
     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
@@ -802,7 +802,7 @@ fn island_states(c: &mut Checks, sheet: &Sheet, view: &super::DropView, actions:
     let states: [(&str, f64); 4] = [("collapsed", 150.0), ("speaking", 230.0), ("a line", 230.0), ("conversation", 620.0)];
     for (name, crop_h) in states {
         let enter: Box<dyn Fn()> = match name {
-            "speaking" => Box::new(|| speak("The build is green, and Dave pushed the audio fix an hour ago.")),
+            "speaking" => Box::new(|| speak("The build is green, and Kuba pushed the audio fix an hour ago.")),
             "a line" => Box::new(|| {
                 super::super::island::apply(Event::Notice {
                     notice: crate::agent_notice::AgentNotice::line("drop-line", "Tests passed on main: 280 in the UI crate, the drop target included.", crate::agent_notice::NoticeKind::Info),

@@ -1,4 +1,4 @@
-//! A question card's countdown (the quota recovery card counts down about a minute, then Heimdall
+//! A question card's countdown (Toby, 30 Oct 06:30: the quota recovery card counts down about a minute, then Heimdall
 //! searches on its own). The card shows m:ss and a ring once a second while it is on screen; at its expiry it shows
 //! 0:00 and waits for the controller; nothing wakes for it once it is gone.
 

@@ -2,7 +2,8 @@
 //! restart, and the night ops it starts, each run once per op id inside the app (its writer, its one worker).
 //!
 //! - `apply`: the parameters in force, the `T_cut` flip (A8) and which op is pending. Pure decision plus register
-//!   writes through the archive writer; no model, no media. v2 is the only search index: there is no rollback to the old index and no search
+//!   writes through the archive writer; no model, no media. v2 is the only search index (Toby, 9 Dec 01:18: "we are
+//!   keeping the new way, so we can get rid of the old indexes"): there is no rollback to the old index and no search
 //!   switch; search reads v2 alone whatever the register says.
 //! - `run_op`: one slice of a night op (A4, A6, B1, B2, B3, B5, status). Resumable: the app calls it again while it
 //!   answers `"state":"running"`; after a restart an unfinished projection or backfill resumes under its id, any
@@ -453,12 +454,15 @@ pub fn run_op(
                 if !embedder.in_memory_media() {
                     return Ok(("refused".into(), json!({}), Some("backfill refuses on the file media path (SPEC §0 gate)".into())));
                 }
+                if stats.get("initial_queue").is_none() { stats["initial_queue"] = json!(backfill::queued(&db)?); }
                 let mut src = source::ArchiveSource::new(root);
                 loop {
                     let b = backfill::backfill(&db, writer, &mut *embedder, &mut src, &mut slice)?;
                     VECTORS_REPLACED.fetch_add(b.vectors_replaced, std::sync::atomic::Ordering::Relaxed);
                     let s = serde_json::to_value(&b)?;
                     accumulate(&mut stats, &s);
+                    // A gauge, not a counter. Summing successive queue lengths inflates the ETA.
+                    stats["queued_left"] = json!(b.queued_left);
                     if let Some(why) = b.refused { return Ok(("refused".into(), stats.clone(), Some(why))); }
                     if b.done { return Ok(("done".into(), stats.clone(), None)); }
                     if stopped.get() || !progressed(&s) { return Ok((paused(stopped.get()), stats.clone(), None)); }
@@ -483,7 +487,7 @@ pub fn run_op(
                 Ok(("done".into(), v, None))
             }
             "delete_old" => {
-                // The new way stays and the old indexes go; B5 no longer waits for the verify pass
+                // Toby, 9 Dec 01:18: the new way stays and the old indexes go; B5 no longer waits for the verify pass
                 // or a search switch. `cleanup::delete_old` still refuses without the complete evidence-named set.
                 loop {
                     let s = serde_json::to_value(cleanup::delete_old(root, &db, writer, op.dry_run(), &mut slice)?)?;
@@ -495,7 +499,7 @@ pub fn run_op(
                 }
             }
             "reclaim" => {
-                // Gives the index's free pages back to the disk after the night's deletes ("reclaim the
+                // Gives the index's free pages back to the disk after the night's deletes (Toby, 9 Dec: "reclaim the
                 // space"), `RECLAIM_PAGES` per writer job so live writers wait at most one short job. Routine compaction
                 // keeps free pages for reuse (bug note 2026-12-08T00-06-09 item 4); this runs only when the conductor
                 // asks. Deletes nothing: SQLite moves live pages forward and truncates the file.

@@ -36,7 +36,7 @@
         q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     }
     fn proposal(code: &str) -> namer::Proposal {
-        namer::Proposal { code: code.into(), name: "John".into(), quote: "User: hey John, you there?".into(), hints: vec![1, 4, 9] }
+        namer::Proposal { code: code.into(), name: "John".into(), quote: "Toby: hey John, you there?".into(), hints: vec![1, 4, 9] }
     }
     fn notices(a: &Pipeline) -> Vec<ui::agent_notice::AgentNotice> {
         a.hooks.ui.lock().unwrap().iter().filter_map(|u| match u { ui::UiUpdate::AgentNotice(n) => Some(n.clone()), _ => None }).collect()
@@ -81,7 +81,7 @@
     fn state(a: &Pipeline) -> namer::State {
         namer::State::load(&a.data.join("voice-namer.json"))
     }
-    /// (voice card v3): one card per new voice. The quote, the guessed names as one-click chips, the
+    /// Toby, 3 Nov 19:22 (voice card v3): one card per new voice. The quote, the guessed names as one-click chips, the
     /// name field, Not important last. No Figure it out, Later, Ask me after, Only if sure, and no second card.
     #[test]
     fn a_new_voice_gets_one_card_quote_names_field_not_important() {
@@ -132,8 +132,8 @@
         let code = coded(&a);
         archived(&a, 82, &code, false);
         new_card(&mut a, &code, &[]);
-        type_new(&mut a, &code, "dave").unwrap();
-        assert_eq!(speakers_in_archive(&a)[1], "dave", "his spelling, not a corrected one");
+        type_new(&mut a, &code, "kuba").unwrap();
+        assert_eq!(speakers_in_archive(&a)[1], "kuba", "his spelling, not a corrected one");
     }
     /// A state file from before voice card v3 (Ask me after, Only if sure) still loads: the old choice is dropped and
     /// the voice is open for a card again; its snooze and turned-down names are kept.
@@ -141,10 +141,10 @@
     fn an_older_state_file_loads_without_the_old_choices() {
         let (_t, a) = app();
         let path = a.data.join("voice-namer.json");
-        std::fs::write(&path, r#"{"voices":{"Speaker Tue 3 Nov 17h #1":{"declined":["Erin"],"suggested_ms":5,"snoozed_until":9,"mode":"After","figured_ms":7}},"shown":[5]}"#).unwrap();
+        std::fs::write(&path, r#"{"voices":{"Speaker Tue 3 Nov 17h #1":{"declined":["Ola"],"suggested_ms":5,"snoozed_until":9,"mode":"After","figured_ms":7}},"shown":[5]}"#).unwrap();
         let st = state(&a);
         let v = &st.voices["Speaker Tue 3 Nov 17h #1"];
-        assert_eq!((v.declined.clone(), v.suggested_ms, v.snoozed_until, st.shown.clone()), (vec!["Erin".to_string()], 5, 9, vec![5]));
+        assert_eq!((v.declined.clone(), v.suggested_ms, v.snoozed_until, st.shown.clone()), (vec!["Ola".to_string()], 5, 9, vec![5]));
     }
     #[test]
     fn esc_in_the_name_field_lets_the_next_card_come() {
@@ -208,7 +208,7 @@
         assert!(answer_card(&mut a, &id, "Elizabeth").is_err());
     }
     #[test]
-    fn name_voice_latest_names_the_voice_owner_was_just_talking_to() {
+    fn name_voice_latest_names_the_voice_toby_was_just_talking_to() {
         let (_t, mut a) = app();
         let code = coded(&a);
         archived(&a, 95, &code, false);
@@ -261,6 +261,52 @@
         assert!(a.rename_voice("Speaker nobody", "X").is_err());
         assert!(a.rename_voice("Jon", " ").is_err());
     }
+    /// "Unverified" (his microphone's line no check verified) and "Unknown" (a voice called someone else's) name no
+    /// one: no naming endpoint renames them archive-wide or gives them to a voice, in any case or spacing. Every
+    /// endpoint below ends in `rename_voice`; the archive and the store stay exactly as they were.
+    #[test]
+    fn reserved_labels_are_never_renamed_archive_wide_nor_given_to_a_voice() {
+        let (_t, mut a) = app();
+        let code = coded(&a);
+        archived(&a, 50, "Unverified", true);
+        archived(&a, 51, "Unverified", false);
+        archived(&a, 52, "Unknown", false);
+        archived(&a, 53, &code, false);
+        archived(&a, 54, "User", false);
+        let before = speakers_in_archive(&a);
+        let store_before = std::fs::read(a.data.join("speakers.json")).unwrap();
+        // Direct rename (the agent's name_voice, the Speakers window), source side.
+        for from in ["Unverified", "unverified", " UNVERIFIED ", "Unknown", "unknown ", "Speaker ?", "speaker 2", " Speaker  3", "user", "HEIMDALL", "Audio"] {
+            assert!(a.rename_voice(from, "Mallory").is_err(), "{from:?} renamed everywhere");
+        }
+        // Destination side: a real voice never takes a label that names no one.
+        for to in ["Unverified", "unverified ", " UNKNOWN", "unknown", "Speaker ?", "Speaker 2", "speaker 8", "audio", "user"] {
+            assert!(a.rename_voice(&code, to).is_err(), "{code} named {to:?}");
+        }
+        // The transcript's double-click, both on the reserved line and naming a voice with a reserved label.
+        assert!(a.name_transcript_speaker(51, "Discord", "Unverified", "Mallory").is_err());
+        assert!(a.name_transcript_speaker(52, "Discord", " unknown", "Mallory").is_err());
+        assert!(a.name_transcript_speaker(53, "Discord", &code, "Unverified").is_err());
+        // The Speakers window and the name entry window.
+        let _ = a.action(ui::UiAction::RenameSpeaker { id: "Unverified".into(), name: "Mallory".into() });
+        let _ = a.action(ui::UiAction::RenameSpeaker { id: code.clone(), name: "UNKNOWN".into() });
+        let _ = a.action(ui::UiAction::NameVoice { code: code.clone(), name: "Unverified".into() });
+        let _ = a.action(ui::UiAction::NameTranscriptSpeaker { line_id: 51, source: "Discord".into(), speaker: "unverified".into(), name: "Mallory".into() });
+        // The island's cards: the typed name, and a guessed name that would be a reserved label.
+        a.show_voice_card(namer::Proposal { name: "Unverified".into(), ..proposal(&code) });
+        let _ = answer(&mut a, &code, namer::YES);
+        a.show_voice_card(proposal(&code));
+        let _ = type_name(&mut a, &code, " Unverified ");
+        assert!(!namer::plausible("Unverified", &[]) && !namer::plausible("unknown", &[]), "never guessed as a name");
+        assert_eq!(speakers_in_archive(&a), before, "no archived line was relabelled");
+        assert_eq!(std::fs::read(a.data.join("speakers.json")).unwrap(), store_before, "the store is unchanged");
+        // A real name still works, and leaves the reserved lines as they were.
+        a.rename_voice(&code, "Mallory").unwrap();
+        let after = speakers_in_archive(&a);
+        assert_eq!(after.iter().filter(|s| *s == "Unverified").count(), 2);
+        assert_eq!(after.iter().filter(|s| *s == "Unknown").count(), 1);
+        assert_eq!(after.iter().filter(|s| *s == "Mallory").count(), 1);
+    }
     /// Night 8 Nov log sweep, finding 4 (hang file 7 Nov 11:38:08: the live loop silent 2.0 s in a rename, waiting
     /// on archive commits in `project_call`). With the archive's lock held by another connection (a slow writer),
     /// a rename of a voice in an open call returns at once; its writes land in order once the lock is free.
@@ -293,7 +339,7 @@
         a.show_voice_card(proposal(&code));
         let shown = notices(&a);
         assert_eq!(shown.len(), 1, "one card at a time");
-        assert_eq!(shown[0].text, "Is this John? \u{201c}User: hey John, you there?\u{201d}");
+        assert_eq!(shown[0].text, "Is this John? \u{201c}Toby: hey John, you there?\u{201d}");
         assert!(matches!(&shown[0].action, Some(ui::agent_notice::NoticeAction::Ask { questions, .. })
             if questions.len() == 1 && questions[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>() == ["Yes", "Not important"]));
         assert_eq!(field(&shown[0]), Some(("Type the name".into(), false, 1)), "Yes, the name field, Not important; never focused: he did not ask");
@@ -315,8 +361,8 @@
         let code = coded(&b);
         archived(&b, 50, &code, false);
         b.show_voice_card(proposal(&code));
-        type_name(&mut b, &code, "Dave").unwrap();
-        assert_eq!(speakers_in_archive(&b), vec!["Dave"]);
+        type_name(&mut b, &code, "Kuba").unwrap();
+        assert_eq!(speakers_in_archive(&b), vec!["Kuba"]);
         assert!(!b.hooks.ui.lock().unwrap().iter().any(|u| matches!(u, ui::UiUpdate::VoiceNameEntry { .. })), "no second step");
     }
     #[test]
@@ -324,22 +370,22 @@
         let (_t, mut a) = app();
         let code = coded(&a);
         archived(&a, 60, &code, false);
-        a.action(ui::UiAction::NameTranscriptSpeaker { line_id: 60, source: "Discord".into(), speaker: code.clone(), name: "Erin".into() }).unwrap();
-        assert_eq!(speakers_in_archive(&a), vec!["Erin"]);
+        a.action(ui::UiAction::NameTranscriptSpeaker { line_id: 60, source: "Discord".into(), speaker: code.clone(), name: "Ola".into() }).unwrap();
+        assert_eq!(speakers_in_archive(&a), vec!["Ola"]);
     }
     #[test]
     fn a_speaker_n_label_never_renames_a_known_person() {
         let (_t, mut a) = app();
         let path = a.data.join("speakers.json");
         let mut store = EnrollmentStore::default();
-        store.enroll("Dave", voice()).unwrap();
+        store.enroll("Kuba", voice()).unwrap();
         store.save(&path).unwrap();
         let track = TrackId { source: "discord".into(), session: 1, speaker: 2 };
         archived(&a, 70, "Speaker 2", false);
         a.labels.insert(70, (ui::TranscriptLine { id: 70, label: Some(ui::Label { source: "Discord".into(), speaker: "Speaker 2".into() }), segments: vec![], is_final: true }, Some(track.clone())));
-        a.speaker_events(vec![SpeakerEvent::LabelChanged { track, name: "Dave".into() }]).unwrap();
-        assert!(a.name_transcript_speaker(70, "Discord", "Speaker 2", "Erin").is_err());
-        assert!(EnrollmentStore::load(&path).unwrap().names.contains_key("Dave"));
+        a.speaker_events(vec![SpeakerEvent::LabelChanged { track, name: "Kuba".into() }]).unwrap();
+        assert!(a.name_transcript_speaker(70, "Discord", "Speaker 2", "Ola").is_err());
+        assert!(EnrollmentStore::load(&path).unwrap().names.contains_key("Kuba"));
     }
     #[test]
     fn replay_and_quiet_calls_spend_nothing() {

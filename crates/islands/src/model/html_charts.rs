@@ -9,7 +9,7 @@
 //!   <x-ring value="0.29" size="44" color="blue" label="29%">   a progress ring
 //!   <x-dots done="11" total="16" now="12">                     a row of dots: done, now (lit), still to come
 //!
-//! Colours ("I would stick to the default, with just some accent colours when something is more
+//! Colours (Toby, 3 Nov: "I would stick to the default, with just some accent colours when something is more
 //! important"): everything is drawn in the system's neutrals (label, secondary, tertiary) unless the model names an
 //! accent: `blue` (Heimdall's running blue, #0A84FF), `green` (the Goals green, #30D158), `orange` or `red` (a real
 //! block or failure). Series are told apart by weight and line style (solid label, dashed secondary, then tertiary)
@@ -98,6 +98,7 @@ pub fn expand(name: &str, attrs: &[(String, String)]) -> Option<String> {
         "bars" => Some(bars(attrs)),
         "spark" => Some(spark(attrs)),
         "ring" => Some(ring(attrs)),
+        "bar" => Some(bar(attrs)),
         "dots" => Some(dots(attrs)),
         "steps" => Some(steps(attrs)),
         _ => None,
@@ -115,7 +116,7 @@ fn line(a: &[(String, String)]) -> String {
     if kept.is_empty() {
         return String::new();
     }
-    // At most one accent: the first series that names one keeps it, the rest fall back to their neutral.
+    // At most one accent (Toby, 3 Nov): the first series that names one keeps it, the rest fall back to their neutral.
     let mut accented = false;
     let colours: Vec<String> = kept.iter().enumerate().map(|(i, s)| match s.1.map(colour) {
         Some(v) if !v.starts_with("rgba") && !accented => { accented = true; v }
@@ -148,7 +149,8 @@ fn line(a: &[(String, String)]) -> String {
     let (pw, ph, top) = (w - right - 4.0, h - bottom - 5.0, 5.0);
     let x = |i: usize| 4.0 + pw * i as f64 / (n_max - 1) as f64;
     let y = |v: f64| top + ph * (1.0 - (v.clamp(lo, hi) - lo) / (hi - lo));
-    let mut s = format!("<svg width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" style=\"display:block\">");
+    let mut s = format!("<svg width=\"100%\" viewBox=\"0 0 {w:.0} {h:.0}\" style=\"display:block;max-width:{w:.0}px;height:auto\">");
+    s.push_str(&format!("<line x1=\"4\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"rgba(255,255,255,.12)\" stroke-width=\"1\"/>", top + ph, 4.0 + pw, top + ph));
     if text(a, "fill").is_some_and(|v| v != "0") && series[0].len() >= 2 {
         let c = &colours[0];
         // An id of its own per chart: two filled charts in one body must not share one gradient.
@@ -164,16 +166,29 @@ fn line(a: &[(String, String)]) -> String {
     if let Some(t) = target {
         let ty = y(t);
         let label = text(a, "target-label").map(esc).unwrap_or_else(|| fmt(t));
-        s.push_str(&format!("<line x1=\"4\" y1=\"{ty:.1}\" x2=\"{:.1}\" y2=\"{ty:.1}\" stroke=\"rgba(255,255,255,.38)\" stroke-width=\"1\" stroke-dasharray=\"3 3\"/>", 4.0 + pw));
-        s.push_str(&format!("<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"start\" style=\"fill:rgba(255,255,255,.62);font-size:10px;font-weight:600\">{label}</text>", 4.0 + pw + 5.0, ty + 3.5));
+        s.push_str(&format!("<line x1=\"4\" y1=\"{ty:.1}\" x2=\"{:.1}\" y2=\"{ty:.1}\" stroke=\"rgba(255,255,255,.32)\" stroke-width=\"1\" stroke-dasharray=\"3 3\"/>", 4.0 + pw));
+        let ly = if ty > 15.0 { ty - 4.5 } else { ty + 12.0 };
+        s.push_str(&format!("<text x=\"4\" y=\"{ly:.1}\" text-anchor=\"start\" style=\"fill:rgba(255,255,255,.70);font-size:11px;font-weight:600\">{label}</text>"));
     }
     for (k, pts) in series.iter().enumerate() {
         let c = &colours[k];
         if pts.len() >= 2 {
-            let p: Vec<String> = pts.iter().enumerate().map(|(i, v)| format!("{:.1},{:.1}", x(i), y(*v))).collect();
+            let coords: Vec<(f64, f64)> = pts.iter().enumerate().map(|(i, v)| (x(i), y(*v))).collect();
+            let mut d = format!("M{:.1},{:.1}", coords[0].0, coords[0].1);
+            if coords.len() == 2 {
+                d.push_str(&format!(" L{:.1},{:.1}", coords[1].0, coords[1].1));
+            } else {
+                for i in 1..coords.len() - 1 {
+                    let mx = (coords[i].0 + coords[i + 1].0) / 2.0;
+                    let my = (coords[i].1 + coords[i + 1].1) / 2.0;
+                    d.push_str(&format!(" Q{:.1},{:.1} {:.1},{:.1}", coords[i].0, coords[i].1, mx, my));
+                }
+                let last = coords[coords.len() - 1];
+                d.push_str(&format!(" T{:.1},{:.1}", last.0, last.1));
+            }
             let (_, sw, dash) = SERIES_STYLE[k];
             let dash = if dash.is_empty() { String::new() } else { format!(" stroke-dasharray=\"{dash}\"") };
-            s.push_str(&format!("<polyline points=\"{}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{sw}\"{dash} stroke-linejoin=\"round\" stroke-linecap=\"round\"/>", p.join(" ")));
+            s.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{sw}\"{dash} stroke-linejoin=\"round\" stroke-linecap=\"round\"/>"));
         }
         let (lx, ly) = (x(pts.len() - 1), y(*pts.last().unwrap_or(&lo)));
         s.push_str(&format!("<circle cx=\"{lx:.1}\" cy=\"{ly:.1}\" r=\"3.5\" fill=\"{c}\" stroke=\"#000\" stroke-width=\"1.5\"/>"));
@@ -192,14 +207,14 @@ fn line(a: &[(String, String)]) -> String {
         let mut tags: Vec<(f64, String, String, String)> = series.iter().enumerate().filter(|(_, p)| p.len() == full).map(|(k, p)| tag(k, p)).collect();
         tags.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for i in 1..tags.len() {
-            if tags[i].0 - tags[i - 1].0 < 11.0 {
-                tags[i].0 = tags[i - 1].0 + 11.0;
+            if tags[i].0 - tags[i - 1].0 < 13.0 {
+                tags[i].0 = tags[i - 1].0 + 13.0;
             }
         }
         for (ty, v, c, n) in tags {
             // The name in secondary grey, the value in its line's colour: the label is the legend.
             let name = if n.is_empty() { n } else { format!("<tspan style=\"fill:{INK2};font-weight:500\">{n} </tspan>") };
-            s.push_str(&format!("<text x=\"{:.1}\" y=\"{ty:.1}\" style=\"fill:{c};font-size:10.5px;font-weight:600\">{name}{v}</text>", w - right + 8.0));
+            s.push_str(&format!("<text x=\"{:.1}\" y=\"{ty:.1}\" style=\"fill:{c};font-size:11.5px;font-weight:600\">{name}{v}</text>", w - right + 8.0));
         }
     }
     if !labels.is_empty() {
@@ -258,27 +273,79 @@ fn spark(a: &[(String, String)]) -> String {
     let c = colour(text(a, "color").or(text(a, "colour")).unwrap_or("ink"));
     let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
     let span = (hi - lo).max(1e-9);
-    let p: Vec<String> = v.iter().enumerate().map(|(i, x)| format!("{:.1},{:.1}", 2.0 + (w - 6.0) * i as f64 / (v.len() - 1) as f64, 2.0 + (h - 4.0) * (1.0 - (x - lo) / span))).collect();
-    let last = p.last().cloned().unwrap_or_default();
-    let (lx, ly) = last.split_once(',').unwrap_or(("0", "0"));
-    format!("<svg width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" style=\"display:inline-block;vertical-align:middle\"><polyline points=\"{}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"1.6\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/><circle cx=\"{lx}\" cy=\"{ly}\" r=\"2.2\" fill=\"{c}\"/></svg>", p.join(" "))
+    let pts: Vec<(f64, f64)> = v
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (2.5 + (w - 6.5) * i as f64 / (v.len() - 1) as f64, 2.5 + (h - 5.0) * (1.0 - (x - lo) / span)))
+        .collect();
+    // Smooth quadratic Bézier curve through midpoints for organic curvature.
+    let mut d = format!("M{:.1},{:.1}", pts[0].0, pts[0].1);
+    if pts.len() == 2 {
+        d.push_str(&format!(" L{:.1},{:.1}", pts[1].0, pts[1].1));
+    } else {
+        for i in 1..pts.len() - 1 {
+            let mx = (pts[i].0 + pts[i + 1].0) / 2.0;
+            let my = (pts[i].1 + pts[i + 1].1) / 2.0;
+            d.push_str(&format!(" Q{:.1},{:.1} {:.1},{:.1}", pts[i].0, pts[i].1, mx, my));
+        }
+        let last = pts[pts.len() - 1];
+        d.push_str(&format!(" T{:.1},{:.1}", last.0, last.1));
+    }
+    let last = pts[pts.len() - 1];
+    let fill_d = format!("{d} L{:.1},{:.1} L{:.1},{:.1} Z", last.0, h, pts[0].0, h);
+    let gid = format!("sp{:x}", text(a, "values").unwrap_or("").bytes().fold(0xcbf29ce484222325u64, |acc, b| (acc ^ b as u64).wrapping_mul(0x100000001b3)) ^ (w as u64));
+    format!(
+        "<svg width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" style=\"display:inline-block;vertical-align:middle\"><defs><linearGradient id=\"{gid}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"{c}\" stop-opacity=\".28\"/><stop offset=\"1\" stop-color=\"{c}\" stop-opacity=\"0\"/></linearGradient></defs><path d=\"{fill_d}\" fill=\"url(#{gid})\"/><path d=\"{d}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"1.8\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"2.4\" fill=\"{c}\"/></svg>",
+        last.0, last.1
+    )
 }
 
 fn ring(a: &[(String, String)]) -> String {
     let v = num(a, "value").or_else(|| Some(num(a, "done")? / num(a, "total").filter(|t| *t > 0.0)?)).unwrap_or(0.0).clamp(0.0, 1.0);
-    let size = num(a, "size").unwrap_or(44.0).clamp(16.0, 160.0);
-    // Neutral while it fills; green once it is whole.
-    let c = colour(text(a, "color").or(text(a, "colour")).unwrap_or(if v >= 1.0 { "green" } else { "ink" }));
-    let sw = (size * 0.11).max(3.0);
+    let size = num(a, "size").unwrap_or(52.0).clamp(16.0, 160.0);
+    // Vivid semantic accent by default: blue while in progress, green once complete.
+    let c = colour(text(a, "color").or(text(a, "colour")).unwrap_or(if v >= 1.0 { "green" } else { "blue" }));
+    let sw = (size * 0.11).max(3.5);
     let r = (size - sw) / 2.0;
     let circ = 2.0 * std::f64::consts::PI * r;
     let label = text(a, "label").map(esc).unwrap_or_default();
-    let fs = (size * 0.27).max(9.0);
+    let sub = text(a, "sub").map(esc).unwrap_or_default();
+    // Auto-fit font size inside the inner diameter so multi-digit counts (e.g. "1,200") never crowd the stroke.
+    let inner_d = (size - 2.0 * sw - 8.0).max(10.0);
+    let chars = label.chars().count().max(2) as f64;
+    let fs = (size * 0.27).min(inner_d / (chars * 0.62)).max(9.0);
+    let m = size / 2.0;
+    let d = circ * v;
+    let text_svg = if !sub.is_empty() && size >= 52.0 {
+        let sub_fs = (fs * 0.68).clamp(8.5, 10.5);
+        format!(
+            "<text x=\"{m:.1}\" y=\"{:.1}\" text-anchor=\"middle\" style=\"fill:#fff;font-size:{fs:.1}px;font-weight:700\">{label}</text><text x=\"{m:.1}\" y=\"{:.1}\" text-anchor=\"middle\" style=\"fill:{INK2};font-size:{sub_fs:.1}px;font-weight:500\">{sub}</text>",
+            m - sub_fs * 0.12,
+            m + sub_fs * 1.05,
+        )
+    } else {
+        format!(
+            "<text x=\"{m:.1}\" y=\"{:.1}\" text-anchor=\"middle\" style=\"fill:#fff;font-size:{fs:.1}px;font-weight:700\">{label}</text>",
+            m + fs * 0.36,
+        )
+    };
     format!(
-        "<svg width=\"{size:.0}\" height=\"{size:.0}\" viewBox=\"0 0 {size:.0} {size:.0}\" style=\"display:inline-block;vertical-align:middle\"><circle cx=\"{m:.1}\" cy=\"{m:.1}\" r=\"{r:.1}\" fill=\"none\" stroke=\"rgba(255,255,255,.12)\" stroke-width=\"{sw:.1}\"/><circle cx=\"{m:.1}\" cy=\"{m:.1}\" r=\"{r:.1}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" stroke-dasharray=\"{d:.1} {circ:.1}\" transform=\"rotate(-90 {m:.1} {m:.1})\"/><text x=\"{m:.1}\" y=\"{ty:.1}\" text-anchor=\"middle\" style=\"fill:#fff;font-size:{fs:.0}px;font-weight:600\">{label}</text></svg>",
-        m = size / 2.0,
-        d = circ * v,
-        ty = size / 2.0 + fs * 0.36
+        "<svg width=\"{size:.0}\" height=\"{size:.0}\" viewBox=\"0 0 {size:.0} {size:.0}\" style=\"display:inline-block;vertical-align:middle;flex:none\"><circle cx=\"{m:.1}\" cy=\"{m:.1}\" r=\"{r:.1}\" fill=\"none\" stroke=\"rgba(255,255,255,.12)\" stroke-width=\"{sw:.1}\"/><circle cx=\"{m:.1}\" cy=\"{m:.1}\" r=\"{r:.1}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" stroke-dasharray=\"{d:.1} {circ:.1}\" transform=\"rotate(-90 {m:.1} {m:.1})\"/>{text_svg}</svg>"
+    )
+}
+
+/// `<x-bar value="0.64" color="blue" h="6">` or `<x-bar done="18" total="42">`: full-width semantic progress track.
+fn bar(a: &[(String, String)]) -> String {
+    let v = num(a, "value")
+        .or_else(|| Some(num(a, "done")? / num(a, "total").filter(|t| *t > 0.0)?))
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let h = num(a, "h").unwrap_or(5.0).clamp(3.0, 14.0);
+    let r = h / 2.0;
+    let c = colour(text(a, "color").or(text(a, "colour")).unwrap_or(if v >= 1.0 { "green" } else { "blue" }));
+    let pct = (v * 100.0).clamp(if v > 0.0 { 2.0 } else { 0.0 }, 100.0);
+    format!(
+        "<div style=\"width:100%;height:{h:.0}px;border-radius:{r:.1}px;background:rgba(255,255,255,.15);overflow:hidden\"><div style=\"width:{pct:.1}%;height:100%;border-radius:{r:.1}px;background:{c}\"></div></div>"
     )
 }
 
@@ -290,14 +357,14 @@ fn dots(a: &[(String, String)]) -> String {
     let done = num(a, "done").unwrap_or(0.0).clamp(0.0, total as f64) as usize;
     let now = num(a, "now").map(|n| n as usize);
     let c = colour(text(a, "color").or(text(a, "colour")).unwrap_or("ink"));
-    let mut s = String::from("<span style=\"display:inline-flex;gap:4px;align-items:center;vertical-align:middle\">");
+    let mut s = String::from("<span style=\"display:inline-flex;gap:6px;align-items:center;vertical-align:middle\">");
     for i in 1..=total {
         let style = if Some(i) == now {
-            format!("width:8px;height:8px;border-radius:4px;background:{c};box-shadow:0 0 6px {c}")
+            format!("width:10px;height:10px;border-radius:5px;background:{c};box-shadow:0 0 7px {c}")
         } else if i <= done {
-            format!("width:6px;height:6px;border-radius:3px;background:{c};opacity:.55")
+            format!("width:8px;height:8px;border-radius:4px;background:{c};opacity:.78")
         } else {
-            "width:6px;height:6px;border-radius:3px;border:1px solid rgba(255,255,255,.28)".into()
+            "width:8px;height:8px;border-radius:4px;border:1.5px solid rgba(255,255,255,.36)".into()
         };
         s.push_str(&format!("<i style=\"display:block;{style}\"></i>"));
     }
@@ -348,7 +415,7 @@ mod tests {
     fn a_line_maps_values_into_its_box() {
         let s = expand("line", &at(&[("series", "0 10"), ("min", "0"), ("max", "10"), ("w", "104"), ("h", "50")])).unwrap();
         // x from 4 to 4 + (104 - 5 - 4) = 99; y from 5 + 41 = 46 (0) to 5 (10).
-        assert!(s.contains("points=\"4.0,46.0 99.0,5.0\""), "{s}");
+        assert!(s.contains("d=\"M4.0,46.0 L99.0,5.0\""), "{s}");
     }
 
     #[test]
@@ -381,14 +448,14 @@ mod tests {
         assert!(expand("bars", &at(&[("items", "Opus:5.79|Sol:6.38"), ("max", "10")])).unwrap().contains("width:57.9%"));
         assert!(expand("ring", &at(&[("done", "1"), ("total", "4"), ("label", "25%")])).unwrap().contains(">25%<"));
         assert_eq!(expand("dots", &at(&[("done", "2"), ("total", "4"), ("now", "3")])).unwrap().matches("<i ").count(), 4);
-        assert!(expand("spark", &at(&[("values", "1 2 3")])).unwrap().contains("<polyline"));
+        assert!(expand("spark", &at(&[("values", "1 2 3")])).unwrap().contains("<path d=\"M"));
         assert!(expand("nope", &[]).is_none());
         assert_eq!(colour("#ff453a"), "#FF453A");
         assert_eq!(colour("#BF5AF2"), INK2);
         assert_eq!(colour("url(x)"), INK);
     }
 
-    /// neutrals by default, accents only when named; two series apart by weight, dash and end names.
+    /// Toby, 3 Nov: neutrals by default, accents only when named; two series apart by weight, dash and end names.
     #[test]
     fn charts_are_neutral_unless_an_accent_is_named() {
         for hue in ["purple", "cyan", "pink", "teal", "indigo"] { assert_eq!(colour(hue), INK2, "{hue}") }
@@ -405,7 +472,9 @@ mod tests {
         let bars = expand("bars", &at(&[("items", "A:1|B:2"), ("hl", "B")])).unwrap();
         assert!(bars.contains(&format!("background:{INK2}\"")) && bars.contains("background:#0A84FF\"") && !bars.contains("opacity"), "{bars}");
         assert!(expand("ring", &at(&[("value", "1")])).unwrap().contains("#30D158"));
-        for (tag, attrs) in [("ring", vec![("value", ".3")]), ("dots", vec![("done", "1"), ("total", "3")]), ("spark", vec![("values", "1 2")])] {
+        assert!(expand("ring", &at(&[("value", ".3")])).unwrap().contains("#0A84FF"));
+        assert!(expand("bar", &at(&[("done", "18"), ("total", "42")])).unwrap().contains("#0A84FF"));
+        for (tag, attrs) in [("dots", vec![("done", "1"), ("total", "3")]), ("spark", vec![("values", "1 2")])] {
             let s = expand(tag, &at(&attrs)).unwrap();
             assert!(s.contains(INK) && !s.contains("#0A84FF"), "{tag}: {s}");
         }

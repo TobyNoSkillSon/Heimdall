@@ -9,6 +9,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+mod mcp_support;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Host(AtomicUsize);
 #[async_trait]
@@ -39,19 +41,7 @@ async fn rpc(server: &McpServer, value: Value, auth: bool) -> String {
     rpc_at(&server.url, &server.token, value, auth).await
 }
 async fn rpc_at(url: &str, token: &str, value: Value, auth: bool) -> String {
-    let address = url.trim_start_matches("http://").trim_end_matches("/mcp");
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    let body = value.to_string();
-    let authorization = if auth {
-        format!("Authorization: Bearer {token}\r\n")
-    } else {
-        String::new()
-    };
-    let request=format!("POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{authorization}\r\n{body}",body.len());
-    socket.write_all(request.as_bytes()).await.unwrap();
-    let mut reply = String::new();
-    socket.read_to_string(&mut reply).await.unwrap();
-    reply
+    mcp_support::rpc_strict(url, token, value, auth).await
 }
 #[tokio::test]
 async fn real_loopback_mcp_tools_and_auth() {
@@ -331,7 +321,7 @@ async fn initialization_origin_protocol_envelopes_notifications_and_unknown_tool
     assert!(rpc(&server, init.clone(), true)
         .await
         .contains("2025-06-18"));
-    // Night 1203: another revision asked is answered with ours (MCP lifecycle), never refused;
+    // Night 1203, persona MCP connect: another revision asked is answered with ours (MCP lifecycle), never refused;
     // an initialize without a version or clientInfo still is.
     let mut other = init.clone();
     other["params"]["protocolVersion"] = json!("2026-07-28");
@@ -397,10 +387,9 @@ struct JsonArchive;
 #[async_trait]
 impl agent::mcp::TranscriptSearch for JsonArchive {
     async fn timeline(&self, _: Value, _: &agent::delivery::DeliveryPermit) -> Result<Value> {
-        Ok(json!({"search_mode":"literal","anchor":"9","hits":[{"h":"h1","start":"2026-10-19T10:30:07Z","label":"Mic · User","text":"the chart is wrong"}],"next_cursor":"c1"}))
+        Ok(json!({"search_mode":"literal","anchor":"9","hits":[{"h":"h1","start":"2026-10-19T10:30:07Z","label":"Mic · Toby","text":"the chart is wrong"}],"next_cursor":"c1"}))
     }
 }
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[tokio::test]
 async fn every_tool_result_reaches_the_model_as_plain_lines() {
     let server = McpServer::start(Arc::new(JsonHost), Arc::new(JsonArchive), Arc::new(agent::delivery::DeliveryGate::new(true))).await.unwrap();
@@ -414,7 +403,7 @@ async fn every_tool_result_reaches_the_model_as_plain_lines() {
     let found = content(rpc(&server, call(2, "timeline_search", json!({"query":"chart"})), true).await);
     let found = found[0]["text"].as_str().unwrap();
     assert!(found.starts_with("19 Oct "), "{found}");
-    assert!(found.ends_with(" · Mic · User · [h1] the chart is wrong\nMore: cursor c1"), "{found}");
+    assert!(found.ends_with(" · Mic · Toby · [h1] the chart is wrong\nMore: cursor c1"), "{found}");
     let frames = content(rpc(&server, call(3, "screen_frames", json!({})), true).await);
     assert!(frames[0]["text"].as_str().unwrap().starts_with("Frame screen:1:2:3 · captured 2026-10-19T"), "{frames}");
     assert_eq!(frames[1]["type"], "image");
@@ -424,7 +413,7 @@ async fn every_tool_result_reaches_the_model_as_plain_lines() {
     server.shutdown().await;
 }
 /// Writes its state in two permit-checked steps (like `plan_edit` or `bug_note`: receipt, then the write) and turns Agent off between
-/// them, as the user's click can land mid-call.
+/// them, as Toby's click can land mid-call.
 struct OffMidWrite {
     gate: Arc<agent::delivery::DeliveryGate>,
     steps: std::sync::Mutex<Vec<String>>,

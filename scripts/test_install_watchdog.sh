@@ -137,7 +137,7 @@ scenario_6() {
 # 7. Review 22 Nov B5: from a worktree, with nothing passed, the stores are the main checkout's; the first log line
 #    and the check mode both name every path.
 scenario_7() {
-  NAME=from-a-worktree; S="$ROOT/$NAME"; local main="$S/home/Work/Projects/Heimdall" tree="$S/home/Work/Projects/Heimdall-integration"
+  NAME=from-a-worktree; S="$ROOT/$NAME"; local main="$S/home/Workspace/Projects/Heimdall" tree="$S/home/Workspace/Projects/Heimdall-integration"
   mkdir -p "$main/scripts" "$S/state" "$S/tmp"
   cp "$WD" "$main/scripts/install_watchdog.sh"
   git -C "$main" init -q
@@ -168,8 +168,8 @@ t3_app() {  # t3_app <bundle> <commit>
 # The home folder the doc's literal paths name; the steps run in a fake one.
 DOC_HOME=$(grep -o '/Users/[A-Za-z0-9._-]*' "$HERE/../docs/personal/nightly-build.md" 2>/dev/null | head -1)
 t3_home() {  # t3_home <name>: a fake home, and the doc's blocks rewritten into it as step-1.sh ...
-  S="$ROOT/$1"; U="$S/home"; MAIN="$U/Work/Projects/Heimdall"; INT="$MAIN-t3n-integration"; APP="$U/Applications/Heimdall.app"
-  mkdir -p "$S/state" "$S/tmp" "$S/bin" "$MAIN/dist/rollback" "$INT/scripts" "$U/Work/Assistant/Temp"
+  S="$ROOT/$1"; U="$S/home"; MAIN="$U/Workspace/Projects/Heimdall"; INT="$MAIN-t3n-integration"; APP="$U/Applications/Heimdall.app"
+  mkdir -p "$S/state" "$S/tmp" "$S/bin" "$MAIN/dist/rollback" "$INT/scripts" "$U/Workspace/Assistant/Temp"
   cp "$WD" "$INT/scripts/install_watchdog.sh"
   t3_app "$APP" $OLD_COMMIT
   t3_app "$INT/dist/t3/Heimdall.app" $NEW_COMMIT
@@ -227,7 +227,7 @@ until_true() {  # until_true <seconds> <condition>
 app_is() { [[ "$(cat "$APP/Contents/Resources/source-commit.txt" 2>/dev/null)" == $1 ]]; }
 stage_is_away() { [[ ! -e "$U/Applications/.Heimdall.app.stage" ]]; }
 
-# 8. Today's install: the integrator stages, the user clicks Quit, the swap follows, the handshake ends the watch.
+# 8. Today's install: the integrator stages, Toby clicks Quit, the swap follows, the handshake ends the watch.
 scenario_8() {
   NAME=t3-his-click; t3_home $NAME
   mkdir -p "$MAIN/dist/rollback/previous-t3"; echo older > "$MAIN/dist/rollback/previous-t3/build"
@@ -266,7 +266,7 @@ scenario_9() {
   rm -f "$S/state/running"
   HS=2 t3_run $SWAP >> "$S/log" 2>&1
   check "installed" grep -q "installed $NEW_COMMIT" "$S/log"
-  check "rolls back by itself" until_true 14 '[ -f "$U/Work/Assistant/Temp/heimdall-t3-rolled-back" ]'
+  check "rolls back by itself" until_true 14 '[ -f "$U/Workspace/Assistant/Temp/heimdall-t3-rolled-back" ]'
   check "to the build he had" app_is $OLD_COMMIT
   check "quitting the new one by pid" grep -q "unix id is 4242" "$S/state/last-script"
   check "keeping the failed build" eval 'ls -d "$MAIN"/dist/rollback/failed-2* >/dev/null'

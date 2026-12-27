@@ -117,6 +117,19 @@ impl Pipeline {
                 self.hold_screen(s, m.trigger_ns, Some(m.start_ns), event_ns);
             }
         }
+        // Pin at phrase time. An enrolled microphone must wait for the full
+        // final before either command inference or screen access by the agent.
+        if self.voice_identity_on() || !self.command_candidates.iter().any(|c| c.source == s
+            && c.proposals.iter().any(|p| p.origin == "parakeet_window")) {
+            return Ok(());
+        }
+        // Even before enrollment, known app playback and assistant echoes
+        // cannot trigger an action while we wait for the full transcript.
+        let utterance = format!("{}:{}", self.session.file_name().unwrap().to_string_lossy(), id);
+        if self.playback_on_mic(s, words) || self.echo_verdict(s, words).is_some_and(|v| v.any())
+            || self.line_is_playback(s, &utterance, words, None).is_some() {
+            return self.reject_voice_commands(s, &utterance, event_ns);
+        }
         let mut pending = std::mem::take(&mut self.command_candidates);
         while let Some(c) = pending.pop_front() {
             if c.source != s || !c.proposals.iter().any(|p| p.origin == "parakeet_window") {
@@ -133,6 +146,23 @@ impl Pipeline {
 
 }
 impl Pipeline {
+    pub(super) fn reject_voice_commands(&mut self, source: &str, id: &str, end: u64) -> Result<()> {
+        // Drain first so an evidence write failure cannot donate a cue to the next turn.
+        let (rejected, rest): (VecDeque<_>, VecDeque<_>) = self.command_candidates.drain(..)
+            .partition(|c| c.source == source);
+        self.command_candidates = rest;
+        self.screen_holds.reset_source(source);
+        for c in &rejected {
+            self.ui(ui::UiUpdate::Command(ui::CommandCue::Dropped { id: cue_id(&c.proposals, &c.candidate) }));
+        }
+        for c in rejected {
+            self.index.evidence.event("command_decision", source, &[id.to_owned()], end,
+                serde_json::json!({"schema":1,"kind":"command_decision","phase":"abandoned",
+                    "reason":"voice_or_playback_veto","candidate":c.candidate,"proposals":c.proposals,"approved":null}))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_commands(&mut self, source: &str) {
         self.reset_barge(source);
         self.completed_commands.retain(|c| c.source != source);
@@ -193,7 +223,8 @@ impl Pipeline {
                 self.command_candidates.push_back(c);
                 continue;
             }
-            if c.proposals.iter().all(|p| p.origin == "parakeet_partial") {
+            if c.proposals.iter().all(|p| p.origin == "parakeet_partial")
+                || (self.voice_identity_on() && !c.proposals.iter().any(|p| p.origin == "parakeet_final")) {
                 self.ui(ui::UiUpdate::Command(ui::CommandCue::Dropped { id:cue_id(&c.proposals,&c.candidate) }));
                 self.index.evidence.event("command_decision",s,&[],c.trigger_ns,
                     serde_json::json!({"phase":"abandoned","reason":"partial_phrase_retracted","candidate":c.candidate,"approved":null}))?;
@@ -283,7 +314,7 @@ impl Pipeline {
             is_final: stage == decide::CommandStage::Final,
             current: decide::Turn {
                 id: utterance_id.clone(),
-                role: decide::Role::Owner,
+                role: decide::Role::Toby,
                 transcript: text.clone(),
                 // Transcript only; the archived waveform stays on the capture path.
                 audio: decide::AudioClip::default(),
@@ -349,7 +380,7 @@ impl Pipeline {
                 payload["kind"] = serde_json::json!("command_decision");
                 payload["phase"] = serde_json::json!("chain");
                 payload["transcript"] = serde_json::json!(text);
-                // The side transcript is the decider's input and lives only here (the user's archive rule keeps model inputs).
+                // The side transcript is the decider's input and lives only here (Toby's archive rule keeps model inputs).
                 let mut side = side;
                 side["words"] = serde_json::json!(window);
                 payload["decider_text"] = side;
@@ -561,7 +592,7 @@ impl Pipeline {
                 self.notes += 1;
                 match event {
                     screen::ScreenActionEvent::Action(a) => {
-                        // While drawing mode is up, the screenshot carries the user's strokes.
+                        // While drawing mode is up, the screenshot carries Toby's strokes.
                         crate::drawing::mark_shots(&a);
                         for error in &a.full_resolution_errors {
                             eprintln!("Full-resolution screenshot unavailable: {error}");

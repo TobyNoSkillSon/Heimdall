@@ -1,19 +1,18 @@
 //! The public edition's first-run downloads on the live loop (`crate::model_store`): Setup starts them when it leaves
-//! the listening page, a launch after Setup resumes them, and listening waits for its models. The settings tick
+//! the Voice page, a launch after Setup resumes them, and listening waits for its models. The settings tick
 //! notices when a group lands: listening starts by itself (live_loop.rs), and a decider precision that downloaded
 //! after a fallback loaded is swapped in.
 use super::*;
 use crate::model_store;
 use decide::precision::Precision;
 
-/// Listening's models are in place: Parakeet, the speaker models, and a decider at some precision (the nearest one
-/// loads while the chosen one downloads, as `precision::resolve` does for a missing folder).
+/// Only the public V13 group can satisfy the Decider requirement.
 pub(crate) fn listening_ready(ready: impl Fn(&str) -> bool) -> bool {
-    ready(model_store::PARAKEET) && ready(model_store::SPEAKERS) && Precision::ALL.iter().any(|p| ready(&model_store::decider_group(*p)))
+    ready(model_store::PARAKEET) && ready(model_store::SPEAKERS) && ready(model_store::PUBLIC_DECIDER)
 }
 
 impl Pipeline {
-    /// Setup left the listening page (or a launch after Setup): everything for the precision in settings.
+    /// Setup left the Voice page (or a launch after Setup): everything for the precision in settings.
     pub(crate) fn start_model_downloads(&mut self) {
         let Some(d) = model_store::global() else { return };
         // Setup's Back and a new precision: the earlier one, if still waiting, gives way.
@@ -52,7 +51,11 @@ impl Pipeline {
         let Some(d) = model_store::global() else { return false };
         // Failed groups are tried again by themselves; the menu says why listening waits.
         d.tick();
-        let line = listening_wait(&d.rows(), |id| d.usable(id), |id| d.retry_in(id));
+        let line = if d.lock().group(model_store::PUBLIC_DECIDER).is_none() {
+            Some("Listening is off because Decider V13 is unavailable in this build.".into())
+        } else {
+            listening_wait(&d.rows(), |id| d.usable(id), |id| d.retry_in(id))
+        };
         self.component_status("models", line);
         let seen = (listening_ready(|id| d.usable(id)), d.ready(&model_store::decider_group(self.settings.decider_precision)));
         if seen == self.models_seen { return false; }
@@ -83,14 +86,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listening_waits_for_parakeet_the_speakers_and_any_decider() {
+    fn listening_waits_for_parakeet_the_speakers_and_v13() {
         let with = |ids: &'static [&'static str]| move |id: &str| ids.contains(&id);
         assert!(!listening_ready(with(&[])));
         assert!(!listening_ready(with(&["parakeet", "speakers"])), "no decider yet");
-        assert!(!listening_ready(with(&["parakeet", "decider-4bit"])), "no speaker models yet");
-        assert!(listening_ready(with(&["parakeet", "speakers", "decider-4bit"])));
-        assert!(listening_ready(with(&["parakeet", "speakers", "decider-16bit"])), "8-bit chosen and downloading: 16-bit runs meanwhile");
-        assert!(!listening_ready(with(&["speakers", "decider-4bit", "embedding"])), "memory search is not listening");
+        assert!(!listening_ready(with(&["parakeet", "decider-v13"])), "no speaker models yet");
+        assert!(listening_ready(with(&["parakeet", "speakers", "decider-v13"])));
+        assert!(!listening_ready(with(&["parakeet", "speakers", "decider-4bit", "decider-8bit", "decider-16bit"])));
+        assert!(!listening_ready(with(&["speakers", "decider-v13", "embedding"])), "memory search is not listening");
     }
 
     /// Review 5 Nov: after Setup, a failed listening model is named in the menu with when it is tried again.
@@ -100,7 +103,7 @@ mod tests {
         let row = |id: &str, title: &str, state| Row { id: id.into(), title: title.into(), done: 0, total: 1, state };
         let none = |_: &str| None;
         assert_eq!(listening_wait(&[], |_| false, none), None, "nothing asked for yet");
-        let downloading = [row("parakeet", "Parakeet", State::Downloading), row("decider-4bit", "Decider", State::Waiting)];
+        let downloading = [row("parakeet", "Parakeet", State::Downloading), row("decider-v13", "Decider", State::Waiting)];
         assert_eq!(listening_wait(&downloading, |_| false, none).as_deref(), Some("Listening starts when its models finish downloading."));
         let failed = [row("parakeet", "Parakeet", State::Failed("parakeet-ultra/x: error sending request: dns error".into()))];
         assert_eq!(listening_wait(&failed, |_| false, |_| Some(std::time::Duration::from_secs(170))).as_deref(),

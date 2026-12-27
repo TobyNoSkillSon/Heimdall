@@ -207,7 +207,7 @@ impl Found {
 }
 
 /// Heimdall's relay threads in T3 (id, archived): top level, launched over MCP, with a relay title (the rule of
-/// `t3::orchestrator`'s relay shell: a thread the user named so in T3's window stays his). Every page of each title's
+/// `t3::orchestrator`'s relay shell: a thread Toby named so in T3's window stays his). Every page of each title's
 /// listing. None when T3 could not be asked.
 async fn relay_threads(reader: &T3Reader) -> Option<Vec<(String, bool)>> {
     let mut out = Vec::new();
@@ -251,7 +251,7 @@ mod tests {
         let t = t3::observer::RELAY_TITLES[1];
         assert!(relay_row(&json!({"title": format!("{t} 20 Nov"), "creationSource": "mcp", "parentThreadId": null}), t));
         assert!(relay_row(&json!({"title": t}), t));
-        // A thread the user named so in T3's window, a sub-thread, another title.
+        // A thread Toby named so in T3's window, a sub-thread, another title.
         assert!(!relay_row(&json!({"title": t, "creationSource": "web"}), t));
         assert!(!relay_row(&json!({"title": t, "creationSource": "mcp", "parentThreadId": "p"}), t));
         assert!(!relay_row(&json!({"title": format!("notes on {t}"), "creationSource": "mcp"}), t));

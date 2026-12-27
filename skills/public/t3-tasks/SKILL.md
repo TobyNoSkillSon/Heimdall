@@ -1,6 +1,6 @@
 ---
 name: t3-tasks
-description: Working with T3 threads and your tasks after they start. Covers reading or messaging any thread, steering or queueing, a thread's questions and approvals, other T3 tools, archiving finished tasks, crewmates (the permanent worker each ongoing project keeps), and why Heimdall works through T3 Code. Use when a task or thread needs more than starting it, and when someone asks why T3 Code is required.
+description: Use to manage T3 threads, tasks, and crewmates after launch — read, steer, queue, answer questions/approvals, recover quota, and explain T3 Code.
 metadata:
   class: public
 ---

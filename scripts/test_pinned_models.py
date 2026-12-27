@@ -9,19 +9,43 @@ import pinned_models as pm
 
 
 class PinnedModels(unittest.TestCase):
-    def test_the_shipped_deciders_are_pinned(self):
+    def test_retired_voice_is_not_staged_or_pinned(self):
         pins = pm.pinned()
-        for folder in ('v8-4bit', 'v7', 'v7-8bit', 'v7-4bit', 'v6', 'v6-8bit'):
-            self.assertIn(f'decide/d1/d1-2B-heimdall-{folder}/model.safetensors', pins)
-        # V5 and V6 4-bit were deleted on the user's yes (5 Dec 2026) and no longer ship.
-        for folder in ('v5', 'v5-8bit', 'v5-4bit', 'v6-4bit'):
+        self.assertTrue(any(p.startswith('phonon-31m-en/') for p in pins))
+        self.assertFalse(any('supertonic' in p.lower() for p in pins))
+        self.assertNotIn('supertonic', (pm.ROOT/'scripts/bundle_models.py').read_text().lower())
+
+    def test_only_v13_decider_is_pinned(self):
+        pins = pm.pinned()
+        self.assertIn('decide/runtime-v13/libd1v13_engine.dylib', pins)
+        self.assertIn('decide/runtime-v13/libmmbert_nax.dylib', pins)
+        self.assertIn('decide/runtime-v13/mmbert_nax.metallib', pins)
+        self.assertIn('decide/d1/mmbert-heimdall-v13/trunk.bin', pins)
+        for folder in ('v5', 'v5-8bit', 'v5-4bit', 'v6', 'v6-8bit', 'v6-4bit', 'v7', 'v7-8bit', 'v7-4bit', 'v8-4bit'):
             self.assertNotIn(f'decide/d1/d1-2B-heimdall-{folder}/model.safetensors', pins)
+        self.assertFalse(any('mmbert-heimdall-v9' in p or 'mmbert-heimdall-v10' in p or 'runtime-v5' in p or 'runtime-v10' in p for p in pins))
+
+    def test_both_precisions_of_the_gaze_models_are_pinned_and_personal(self):
+        """night1201 gaze-ane: round 5's 16-bit twin ships beside its 32-bit rollback; neither, nor any gaze file, in a
+        public bundle (bundle_models.py drops personal_only rows there)."""
+        import json
+        pins = pm.pinned()
+        for f in ('unigaze-toby5.mlmodelc', 'unigaze-toby5-fp16.mlmodelc'):
+            self.assertIn(f'gaze/{f}/weights/weight.bin', pins)
+        self.assertIn('gaze/unigaze-toby5-alone.txt', pins, 'night1201 gaze-alone: the marker ships (removing it is the rollback)')
+        # day1202 gaze-r6: round 6 ships at 16 bits only, with its marker (removing either is the rollback).
+        self.assertIn('gaze/unigaze-toby6-fp16.mlmodelc/weights/weight.bin', pins)
+        self.assertIn('gaze/unigaze-toby6-alone.txt', pins)
+        rows = json.loads((pm.ROOT / 'scripts/extra-models.lock.json').read_text())
+        gaze = [r for r in rows if r['path'].startswith('gaze/')]
+        self.assertTrue(gaze)
+        self.assertTrue(all(r.get('personal_only') for r in gaze), [r['path'] for r in gaze if not r.get('personal_only')])
 
     def test_a_cleanup_of_a_pinned_folder_is_caught(self):
         pins = pm.pinned()
-        self.assertTrue(pm.holds('decide/d1/d1-2B-heimdall-v7', pins))
+        self.assertTrue(pm.holds('decide/d1/mmbert-heimdall-v13', pins))
         self.assertTrue(pm.holds('decide', pins), 'a parent folder holds pinned files')
-        self.assertTrue(pm.holds(str(pm.MODELS / 'decide/d1/d1-2B-heimdall-v6-8bit'), pins), 'absolute paths too')
+        self.assertTrue(pm.holds(str(pm.MODELS / 'decide/runtime-v13'), pins), 'absolute paths too')
         folder = next(p for p in pins if p.endswith('/'))
         self.assertTrue(pm.holds(folder + 'lib/x.py', pins), 'inside a pinned folder')
         self.assertFalse(pm.holds('decide/d1-train', pins))

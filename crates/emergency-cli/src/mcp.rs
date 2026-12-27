@@ -68,8 +68,8 @@ pub const GUIDE: &str = include_str!("../../../docs/agent-guide.md");
 /// personal and public guides must not name a tool they lack).
 #[cfg(feature = "relay-only")]
 pub const GUIDE: &str = concat!(include_str!("../../../docs/agent-guide.md"), guide_binding_heading!(),
-    "Their sessions carry no T3 thread id. Heimdall's message in the thread gives a one-time token: call `bind_session {token}` ",
-    "once, then `islands_list`. Every other session is refused. If Heimdall's tools refuse you later (your session restarted), ",
+    "When the relay session has no T3 thread id and Heimdall lists the binding tool, call `bind_session {token}` ",
+    "once with the latest token, then `islands_list`. When binding is absent, use `islands_list` directly. Stop on refusal. If the relay session restarted, ",
     "Heimdall sends a new token into the thread shortly.\n");
 pub const GUIDE_URI: &str = "heimdall://guide";
 /// Which client a session's proxy serves (MCP `initialize` clientInfo), kept for the record of the thread that holds
@@ -84,7 +84,7 @@ pub fn client_record(data: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(data.join(CLIENT_FILE)).ok()?).ok()
 }
 /// Records the connected client for `thread` once it holds the grant (first answered call), so Heimdall knows which
-/// harness its agent runs on. Best effort: a failure to write never fails the call.
+/// harness its agent runs on (Toby, 19 Nov 15:31). Best effort: a failure to write never fails the call.
 #[cfg(not(feature = "relay-only"))]
 fn record_client(data: &Path, thread: &str) {
     let Some(info) = CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
@@ -135,7 +135,19 @@ pub fn cli_record(data: &Path) -> Option<Value> {
 // ---- end night1130 relay-switch ----
 /// The connected client in one line for `emergency_status`, when one was recorded.
 pub fn client_line(data: &Path) -> Option<String> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(data.join(CLIENT_FILE)).ok()?).ok()?;
+    describe_client(&client_record(data)?)
+}
+
+/// A first status call can arrive before its proxy has recorded the reply.
+/// Never credit the previous cover's answered call during that interval.
+pub fn client_line_for(data: &Path, thread: &str, since_ms: u64) -> Option<String> {
+    let v = client_record(data)?;
+    let answered = v["last_ms"].as_u64().or_else(|| v["at_ms"].as_u64())?;
+    if v["thread"].as_str()? != thread || answered < since_ms { return None }
+    describe_client(&v)
+}
+
+fn describe_client(v: &Value) -> Option<String> {
     Some(format!("Connected client: {} {} (MCP {}) in thread {}.", v["name"].as_str()?, v["version"].as_str().unwrap_or("?"), v["protocol"].as_str().unwrap_or("?"), v["thread"].as_str().unwrap_or("?")))
 }
 // ---- end MCP rebuild ----
@@ -196,19 +208,28 @@ pub fn cli_holds(data: &Path, caller: Option<&str>) -> Result<Connection, String
     holds(data, caller, SETTLE)
 }
 
+// Concurrent proxy threads can read the same clock tick (21 Dec, two crew_tells).
+// Keep the clock for PID reuse, and allocate a distinct sequence even if time goes backwards.
+fn action_id(tick: u128) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("mcp-{}-{tick}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// One `tools/call` for the grant's thread. A refusal by a retired token, a server that is gone or Agent off never
 /// reached Heimdall's dispatch, so it is tried again, on the new grant when one comes, for a few seconds.
 pub fn call_tool(data: &Path, caller: Option<&str>, params: &Value, wait: Duration) -> Value {
     let refused = |text: String| json!({"content":[{"type":"text","text":text}],"isError":true});
     let began = std::time::Instant::now();
-    let action = format!("mcp-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    // Allocate once outside the retry loop so a reconnect replays the same operation.
+    let action = action_id(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let params = json!({"name":params["name"],"arguments":params.get("arguments").cloned().unwrap_or(json!({})),"_meta":{"heimdallActionId":action}});
     loop {
         let c = match holds(data, caller, wait.saturating_sub(began.elapsed())) { Ok(c) => c, Err(why) => return refused(why) };
         match rpc(&c, "tools/call", params.clone()) {
             // The connection's thread: the caller's own, or the relay's for a session bound to it (relay-only).
             // Loki's calls leave the relay's client record alone (his grant is a second one).
-            Ok(result) => { if connection(data).is_ok_and(|r| r.thread == c.thread) { record_client(data, &c.thread); } return result }
+            Ok(result) => { if result["isError"] != true && connection(data).is_ok_and(|r| r.thread == c.thread) { record_client(data, &c.thread); } return result }
             Err((2, _)) if began.elapsed() < wait.min(GAP) => std::thread::sleep(Duration::from_millis(200)),
             Err((_, why)) => return refused(why),
         }
@@ -365,6 +386,12 @@ pub fn handle(msg: &Value, data: &Path, caller: Option<&str>) -> Option<Value> {
         // Only the grant's thread (or the one being launched) lists them: every other session pays nothing for them.
         "tools/list" => {
             let listed = listable(data, caller);
+            #[cfg(feature = "relay-only")]
+            if listed.is_none() && caller.is_none() {
+                if let Ok(c) = crate::connection_for(data, None) {
+                    crate::binding::discover_replacement(data, &c.thread, client_name().as_deref(), now_ms());
+                }
+            }
             #[allow(unused_mut)]
             let mut tools = listed.as_ref().and_then(|c| rpc(c, "tools/list", json!({})).ok()).map_or(json!([]), |r| r["tools"].clone());
             // relay-only: a session that may still bind also sees `bind_session`.
@@ -442,7 +469,7 @@ pub fn config_files(home: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
 /// The user-scope entry for the bundled CLI at `exe`.
 pub fn entry(exe: &Path, data: &Path, default_data: bool) -> Value {
     let mut args = vec![];
-    if !default_data { args.extend([json!("--data-dir"), json!(data.display().to_string())]); }
+    if cfg!(feature="relay-only") || !default_data { args.extend([json!("--data-dir"), json!(data.display().to_string())]); }
     args.push(json!("mcp"));
     json!({"type":"stdio","command":exe.display().to_string(),"args":args,"env":{}})
 }
@@ -470,6 +497,15 @@ pub fn install(files: &[PathBuf], entry: Option<&Value>) -> (i32, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_calls_on_one_tick_have_distinct_action_ids() {
+        let other = std::thread::spawn(|| action_id(1797809025880451000));
+        let first = action_id(1797809025880451000);
+        let second = other.join().unwrap();
+        assert_ne!(first, second);
+        assert!(first.len() <= 128 && second.len() <= 128);
+    }
+
     use crate::OFF;
     use std::{io::Read, net::TcpListener};
     /// Tests that set the process-wide `CLIENT` (an `initialize`) run one at a time (review 20 Nov: two of them raced
@@ -496,6 +532,107 @@ mod tests {
         }))
     }
     fn call(name: &str) -> Value { json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":{"text":"hi"}}}) }
+
+    #[cfg(feature="relay-only")]
+    #[test]
+    fn named_harness_restarts_keep_thread_identity_without_binding() {
+        let _one = client_test();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        for harness in ["claude-code","antigravity"] {
+            let (url, listed) = server(json!({"tools":[{"name":"islands_list"}]}));
+            grant(data,&url,"relay");
+            handle(&json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":harness}}}),data,Some("relay")).unwrap();
+            let list = json!({"id":2,"method":"tools/list"});
+            assert_eq!(handle(&list,data,Some("worker")).unwrap()["result"]["tools"],json!([]));
+            assert_eq!(handle(&list,data,Some("relay")).unwrap()["result"]["tools"][0]["name"],"islands_list");
+            listed.join().unwrap();
+            assert!(!data.join(crate::binding::WANTED).exists());
+        }
+    }
+
+    #[cfg(feature = "relay-only")]
+    #[test]
+    fn idle_opencode_discovery_only_requests_a_dead_matching_holder() {
+        use crate::binding::*;
+        let _one = client_test();
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        let now = now_ms();
+        let (url, listed) = server(json!({"tools":[]}));
+        grant(data, &url, "t");
+        let init = |name| handle(&json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":name}}}),data,None).unwrap();
+        let list = |caller| handle(&json!({"id":2,"method":"tools/list"}), data, caller).unwrap()["result"]["tools"].clone();
+        init("opencode");
+        let mut watch = Watch::new(data, None);
+        let old = issue(data, "t", "opencode_ultra", now).unwrap();
+        discover_replacement(data,"t",Some("opencode"),now);
+        assert!(!data.join(WANTED).exists());
+        consume(data,"t",&old,"alive",Some("opencode"),std::process::id() as u64,now).unwrap();
+        assert_eq!(list(None),json!([]));
+        let old = issue(data,"t","opencode_ultra",now).unwrap();
+        consume(data,"t",&old,"old",Some("opencode"),99_999_999,now).unwrap();
+        assert_eq!(list(Some("worker")),json!([]));
+        init("codex");
+        assert_eq!(list(None),json!([]));
+        init("opencode");
+        discover_replacement(data,"stale",Some("opencode"),now);
+        watch.step(data,None);
+        assert!(!data.join(WANTED).exists());
+        assert_eq!(list(None),json!([]));
+        let first = std::fs::read(data.join(WANTED)).unwrap();
+        discover_replacement(data,"t",Some("opencode"),now+4000);
+        assert_eq!(std::fs::read(data.join(WANTED)).unwrap(),first);
+        assert_eq!(health(data,"t",now+4000),Health::Lost);
+        let fresh = issue(data,"t","opencode_ultra",now_ms()).unwrap();
+        assert!(!watch.step(data,None));
+        assert!(watch.step(data,None));
+        listed.join().unwrap();
+        assert_eq!(consume(data,"t",&old,"other",Some("opencode"),1,now_ms()).unwrap_err(),NEWER_TOKEN);
+        assert_eq!(bind(data,None,&json!({"arguments":{"token":fresh}}))["isError"],false);
+        let (url, failed) = server(json!({"content":[],"isError":true}));
+        grant(data,&url,"t");
+        assert_eq!(handle(&call("islands_list"),data,None).unwrap()["result"]["isError"],true);
+        failed.join().unwrap();
+        assert!(!answered_binding(data,"t"));
+        let (url, answered) = server(json!({"content":[],"isError":false}));
+        grant(data,&url,"t");
+        assert_eq!(handle(&call("islands_list"),data,None).unwrap()["result"]["isError"],false);
+        answered.join().unwrap();
+        assert!(answered_binding(data,"t"));
+    }
+
+    #[cfg(feature = "relay-only")]
+    #[test]
+    fn relay_transition_lists_only_current_binding_and_never_credits_old_client() {
+        let _one = client_test();
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"codex-mcp-client","version":"fixture"}}});
+        handle(&init, data, None).unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let catalog = json!({"tools":[{"name":"islands_list","inputSchema":{"type":"object"}}]});
+        let (url, listed) = server(catalog.clone());
+        grant(data, &url, "new");
+        let token = crate::binding::issue(data, "new", "codex", now_ms()).unwrap();
+        let names = |r: Value| r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(handle(&list, data, None).unwrap()), ["islands_list", "bind_session"]);
+        listed.join().unwrap();
+        let bound = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bind_session","arguments":{"token":token}}}), data, None).unwrap();
+        assert_eq!(bound["result"]["isError"], false);
+        let (url, listed) = server(catalog);
+        grant(data, &url, "new");
+        assert_eq!(names(handle(&list, data, None).unwrap()), ["islands_list"]);
+        listed.join().unwrap();
+        let (url, answered) = server(json!({"content":[{"type":"text","text":"fixture"}]}));
+        grant(data, &url, "new");
+        let since = now_ms();
+        assert_eq!(handle(&call("islands_list"), data, None).unwrap()["result"]["content"][0]["text"], "fixture");
+        answered.join().unwrap();
+        assert!(client_line_for(data, "new", since).is_some());
+        assert!(client_line_for(data, "replacement", since).is_none());
+        assert!(client_line_for(data, "new", now_ms()+1).is_none());
+    }
 
     #[test]
     fn initialize_carries_the_rule_and_notifications_get_no_answer() {
@@ -788,6 +925,7 @@ mod tests {
     #[test]
     fn only_heimdall_t3_s_guide_names_the_binding() {
         assert_eq!(GUIDE.contains("bind_session"), cfg!(feature = "relay-only"));
+        assert_eq!(GUIDE.contains("When binding is absent"), cfg!(feature = "relay-only"));
     }
 
     #[test]

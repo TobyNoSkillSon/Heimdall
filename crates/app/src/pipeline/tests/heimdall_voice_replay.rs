@@ -1,19 +1,19 @@
 //! Opt-in, real audio and real models (no audio is played, no device is opened, the running Heimdall is not touched):
 //!
 //! 1. `offline_enrolment_of_heimdalls_voices` renders `heimdall_voice::LINES` silently in this test process with
-//!    Supertonic and Phonon S (Edwin), takes Jarvis from Drama 3's own offline renders in the fixture
-//!    (`jarvis-rendered/`), builds each voice's profile exactly as the app does (`heimdall_voice::profile`, the user's
+//!    Phonon S (Edwin), takes Jarvis from Drama 3's own offline renders in the fixture
+//!    (`jarvis-rendered/`), builds each voice's profile exactly as the app does (`heimdall_voice::profile`, Toby's
 //!    speed from his settings, read only) and writes `profiles.json` into the fixture folder.
-//! 2. `replay_of_24_oct_echo_and_owner_over_it` replays the 24 Oct 13:34:40–13:38:30 microphone (MacBook speakers,
+//! 2. `replay_of_24_oct_echo_and_toby_over_it` replays the 24 Oct 13:34:40–13:38:30 microphone (MacBook speakers,
 //!    Shure MV7i) through the real `Pipeline` barge-in with the real speaker encoder against those profiles: every
-//!    reply's echo alone must never stop Heimdall; the user's own recorded speech added over each echo must.
+//!    reply's echo alone must never stop Heimdall; Toby's own recorded speech added over each echo must.
 //!
-//! The fixture stays outside the repository (the archive is the user's): `HEIMDALL_BARGE_FIXTURE`, default
+//! The fixture stays outside the repository (the archive is Toby's): `HEIMDALL_BARGE_FIXTURE`, default
 //! `~/Library/Application Support/Heimdall-fixtures/barge-1024` (`mic-16k.wav`, `audio.json`, `evidence.jsonl`, from
 //! Heimdall's archive read-only). Models: `HEIMDALL_MODELS`, default the installed app's.
 //!
 //! cargo test -p app --bin heimdall -- --ignored --nocapture offline_enrolment_of_heimdalls_voices
-//! cargo test -p app --bin heimdall -- --ignored --nocapture replay_of_24_oct_echo_and_owner_over_it (about 4 min:
+//! cargo test -p app --bin heimdall -- --ignored --nocapture replay_of_24_oct_echo_and_toby_over_it (about 4 min:
 //! beyond nextest's 120 s limit)
 use super::plumbing_tests::{rig, Speech};
 use super::*;
@@ -40,9 +40,8 @@ fn rms(x: &[f32]) -> f32 {
 }
 
 #[test]
-#[ignore = "loads Supertonic, Phonon S and the speaker encoder; writes the local fixture's profiles.json"]
+#[ignore = "loads Phonon S and the speaker encoder; writes the local fixture's profiles.json"]
 fn offline_enrolment_of_heimdalls_voices() {
-    use speak::Synthesizer;
     let models = models();
     let speed = std::fs::read(home().join("Library/Application Support/Heimdall/settings.json"))
         .ok()
@@ -51,12 +50,6 @@ fn offline_enrolment_of_heimdalls_voices() {
         .unwrap_or(100.) as f32 / 100.;
     let mut lines: BTreeMap<String, Vec<Vec<f32>>> = BTreeMap::new();
     let to16 = |a: speak::Audio| heimdall_archive::audio::mono_16k(&a.samples, a.sample_rate, 1).unwrap();
-    let started = Instant::now();
-    {
-        let mut supertonic = speak::Supertonic::load_with_backend(models.join("supertonic-3"), speak::TtsBackend::Cpu).expect("Supertonic");
-        lines.insert("supertonic".into(), heimdall_voice::LINES.iter().map(|t| to16(supertonic.synthesize(t, "en", &|| false).unwrap())).collect());
-    }
-    eprintln!("supertonic rendered in {:.1} s", started.elapsed().as_secs_f64());
     let started = Instant::now();
     {
         let mut phonon = speak::phonon::Phonon::load(&models.join(speak::phonon::MODEL_DIR)).expect("Phonon S");
@@ -192,7 +185,7 @@ fn replay(mic: &[f32], from: f64, to: f64, events: &[(f64, bool)], profiles: &he
 
 #[test]
 #[ignore = "needs the local 24 Oct fixture, its profiles.json and the speaker encoder"]
-fn replay_of_24_oct_echo_and_owner_over_it() {
+fn replay_of_24_oct_echo_and_toby_over_it() {
     let dir = fixture();
     let profiles: BTreeMap<String, speakers::identity::HeimdallVoice> =
         serde_json::from_slice(&std::fs::read(dir.join("profiles.json")).expect("run offline_enrolment_of_heimdalls_voices first")).unwrap();
@@ -218,11 +211,11 @@ fn replay_of_24_oct_echo_and_owner_over_it() {
         let onset = events.iter().find(|(t, start)| *start && *t >= s - 0.5).map_or(*s, |(t, _)| *t);
         assert!(run.cosines.len() as f64 >= (e - onset) / 0.5 - 4., "the checks ran: {report:#?}");
     }
-    // 2. The user over the echo: his own recorded lines (mic, Heimdall silent) added 2 s into each reply.
-    let owner = [(19.33, 32.33), (60.42, 62.83), (118.02, 147.59)];
+    // 2. Toby over the echo: his own recorded lines (mic, Heimdall silent) added 2 s into each reply.
+    let toby = [(19.33, 32.33), (60.42, 62.83), (118.02, 147.59)];
     let mut latencies = vec![];
     for (s, e) in &long {
-        for (ts, te) in owner {
+        for (ts, te) in toby {
             let onset = s + 2.0;
             let mut mixed = mic.clone();
             let n = (((te - ts) as f64).min(e - onset) * 16000.) as usize;
@@ -235,7 +228,7 @@ fn replay_of_24_oct_echo_and_owner_over_it() {
             // From his first word: the Shure gates the room to silence, so his clip opens with about a second of zeros.
             let first_word = (b..b + n).step_by(320).find(|&i| rms(&mic[i..(i + 320).min(mic.len())]) > 0.02).map_or(0., |i| (i - b) as f64 / 16000.);
             let latency = run.stopped_at.map(|at| (at as f64 - (BASE as f64 + (onset + first_word) * 1e9)) / 1e9);
-            report.push(format!("owner {ts:.0} over {s:.1}-{e:.1} s (his RMS {:.3}, echo {:.3}): stop after {latency:?} s, cosines {:?}",
+            report.push(format!("toby {ts:.0} over {s:.1}-{e:.1} s (his RMS {:.3}, echo {:.3}): stop after {latency:?} s, cosines {:?}",
                 rms(&mic[b..b + n.min(32000)]), rms(&mic[a..a + n.min(32000)]), run.cosines.iter().map(|c| (c * 100.).round() / 100.).collect::<Vec<_>>()));
             eprintln!("{}", report.last().unwrap());
             latencies.push(latency);
@@ -243,7 +236,7 @@ fn replay_of_24_oct_echo_and_owner_over_it() {
     }
     eprintln!("{}", report.join("\n"));
     let stopped: Vec<f64> = latencies.iter().flatten().copied().collect();
-    assert_eq!(stopped.len(), latencies.len(), "User over the echo must stop Heimdall: {report:#?}");
+    assert_eq!(stopped.len(), latencies.len(), "Toby over the echo must stop Heimdall: {report:#?}");
     let mut sorted = stopped.clone();
     sorted.sort_by(f64::total_cmp);
     let summary = format!("stops after his first word (audio time, before about 0.3 s of encoder, transcript and decider): min {:.2} s, median {:.2} s, max {:.2} s",

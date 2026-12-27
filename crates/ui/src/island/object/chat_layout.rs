@@ -1,4 +1,4 @@
-//! The conversation's rows laid out as marks in a body (`crate::island::chat`), iMessage's way: the user's words in blue
+//! The conversation's rows laid out as marks in a body (`crate::island::chat`), iMessage's way: Toby's words in blue
 //! bubbles on the right, Heimdall's replies as plain text on the left (as the live reply below them reads), actions
 //! as one quiet centred line, a notice as a small card with its pin. No names, times or headings: the side says who.
 
@@ -8,7 +8,7 @@ use super::measure::{ellipsize, wrap, Font, Measure};
 use super::{prose, Mark, Rgba};
 use crate::island::chat::{ActionKind, ChatKind, Heard, NoteShape};
 
-/// The user's bubble: iMessage's blue in dark mode.
+/// Toby's bubble: iMessage's blue in dark mode.
 pub const BUBBLE: Rgba = Rgba([0x0A, 0x84, 0xFF, 255]);
 /// A bubble's text inset, sideways and down.
 const BUBBLE_X: f64 = 12.0;
@@ -21,11 +21,11 @@ const GAP_TURN: f64 = 14.0;
 /// An action row's height and a notice card's.
 const ACTION_H: f64 = 24.0;
 pub const CARD_H: f64 = 38.0;
-/// Quiet ink: action words and the marks on a reply the user did not hear whole.
+/// Quiet ink: action words and the marks on a reply Toby did not hear whole.
 const QUIET: f64 = 0.5;
-/// A reply that never reached the user is drawn this faint.
+/// A reply that never reached Toby is drawn this faint.
 const UNHEARD: f64 = 0.45;
-/// The most lines one of the user's bubbles shows.
+/// The most lines one of Toby's bubbles shows.
 const BUBBLE_LINES: usize = 12;
 
 /// Laid-out rows.
@@ -35,7 +35,7 @@ pub struct Block {
     pub h: f64,
     /// Each notice card (its id) and where it is, from the block's top-left.
     pub cards: Vec<(String, Rect)>,
-    /// The top of each of the user's bubbles.
+    /// The top of each of Toby's bubbles.
     pub user_rows: Vec<f64>,
     /// Each message's words as written and its band (the column's width, the row's height, from the block's top-left):
     /// what a Copy on it puts on the clipboard (bug note 2026-10-30T22-16-36).
@@ -135,14 +135,14 @@ fn fin(x: f64) -> f64 {
     if x.is_finite() { x.max(0.0) } else { 0.0 }
 }
 
-/// One row laid out from y 0: its marks, its height, its notice card and whether it is the user's bubble.
+/// One row laid out from y 0: its marks, its height, its notice card and whether it is Toby's bubble.
 #[derive(Clone, Debug, Default)]
 struct Row {
     marks: Vec<Mark>,
     h: f64,
     card: Option<(String, Rect)>,
     user: bool,
-    /// The message's words, when it is one of the user's or Heimdall's (`Block::texts`).
+    /// The message's words, when it is one of Toby's or Heimdall's (`Block::texts`).
     copy: Option<String>,
 }
 
@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_is_on_the_right_heimdall_on_the_left_and_rows_never_overlap_or_leave_the_column() {
+    fn toby_is_on_the_right_heimdall_on_the_left_and_rows_never_overlap_or_leave_the_column() {
         let w = 420.0;
         let b = lay(&Approx, &rows(), w);
         assert_eq!(b.user_rows.len(), 2);

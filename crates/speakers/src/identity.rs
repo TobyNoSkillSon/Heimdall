@@ -112,7 +112,7 @@ impl Calibration {
 pub struct Enrollment {
     pub embeddings: Vec<Embedding>,
     /// Heimdall acts on this voice's requests during calls ("listen to Vim right now"): their
-    /// lines that address Heimdall by name wake the agent. Off by default; on until the user turns it off (the Speakers
+    /// lines that address Heimdall by name wake the agent. Off by default; on until Toby turns it off (the Speakers
     /// window's switch or `listen_to`). Absent in older files and not written while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listening: bool,
@@ -120,7 +120,7 @@ pub struct Enrollment {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widened: Vec<WidenedSample>,
 }
-/// Names whose listening never changes: the user is always listened to (his microphone), Heimdall never (its own voice).
+/// Names whose listening never changes: Toby is always listened to (his microphone), Heimdall never (its own voice).
 pub const NOT_GUESTS: [&str; 2] = ["User", "Heimdall"];
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EnrollmentStore {
@@ -128,7 +128,7 @@ pub struct EnrollmentStore {
     pub model_id: String,
     pub calibration: Option<Calibration>,
     pub names: BTreeMap<String, Enrollment>,
-    /// Voices the user chose never to be asked about ("Don't ask again", bug note 2026-10-21T23-35-54), by id. A voice
+    /// Voices Toby chose never to be asked about ("Don't ask again", bug note 2026-10-21T23-35-54), by id. A voice
     /// matching one is never prompted for; removing its entry (the Speakers window's Ask Again) undoes it. Absent in
     /// older files and not written while empty, so a store without ignored voices stays byte-identical.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -190,14 +190,14 @@ pub struct CodedVoice {
     /// Local days it was heard on ("2026-10-23").
     #[serde(default)]
     pub days: BTreeSet<String>,
-    /// The user chose Forget: never proposed for naming again. It keeps its code label and samples.
+    /// Toby chose Forget: never proposed for naming again. It keeps its code label and samples.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irrelevant: bool,
     /// Near misses that widened this voice's set (`WidenedSample`). Absent in older files and not written while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widened: Vec<WidenedSample>,
 }
-/// Speaker identity across microphones (~08:15): "microphones really change the voice… we should have a
+/// Speaker identity across microphones (Toby, 12 Nov ~08:15): "microphones really change the voice… we should have a
 /// little bit of a wiggle room, and if it's right within the wiggle room, on the edge of what the recognisable voice
 /// is, we should probably just add another point to expand that circle a little bit."
 ///
@@ -207,14 +207,14 @@ pub struct CodedVoice {
 /// - The wiggle is measured against anchors only, never against widened samples, so near misses in a row cannot walk
 ///   the set away from the person: the widened ring is at most `WIGGLE` wide around what was first known.
 /// - A voice recognised only through a widened sample is labelled, but its samples are never kept (no second hop).
-/// - Never the user (his print lives in `user-voice.json` and is never widened on voice alone, ~08:25: "I
+/// - Never Toby (his print lives in `user-voice.json` and is never widened on voice alone, Toby 12 Nov ~08:25: "I
 ///   should have much tighter tolerance"), never Heimdall, and never a guest Heimdall listens to (being taken for
 ///   them lets someone command Heimdall).
 /// - At most `WIDENED_PER_DEVICE` per person per device; the oldest of that device leaves first.
 ///
 /// Measured on the live store of 12 Nov (17 names, 38 coded voices, read-only copy): every sample treated as a stranger
 /// against all other voices (Heimdall's included), 4 of 124 (3%) would have widened someone else's set at these settings (two named people,
-/// Mo and kurgan, are 0.447 apart). The split voices the user noticed ("Wed 11 Nov 16h #2/#4/#5") score 0.12-0.40 against
+/// Mo and kurgan, are 0.447 apart). The split voices Toby noticed ("Wed 11 Nov 16h #2/#4/#5") score 0.12-0.40 against
 /// each other: no wiggle that keeps strangers out joins those; they need his answer (`NearMiss::Ask`, `name_voice`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WidenedSample {
@@ -234,7 +234,7 @@ pub const WIGGLE: f32 = 0.05;
 pub const WIDEN_MARGIN: f32 = 0.10;
 /// Widened samples kept per person per device.
 pub const WIDENED_PER_DEVICE: usize = 3;
-/// A named voice this close below the threshold (and not widened) is worth asking the user about: "was that John?".
+/// A named voice this close below the threshold (and not widened) is worth asking Toby about: "was that John?".
 /// Measured on the live store of 12 Nov: 6 of 38 coded voices arrived this close to a named person (0.15: 19 of 38).
 pub const ASK_BAND: f32 = 0.08;
 /// What a sample no voice matched is, by its nearest person (`EnrollmentStore::near_miss`).
@@ -242,7 +242,7 @@ pub const ASK_BAND: f32 = 0.08;
 pub enum NearMiss {
     /// Just outside `label`'s set: it joins it (`widen`). `named`: a name, else a coded voice.
     Widen { label: String, anchor: f32, named: bool },
-    /// Not sure: a new voice that sounds somewhat like named `name`. Worth asking the user who it was.
+    /// Not sure: a new voice that sounds somewhat like named `name`. Worth asking Toby who it was.
     Ask { name: String, cosine: f32 },
 }
 /// A voice not to be asked about: its clean samples and where and when it was heard (for the Speakers window).
@@ -255,7 +255,7 @@ pub struct IgnoredVoice {
     /// What it said when it was ignored.
     #[serde(default)]
     pub quote: String,
-    /// Unix milliseconds when the user chose Don't ask again.
+    /// Unix milliseconds when Toby chose Don't ask again.
     #[serde(default)]
     pub at_ms: u64,
 }
@@ -323,7 +323,7 @@ impl EnrollmentStore {
             .names
             .iter()
             .filter_map(|(name, e)| {
-                // Widened samples never speak for the user, Heimdall or a listened guest (review 12 Nov: listening turned
+                // Widened samples never speak for Toby, Heimdall or a listened guest (review 12 Nov: listening turned
                 // on after a widening would otherwise let a stranger command Heimdall as them).
                 let widened = !(e.listening || NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(name.trim())));
                 e.embeddings
@@ -474,7 +474,7 @@ impl EnrollmentStore {
         for e in v.embeddings {
             next.enroll(name, e)?;
         }
-        // Its widened samples join a name that may be widened, within the per-device cap; never the user, Heimdall or a
+        // Its widened samples join a name that may be widened, within the per-device cap; never Toby, Heimdall or a
         // listened guest.
         for w in v.widened {
             let _ = next.widen(name.trim(), w.embedding, &w.device, w.at_ms, w.anchor);
@@ -483,7 +483,7 @@ impl EnrollmentStore {
         *self = next;
         Ok(())
     }
-    /// Turns listening on or off for named voice `name` (see `Enrollment::listening`). The user and Heimdall are refused
+    /// Turns listening on or off for named voice `name` (see `Enrollment::listening`). Toby and Heimdall are refused
     /// (`NOT_GUESTS`), as are coded voices: a guest is named before Heimdall listens to them.
     pub fn set_listening(&mut self, name: &str, on: bool) -> Result<()> {
         ensure!(!NOT_GUESTS.iter().any(|n| n.eq_ignore_ascii_case(name.trim())), "{name} is not a guest");
@@ -565,7 +565,7 @@ impl EnrollmentStore {
         if may_widen && anchor >= cal.threshold - WIGGLE && anchor - runner_up >= WIDEN_MARGIN {
             return Some(NearMiss::Widen { label: label.clone(), anchor, named });
         }
-        // Not sure: ask only about a named person (a code means nothing to the user), never about Heimdall.
+        // Not sure: ask only about a named person (a code means nothing to Toby), never about Heimdall.
         let ask = people
             .iter()
             .filter(|p| p.1 && !NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(p.0.trim())))
@@ -573,7 +573,7 @@ impl EnrollmentStore {
             .filter(|p| p.3 >= cal.threshold - ASK_BAND);
         ask.map(|p| NearMiss::Ask { name: p.0.clone(), cosine: p.3 })
     }
-    /// Adds a near miss to `label`'s set (a name or a coded voice), heard on `device`. The user, Heimdall and listened
+    /// Adds a near miss to `label`'s set (a name or a coded voice), heard on `device`. Toby, Heimdall and listened
     /// guests are refused (`WidenedSample`).
     pub fn widen(&mut self, label: &str, embedding: Embedding, device: &str, at_ms: u64, anchor: f32) -> Result<()> {
         embedding.validate()?;
@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn calibration_required_and_unknown_supported() {
         let mut s = EnrollmentStore::uncalibrated();
-        s.enroll("Dave", emb(0)).unwrap();
+        s.enroll("Kuba", emb(0)).unwrap();
         assert!(matches!(
             s.identify(&emb(0)),
             Identity::Unknown {
@@ -742,16 +742,18 @@ mod tests {
         assert_eq!(store.heimdall_similarity(&at(0.5)).map(|(k, _)| k), Some("drama3".into()));
         assert!(store.set_heimdall_voice("x", HeimdallVoice { embeddings: vec![], recipe: "r".into(), lines: 0, enrolled_ms: 0 }).is_err());
     }
-    /// Listening is per named voice, off by default, saved, and never for the user or Heimdall.
+    /// Listening is per named voice, off by default, saved, and never for Toby or Heimdall.
     #[test]
-    fn listening_is_per_named_voice_saved_and_never_for_owner_or_heimdall() {
+    fn listening_is_per_named_voice_saved_and_never_for_toby_or_heimdall() {
         let mut store = EnrollmentStore::default();
-        for name in ["Vim", "Dave", "Heimdall", "User"] {
+        for name in ["Vim", "Kuba", "Heimdall", "User", "Toby"] {
             store.enroll(name, emb(0)).unwrap();
         }
         assert!(store.listened().is_empty(), "off by default");
+        store.set_listening("Toby", true).unwrap();
+        store.set_listening("Toby", false).unwrap();
         store.set_listening("Vim", true).unwrap();
-        assert!(store.set_listening("Heimdall", true).is_err() && store.set_listening("owner", false).is_err());
+        assert!(store.set_listening("Heimdall", true).is_err() && store.set_listening("user", false).is_err());
         assert!(store.set_listening("Nobody", true).is_err());
         // A hand-edited file cannot make Heimdall a guest either.
         store.names.get_mut("Heimdall").unwrap().listening = true;
@@ -762,7 +764,7 @@ mod tests {
         assert_eq!(text.matches("\"listening\"").count(), 2, "written only while on: {text}");
         let back = EnrollmentStore::load(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        assert!(back.names["Vim"].listening && !back.names["Dave"].listening);
+        assert!(back.names["Vim"].listening && !back.names["Kuba"].listening);
         // Enrolling more samples keeps the flag.
         let mut back = back;
         back.enroll("Vim", emb(1)).unwrap();
@@ -773,11 +775,11 @@ mod tests {
         let p =
             std::env::temp_dir().join(format!("heimdall-test-store-{}.json", std::process::id()));
         let mut s = EnrollmentStore::default();
-        s.enroll("Dave", emb(0)).unwrap();
-        s.enroll("Dave", emb(1)).unwrap();
+        s.enroll("Kuba", emb(0)).unwrap();
+        s.enroll("Kuba", emb(1)).unwrap();
         s.save(&p).unwrap();
         let got = EnrollmentStore::load(&p).unwrap();
-        assert_eq!(got.names["Dave"].embeddings.len(), 2);
+        assert_eq!(got.names["Kuba"].embeddings.len(), 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

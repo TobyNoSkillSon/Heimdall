@@ -33,7 +33,7 @@ This page describes the public edition, Heimdall Alpha, from 0.2: its agent runs
    to `/Applications`. To build it from source instead (Xcode with its Metal Toolchain, Rust, CMake and Python 3.11+),
    follow [install.md](install.md#before-the-first-build), then continue at step 3; a local build carries no
    download flag.
-2. The app is ad-hoc signed, not notarised. The cask clears the download flag itself; after a manual download, clear
+2. The app is signed but not notarised. The cask clears the download flag itself; after a manual download, clear
    it before the first launch:
 
    ```sh
@@ -62,14 +62,14 @@ flowchart LR
 | 1 | Welcome to Heimdall | Set Up, or **Let my agent set it up** | The second shows the one line to paste into a coding agent, with Copy |
 | 2 | What should I call you? | The user's name (optional) | Saved as the user's name; the greeting uses it |
 | 3 | Connect T3 Code | Install (when missing), Connect, Write for a coding agent | T3 Code runs Heimdall's agent; Connect is the user's consent ([Connect T3 Code](#connect-t3-code)) |
-| 4 | How should I listen? | The decider's precision: 4-bit (default), 8-bit, 16-bit | Continue starts the model downloads ([What downloads](#what-downloads)) |
-| 5 | How should I sound? | One of Phonon S's 25 voices (Edwin by default) | The voice; a voice picked here is kept over a mark's voice ([voices.md](voices.md)) |
+| 4 | How should I listen? | Decider V13 | Continue selects the precision without downloading models |
+| 5 | How should I sound? | One of Phonon S's 25 voices (Edwin by default) | Continue starts the model downloads ([What downloads](#what-downloads)). A voice picked here is kept over a mark's voice ([voices.md](voices.md)) |
 | 6 | Allow Heimdall | Allow All | macOS asks for the Microphone (required) and System Audio Recording (optional); Screen Recording and Accessibility (optional) need the user in System Settings |
 | 7 | Can you hear me? | The microphone (default: macOS's default input) | [The microphone](#the-microphone) |
 | 8 | Where should I keep my files? | The home folder (default: the user's home folder) | Heimdall's own files go in `<home>/.heimdall` ([home.md](home.md)) |
 | 9 | Let coding agents work without asking? | Set Up, Leave as Is | [harness-autonomy.md](harness-autonomy.md) |
 | 10 | Do you want dictation with Vella? | Add Vella, Not now | Trusts the tap, then installs the Homebrew cask `tobynoskillson/tap/vella`; without Homebrew, opens Vella's page ([vella.md](vella.md)) |
-| 11 | Customise me | A mark; the name, the name it answers to | Each mark brings its own name and voice; a typed name or a voice picked in step 5 is kept ([personalise.md](personalise.md)) |
+| 11 | Customise me | A mark; the name, which is also the wake word | Each mark brings its own name and voice; a typed name or a voice picked in step 5 is kept ([personalise.md](personalise.md)) |
 | 12 | Getting ready | Nothing to click | A checklist; once all green, the user says the phrase ([Getting ready](#getting-ready)) |
 
 - The microphone is the only required permission. Listening runs on the microphone alone; app audio joins when System
@@ -109,8 +109,7 @@ each file is checked against its SHA-256. Three models download at once, Parakee
 listening waits for); each resumes after a dropped connection and retries by itself after a failure, and a failed one
 never holds up the rest.
 
-Parakeet, the speaker models, the decider, MossFormer2, EmbeddingGemma 2 and the reranker: 4.98 GB at the default
-precision. Each model, its size and its pin:
+Parakeet, the speaker models, the decider, MossFormer2 (1.22 GB total, excluding optional EmbeddingGemma 2). Each model, its size and its pin:
 [models.md](models.md#first-run-downloads-public-edition).
 
 ## The microphone
@@ -128,15 +127,17 @@ precision. Each model, its size and its pin:
 One row each. The phrase card appears only when every model download has finished and every row is green; an
 optional row never holds it back. A red row says why and offers its fix. Once every model is in, their rows become one
 "Models" row with their total size, so the card fits under the list at the window's default size; when the card
-arrives or moves (more rows above it), the page scrolls it into view.
+arrives or moves (more rows above it), the page scrolls it into view (VM run 14 Nov: ten rows pushed it under the
+fold).
 
 | Row | Green when | Otherwise |
 |---|---|---|
-| Parakeet, Speakers, MossFormer2, EmbeddingGemma 2, Memory ranking (the reranker; never its model's name) | downloaded and its SHA-256 matched | progress; Retry after a failure |
+| Parakeet, Speakers, MossFormer2, Memory ranking (the reranker; never its model's name) | downloaded and its SHA-256 matched | progress; Retry after a failure |
 | Microphone | sound arrived from the chosen input in the last 5 s | "Waits for listening", "Opening the microphone…", "Listening for sound…"; red after `MIC_SILENT` (10 s) of silence: "No sound from …" or "No microphone found" with Choose… (back to step 7); "Couldn't start listening: …" with Retry; "Microphone access is off in System Settings" with Allow… while macOS denies it (`setup_ready::microphone_access`) |
 | Voice | Phonon S loaded with the chosen voice and Heimdall's own voice learnt from it | "Speaking is off" with Turn On; "Couldn't learn the voice yet" with Retry |
 | Listening | Parakeet loaded, listening running and the Microphone row green | "Waits for the microphone", "Waits for its models"; "Allow Heimdall first" with Allow…; "Listening is off" with Turn On |
 | Decider | downloaded, its SHA-256 matched, loaded and answering | its download progress, Retry after a failed download; a failed load retries by itself |
+| Archive search | Keyword search only | optional [meaning search](models.md#optional-archive-search) |
 | Memory search (once EmbeddingGemma 2 is in) | its worker loaded and indexed | optional, in grey: "Needs 6 GB free memory" (`MEMORY_NEEDED`, the worker's `admissionBytes`) or "Starts with the first thing to index" |
 | System audio (only while its ask is out, failed or denied) | never required | optional, in grey: "Waits for its permission", or "Off: not allowed" with Allow…; no row once its taps run |
 | Agent | its T3 Code thread acts, and its pairing reads from the Keychain | "Starting its thread in T3 Code…"; "T3 Code isn't connected yet" with Connect…; "No agent signed in to T3 Code" with Sign In…, always in grey and optional until ready (`setup_ready::public_t3_agent_row`) |
@@ -161,7 +162,7 @@ says it, and Setup closes when Heimdall hears it.
 
 ## Updating from alpha.2
 
-`brew upgrade --cask heimdall` (or the newer zip) replaces the app; the folder, settings and archive stay.
+`brew upgrade --cask heimdall-alpha` (or the newer zip) replaces the app; the folder, settings and archive stay.
 
 - **The agent** moves to T3 Code. The settings file keeps alpha.2's own choice, so alpha.2 reads it if it is put back.
 - **The conversation** with alpha.2's built-in agent is carried into the new conversation record (`<data>/journal`) at
@@ -285,13 +286,13 @@ Set up Heimdall for me. Run "/Applications/Heimdall Alpha.app/Contents/MacOS/Hei
 | `--vella` | `add`, `skip` (default) | 10 |
 | `--user-name TEXT` | the user's name | 2 |
 | `--mark NAME` | `helmet`, `sparkle`, `leaf`, `moon.stars`, `bird`, `cat`, `hare`, `flame`, `bolt`, `crown`, `eye`, `atom` (`setup_cli::MARKS`); brings its name and voice unless `--name` or `--voice` is given | 11 |
-| `--name TEXT` | the assistant's name, the name it answers to (default Heimdall) | 11 |
+| `--name TEXT` | the assistant's name and wake word (default Heimdall) | 11 |
 | `--json` | | one JSON object per line |
 
 ### Defaults
 
 - Agent: `t3`, always: T3 Code installed if missing and connected. There is nothing to ask.
-- Everything else is the window's suggestion: the 4-bit decider, Edwin, the name Heimdall, the current home folder,
+- Everything else is the window's suggestion: the V13 decider, Edwin, the name Heimdall, the current home folder,
   Vella skipped, the coding agents left as they are.
 
 ### Output and exit codes
@@ -382,7 +383,7 @@ chat, one at a time, writes the config files itself and starts the app. The Setu
 | 6 | `agent` | an agent account or custom model can run the main agent (it names which) |
 | 7 | `turn` | with `--ask`, the test turn "Self-check from the installer: reply with one short sentence." was answered; SKIP without it |
 | 8 | `custom` | the custom endpoint answers a tiny test request; SKIP when none is set |
-| 9 | `decider` | downloaded and loaded (it names the model, such as Decider V8 4-bit) |
+| 9 | `decider` | downloaded and loaded (it names the model, such as Decider V13) |
 | 10 | `voice` | Phonon S is loaded and the agent's reply was spoken |
 | 11 | `background` | the last background job ran on the chosen background model, not a fallback; SKIP with no background model or no job yet |
 | 12 | `models` | every first-run model is downloaded and its SHA-256 matched |

@@ -1,4 +1,4 @@
-//! Move to Applications (public edition; Morgan item 9, 3 Dec): the one native alert a copy run from outside
+//! Move to Applications (public edition; Foster item 9, 3 Dec): the one native alert a copy run from outside
 //! Applications shows at launch, before the menu-bar item exists (crates/app/src/relocate.rs decides when and moves).
 //! Move to Applications is the default button (Return); Not now is Escape.
 

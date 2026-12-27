@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Deterministic offline NDJSON v1 speech demo fixture (returns 10 ms silent mono s16le PCM)."""
+import base64
+import json
+import sys
+
+
+SILENT_PCM_B64 = base64.b64encode(b"\x00\x00" * 240).decode("ascii")
+
+
+def send(frame_id: str, frame_type: str, data: dict) -> None:
+    sys.stdout.write(json.dumps({"v": 1, "id": frame_id, "type": frame_type, "data": data}) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if msg.get("v") != 1:
+            continue
+        fid = str(msg.get("id", ""))
+        ftype = msg.get("type")
+        data = msg.get("data") or {}
+        if ftype == "hello":
+            if data.get("capability") == "speech":
+                send(fid, "ready", {"capability": "speech"})
+            else:
+                send(fid, "error", {"code": "bad_capability", "message": "expected speech"})
+        elif ftype == "request":
+            send(fid, "result", {"pcm_b64": SILENT_PCM_B64, "sample_rate": 24000})
+        elif ftype == "cancel":
+            continue
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

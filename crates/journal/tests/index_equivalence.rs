@@ -16,7 +16,7 @@ fn noon(d: NaiveDate) -> u64 {
 }
 
 fn line(key: &str, t: u64, kind: Kind, thread: Option<&str>, text: &str) -> Vec<u8> {
-    let mut r = Record::at(key, t, kind, "owner").text(text);
+    let mut r = Record::at(key, t, kind, "toby").text(text);
     r.thread = thread.map(str::to_owned);
     let mut v = serde_json::to_vec(&r).unwrap();
     v.push(b'\n');
@@ -148,7 +148,7 @@ fn the_writers_appends_are_read_incrementally() {
     let j = Journal::open(dir.path());
     let now = heimdall_journal::wall_ms();
     for i in 0..30u64 {
-        w.append(Record::at(format!("hd:w{i}"), now - 30 + i, if i % 2 == 0 { Kind::Heard } else { Kind::ToolResult }, "owner").text("x")).unwrap();
+        w.append(Record::at(format!("hd:w{i}"), now - 30 + i, if i % 2 == 0 { Kind::Heard } else { Kind::ToolResult }, "toby").text("x")).unwrap();
         let q = Query { from: Some(now - 600_000), ..Query::default() };
         assert_eq!(w.query(&q).unwrap(), j.query_whole(&q).unwrap());
         assert_eq!(w.query(&q).unwrap().len(), i as usize + 1);

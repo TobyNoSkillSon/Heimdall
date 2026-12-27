@@ -1,11 +1,5 @@
-//! The names the decider reads ("we artificially attach 'your name is Heimdall, the user's name is
-//! The user', and then we can swap it: your name is Ivy, the user's name is Evelyn"). The host labels its own lines
-//! `the user`, `the user (typed)` and `Heimdall` whatever the user chose; the decider's context says the configured names
-//! instead, after a header that names both, and the wake spotter (`send::explicit_trigger`, `addressed_by_name`)
-//! listens for the assistant's name (no separate wake words; "Ivy, hello" wakes Ivy).
-//!
-//! Decider v5 (and V6) was trained with the header on every example and the names swapped
-//! (docs/personal/decider-v5-names.md); its questions keep Heimdall and the user in their words whatever the header says.
+//! Stable speaker roles are mapped to the configured names in the decider header and transcript.
+//! V5 criteria refer to the user by role so a display name cannot alter the instructions.
 use std::sync::{Arc, RwLock};
 
 pub const DEFAULT_ASSISTANT: &str = "Heimdall";
@@ -48,11 +42,11 @@ impl Names {
         wake.retain(|w| !w.is_empty());
         Self { assistant: assistant.into(), user: user.into(), wake }
     }
-    /// The user's names: the spotter keeps its observed misspellings of "Heimdall".
+    /// Default names: the spotter keeps its observed misspellings of "Heimdall".
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
-    /// Heimdall and the user: no header, no relabelling.
+    /// Heimdall and User: no header, no relabelling.
     pub fn default_names(&self) -> bool {
         self.assistant == DEFAULT_ASSISTANT && self.user == DEFAULT_USER
     }
@@ -95,7 +89,7 @@ fn words(s: &str) -> Vec<String> {
 
 static CURRENT: RwLock<Option<Arc<Names>>> = RwLock::new(None);
 
-/// The names in use; Heimdall and the user until the host sets others.
+/// The names in use; Heimdall and User until the host sets others.
 pub fn current() -> Arc<Names> {
     CURRENT.read().unwrap().clone().unwrap_or_default()
 }
@@ -125,7 +119,7 @@ mod tests {
         let n = ivy();
         assert_eq!(n.wake, [vec!["ivy".to_string()]]);
         assert_eq!(n.header(), "Assistant name: Ivy. User name: Evelyn.");
-        assert_eq!((n.label("User"), n.label("User (typed)"), n.label("Heimdall"), n.label("Dave")), ("Evelyn".into(), "Evelyn (typed)".into(), "Ivy".into(), "Dave".into()));
+        assert_eq!((n.label("User"), n.label("User (typed)"), n.label("Heimdall"), n.label("Kuba")), ("Evelyn".into(), "Evelyn (typed)".into(), "Ivy".into(), "Kuba".into()));
         assert_eq!(Names::new("Hi Ivy", "Evelyn").wake, [vec!["ivy".to_string()]], "a leading greeting is not the name");
         let multi = Names::new("Mister Bean", "Evelyn");
         let w = words("ok mister bean open it");

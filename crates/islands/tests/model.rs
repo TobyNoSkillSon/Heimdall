@@ -38,7 +38,7 @@ fn column_continues_to_the_left_when_full() {
 
 #[test]
 fn column_steps_past_placed_islands() {
-    // The user put something where the second slot would be: it goes under it.
+    // Toby put something where the second slot would be: it goes under it.
     let placed = r(850.0, 160.0, 150.0, 120.0);
     let c = auto(&[sz(100.0, 36.0), sz(100.0, 36.0)], 1000.0, 120.0, 900.0, &[placed]);
     assert_eq!(c[0].min_y(), 120.0);

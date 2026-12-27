@@ -12,7 +12,7 @@
         assert_eq!(a.transcript_track(40, "Discord", "Speaker 2").unwrap(), TrackId { speaker: 2, ..track.clone() });
         assert_eq!(a.transcript_track(40, "Discord", "Speaker 1").unwrap(), track);
         // A named voice, "Speaker ?" and out-of-range numbers are not nameable here.
-        for speaker in ["Dave", "Speaker ?", "Speaker 0", "Speaker 9", "Speakers 2"] {
+        for speaker in ["Kuba", "Speaker ?", "Speaker 0", "Speaker 9", "Speakers 2"] {
             assert!(a.transcript_track(40, "Discord", speaker).is_err(), "{speaker}");
         }
         // A line without a track and no open call: nothing to name, and the action says so without sending.

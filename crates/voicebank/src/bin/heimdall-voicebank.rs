@@ -1,7 +1,6 @@
 //! Agent-operated voice-bank tool. Never plays audio.
+//! `heimdall-voicebank flag-mini ARCHIVE_ROOT CLIP_ID NEW_DIRECTORY` exports a reported take.
 //!
-//! `heimdall-voicebank fill --models <supertonic-3 dir> --bank <lab archive dir> [--lines N] [--takes N] [--backend auto|cpu|metal]`
-//!   generates up to N missing clips (default 3) into the bank of the archive store at <dir> and reads each back.
 //! `heimdall-voicebank fill --backend drama3 --models <prepared Drama 3> --asr-probe <probe> --bank <dir> --set acks
 //!   [--max-rejects N]` fills the instant-acknowledgement set (English, two takes each by default), each take
 //!   checked by ASR in its own language. `--max-rejects N` gives a line up after N rejected takes and goes on (exit 3
@@ -10,14 +9,17 @@
 //! `heimdall-voicebank import --from <lab bank> --into <Heimdall data> [--dry-run|--apply]` installs reply-bank and
 //!   ack takes after validating every clip.
 //! `heimdall-voicebank curate --from <lab bank> --into <new lab bank> --clips ID,ID,...` copies the chosen takes
-//!   bit-exact into a new bank (the user's picks); the source keeps every generation.
-//! It refuses Heimdall's own data directory; the app fills that bank itself when idle on AC power.
+//!   bit-exact into a new bank (Toby's picks); the source keeps every generation.
+//! It refuses Heimdall's own data directory.
 use anyhow::{bail, ensure, Context, Result};
 use std::{collections::BTreeSet, path::PathBuf};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().context("usage: heimdall-voicebank fill|stats|import ...")?;
+    if command == "flag-mini" {
+        return voicebank::flag_mini_cli(args);
+    }
     if command == "import" { return import(args); }
     if command == "curate" { return curate(args); }
     let (mut models, mut bank, mut limit, mut takes, mut backend) =
@@ -48,24 +50,16 @@ fn main() -> Result<()> {
     ensure!(["cap", "current"].contains(&splash_reserve.as_str()), "--splash-reserve must be cap or current");
     ensure!(splash_reserve == "cap" || (command == "fill" && backend == "drama3"),
         "--splash-reserve current is only supported for offline Drama 3 fills");
+    ensure!(command != "fill" || backend == "drama3", "fill requires --backend drama3");
     voicebank::import::ensure_lab_path(&bank)?;
     let store = voicebank::Store::open(&bank)?;
     match command.as_str() {
         "stats" => println!("{}", serde_json::json!({"bank":bank,"clips":store.counts()?})),
         "fill" => {
-            let models = models.context("--models DIR (the supertonic-3 root) required")?;
-            let voice = if backend == "drama3" { speak::drama3::VOICE } else { speak::VOICE };
-            let mut generator:Box<dyn voicebank::Generator> = if backend == "drama3" {
-                Box::new(voicebank::drama3::Drama3::load_with_splash_reserve(models,asr_probe.context("--asr-probe required for Drama 3")?,&bank,&splash_reserve)?)
-            } else {
-            let model = match backend.as_str() {
-                "cpu" => speak::Supertonic::load_with_backend(&models, speak::TtsBackend::Cpu)?,
-                "metal" => speak::Supertonic::load_with_backend(&models, speak::TtsBackend::Metal)?,
-                "auto" => speak::Supertonic::load(&models)?,
-                other => bail!("unknown backend {other}"),
-            };
-                Box::new(voicebank::Supertonic { model, backend })
-            };
+            let models = models.context("--models DIR (prepared Drama 3) required")?;
+            let voice = speak::drama3::VOICE;
+            let mut generator: Box<dyn voicebank::Generator> =
+                Box::new(voicebank::drama3::Drama3::load_with_splash_reserve(models,asr_probe.context("--asr-probe required for Drama 3")?,&bank,&splash_reserve)?);
             let (lines, languages, directions) = if set == "acks" {
                 (voicebank::acks::lines(), voicebank::acks::languages(), voicebank::acks::directions())
             } else {

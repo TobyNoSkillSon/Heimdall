@@ -129,7 +129,7 @@ fn a_digit_past_the_options_or_with_no_card_does_nothing() {
     assert_eq!(empty.card_keys(), 0);
 }
 
-/// Bug note 2026-11-02T16-27-21: the user ticked one question of two and found no way to send. Send works once anything
+/// Bug note 2026-11-02T16-27-21: Toby ticked one question of two and found no way to send. Send works once anything
 /// is answered; the question he left goes with an empty answer (the app tells the agent it was left unanswered).
 #[test]
 fn several_questions_send_once_anything_is_answered_and_the_rest_go_unanswered() {
@@ -257,8 +257,8 @@ fn the_composer_sends_its_text_as_typed_and_nothing_when_empty() {
     let mut i = island();
     i.apply(Event::ComposerSent("   ".into()), 0.0);
     assert!(i.take_outputs().is_empty());
-    i.apply(Event::ComposerSent("  call Dave at four  ".into()), 0.0);
-    assert_eq!(i.take_outputs(), vec![Output::Typed("call Dave at four".into())]);
+    i.apply(Event::ComposerSent("  call Kuba at four  ".into()), 0.0);
+    assert_eq!(i.take_outputs(), vec![Output::Typed("call Kuba at four".into())]);
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn an_open_card_ends_in_the_pull_downs_lip_and_has_no_x() {
     assert!(grab.rect.y > last_row, "the grabber sits under the last row");
 }
 
-/// Tucking a card with its lip leaves the question pending: nothing goes to the agent, the user's picks stay, the island
+/// Tucking a card with its lip leaves the question pending: nothing goes to the agent, Toby's picks stay, the island
 /// rests with the notch as its target (the peek lip under the pointer), and the notch brings the same card back,
 /// still answerable. A click on the lip, and the host's drag up, are the same `AskTuck` click.
 #[test]
@@ -388,9 +388,9 @@ fn the_lip_tucks_the_card_away_pending_and_the_notch_brings_it_back() {
     assert!(sent.iter().any(|a| matches!(a, AgentNoticeAction::Answer { request_id, .. } if request_id == "tuck")), "still answerable: {sent:?}");
 }
 
-/// A tucked question is still the user's to answer: his pulled-down conversation (⌃⌘H) docks it at its bottom.
+/// A tucked question is still Toby's to answer: his pulled-down conversation (⌃⌘H) docks it at its bottom.
 #[test]
-fn a_tucked_card_docks_in_owners_conversation() {
+fn a_tucked_card_docks_in_tobys_conversation() {
     let mut i = island();
     i.apply(card("dock", vec![question("a", None, false, &["Yes", "No"])], 600_000), 0.0);
     settle(&mut i, 1.0);
@@ -480,7 +480,7 @@ fn a_tucked_question_that_closes_is_no_longer_tucked() {
     assert_eq!(i.class(), Class::Question, "asked again, it shows");
 }
 
-/// The voice card: the quote, the guessed names as one-click chips in one row, the name field with
+/// The voice card (Toby, 3 Nov 19:22): the quote, the guessed names as one-click chips in one row, the name field with
 /// its own placeholder, and Not important last. A chip answers at once; Return sends exactly what he typed (trimmed).
 /// The field asks for the keyboard only when the card says so (`focus_until_ms`).
 #[test]
@@ -530,12 +530,12 @@ fn a_voice_card_is_chips_then_the_name_field_then_not_important() {
     let field_y = rect("q.other.row").y;
     assert!(!l.items.iter().any(|it| it.id.starts_with("q.o") && !it.id.starts_with("q.other") && it.rect.y < field_y), "no chips above the field");
     assert!(rect("q.o0.row").y > rect("q.other.row").max_y(), "Not important under it");
-    i.apply(Event::AskOther { id: "x".into(), question: 0, text: "dave".into() }, 0.9);
+    i.apply(Event::AskOther { id: "x".into(), question: 0, text: "kuba".into() }, 0.9);
     i.apply(Event::AskReturn("x".into()), 1.0);
-    assert!(take_notices(&mut i).iter().any(|a| matches!(a, AgentNoticeAction::Answer { answers, .. } if answers[0].other.as_deref() == Some("dave"))));
+    assert!(take_notices(&mut i).iter().any(|a| matches!(a, AgentNoticeAction::Answer { answers, .. } if answers[0].other.as_deref() == Some("kuba"))));
 }
 
-/// Approval grants (4 Nov evening): only the user's own pointer counts. A pick the host marks as a hardware click
+/// Approval grants (4 Nov evening): only Toby's own pointer counts. A pick the host marks as a hardware click
 /// (`Event::HardwareClick`, from the HID system's mouse-down and mouse-up) goes as `by_hand`; a plain click (an
 /// in-process or posted event), Option plus a digit, a voice pick or Return never does.
 #[test]
@@ -601,7 +601,7 @@ fn only_a_hardware_click_answers_by_hand() {
     assert!(matches!(&sent[..], [AgentNoticeAction::Answer { answers, by_hand, .. }] if answers[0].labels == ["A"] && by_hand.is_empty()), "{sent:?}");
 }
 
-/// Review 4 Nov evening: an option with a grant takes only the user's own pointer. A key, a plain click (made in this
+/// Review 4 Nov evening: an option with a grant takes only Toby's own pointer. A key, a plain click (made in this
 /// process or posted by another), Return or his voice picks nothing there, so the card never answers yes to a grant
 /// that was not clicked; and a grant drawn past the window's bottom takes no click at all.
 #[test]
@@ -794,7 +794,7 @@ fn every_folder_line_and_loose_path_stays_in_sight() {
 }
 
 // ---- night1126 mic-neon-cards ----
-/// Bug note 2026-11-23T21-16-48 ("I had no idea that you even asked me that"): a question's context
+/// Bug note 2026-11-23T21-16-48 (Toby, 23 Nov 21:16: "I had no idea that you even asked me that"): a question's context
 /// sits right under the question, in its column, dimmer and smaller than it: one line when short, two at most for the
 /// longest the agent may send (100 characters), never cut; the options move down to make room, and a card without
 /// context is laid out as before.
@@ -822,7 +822,7 @@ fn a_questions_context_is_a_quiet_line_under_it_and_the_options_follow() {
     assert!((c.x - q.x).abs() < 1e-9 && c.y >= q.max_y() && c.y - q.max_y() < 6.0, "right under the question, in its column: {q:?} {c:?}");
     assert!(row(&short) >= c.max_y(), "the options start below it");
     assert!((row(&short) - row(&plain) - (c.max_y() - q.max_y())).abs() < 1e-6, "they move down by its room, nothing else");
-    let longest = "Your three answers (start now, 8–10k zł net) go to the ACME GYM recruiter by email, and they reply.";
+    let longest = "Your three answers (start now, 8–10k zł net) go to the GAMA GYM recruiter by email, and they reply.";
     assert!(longest.chars().count() <= 100);
     let l = lay(Some(longest));
     let (lines, ..) = text(&l, "q.context").unwrap();
@@ -830,3 +830,21 @@ fn a_questions_context_is_a_quiet_line_under_it_and_the_options_follow() {
     assert_eq!(lines.join(" "), longest, "never cut");
 }
 // ---- end night1126 mic-neon-cards ----
+
+#[test]
+fn download_disclosure_keeps_the_disk_cost_inside_the_choice() {
+    let mut i = island();
+    let mut q = question("download", None, false, &["Yes", "No"]);
+    let cost = "16.8 GB download · up to 48 GB memory · 100 GB disk";
+    q.options[0].description = Some(cost.into());
+    i.apply(card("local", vec![q], 600_000), 0.1);
+    settle(&mut i, 1.0);
+    let l = i.layout();
+    let get = |suffix: &str| l.items.iter().find(|it| it.id.ends_with(suffix)).unwrap();
+    let desc = get(".o0.desc");
+    let super::Content::Text { lines, .. } = &*desc.content else { panic!() };
+    assert_eq!(lines.join(" · "), cost);
+    assert!(desc.rect.max_y() <= get(".o0.row").rect.max_y());
+    assert!(desc.rect.max_y() < get(".o1.label").rect.y);
+    assert!(desc.rect.max_x() <= get(".o0.control").rect.x);
+}

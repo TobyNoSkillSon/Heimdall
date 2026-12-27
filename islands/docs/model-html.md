@@ -104,9 +104,9 @@ binding finds the newest one a run named (`stages::status_in`); the island agent
 [one-system.md](../../docs/one-system.md)). Keys, all optional:
 
 ```json
-{"kind": "climb", "updated": "2026-11-03T04:12:00+01:00", "now": "round 13 judging",
- "progress": {"done": 12, "total": 16, "unit": "rounds"},
- "target": {"value": 8.6, "label": "mean of both judges"},
+{"kind": "climb", "updated": "2026-11-03T03:58:00+01:00", "now": "round 12 judging",
+ "progress": {"done": 11, "total": 16, "unit": "rounds"},
+ "target": {"value": 8.5, "label": "mean of both judges"},
  "series": [{"name": "A", "unit": "score", "points": [2.23, 4.99]}, {"name": "B", "unit": "score", "points": [3.09, 5.5]}],
  "values": [{"label": "mean, round 11", "value": 6.09}],
  "items": [{"label": "Tool calls", "state": "pass"}],

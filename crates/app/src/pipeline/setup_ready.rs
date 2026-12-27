@@ -1,4 +1,4 @@
-//! Setup's Getting ready rows after the models (docs/setup.md, "Getting ready"; 5 Nov: Start waits until
+//! Setup's Getting ready rows after the models (docs/setup.md, "Getting ready"; Toby, 5 Nov 02:36: Start waits until
 //! everything is green): the voice, listening, the decider, This Mac's model when it is the agent, and the agent, each
 //! green, on its way, or red with why and its fix. The models' own rows are `model_store`'s. The same rows, models
 //! included, are kept in `<data>/setup/status.json` for `Heimdall setup --check` (setup_cli.rs): one set of checks.
@@ -78,10 +78,11 @@ fn problem(why: &str, fix: Option<ui::ReadyFix>) -> ui::ReadyState {
 }
 
 /// ---- t3native ---- Heimdall T3's agent row: its agent is the thread T3 Code runs, so the row is green once that relay
-/// acts (no model is asked a first question: Heimdall T3 has no model of its own); before, it waits for T3 Code's answer
+/// completes playback of an answer (no model is asked a first question: Heimdall T3 has no model of its own); before, it waits for T3 Code's answer
 /// or for the thread (integration review 21 Nov, F11).
-pub(crate) fn t3native_agent_row(covering: bool, t3_answered: bool) -> ui::ReadyRow {
-    let state = if covering { ui::ReadyState::Ready }
+pub(crate) fn t3native_agent_row(covering: bool, t3_answered: bool, replied: bool) -> ui::ReadyRow {
+    let state = if covering && replied { ui::ReadyState::Ready }
+        else if covering { working(ui::SetupReadiness::FIRST_REPLY) }
         else if t3_answered { working("Starting its thread in T3 Code\u{2026}") }
         else { problem("T3 Code isn\u{2019}t connected yet", Some(ui::ReadyFix::Step { title: "Connect\u{2026}".into(), step: ui::SetupStep::T3 })) };
     row("agent", "Agent", Some("T3 Code".into()), "sparkles", state)
@@ -225,7 +226,7 @@ pub(crate) fn capture_start(listening_on: bool, starting: bool, failure: Option<
 /// than waiting with a spinner forever.
 pub(crate) const MIC_SILENT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The microphone's row (5 Nov: the microphone is required): green once audio actually arrives from the
+/// The microphone's row (Toby, 5 Nov 04:11: the microphone is required): green once audio actually arrives from the
 /// input in use. No input at all, or one silent past `MIC_SILENT`, is red with Choose… (Setup's Microphone step).
 /// Where the microphone's capture is when no sound arrives yet (`microphone_row`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +260,9 @@ pub(crate) fn microphone_row(inputs: usize, name: Option<String>, hearing: bool,
 
 /// The decider's row: its download (from model_store), then its load and first answer.
 pub(crate) fn decider_row(phase: &decider::Phase, label: String, download: Option<&crate::model_store::Row>) -> ui::ReadyRow {
+    if crate::edition::PUBLIC && label == decide::precision::DeciderModel::V11.key().to_uppercase() {
+        return row("decider", "Decider", Some(label), "target", blocked("Unavailable in this build"));
+    }
     if let Some(d) = download.filter(|d| d.state != crate::model_store::State::Done) {
         let state = match &d.state {
             crate::model_store::State::Failed(why) => problem(&crate::model_store::short(why), Some(ui::ReadyFix::Action { title: "Retry".into(), action: Box::new(ui::UiAction::RetryModelDownloads) })),
@@ -277,7 +281,7 @@ pub(crate) fn decider_row(phase: &decider::Phase, label: String, download: Optio
     row("decider", "Decider", Some(label), "target", state)
 }
 
-/// System audio's row, when there is something to say (optional; listening runs on the microphone
+/// System audio's row, when there is something to say (Toby, 5 Nov 07:45: optional; listening runs on the microphone
 /// alone): its ask out or failed (`capture::tap_gate`), never holding Start. Before the ask, and once its taps run, none.
 /// Denied (read from its silent taps, VM run 5 Nov 08:36) is a row too, and so is a failed ask: "Off: not allowed",
 /// with Allow… (`UiAction::AskSystemAudio`: asks again, or opens its System Settings pane).
@@ -303,7 +307,10 @@ fn needs_memory() -> String { format!("Needs {} GB free memory", heimdall_archiv
 /// 05:43: a 16 GB Mac never ran it, yet its row was green), or nothing indexed yet.
 pub(crate) fn memory_row(downloaded: bool, search: crate::embeddings::Search, free: Option<u64>) -> Option<ui::ReadyRow> {
     use crate::embeddings::Search;
-    if !downloaded { return None; }
+    if !downloaded {
+        return Some(row("memory", "Archive search", None, "magnifyingglass",
+            ui::ReadyState::Optional { why: crate::embeddings::KEYWORD_ONLY.into(), fix: None }));
+    }
     let state = match search {
         Search::Running => ui::ReadyState::Ready,
         Search::NoMemory => ui::ReadyState::Optional { why: needs_memory(), fix: None },
@@ -338,7 +345,13 @@ impl Pipeline {
         let learnt = self.heimdall_voice.enrolled(&key, &heimdall_voice::recipe_for(&route));
         let learning = self.heimdall_voice.enrolling.as_deref() == Some(key.as_str());
         let waits = self.heimdall_voice.retry.contains_key(&key);
-        let preset = match &route { crate::speech_voice::Route::Phonon(p) => Some(p.clone()), _ => None };
+        let preset = match &route {
+            crate::speech_voice::Route::Phonon(p) => Some(p.clone()),
+            crate::speech_voice::Route::PokkaMini(v) => Some(format!("Pokka Mini · {v}")),
+            crate::speech_voice::Route::PokkaFull(v) => Some(format!("Pokka Full · {v}")),
+            crate::speech_voice::Route::None => Some("None (Silent)".into()),
+            _ => None,
+        };
         // The microphone first: listening needs it.
         let mics = &self.menu_lists.0;
         let inputs: Vec<&ui::Microphone> = mics.devices.iter().filter(|d| d.connected).collect();
@@ -354,15 +367,27 @@ impl Pipeline {
         let mic = microphone_access(microphone_row(inputs.len(), name, hearing, self.capture_since.map(|t| t.elapsed()), start), self.mic_denied);
         let mic_ready = mic.state == ui::ReadyState::Ready;
         rows.push(mic);
-        rows.push(if crate::edition::RELAY_ONLY && !crate::edition::PUBLIC { t3native_voice_row(self.settings.speak_replies) } else { voice_row(self.settings.speak_replies, preset.as_deref(), learnt, learning, waits) });
+        rows.push(if route == crate::speech_voice::Route::None {
+            ui::ReadyRow {
+                key: "voice".into(),
+                title: "Voice".into(),
+                detail: Some("None (Silent)".into()),
+                symbol: "speaker.slash.fill".into(),
+                state: ui::ReadyState::Ready,
+            }
+        } else if crate::edition::RELAY_ONLY && !crate::edition::PUBLIC {
+            t3native_voice_row(self.settings.speak_replies)
+        } else {
+            voice_row(self.settings.speak_replies, preset.as_deref(), learnt, learning, waits)
+        });
         let worker = self.live_worker.as_ref().is_some_and(|w| w.is_ready() && !w.is_finished());
         rows.push(listening_row(self.listen_models_ready(), self.settings.setup_requested, self.settings.paused, worker, mic_ready));
         let download = crate::model_store::global().and_then(|d| d.rows().into_iter().find(|r| r.id == crate::model_store::decider_group(self.settings.decider_precision)));
         rows.push(decider_row(&self.decider_phase, self.decider_pick().label(), download.as_ref()));
-        let memory_in = crate::model_store::global().is_some_and(|d| d.rows().iter().any(|r| r.id == crate::model_store::EMBEDDING && r.state == crate::model_store::State::Done));
+        let memory_in = crate::model_store::global().is_some_and(|d| d.ready(crate::model_store::EMBEDDING));
         let search = self._embeddings.as_ref().map_or(crate::embeddings::Search::NotYet, |j| j.search());
         let free = (memory_in && search == crate::embeddings::Search::NotYet).then(crate::diagnostics::available_memory_bytes).flatten();
-        rows.extend(memory_row(memory_in, search, free));
+        if crate::edition::PUBLIC || memory_in { rows.extend(memory_row(memory_in, search, free)); }
         rows.extend(system_audio_row(capture::system_audio(), self.system_audio_denied));
         let local = self.settings.agent_model.is_local() && !self.settings.agent_relay;
         let mut engine_waits = false;
@@ -373,7 +398,7 @@ impl Pipeline {
             rows.push(r);
         }
         let agent = if crate::edition::RELAY_ONLY {
-            t3native_agent_row(self.tools.emergency.covering_thread().is_some(), !self.tools.relay_catalog.lists().1.is_empty())
+            t3native_agent_row(self.tools.emergency.covering_thread().is_some(), !self.tools.relay_catalog.lists().1.is_empty(), self.tools.setup_reply().is_some())
         } else {
             agent_row(agent_target(&self.settings, &self.tools.relay_catalog.lists()), &self.agent_check, engine_waits)
         };
@@ -512,15 +537,21 @@ impl Pipeline {
                         self.tools.refresh_relay_catalog();
                     }
                 }
+                crate::setup_cli::Command::VerifyTurn { id } => {
+                    if let Err(e) = crate::setup_cli::send_verification(&self.tools, id) {
+                        crate::diagnostics::line("setup", &format!("verification turn refused: {e:#}"));
+                    }
+                    continue;
+                }
                 crate::setup_cli::Command::Wizard => self.ui(ui::UiUpdate::ShowSetup),
                 crate::setup_cli::Command::Arsenal if !ctx.arsenal_found => self.arsenal_after_install = true,
                 crate::setup_cli::Command::Provider { provider } if provider == "claude-code" && !ctx.t3_ready => self.t3_connect_after_install = true,
                 crate::setup_cli::Command::T3 { connect: true } if !ctx.t3_ready => self.t3_connect_after_install = true,
-                // Start only from a Getting ready that is all green, here and now (never a stale status file's word).
+                // Use the same startup conditions as the window, here and now (never a stale status file's word).
                 crate::setup_cli::Command::Finish => {
                     let models = crate::model_store::global().map(|d| crate::model_store::view(&d)).unwrap_or_default();
-                    if !(models.finished() && self.setup_readiness().ready()) {
-                        crate::diagnostics::line("setup", "Heimdall setup --finish refused: not every Getting ready row is green");
+                    if !(models.finished() && self.setup_readiness().can_start()) {
+                        crate::diagnostics::line("setup", "Heimdall setup --finish refused: required startup checks are incomplete");
                         continue;
                     }
                 }
@@ -546,6 +577,7 @@ impl Pipeline {
         let t3 = crate::setup_wizard::current_t3(ui::T3Install::Idle);
         let background = (!self.settings.background_model.is_none()).then(|| format!("{}/{}", self.settings.background_model.provider, self.settings.background_model.id));
         status.facts = crate::setup_cli::facts(agent, t3.ready() && t3.connect_allowed, !lists.0.is_empty(), background);
+        self.tools.write_setup_playback(&mut status.facts);
         if let Err(e) = status.save(&self.data) { crate::diagnostics::line("setup", &format!("status not written: {e:#}")); }
     }
 }
@@ -553,3 +585,14 @@ impl Pipeline {
 #[cfg(test)]
 #[path = "setup_ready_tests.rs"]
 mod tests;
+
+#[test]
+fn first_reply_allows_start_without_claiming_success() {
+    let mut readiness = ui::SetupReadiness::default();
+    assert!(!readiness.can_start());
+    readiness.rows.push(t3native_agent_row(true, true, false));
+    assert!(readiness.can_start());
+    assert!(!readiness.ready());
+    readiness.rows.push(t3native_agent_row(false, true, false));
+    assert!(!readiness.can_start());
+}

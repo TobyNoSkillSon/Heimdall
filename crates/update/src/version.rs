@@ -14,6 +14,10 @@ pub struct Version {
     pub build: Option<String>,
 }
 
+fn numeric(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl Version {
     pub fn parse(text: &str) -> Option<Version> {
         let mut s = text.trim();
@@ -31,7 +35,11 @@ impl Version {
         let mut prerelease = vec![];
         if let Some((head, tail)) = s.split_once('-') {
             prerelease = tail.split('.').map(str::to_owned).collect();
-            if prerelease.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+            if prerelease.iter().any(|p| {
+                p.is_empty()
+                    || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    || (p.len() > 1 && p.starts_with('0') && numeric(p))
+            }) {
                 return None;
             }
             s = head;
@@ -102,14 +110,26 @@ impl Ord for Version {
             if a == b {
                 continue;
             }
-            let numeric = |s: &str| s.chars().all(|c| c.is_ascii_digit()).then(|| s.parse::<u64>().ok()).flatten();
             return match (numeric(a), numeric(b)) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => a.cmp(b),
+                // Canonical decimal identifiers have no leading zeros or size limit.
+                (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => a.cmp(b),
             };
         }
         self.prerelease.len().cmp(&other.prerelease.len())
     }
+}
+
+#[test]
+fn prerelease_numbers_have_no_machine_word_limit() {
+    let v = |id: &str| Version::parse(&format!("1.0.0-alpha.{id}")).unwrap();
+    let small = v("99999999999999999999");
+    let large = v("100000000000000000000");
+    assert!(small < large);
+    assert!(large < v("100000000000000000001"));
+    assert!(large < v("0a"));
+    assert!(v("0") < small);
+    assert!(Version::parse("1.0.0-alpha.01").is_none());
 }

@@ -134,9 +134,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let old = d.path().join("old.html");
         std::fs::write(&old, "<h1>old</h1>").unwrap();
-        assert_eq!(output_page(&format!("User liked {}", old.display())), None);
+        assert_eq!(output_page(&format!("Toby liked {}", old.display())), None);
         assert_eq!(output_page("Template: /tmp/t.html\nWrite the page to /tmp/new.html"), Some("/tmp/new.html".into()));
-        assert_eq!(output_page("User wants /tmp/costs.html to show the totals first."), Some("/tmp/costs.html".into()));
+        assert_eq!(output_page("Toby wants /tmp/costs.html to show the totals first."), Some("/tmp/costs.html".into()));
         // An input first, an uncued page later: the uncued one.
         assert_eq!(output_page("Read /tmp/in.html.\n/tmp/costs.html needs the totals."), Some("/tmp/costs.html".into()));
     }

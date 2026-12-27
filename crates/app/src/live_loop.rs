@@ -209,8 +209,8 @@ pub(super) fn mic_config(app: &pipeline::Pipeline, archive_dir: PathBuf) -> capt
         microphones: Some(microphone_reports().0.clone()),
         recorded_apps: app.settings.recorded_app_keys(),
         playing_apps: Some(playing_reports().0.clone()),
-        // The public edition starts on macOS's default input (5 Nov).
-        system_default_input: crate::edition::PUBLIC,
+        // The public edition starts on macOS's default input (Toby, 5 Nov 04:11).
+        system_default_input: crate::edition::PUBLIC && app.mic_fallback.instead.is_none(),
     }
 }
 pub(super) fn apply_recorded_apps(app: &pipeline::Pipeline, capture: &Option<CaptureRun>, discovering: &Option<capture::Capture>) {
@@ -420,6 +420,8 @@ pub(super) fn live(
     let internal = app.internal_events();
     // Engine model downloads (pipeline/engine_models.rs): progress reaches the menu as it comes, not on the 2 s tick.
     let engine_downloads = app.engine_download_receiver();
+    #[cfg(all(feature = "public", target_os = "macos"))]
+    let mut next_camera_list = Instant::now();
     let mut last_tick = Instant::now();
     let mut screen_ladder = health::Ladder::new(Duration::from_secs(600));
     // Started: the install tool keeps an update from here (public edition from its bundle; a no-op otherwise).
@@ -465,6 +467,13 @@ pub(super) fn live(
                 // Camera and gaze (personal edition, night 1120): started, stopped and reported with Seeing.
                 #[cfg(all(feature = "camera", not(feature = "public")))]
                 crate::camera::tick(&mut app, &mut screens);
+                #[cfg(all(feature = "public", target_os = "macos"))]
+                if Instant::now() >= next_camera_list {
+                    next_camera_list = Instant::now() + Duration::from_secs(5);
+                    let choices = ui::camera_preferences();
+                    app.update_camera_choices(&choices);
+                    u.send(ui::UiUpdate::Cameras(choices));
+                }
                 app.health_tick(last_tick.elapsed(), &listen_tx);
                 last_tick = Instant::now();
                 // Queued heartbeats first: `select!` picks among ready channels at random (vella.rs).
@@ -500,7 +509,7 @@ pub(super) fn live(
                     }
                 }
                 // A failed capture start is tried again while Listening is on (bug note 2026-11-24T13-33-01: one failed
-                // restart left "input: none open" until the user toggled Listening).
+                // restart left "input: none open" until Toby toggled Listening).
                 if app.capture_retry_due(wants_listen && app.settings.setup_requested, capture.is_some() || app.capture_starting.is_some(), Instant::now()) {
                     crate::diagnostics::line("capture", "Starting capture again after a failed start");
                     if let Err(e) = CaptureRun::begin(&mut app, permissions) { app.fail(&format!("Capture: {e:#}")); }
@@ -598,7 +607,21 @@ pub(super) fn live(
                     apply_recorded_apps(&app,&capture,&discovering);
                     u.send(ui::UiUpdate::AppAudio(app.menu_apps(&heard)));
                 },
-                ui::UiAction::SetupAllowed=>{if let Err(e)=app.heimdall_intent_processed(){app.note_save_failure(&e);}},
+                ui::UiAction::SetupAllowed=>{
+                    if let Err(e)=app.heimdall_intent_processed(){app.note_save_failure(&e);}
+                    // When Microphone is granted individually (without clicking Allow All), leaving_permissions()
+                    // emits SetupAllowed without RequestSystemAudio; record setup_requested and start listening
+                    // so Step 13 (Getting Ready) never deadlocks on "Allow Heimdall first".
+                    let states = ui::permissions::status();
+                    if !app.settings.setup_requested && states.iter().any(|(k, s)| *k == ui::Permission::Microphone && *s == ui::PermissionState::Granted) {
+                        if let Err(e)=app.setup_requested(){app.note_save_failure(&e);}
+                        app.start_model_downloads();
+                        wants_listen = !app.settings.paused && app.listen_models_ready();
+                        permissions.observe(&states);
+                        if wants_listen {start_live(&mut app,&mut capture,&mut screens,&tx,&listen_tx,&mut worker_started,permissions)?;discovering.take();}
+                        else {start_unheard(&mut app,&mut screens,permissions);}
+                    }
+                },
                 ui::UiAction::RequestSystemAudio=>{
                     // This callback exists only after the setup Allow All button; its On intent was SetupAllowed.
                     // A failed save is noted and retried by the settings tick; it never ends the live loop.

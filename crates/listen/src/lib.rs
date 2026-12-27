@@ -3,6 +3,7 @@
 pub mod asr;
 #[cfg(target_os = "macos")]
 mod coreml;
+pub mod engine_pkg;
 mod engine;
 pub mod features;
 pub mod gpu_recovery;
@@ -16,6 +17,7 @@ pub mod timing;
 pub mod vocabulary;
 pub use asr::{Recognizer, Transcript, Word};
 pub use engine::*;
+pub use engine_pkg::BUILTIN_TRANSCRIPTION_ID;
 
 pub mod file;
 mod verification;

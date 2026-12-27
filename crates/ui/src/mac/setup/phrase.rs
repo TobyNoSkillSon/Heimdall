@@ -1,4 +1,4 @@
-//! Getting ready's last card: once every required row is green, the Start button gives way to the
+//! Getting ready's last card (Toby, 5 Nov 09:44): once every required row is green, the Start button gives way to the
 //! phrase the user says, "Heimdall, show me what you can do", with a small level indicator that moves only while
 //! sound comes in. Setup closes when the app hears it (`UiUpdate::SetupHeard`), and those words are the agent's first
 //! message. Nothing to click: after ~8 s of silence a short hint, and listening goes on. Only a microphone that has
@@ -54,7 +54,7 @@ pub(crate) fn card_shown(downloads: &ModelDownloads, readiness: &SetupReadiness)
     if super::start_allowed(downloads, readiness) { return true; }
     if mic_failure(readiness).is_none() { return false; }
     let rest = SetupReadiness { rows: readiness.rows.iter().filter(|r| r.key != "microphone" && r.key != "listening").cloned().collect() };
-    downloads.finished() && !rest.rows.is_empty() && rest.ready()
+    downloads.finished() && rest.can_start()
 }
 
 /// The card's state: a failed microphone first; then sound now; then the hint once silent long enough.
@@ -191,7 +191,7 @@ mod tests {
         ModelDownloads { rows: vec![ModelDownload { title: "Parakeet".into(), state: DownloadState::Done, total: 1, done: 1, ..Default::default() }] }
     }
 
-    /// The card stands in for Start once every row is green; silence hints after 8 s and listening
+    /// Toby, 5 Nov 09:44: the card stands in for Start once every row is green; silence hints after 8 s and listening
     /// goes on; only a failed microphone shows its reason, its fix and Start without speaking.
     #[test]
     fn wizard_the_phrase_card_waits_hears_hints_and_fails_only_for_a_dead_microphone() {

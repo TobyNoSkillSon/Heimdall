@@ -1,4 +1,4 @@
-//! Night1201 viewer check (bug note 2026-11-30T18-23-55; "No, it's not fucking open on my
+//! Night1201 viewer check (bug note 2026-11-30T18-23-55; Toby, 30 Nov 18:23: "No, it's not fucking open on my
 //! screen."): what `islands_view` writes opens the viewer, expanded, whatever the island was before. Offscreen: no
 //! window is ever ordered in.
 //!   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --render-view-check <out dir>
@@ -83,10 +83,10 @@ pub fn run(out: &str) {
     let _ = std::fs::remove_dir_all(Paths::root().join("viewer-loaded"));
     let files = Paths::root().join("view-check");
     let _ = std::fs::create_dir_all(&files);
-    let cv = files.join("Fabrikam CV.md");
+    let cv = files.join("Trichopartner CV.md");
     let apps = files.join("Applications.md");
-    let _ = std::fs::write(&cv, "# Fabrikam CV\n\nToby NoSkillSon\n\n## Experience\n\n- Built Heimdall, a voice assistant for the Mac.\n- Built Arsenal, local models on Apple silicon.\n");
-    let _ = std::fs::write(&apps, "# Applications\n\n| Company | Sent | State |\n|---|---|---|\n| Fabrikam | 30 Nov | waiting |\n");
+    let _ = std::fs::write(&cv, "# Trichopartner CV\n\nToby NoSkillSon\n\n## Experience\n\n- Built Heimdall, a voice assistant for the Mac.\n- Built Arsenal, local models on Apple silicon.\n");
+    let _ = std::fs::write(&apps, "# Applications\n\n| Company | Sent | State |\n|---|---|---|\n| Trichopartner | 30 Nov | waiting |\n");
     let (cv, apps) = (cv.to_string_lossy().into_owned(), apps.to_string_lossy().into_owned());
     // His 18:23 column: job pills on the right, and an Applications viewer already there, closed.
     for (k, t) in ["Job hunt", "Heimdall T3 install", "Persona fidelity", "Islands rework", "Night pass", "Arsenal site", "Vella build", "Mail tidy"].iter().enumerate() {
@@ -98,28 +98,28 @@ pub fn run(out: &str) {
     let (c, r1, cv1, apps1) = (check.clone(), r.clone(), cv.clone(), apps.clone());
     sys::after(1.5, move || {
         r1.shot("0-before", None, Some(screen()));
-        view("view-Fabrikam-CV.md", &cv1, "Fabrikam CV");
+        view("view-Trichopartner-CV.md", &cv1, "Trichopartner CV");
         let (c, r1) = (c.clone(), r1.clone());
         sys::after(2.0, move || {
-            c.viewer("new file", "view-Fabrikam-CV.md");
+            c.viewer("new file", "view-Trichopartner-CV.md");
             r1.shot("1-new-file", None, Some(screen()));
             view("view-Applications.md", &apps1, "Applications");
             let (c, r1) = (c.clone(), r1.clone());
             sys::after(2.0, move || {
                 c.viewer("closed island", "view-Applications.md");
                 r1.shot("2-closed-island", None, Some(screen()));
-                IslandFile::patch("view-Fabrikam-CV.md", |o| {
+                IslandFile::patch("view-Trichopartner-CV.md", |o| {
                     o.insert("expanded".into(), Value::Bool(false));
                 });
                 let _ = Visibility::set_hidden(true);
                 let (c, r1) = (c.clone(), r1.clone());
                 sys::after(1.5, move || {
-                    let closed = app().ctl("view-Fabrikam-CV.md").is_some_and(|v| !v.expanded());
+                    let closed = app().ctl("view-Trichopartner-CV.md").is_some_and(|v| !v.expanded());
                     c.say(closed && app().hidden(), "setup: the CV viewer closed and every island hidden".into());
-                    view("view-Fabrikam-CV.md", &cv1, "Fabrikam CV");
+                    view("view-Trichopartner-CV.md", &cv1, "Trichopartner CV");
                     let (c, r1) = (c.clone(), r1.clone());
                     sys::after(2.0, move || {
-                        c.viewer("closed while every island is hidden", "view-Fabrikam-CV.md");
+                        c.viewer("closed while every island is hidden", "view-Trichopartner-CV.md");
                         r1.shot("3-closed-while-hidden", None, Some(screen()));
                         let _ = Visibility::set_hidden(false);
                         view("view-Applications.md", &apps, "Applications");

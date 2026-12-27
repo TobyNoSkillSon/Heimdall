@@ -1,17 +1,22 @@
 //! Voices that stream PCM at their own sample rate and have no speed control Heimdall uses: Phonon S (local) and
 //! ElevenLabs (API). `stream_line` says a line through one of them sentence by sentence, the way Jarvis's lines reach
 //! playback: each sentence announced as it starts (`SpeechPacket::Sentence`, the island's text), its audio resampled
-//! to 44.1 kHz (playback takes one rate per stream, from its first chunk) and time-stretched to the user's speed with the
+//! to 44.1 kHz (playback takes one rate per stream, from its first chunk) and time-stretched to Toby's speed with the
 //! same pitch-keeping WSOLA as Jarvis, chunk by chunk as it arrives.
 use anyhow::{Result, ensure};
 
 use crate::{Audio, SpeechPacket};
 
-/// The rate every voice reaches playback at (Supertonic and Jarvis are native 44.1 kHz).
+/// The rate every voice reaches playback at (Jarvis is native 44.1 kHz).
 pub const PLAYBACK_RATE: u32 = 44_100;
 
 /// A voice that streams one sentence of PCM at natural speed.
 pub trait StreamingVoice: Send {
+    /// Normalize one sentence before `stream_sentence`. Legacy voices strip pause punctuation;
+    /// Jarvis Mini overrides this with `drama3::normalize_mini` to preserve natural pauses.
+    fn normalize(&self, sentence: &str) -> String {
+        crate::drama3::normalize(sentence)
+    }
     /// Say `text` (one sentence, plain), calling `emit(samples, sample_rate)` for each chunk as it is made. Returns
     /// early with an error when `cancel` turns true.
     fn stream_sentence(&mut self, text: &str, cancel: &dyn Fn() -> bool, emit: &mut dyn FnMut(&[f32], u32) -> Result<()>) -> Result<()>;
@@ -66,7 +71,7 @@ pub fn stream_line(voice: &mut dyn StreamingVoice, written: &str, rate: f32, can
     let started = std::time::Instant::now();
     for sentence in crate::drama3::display_sentences(written) {
         ensure!(!cancel(), "speech interrupted");
-        let plain = crate::drama3::normalize(&sentence);
+        let plain = voice.normalize(&sentence);
         if plain.is_empty() {
             continue;
         }

@@ -13,7 +13,7 @@ use heimdall_archive::input::Window;
 use objc2::{msg_send, rc::Retained, runtime::{AnyObject, ProtocolObject}};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
 use objc2_core_graphics::*;
-use objc2_foundation::{NSNotification, NSObjectProtocol, NSPoint, NSString};
+use objc2_foundation::{ns_string, NSNotification, NSObjectProtocol, NSPoint, NSString};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -156,41 +156,102 @@ impl MacProbe {
             .or_insert_with(|| NSRunningApplication::runningApplicationWithProcessIdentifier(pid).and_then(|a| a.bundleIdentifier()).map(|s| s.to_string()))
             .clone()
     }
-    /// Every on-screen window front to back as (owner pid, layer, alpha, window number, title, frame).
-    fn windows(&self) -> Vec<(i32, i32, f64, Option<u32>, String, Option<[f64; 4]>)> {
-        let mut out = vec![];
+    /// Frontmost visible, non-excluded window containing `(x, y)` without materializing the full window list or
+    /// allocating per-window `NSString` keys.
+    fn find_window_under(&self, x: f64, y: f64, own: i32) -> Option<(i32, Option<u32>, String, Option<[f64; 4]>)> {
         #[allow(unused_unsafe)]
-        let Some(windows) = (unsafe { CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements, 0) }) else {
-            return out;
-        };
+        let windows = unsafe {
+            CGWindowListCopyWindowInfo(
+                CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+                0,
+            )
+        }?;
         #[allow(unused_unsafe)]
         let count = unsafe { windows.count() };
         for i in 0..count {
-            // SAFETY: CGWindowList's entries are dictionaries; read by key only.
+            // SAFETY: CGWindowList's entries are dictionaries; read by static key only.
             unsafe {
                 let dict = &*(windows.value_at_index(i) as *const AnyObject);
-                let owner = number(dict, "kCGWindowOwnerPID").map_or(-1, |n| n as i32);
-                let layer = number(dict, "kCGWindowLayer").map_or(-1, |n| n as i32);
-                let alpha = number(dict, "kCGWindowAlpha").unwrap_or(1.);
-                let id = number(dict, "kCGWindowNumber").map(|n| n as u32);
-                let name: Option<Retained<NSString>> = msg_send![dict, objectForKey: &*NSString::from_str("kCGWindowName")];
-                let bounds: Option<Retained<AnyObject>> = msg_send![dict, objectForKey: &*NSString::from_str("kCGWindowBounds")];
-                let frame = bounds.and_then(|b| Some([number(&b, "X")?, number(&b, "Y")?, number(&b, "Width")?, number(&b, "Height")?]));
-                out.push((owner, layer, alpha, id, name.map(|s| s.to_string()).unwrap_or_default(), frame));
+                let alpha = number_key(dict, ns_string!("kCGWindowAlpha")).unwrap_or(1.);
+                if alpha <= 0. {
+                    continue;
+                }
+                let frame = bounds_frame(dict);
+                if !contains(&frame, x, y) {
+                    continue;
+                }
+                let owner = number_key(dict, ns_string!("kCGWindowOwnerPID")).map_or(-1, |n| n as i32);
+                let title = window_title(dict);
+                if crate::is_excluded_window(Some(owner), own, Some(title.as_str())) {
+                    continue;
+                }
+                let id = number_key(dict, ns_string!("kCGWindowNumber")).map(|n| n as u32);
+                return Some((owner, id, title, frame));
             }
         }
-        out
+        None
+    }
+    /// Frontmost normal-layer, non-excluded window of `pid` without materializing non-matching windows or allocating
+    /// per-window `NSString` keys.
+    fn find_active_window(&self, pid: i32, own: i32) -> Option<(Option<u32>, String, Option<[f64; 4]>)> {
+        #[allow(unused_unsafe)]
+        let windows = unsafe {
+            CGWindowListCopyWindowInfo(
+                CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+                0,
+            )
+        }?;
+        #[allow(unused_unsafe)]
+        let count = unsafe { windows.count() };
+        for i in 0..count {
+            // SAFETY: CGWindowList's entries are dictionaries; read by static key only.
+            unsafe {
+                let dict = &*(windows.value_at_index(i) as *const AnyObject);
+                let owner = number_key(dict, ns_string!("kCGWindowOwnerPID")).map_or(-1, |n| n as i32);
+                if owner != pid {
+                    continue;
+                }
+                let layer = number_key(dict, ns_string!("kCGWindowLayer")).map_or(-1, |n| n as i32);
+                if layer != 0 {
+                    continue;
+                }
+                let title = window_title(dict);
+                if crate::is_excluded_window(Some(owner), own, Some(title.as_str())) {
+                    continue;
+                }
+                let id = number_key(dict, ns_string!("kCGWindowNumber")).map(|n| n as u32);
+                let frame = bounds_frame(dict);
+                return Some((id, title, frame));
+            }
+        }
+        None
     }
 }
 /// The frontmost normal-layer window of `pid` in `windows` (front to back), skipping Heimdall's own windows that are
 /// never captured (`is_excluded_window`), as `under` does (review 19 Nov, S4).
+#[cfg(test)]
 fn front_window(windows: Vec<(i32, i32, f64, Option<u32>, String, Option<[f64; 4]>)>, pid: i32, own: i32) -> Option<(i32, i32, f64, Option<u32>, String, Option<[f64; 4]>)> {
     windows.into_iter().find(|(owner, layer, _, _, title, _)| *owner == pid && *layer == 0 && !crate::is_excluded_window(Some(*owner), own, Some(title.as_str())))
 }
-/// A dictionary's number by key.
-unsafe fn number(dict: &AnyObject, key: &str) -> Option<f64> {
-    let n: Option<Retained<AnyObject>> = msg_send![dict, objectForKey: &*NSString::from_str(key)];
+/// A dictionary's number by a static Objective-C key (zero per-lookup `NSString` allocation).
+unsafe fn number_key(dict: &AnyObject, key: &NSString) -> Option<f64> {
+    let n: Option<Retained<AnyObject>> = msg_send![dict, objectForKey: key];
     n.map(|n| msg_send![&*n, doubleValue])
+}
+unsafe fn bounds_frame(dict: &AnyObject) -> Option<[f64; 4]> {
+    let bounds: Option<Retained<AnyObject>> = msg_send![dict, objectForKey: ns_string!("kCGWindowBounds")];
+    bounds.and_then(|b| {
+        Some([
+            number_key(&b, ns_string!("X"))?,
+            number_key(&b, ns_string!("Y"))?,
+            number_key(&b, ns_string!("Width"))?,
+            number_key(&b, ns_string!("Height"))?,
+        ])
+    })
+}
+unsafe fn window_title(dict: &AnyObject) -> String {
+    let name: Option<Retained<NSString>> = msg_send![dict, objectForKey: ns_string!("kCGWindowName")];
+    name.map(|s| s.to_string()).unwrap_or_default()
 }
 fn contains(frame: &Option<[f64; 4]>, x: f64, y: f64) -> bool {
     frame.is_some_and(|[fx, fy, w, h]| x >= fx && x < fx + w && y >= fy && y < fy + h)
@@ -205,10 +266,7 @@ impl Probe for MacProbe {
     fn under(&mut self, x: f64, y: f64) -> Option<Window> {
         objc2::rc::autoreleasepool(|_| {
             let own = std::process::id() as i32;
-            let hit = self.windows().into_iter().find(|(owner, _, alpha, _, title, frame)| {
-                *alpha > 0. && contains(frame, x, y) && !crate::is_excluded_window(Some(*owner), own, Some(title.as_str()))
-            })?;
-            let (owner, _, _, window_id, title, frame) = hit;
+            let (owner, window_id, title, frame) = self.find_window_under(x, y, own)?;
             Some(Window { app: self.bundle(owner), window_id, title, frame })
         })
     }
@@ -218,9 +276,9 @@ impl Probe for MacProbe {
             let pid = app.processIdentifier();
             let bundle = app.bundleIdentifier().map(|s| s.to_string());
             self.bundles.insert(pid, bundle.clone());
-            let front = front_window(self.windows(), pid, std::process::id() as i32);
+            let front = self.find_active_window(pid, std::process::id() as i32);
             Some(match front {
-                Some((_, _, _, window_id, title, frame)) => Window { app: bundle, window_id, title, frame },
+                Some((window_id, title, frame)) => Window { app: bundle, window_id, title, frame },
                 None => Window { app: bundle, ..Default::default() },
             })
         })
@@ -320,6 +378,16 @@ mod tests {
         assert_eq!(front_window(windows.clone(), 9, 7).map(|w| w.3), Some(Some(3)));
         let other = vec![(9, 0, 1., Some(4), island, None)];
         assert_eq!(front_window(other, 9, 7).map(|w| w.3), Some(Some(4)), "another app's window with the title is kept");
+    }
+
+    #[test]
+    fn contains_respects_half_open_window_bounds() {
+        let frame = Some([10., 20., 100., 50.]);
+        assert!(contains(&frame, 10., 20.));
+        assert!(contains(&frame, 109.9, 69.9));
+        assert!(!contains(&frame, 110., 20.));
+        assert!(!contains(&frame, 10., 70.));
+        assert!(!contains(&None, 10., 20.));
     }
 
     struct Fixed;

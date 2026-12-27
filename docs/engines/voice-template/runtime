@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+"""Deterministic protocol demonstration. No network, downloads or model load."""
+import base64
+import json
+import math
+import struct
+import sys
+
+with open("wave.json", encoding="utf-8") as file:
+    frequencies = json.load(file)
+
+
+def reply(kind, **data):
+    print(json.dumps(dict(v=1, id=frame["id"], type=kind, data=data)), flush=True)
+
+
+default = "Low"
+for line in sys.stdin:
+    frame = json.loads(line)
+    data = frame["data"]
+    if frame["type"] == "hello" and data["capability"] == "speech":
+        default = data.get("defaults", {}).get("speaker", "Low")
+        reply("ready", capability="speech")
+    elif frame["type"] == "request":
+        name = data.get("voice", {}).get("preset") or default
+        if name not in frequencies:
+            reply("error", code="unknown_speaker", message="Unknown speaker")
+            continue
+        # The fixture generates native mono s16LE directly. Keep each sample exact.
+        pcm = b"".join(struct.pack("<h", round(1600 * math.sin(math.tau * frequencies[name] * i / 24000)))
+                       for i in range(4800))
+        reply("result", pcm_b64=base64.b64encode(pcm).decode("ascii"),
+              channels=1, sample_rate=24000, encoding="pcm_s16le")
+    elif frame["type"] == "cancel":
+        reply("error", code="cancelled", message="cancelled")
+    else:
+        reply("error", code="unsupported", message="Unsupported request")

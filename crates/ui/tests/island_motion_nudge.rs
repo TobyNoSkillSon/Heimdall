@@ -1,4 +1,4 @@
-//! The nudge pill's landing jiggle (night 1022) is intended (the user's call, 27 Oct: keep it): the motion judge played
+//! The nudge pill's landing jiggle (night 1022) is intended (Toby's call, 27 Oct: keep it): the motion judge played
 //! both nudge cards and failed them for "the drawn width reverses 5 times in one motion". It now leaves the jiggle's
 //! own frames out of the reversal count; the spring's overshoot around it still counts.
 

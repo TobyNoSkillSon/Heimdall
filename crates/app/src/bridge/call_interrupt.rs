@@ -1,16 +1,17 @@
-//! Who on a call may stop Heimdall's speech: only the user and the guest the user listens to can interrupt it (2026:
-//! with a guest listened to, any other voice on the call stopped Heimdall; narrowed later: a voice the speaker tracker
-//! does not name as the listened guest never stops it).
+//! Who on a call may stop Heimdall's speech (Toby, 13 Nov 2026: "only you and the listened-to guest can interrupt
+//! me"; restored night 1128, bug note 2026-11-28T05-39-06 item 1; narrowed night 1130, bug note 2026-11-29T08-17-16,
+//! Toby 29 Nov 08:17: "It should only go to the decider when it identifies that this is Toby's voice, or a voice of
+//! someone who I'm supposed to listen to… Anything else doesn't interrupt you and doesn't stop you").
 //!
 //! - **Nobody listened to** (no guest has `listen_to` on): no call voice stops Heimdall (bridge/speech.rs).
 //! - **Listening mode on**: a call voice stops Heimdall only when the speaker tracker (Nemotron's live tracks, already
 //!   running for the call, `speakers_runtime.rs`) puts a listened guest's track in it. A voice the tracker has not named
 //!   yet ("Speaker 2", "Unknown", a coded voice first heard in this call), every other track (another named guest, a
-//!   coded voice, the user's or Heimdall's voice coming back through a guest's open speakers), sound with no track at all
+//!   coded voice, Toby's or Heimdall's voice coming back through a guest's open speakers), sound with no track at all
 //!   (noise), no tracker and no verdict at all leave Heimdall talking: unidentified is not listened to. The verdict is
 //!   asked again while the voice lasts, so the listened guest's track arriving late still cuts.
 //! - A cut stops what plays and what is queued; nothing is held or replayed later (night 1127: calls hold nothing).
-//! - The user's own microphone is not on this path: his verified voice stops Heimdall as before (pipeline/barge_in.rs), and
+//! - Toby's own microphone is not on this path: his verified voice stops Heimdall as before (pipeline/barge_in.rs), and
 //!   so does a listened person in the room heard on it (night 1128, `heimdall_voice::barge_verdict_at`).
 //!
 //! The pipeline judges each open call voice whenever the tracker's live segments change (`judge`, stored with
@@ -97,16 +98,16 @@ mod tests {
     }
     fn names(track: i32) -> Option<String> {
         match track {
-            0 => Some("Alex".into()),
-            1 => Some("Robin".into()),
+            0 => Some("Kanan".into()),
+            1 => Some("Angel".into()),
             2 => Some("Speaker 2".into()),
             3 => Some("Speaker Fri 13 Nov 11h #4".into()),
             4 => Some("Heimdall".into()),
             _ => None,
         }
     }
-    fn alex() -> BTreeSet<String> {
-        ["Alex".to_string()].into()
+    fn kanan() -> BTreeSet<String> {
+        ["Kanan".to_string()].into()
     }
 
     #[test]
@@ -114,46 +115,46 @@ mod tests {
         for l in [None, Some(""), Some("Unknown"), Some("Speaker ?"), Some("Speaker 3"), Some("Speaker 12")] {
             assert!(unlabelled(l), "{l:?}");
         }
-        for l in ["Alex", "Speaker Fri 23 Oct 21h #3", "Speaker x", "Heimdall", "User"] {
+        for l in ["Kanan", "Speaker Fri 23 Oct 21h #3", "Speaker x", "Heimdall", "User"] {
             assert!(!unlabelled(Some(l)), "{l}");
         }
     }
 
     #[test]
     fn the_listened_guest_may_interrupt() {
-        let v = judge(10., 10.5, &[seg(0, 10.05, 10.4)], names, &alex());
-        assert_eq!(v, CallVoiceWho::MayInterrupt("Alex".into()));
+        let v = judge(10., 10.5, &[seg(0, 10.05, 10.4)], names, &kanan());
+        assert_eq!(v, CallVoiceWho::MayInterrupt("Kanan".into()));
     }
 
     #[test]
     fn another_named_guest_does_not() {
-        assert_eq!(judge(10., 10.4, &[seg(1, 10., 10.4)], names, &alex()), CallVoiceWho::Pending, "not decided before DECIDE_AFTER");
-        assert_eq!(judge(10., 10.7, &[seg(1, 10., 10.7)], names, &alex()), CallVoiceWho::Bystander("Robin".into()));
+        assert_eq!(judge(10., 10.4, &[seg(1, 10., 10.4)], names, &kanan()), CallVoiceWho::Pending, "not decided before DECIDE_AFTER");
+        assert_eq!(judge(10., 10.7, &[seg(1, 10., 10.7)], names, &kanan()), CallVoiceWho::Bystander("Angel".into()));
         // A coded voice matched no name; Heimdall's own voice back through a guest's speakers is never a guest.
-        assert_eq!(judge(10., 10.7, &[seg(3, 10., 10.7), seg(4, 10.1, 10.6)], names, &alex()),
+        assert_eq!(judge(10., 10.7, &[seg(3, 10., 10.7), seg(4, 10.1, 10.6)], names, &kanan()),
             CallVoiceWho::Bystander("Speaker Fri 13 Nov 11h #4, Heimdall".into()));
     }
 
     #[test]
     fn noise_with_no_track_does_not() {
-        assert_eq!(judge(10., 10.3, &[], names, &alex()), CallVoiceWho::Pending);
-        assert_eq!(judge(10., 10.7, &[], names, &alex()), CallVoiceWho::Bystander(NOISE.into()));
+        assert_eq!(judge(10., 10.3, &[], names, &kanan()), CallVoiceWho::Pending);
+        assert_eq!(judge(10., 10.7, &[], names, &kanan()), CallVoiceWho::Bystander(NOISE.into()));
     }
 
     /// Night 1130 (bug note 2026-11-29T08-17-16): a voice the tracker has not named is not the listened guest, so it
     /// never stops Heimdall; the listened guest named later in the same voice still does.
     #[test]
     fn an_unlabelled_voice_does_not_interrupt() {
-        assert_eq!(judge(10., 10.4, &[seg(2, 10., 10.4)], names, &alex()), CallVoiceWho::Pending);
-        assert_eq!(judge(10., 10.7, &[seg(2, 10., 10.7)], names, &alex()), CallVoiceWho::Bystander(UNLABELLED.into()));
-        assert_eq!(judge(10., 10.7, &[seg(7, 10., 10.7)], names, &alex()), CallVoiceWho::Bystander(UNLABELLED.into()), "a track with no label at all");
-        assert_eq!(judge(10., 11.5, &[seg(2, 10., 11.5), seg(0, 10.9, 11.5)], names, &alex()), CallVoiceWho::MayInterrupt("Alex".into()));
+        assert_eq!(judge(10., 10.4, &[seg(2, 10., 10.4)], names, &kanan()), CallVoiceWho::Pending);
+        assert_eq!(judge(10., 10.7, &[seg(2, 10., 10.7)], names, &kanan()), CallVoiceWho::Bystander(UNLABELLED.into()));
+        assert_eq!(judge(10., 10.7, &[seg(7, 10., 10.7)], names, &kanan()), CallVoiceWho::Bystander(UNLABELLED.into()), "a track with no label at all");
+        assert_eq!(judge(10., 11.5, &[seg(2, 10., 11.5), seg(0, 10.9, 11.5)], names, &kanan()), CallVoiceWho::MayInterrupt("Kanan".into()));
     }
 
     #[test]
     fn the_listened_guest_over_someone_else_still_interrupts() {
-        let v = judge(10., 12., &[seg(1, 10., 12.), seg(0, 11.2, 12.)], names, &alex());
-        assert_eq!(v, CallVoiceWho::MayInterrupt("Alex".into()));
+        let v = judge(10., 12., &[seg(1, 10., 12.), seg(0, 11.2, 12.)], names, &kanan());
+        assert_eq!(v, CallVoiceWho::MayInterrupt("Kanan".into()));
     }
 
     /// The decision delay on recorded, labelled speech (brief 13 Nov: measure it). `ami-live-timeline.json` holds
@@ -241,8 +242,8 @@ mod tests {
 
     #[test]
     fn a_previous_speakers_tail_or_a_blip_does_not_count() {
-        // Alex's segment ends 0.1 s into Robin's voice; a 0.1 s blip of Alex later.
-        let v = judge(10., 11., &[seg(0, 9., 10.1), seg(1, 10., 11.), seg(0, 10.5, 10.6)], names, &alex());
-        assert_eq!(v, CallVoiceWho::Bystander("Robin".into()));
+        // Kanan's segment ends 0.1 s into Angel's voice; a 0.1 s blip of Kanan later.
+        let v = judge(10., 11., &[seg(0, 9., 10.1), seg(1, 10., 11.), seg(0, 10.5, 10.6)], names, &kanan());
+        assert_eq!(v, CallVoiceWho::Bystander("Angel".into()));
     }
 }

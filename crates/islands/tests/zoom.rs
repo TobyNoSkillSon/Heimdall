@@ -311,7 +311,7 @@ fn a_picture_loads_at_its_own_size_within_a_cap() {
     assert_eq!(zoom::picture_load_side(0.0, 10.0), 2400);
 }
 
-// A character sheet in the viewer was too small; zoom in like a browser.
+// Toby, 24 Nov 00:27: a character sheet in the viewer was too small; zoom in like a browser.
 
 #[test]
 fn a_big_picture_zooms_to_sixteen_times_its_own_pixels() {
@@ -386,7 +386,7 @@ fn a_zoom_keeps_the_point_under_the_pointer() {
     assert_eq!(zoom::anchored_origin((5.0, 5.0), (1.0, 1.0), 0.0, 2.0), (5.0, 5.0));
 }
 
-// "zoom in and zoom out by moving my fingers on the trackpad ... as much as I want".
+// Toby, 24 Nov 00:51: "zoom in and zoom out by moving my fingers on the trackpad ... as much as I want".
 
 #[test]
 fn a_pinch_step_follows_the_fingers_within_the_range() {

@@ -1,8 +1,8 @@
-//! When a running job should end (bug note 2026-12-07T14-32-33; "can you do a little bit more
+//! When a running job should end (bug note 2026-12-07T14-32-33; Toby, 7 Dec 14:31: "can you do a little bit more
 //! research and prediction, like when would the islands report be done"). A bound job island carries `eta` (epoch
 //! seconds) and `etaBasis` while it runs, from one of three bases, the strongest first:
 //!
-//! 1. `progress`: a measured share moving at a measured rate: a ModelLab run's steps over its own clock, or the
+//! 1. `progress`: a measured share moving at a measured rate: a TrainingLab run's steps over its own clock, or the
 //!    agent's own counts ("step 2,711 of 4,066", "shard 3 of 8") seen at two moments at least `MIN_SPAN_S` apart.
 //! 2. `stated`: the agent's own estimate in its latest message that gives one ("about 5.5 hours", "~20 min left",
 //!    "should finish around 15:40"), counted from when it said it.
@@ -55,7 +55,7 @@ pub fn round(at: f64, now: f64) -> f64 {
     (at / step).round() * step
 }
 
-/// A ModelLab run's end from its own clock: steps done over the time since it started, while it is live.
+/// A TrainingLab run's end from its own clock: steps done over the time since it started, while it is live.
 pub fn train_end(t: &super::train::Train) -> Option<f64> {
     if t.status != Some(super::train::Status::Live) { return None }
     let (step, total) = (t.step? as f64, t.total? as f64);
@@ -158,7 +158,7 @@ fn duration(w: &[String], i: usize) -> Option<(f64, usize)> {
     Some((n * u + extra, 1))
 }
 
-/// A clock time at word `i` ("15:40", "15:40.", "3:05pm" is not used: the user's clock is 24-hour): (hour, minute).
+/// A clock time at word `i` ("15:40", "15:40.", "3:05pm" is not used: Toby's clock is 24-hour): (hour, minute).
 fn clock(w: &str) -> Option<(u32, u32)> {
     let t = w.trim_start_matches('~').trim_end_matches(|c: char| !c.is_ascii_digit());
     let (h, m) = t.split_once(':')?;

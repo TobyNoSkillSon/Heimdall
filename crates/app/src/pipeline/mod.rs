@@ -1,6 +1,7 @@
 mod barge_in;
 pub(crate) mod heimdall_voice;
 mod mic_voice;
+mod mic_label;
 mod resilience;
 // Bug note 2026-11-24T13-33-01: a picked mic that delivers nothing, or a failed capture start, falls back.
 pub(crate) mod mic_fallback;
@@ -38,7 +39,6 @@ mod voice_names;
 pub(crate) use voice_names::latest_unnamed as latest_unnamed_for_tests;
 /// `name_voice`'s `voice` words for the unnamed voice that spoke last (voice_names.rs).
 pub(crate) const LATEST_VOICE: &[&str] = &["latest", "last", "most recent"];
-mod suggest;
 mod hotkeys;
 mod listen_to;
 mod room_voice;
@@ -49,7 +49,7 @@ mod phone_wins;
 mod playback;
 // ---- echo (night 1127, bug note 2026-11-27T19-36-02): the Mac's output heard on a microphone, by its sound ----
 mod playback_echo;
-// Drops onto the notch: held for the user's words or sent alone (24 Oct).
+// Drops onto the notch: held for Toby's words or sent alone (24 Oct).
 pub(crate) mod drops;
 pub(crate) mod output_route;
 pub(crate) mod echo_guard;
@@ -63,7 +63,7 @@ pub(crate) mod setup_ready;
 use self::commands::*;
 
 /// The spoken commands, matched in partials, window decodes and finals: Decider V5's two screen commands, each
-/// confirmed with the question it was trained on (`decide::CommandSelection::check_question`). 
+/// confirmed with the question it was trained on (`decide::CommandSelection::check_question`). Toby, 28 Oct 20:57:
 /// the decider only confirms "look at this" and "take a screenshot". Cancel-task and the "stop completely" family
 /// were removed (20:55: "cancel the task" said while discussing commands cancelled the agent's task); other screen
 /// aliases (`screen::SCREEN_PHRASES`) reach the agent as ordinary speech.
@@ -112,6 +112,7 @@ struct Utterance {
     images: Vec<agent::protocol::Attachment>,
 }
 struct AgentFinal {
+    mic_decision: Option<Arc<()>>,
     audio_error:Option<String>,
     observation: agent::protocol::Observation,
     source: String,
@@ -127,6 +128,14 @@ struct AgentFinal {
     forced: bool,
     end_of_turn_probability: f32,
 }
+/// Each source's audio ring keeps its newest 30 s in memory.
+const RING_SAMPLES: usize = 480_000;
+/// The microphones his print judges (the Mac's primary one and his phone's, mic_voice.rs `voice_judged`) keep 90 s
+/// (live 14 Dec 23:48:07: a 44 s Shure line held only in its last 30 s; 15 Dec: a 69.2 s line whose first 20 words had
+/// left a 60 s ring before its final). A line with any judged word older than this is never his on what is left
+/// (mic_voice.rs `unheld`). Memory only, 5.8 MB each: a final's audio sent and archived stays its last 30 s
+/// (utterances.rs), and the echo comparison its last 30 s (playback_echo.rs).
+const VOICE_RING_SAMPLES: usize = 1_440_000;
 #[derive(Clone)]
 struct AudioRing {
     start: u64,
@@ -136,7 +145,12 @@ impl AudioRing {
     fn end(&self) -> u64 {
         self.start + self.samples.len() as u64 * 62500
     }
+    #[cfg(test)]
     fn push(&mut self, ns: u64, a: &[f32]) {
+        self.push_with_limit(ns, a, RING_SAMPLES);
+    }
+    /// Appends `a` at `ns`, keeping the newest `keep` samples (`RING_SAMPLES`, or `VOICE_RING_SAMPLES`).
+    fn push_with_limit(&mut self, ns: u64, a: &[f32], keep: usize) {
         let expected = self.start + self.samples.len() as u64 * 62500;
         if expected.abs_diff(ns) > 125000 {
             self.samples.clear();
@@ -147,7 +161,7 @@ impl AudioRing {
             self.start = self.start.saturating_sub(expected - ns);
         }
         self.samples.extend(a);
-        let n = self.samples.len().saturating_sub(480000);
+        let n = self.samples.len().saturating_sub(keep);
         self.samples.drain(..n);
         self.start += n as u64 * 62500;
     }
@@ -240,6 +254,7 @@ pub struct Pipeline {
     engine: Option<ListenEngine<listen::asr::Parakeet>>,
     live_worker: Option<Arc<listen::ListenWorker>>,
     live_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    live_send_gate: Arc<std::sync::Mutex<Option<ListenEvent>>>,
     /// Listening was turned on at this time and the island waits for "Listening" (models loaded).
     listening_since: Option<Instant>,
     /// Unexpected listen-worker ends, for the restart bound.
@@ -281,7 +296,7 @@ pub struct Pipeline {
     phone_wins: phone_wins::PhoneWins,
     /// Screen pixels pinned when a screenshot phrase is detected, until its decision.
     pub(crate) screen_holds: screen::ScreenHolds,
-    /// The user talking while Heimdall speaks, until the decider judges it (pipeline/barge_in.rs).
+    /// Toby talking while Heimdall speaks, until the decider judges it (pipeline/barge_in.rs).
     barge: Option<barge_in::BargeIn>,
     /// Audio time before which ongoing speech cannot arm a barge-in: a stopped reply takes a moment to
     /// leave the speech queue, and the speech that stopped it must not count again.
@@ -315,8 +330,8 @@ pub struct Pipeline {
     /// `speakers.json` as of the last Speakers list sent (speaker_tracks.rs): a diarization frame with no events skips
     /// the parse and the send while the file is unchanged. Outer `None`: nothing sent yet.
     speakers_sent: Mutex<Option<Option<speaker_tracks::StoreStamp>>>,
-    /// The user's microphone lines not yet carried by a wake, by conversation sequence (listen_to.rs).
-    owner_words: VecDeque<(u64, u64, String)>,
+    /// Toby's microphone lines not yet carried by a wake, by conversation sequence (listen_to.rs).
+    toby_words: VecDeque<(u64, u64, String)>,
     speaker_tx: crossbeam_channel::Sender<crate::speakers_runtime::Event>,
     pub speaker_events_rx: crossbeam_channel::Receiver<crate::speakers_runtime::Event>,
     discord: HashMap<String, Discord>,
@@ -338,12 +353,11 @@ pub struct Pipeline {
     /// New voices given a code label.
     pub coded_voices: usize,
     voice_namer: voice_names::VoiceNamer,
-    suggest: suggest::Suggest,
-    /// ⌃⌘\ and ⌃⌘': the user's live labels for the decider (hotkeys.rs).
+    /// ⌃⌘\ and ⌃⌘': Toby's live labels for the decider (hotkeys.rs).
     hotkeys: hotkeys::Hotkeys,
     replay: bool,
     attachment_batch: Vec<agent::protocol::Attachment>,
-    /// Drops onto the notch waiting for the user's words (`drops.rs`).
+    /// Drops onto the notch waiting for Toby's words (`drops.rs`).
     drops: drops::DropHold,
     /// Vella's dictation state and keybind (`crate::vella`, pipeline/vella.rs).
     pub(crate) vella: crate::vella::Link,
@@ -352,7 +366,7 @@ pub struct Pipeline {
     pending_text: VecDeque<String>,
     last_disk_status: Option<String>,
     component_status: BTreeMap<String, String>,
-    /// What the menu shows for each held status (`menu_problem`): only problems the user can act on.
+    /// What the menu shows for each held status (`menu_problem`): only problems Toby can act on.
     menu_problems: BTreeMap<String, String>,
     component_causes: BTreeMap<String, String>,
     last_screen_event: Option<String>,
@@ -378,7 +392,7 @@ pub struct Pipeline {
     /// Decider v3: a wake sent before d1 answered, whose ack d1's verdict on the same words may still pick (ack.rs).
     late_ack: Option<ack::LateAck>,
     /// The island's send arrow and thinking dots wait for the ack's moment on this source (host ns; `u64::MAX`
-    /// while the user talks): ack.rs `hold_island`.
+    /// while Toby talks): ack.rs `hold_island`.
     island_hold: Option<(String, u64)>,
     gap_notices: std::collections::HashSet<(String, &'static str)>,
     /// When each device last left capture, by its id without the generation (`pipeline/sources.rs`).
@@ -417,7 +431,7 @@ pub fn display_name(i: &capture::SourceInfo) -> String {
     match &i.kind {
         capture::SourceKind::InputDevice { name, .. } => name.clone(),
         capture::SourceKind::Process { name, owner, .. } => owner.as_ref().map_or_else(|| name.clone(), |o| o.name.clone()),
-        // His phone's live microphone (phone_mic.rs): "[Phone · the user]", whichever input the phone uses.
+        // His phone's live microphone (phone_mic.rs): "[Phone · Toby]", whichever input the phone uses.
         capture::SourceKind::Phone { .. } => "Phone".into(),
     }
 }
@@ -511,14 +525,17 @@ impl Pipeline {
             settings.free_space_floor_bytes,
             disk_status.clone(),
         )?;
-        index.evidence.event("timeline_settings", "heimdall", &[], capture::host_now_ns(), serde_json::json!({"settings": settings}))?;
+        index.evidence.event("timeline_settings", "heimdall", &[], capture::host_now_ns(), serde_json::json!({"settings": settings, "live_relay": tools.emergency.live_relay()}))?;
         let evidence = heimdall_archive::records::Writer::open(&session)?;
         let compactor = if replay {
             None
         } else {
             // On battery the cold tier waits unless the disk nears the floor.
             let gate = archive::compaction_gate(root.clone(), tools.archive_floor.clone());
-            Some(heimdall_archive::compact::Compactor::start_gated(root.clone(), gate)?)
+            // The timeline catch-up is background indexing: it also waits for Toby's confirmed sleep. Compaction and
+            // video keep their own gate.
+            let index_root = root.clone();
+            Some(heimdall_archive::compact::Compactor::start_gated_indexing(root.clone(), gate, move || crate::embeddings::background_index_allowed(&index_root))?)
         };
         let embeddings=if replay {None}else{Some(crate::embeddings::Jobs::start(root,tools.embeddings.clone(),tools.archive_floor.clone())?)};
         let screen_buffer = Arc::new(Mutex::new(screen::ScreenBuffer::new(screen::ScreenConfig { fps: if replay {1}else{5}, ..Default::default() })?));
@@ -536,6 +553,7 @@ impl Pipeline {
         crate::background_model::publish(&settings.background_model, &settings.background_off_now()); // read by every background job from launch (night1130 accounts-routing: All Background Tasks off counts)
         settings.publish_accounts(); // night1130 accounts-routing
         crate::background_model::publish_efforts(&settings.background_efforts);
+        crate::relay_catalog::publish_efforts(&settings.agent_relay_efforts);
         crate::background_model::publish_tasks(&settings.task_models);
         crate::background_model::publish_engine(settings.engine_on);
         crate::background_model::publish_fallback_paid(settings.background_fallback_paid);
@@ -553,17 +571,19 @@ impl Pipeline {
             let told = Arc::downgrade(&tools);
             crate::background_fallback::set_notice_sink(Arc::new(move |id, text| {
                 let Some(t) = told.upgrade() else { return };
+                if id.starts_with("background-glimmer:") { t.agent_notice(text.clone()); }
                 if let Err(e) = t.agent_enabled.permit().and_then(|permit| t.notice(id, text, &permit)) { eprintln!("Background tasks: the pause notice was not delivered: {e:#}"); }
             }));
             let told = Arc::downgrade(&tools);
             agent::accounts::set_gone_listener(Arc::new(move |instance, g| {
                 let Some(t) = told.upgrade() else { return };
+                t.refresh_relay_catalog();
                 let text = crate::background_fallback::gone_text(instance, g);
                 if let Err(e) = t.agent_enabled.permit().and_then(|permit| t.notice(format!("account-gone:{instance}:{}", g.since_ms), text, &permit)) { eprintln!("Accounts: the notice was not delivered: {e:#}"); }
             }));
             // ---- end night1130 accounts-routing ----
             // The Claude and Codex accounts' quota, read only when a fallback's or the relay's choice depends on it, at most
-            // every 20 minutes for the fallback, 5 for the relay (personal edition: the Work's `Tools/subscription_quota.py`).
+            // every 20 minutes for the fallback, 5 for the relay (personal edition: the Vault's `Tools/subscription_quota.py`).
             #[cfg(not(test))]
             if !crate::edition::PUBLIC {
                 if let (Some(user), home) = (std::env::var_os("HOME"), heimdall_home::home_dir()) {
@@ -594,7 +614,6 @@ impl Pipeline {
         let night = None;
         let _ = models_for_night;
 
-        if !replay { crate::voice_bank::start_fill(&tools); }
         let (speaker_tx, speaker_events_rx) = crossbeam_channel::bounded(16);
         // Bug notes: Heimdall's `bug_note` tool writes to this inbox; the menu lists it (bugs.rs).
         let bug_inbox = crate::bugs::inbox_dir(&data_for_bugs,replay);
@@ -612,6 +631,7 @@ impl Pipeline {
             *tools.mcp_actions.voice_names.lock().unwrap() = Some(internal.0.clone());
         }
         let listened = listen_to::listened_in(&data);
+        if !replay { crate::word_fixes::guests(&listened); }
         // Listening mode gates who on the call may stop Heimdall (bridge/call_interrupt.rs).
         tools.speech_policy.set_listening_guests(!listened.is_empty());
         let speaker_cpu = Arc::new(crate::metrics::SpeakerCpu::default());
@@ -648,6 +668,7 @@ impl Pipeline {
             engine: None,
             live_worker: None,
             live_stop: None,
+            live_send_gate: Default::default(),
             listening_since: None,
             worker_restarts: VecDeque::new(),
             send_worker: None,
@@ -691,7 +712,7 @@ impl Pipeline {
             enrollment_lock: Arc::new(Mutex::new(())),
             listened: Mutex::new(listened),
             speakers_sent: Mutex::new(None),
-            owner_words: VecDeque::new(),
+            toby_words: VecDeque::new(),
             speaker_tx,
             speaker_events_rx,
             discord: HashMap::new(),
@@ -711,7 +732,6 @@ impl Pipeline {
             speaker_prompts: 0,
             coded_voices: 0,
             voice_namer: Default::default(),
-            suggest: Default::default(),
             hotkeys: Default::default(),
             replay,
             attachment_batch: vec![],
@@ -779,7 +799,7 @@ impl Pipeline {
         } else {
             self.component_status.remove(component);
         }
-        // The journal above keeps every status; the menu gets only what the user can act on, as a sentence.
+        // The journal above keeps every status; the menu gets only what Toby can act on, as a sentence.
         let shown = message.as_deref().and_then(|m| menu_problem::menu_problem(component, m, reason));
         if self.menu_problems.get(component) != shown.as_ref() {
             match &shown {
@@ -1116,6 +1136,9 @@ mod provider_sign_in_tests;
 #[path = "tests/drop_tests.rs"]
 mod drop_tests;
 #[cfg(test)]
+#[path = "tests/drop_reserve_tests.rs"]
+mod drop_reserve_tests;
+#[cfg(test)]
 #[path = "tests/listen_to_tests.rs"]
 mod listen_to_tests;
 #[cfg(test)]
@@ -1146,10 +1169,14 @@ mod mic_voice_tests;
 #[cfg(test)]
 #[path = "tests/voice_identity_tests.rs"]
 mod voice_identity_tests;
-// ---- pub1204: a new user's voice wakes until their print identifies them (Morgan, 3 Dec) ----
+// ---- pub1204: a new user's voice wakes until their print identifies them (Foster, 3 Dec) ----
 #[cfg(test)]
 #[path = "tests/new_user_voice_tests.rs"]
 mod new_user_voice_tests;
+// ---- live bug 14 Dec: an unverified line on his identified microphone never shows as his (mic_label.rs) ----
+#[cfg(test)]
+#[path = "tests/mic_label_tests.rs"]
+mod mic_label_tests;
 // ---- echo (night 1127, bug note 2026-11-27T19-36-02) ----
 #[cfg(test)]
 #[path = "tests/playback_echo_tests.rs"]
@@ -1169,4 +1196,9 @@ mod phone_mic_tests;
 #[cfg(test)]
 #[path = "tests/silent_send_tests.rs"]
 mod silent_send_tests;
+// ---- end ----
+// ---- bug note 14 Dec 21:23: a link dropped 887 ms into his speech, through the relay-only pipeline (Heimdall T3) ----
+#[cfg(all(test, feature = "relay-only"))]
+#[path = "tests/notch_link_tests.rs"]
+mod notch_link_tests;
 // ---- end ----

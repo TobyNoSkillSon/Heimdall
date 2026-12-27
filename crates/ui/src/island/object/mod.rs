@@ -34,6 +34,8 @@ mod composer_drop_tests;
 #[cfg(test)]
 mod secret_field_tests;
 #[cfg(test)]
+mod composer_wrap_tests;
+#[cfg(test)]
 mod secret_card_tests; // night1206 secret
 #[cfg(test)]
 mod heard_exit_tests;
@@ -64,7 +66,7 @@ use std::sync::Arc;
 
 pub use engine::Island;
 pub use geom::{Display, Point, Rect, Shape};
-pub use layout::{question_fits_one_line, composer_placeholder, SECRET_PLACEHOLDER, SECRET_GLOW, SECRET_GLOW_SPREAD, SECRET_EMPTY_PLACEHOLDER, note_max_w, reply_max_w, Class, Ear, Glyph, Lip, NoteView, PersonaHead, QLook, ReaderFace, Scene, CHUNK_SIDE, NOTE_PIN_GAP, REPLY_CUT, VEIL_INTO};
+pub use layout::{question_fits_one_line, composer_placeholder, composer_grow, COMPOSER_LINES, COMPOSER_LINE_H, SECRET_PLACEHOLDER, SECRET_GLOW, SECRET_GLOW_SPREAD, SECRET_EMPTY_PLACEHOLDER, note_max_w, reply_max_w, Class, Ear, Glyph, Lip, NoteView, PersonaHead, QLook, ReaderFace, Scene, CHUNK_SIDE, NOTE_PIN_GAP, REPLY_CUT, VEIL_INTO};
 pub use measure::{Approx, Font, Fuzz, FuzzWidth, Measure};
 pub use scene::{rubber, HAND_MOMENT, BUSY_READ, EMERGENCY_SYMBOL, MAX_TURN_NOTES, NOTE_UNATTENDED, NUDGE_COALESCE, NUDGE_QUEUE, NUDGE_SECONDS, NUDGE_WOBBLE, PULL_OUT, RESTART_READ};
 
@@ -83,7 +85,7 @@ impl Rgba {
     pub const RED: Rgba = Rgba([0xFF, 0x45, 0x3A, 255]);
     pub const ORANGE: Rgba = Rgba([0xFF, 0x9F, 0x0A, 255]);
     pub const BLUE: Rgba = Rgba([0x0A, 0x84, 0xFF, 255]);
-    /// The user's drawing ink.
+    /// Toby's drawing ink.
     pub const INK: Rgba = Rgba([0xFF, 0x3B, 0x30, 255]);
     /// Key hints inside buttons.
     pub const GREY: Rgba = Rgba([0x8E, 0x8E, 0x93, 255]);
@@ -155,16 +157,16 @@ pub enum Content {
     /// A rounded rectangle (a question card's option row, tile, chip, key cap or Send), filled and/or ringed (`ring`:
     /// colour and width).
     Panel { fill: Rgba, ring: Option<(Rgba, f64)>, radius: f64 },
-    /// G1122 [secret glow]: a soft light round a rounded rectangle (the locked composer, "the entire
+    /// G1122 [secret glow]: a soft light round a rounded rectangle (the locked composer, Toby 22 Nov: "the entire
     /// thing just starts glowing so that we know that it's special"). The slot is the rectangle grown by `spread` on
     /// every side; the shape itself (corner `radius`) gets a hairline rim and a faint wash in `color`, the halo is the
     /// rim's blur outside it. Static: it fades in and out with the motion, never pulses.
     Glow { color: Rgba, radius: f64, spread: f64 },
     /// A native text field (typed text: the Other row, the composer). Drawn by the window as a real field, placed on
-    /// the slot's rect; what the user types goes to `owner` (`Target::AskOther`, `Target::Composer`). `text` is what the
+    /// the slot's rect; what Toby types goes to `owner` (`Target::AskOther`, `Target::Composer`). `text` is what the
     /// model holds for it (the Other row's answer, empty when none): the window shows it whenever the model changes
     /// it, so a field never keeps text the model dropped. `focus_until_ms`: the field takes the keyboard when it is first
-    /// placed before then (`agent_notice::OtherField`). `None` for the composer, which the user alone writes. A field has
+    /// placed before then (`agent_notice::OtherField`). `None` for the composer, which Toby alone writes. A field has
     /// no placeholder of its own: the layout draws it as a text element while the field is empty, so a label is never
     /// drawn twice (the native placeholder sat 2 pt off the layout's, a ghost).
     Field { font: Font, owner: Target, text: Option<String>, focus_until_ms: u64 },
@@ -185,18 +187,18 @@ pub enum Content {
     /// The bottom of a scrolling body fading to black while more of it is below (`on`); nothing at its end.
     Fade { on: bool },
     /// The top of the scrolling conversation fading in from black while more of it is above (`on`).
-    FadeTop { on: bool },
+    FadeTop { on: bool, surface: Rgba },
     /// The pulled-down last turn: the reply's lines (left-aligned, as written), then the turn's notes, each a header
     /// (icon, title, close X) over its body drawn by the app (`Placed`). Drawn once whole, `h` points of it show from
     /// `scroll` points down.
     /// Each row keeps its own left edge and top (paragraph gaps, a list item's hanging lines) and weight (`prose`).
-    /// `marks` draw the conversation around the turn (the user's bubbles, earlier replies, action and notice rows).
+    /// `marks` draw the conversation around the turn (Toby's bubbles, earlier replies, action and notice rows).
     /// `veil`: the part scrolled up under the top bar, drawn blurred and fading out toward the screen's edge, as an
     /// iOS material (bug note 2026-10-26T19-14-21: "I just want the blur, so above that is just blurred text and
     /// blurred colors"), not cut by a black band. 0 for a plain body; for a veil, the band's bottom (island points from
     /// the top): the veil fades in from the shape's top and out toward that edge.
     Body { lines: Vec<prose::TextRow>, font: Font, color: Rgba, line_h: f64, h: f64, scroll: f64, notes: Vec<Placed>, marks: Vec<Mark>, veil: f64 },
-    /// Vella's own mark (its app icon, `assets/island/vella.png`), `size` points square: the user dictates to Vella.
+    /// Vella's own mark (its app icon, `assets/island/vella.png`), `size` points square: Toby dictates to Vella.
     Vella { size: f64 },
     /// Something dropped into the composer, filling its slot with corner radius `radius`: the image at `path` cropped to
     /// fill, or SF Symbol `symbol` on a dark tile (a file, link or text, or an image that cannot be read).
@@ -355,7 +357,7 @@ pub struct FrameModel {
     pub display: Display,
     /// The target layout's size (what the shape is moving to).
     pub target: (f64, f64),
-    /// Night 1022: the nudge's landing jiggle is playing (a deliberate swell, kept by the user's call on 27 Oct): the
+    /// Night 1022: the nudge's landing jiggle is playing (a deliberate swell, kept by Toby's call on 27 Oct): the
     /// motion judge does not count its width reversals as unsmooth.
     pub jiggle: bool,
 }
@@ -456,10 +458,10 @@ pub enum Token {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     Notice(AgentNoticeAction),
-    /// The user sent text typed in the composer: the same action as the Agent window's Send (`steer` false), so the agent
+    /// Toby sent text typed in the composer: the same action as the Agent window's Send (`steer` false), so the agent
     /// takes it as his typed message.
     Typed(String),
-    /// The user sent the composer with what he dropped into it (`text` trimmed, possibly empty): his typed message with
+    /// Toby sent the composer with what he dropped into it (`text` trimmed, possibly empty): his typed message with
     /// the drop's items, as a drop under his words (`UiAction::TypedWithDrop`).
     TypedDrop { text: String, items: Vec<crate::island::drop::DropItem> },
     Health { key: String, control: HealthControl },
@@ -469,11 +471,11 @@ pub enum Output {
     /// Night 1111 [input]: a secret from the locked composer (`UiAction::Secret`): kept by the app, never shown to the
     /// agent or the transcript.
     Secret(crate::model::SecretText),
-    /// night1206 secret: the secret the user typed on secret card `id` (`UiAction::AskSecret`), once; never logged.
+    /// night1206 secret: the secret Toby typed on secret card `id` (`UiAction::AskSecret`), once; never logged.
     AskSecret { id: String, secret: crate::model::SecretText },
-    /// The user pressed Stop while Heimdall spoke (`Target::StopSpeech`): cut the voice now (`UiAction::StopSpeaking`).
+    /// Toby pressed Stop while Heimdall spoke (`Target::StopSpeech`): cut the voice now (`UiAction::StopSpeaking`).
     StopSpeech,
-    /// Capture the display with the user's ink; the island's keys retract with the light.
+    /// Capture the display with Toby's ink; the island's keys retract with the light.
     DrawSend,
     /// Close the overlay and discard the ink.
     DrawClose,
@@ -486,8 +488,10 @@ pub enum Output {
     PullOut { text: String, notes: Vec<String> },
     /// Persona mode's Back was pressed (`UiAction::PersonaEnd`).
     PersonaBack,
-    /// The user sent the composer in persona mode: his words go to the persona (`UiAction::PersonaTyped`).
+    /// Toby sent the composer in persona mode: his words go to the persona (`UiAction::PersonaTyped`).
     PersonaTyped(String),
+    /// Toby opened or clicked the Mac notch to view the conversation or last reply (`UiAction::NotchOpened`).
+    NotchOpened(Option<String>),
 }
 
 /// Everything that can happen to the island (lab/testing/TOOLING.md §1.3).
@@ -499,19 +503,20 @@ pub enum Event {
     /// The sentence being spoken now (`None`: the stream ended; the words go with the voice's grace).
     SpokenText(Option<String>),
     /// Whether the sentence about to show (the next `SpokenText`) is the live persona's own line, not Heimdall's: only
-    /// his lines wear his disc and name (fresh review 23 Nov: Heimdall's own announcement and failure lines did too).
+    /// his lines wear his disc and name (fresh review 23 Nov: Heimdall's "Here's Peterson" and failure lines did too).
     SpokenByPersona(bool),
     /// The last reply as written (line breaks kept): what pulling the notch down shows.
     LastReply(String),
-    /// That reply never reached the user: it leaves the pull-down (no-op once a later reply replaced it).
+    PublishedReply(String, String),
+    /// That reply never reached Toby: it leaves the pull-down (no-op once a later reply replaced it).
     WithdrawReply(String),
-    /// The conversation around the last turn, oldest first (`crate::island::chat`): shown when the user pulls it down.
+    /// The conversation around the last turn, oldest first (`crate::island::chat`): shown when Toby pulls it down.
     Chat(Vec<crate::island::chat::ChatEntry>),
     /// Persona mode (`island::persona`): the persona's view, or `None` when the mode ended.
     Persona(Option<crate::island::persona::PersonaView>),
     /// The playing voice's loudness, 0–1 (NaN and out-of-range values are clamped).
     SpeechLevel(f32),
-    /// The user's speech was delivered to the agent.
+    /// Toby's speech was delivered to the agent.
     Sent,
     /// ("That is an animation, but also speech"): the turn's lip (send arrow, thinking dots) waits
     /// this many more seconds, the spoken ack's own moment (`Settings::ack_delay_ms` of quiet after his last voice);
@@ -519,7 +524,7 @@ pub enum Event {
     Hold(f64),
     /// The agent thinks or compacts (`Some`), or its turn ended (`None`).
     Activity(Option<Activity>),
-    /// The user stopped the agent (barge-in): the voice and the turn end at once.
+    /// Toby stopped the agent (barge-in): the voice and the turn end at once.
     Stop,
     /// Heimdall's audio was cut (an interrupt, barge-in, Speaking off): the speaking look ends at once, with no grace.
     /// Unlike `Speaking(false)` (the audio ended naturally, which holds the look for `GRACE`), and the turn is untouched.
@@ -533,14 +538,14 @@ pub enum Event {
     CloseQuestion { id: String, answer: String },
     /// Voice answered one question of an incomplete card: the card shows that pick and moves on (nothing is sent).
     AskSet { id: String, answer: crate::agent_notice::QuestionAnswer },
-    /// The user picked option `option` of question `question` (a click on a card). The first event is the one that answers
+    /// Toby picked option `option` of question `question` (a click on a card). The first event is the one that answers
     /// a single-question single-select card.
     AskPick { id: String, question: usize, option: usize },
     /// Option plus a digit (1 to 4): option N-1 of the card's question on its tab.
     AskDigit(usize),
     /// Esc in question `id`'s field: closes it as dismissed, the way an answer closes it.
     AskDismiss(String),
-    /// The user typed `text` in question `question`'s Other field (empty clears it).
+    /// Toby typed `text` in question `question`'s Other field (empty clears it).
     AskOther { id: String, question: usize, text: String },
     /// Show question `question` of card `id` on its tab.
     AskTab { id: String, question: usize },
@@ -548,10 +553,13 @@ pub enum Event {
     AskSend(String),
     /// Return in card `id`'s Other field: the next open question, or Send once none is left.
     AskReturn(String),
-    /// The user sent what he typed in the composer (`text`, already trimmed).
+    /// Toby sent what he typed in the composer (`text`, already trimmed).
     ComposerSent(String),
     /// The composer's text changed to empty (`true`) or not (`false`): the placeholder shows while it is empty.
     ComposerEmpty(bool),
+    /// Bug note 2026-12-15T00-00-49-2: the plain composer's text wraps onto this many lines at the field's width (1 for
+    /// one line or none). The composer grows by a line each, up to `layout::COMPOSER_LINES`.
+    ComposerLines(u8),
     /// A drop on the open pull-down while he writes (`drop::route`): its items ride with the composer's message.
     ComposerAttach(Vec<crate::island::drop::DropItem>),
     /// Night 1111 [input]: Return in the locked composer: `text` goes to the app as a secret (`Output::Secret`), and the
@@ -563,7 +571,7 @@ pub enum Event {
     /// Secret card `id`'s field became empty (`true`) or not: its placeholder and OK follow.
     AskSecretEmpty { id: String, empty: bool },
     // ---- end night1206 secret ----
-    /// ⌃⌘H: the conversation pulled down to type in, as the user's own pull-down, with its composer even
+    /// ⌃⌘H: the conversation pulled down to type in, as Toby's own pull-down, with its composer even
     /// when there is no turn or conversation to show yet.
     OpenChat,
     Command(CommandCue),
@@ -594,7 +602,7 @@ pub enum Event {
     /// Scroll inside the pulled-down turn, points (positive: content moves up).
     Scroll(f64),
     Display(Display),
-    /// A floating island newly needs the user (night 1022): one small nudge at the notch, a bell (`question: false`) or a
+    /// A floating island newly needs Toby (night 1022): one small nudge at the notch, a bell (`question: false`) or a
     /// question mark. Bursts coalesce; while the island shows anything else, one waits (`scene::NUDGE_QUEUE`).
     Nudge { question: bool },
     /// Emergency mode (docs/claude-relay.md; bug note 27 Oct 19:40: "The emergency triangle next to the notch never
@@ -610,7 +618,7 @@ pub enum Event {
     Pull(Option<f64>),
     /// A deadline or frame: nothing happened, time passed.
     Tick,
-    /// The user started (`on`) or stopped dictating to Vella (docs/vella.md): its mark shows with a few words, then rests
+    /// Toby started (`on`) or stopped dictating to Vella (docs/vella.md): its mark shows with a few words, then rests
     /// in the left ear beside Vella's shortcut (`keys`) until he stops; then the token goes with one motion.
     Vella { on: bool, keys: Option<String> },
     // ---- hands (g1122/hand-motions) ----
@@ -684,7 +692,7 @@ impl Track {
 }
 
 /// How long a line reads (DESIGN.md §2, the old `notice_seconds`): 1.8–3.4 s by kind, a little longer for a long
-/// line (50 ms a character past 12), at most 8 s. A long hold puts a box over the user's tabs, the "never clears"
+/// line (50 ms a character past 12), at most 8 s. A long hold puts a box over Toby's tabs, the "never clears"
 /// complaint; the design review held them to the spec.
 pub fn read_seconds(kind: crate::agent_notice::NoticeKind, text: &str) -> f64 {
     use crate::agent_notice::NoticeKind as K;

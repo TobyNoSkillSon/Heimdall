@@ -274,13 +274,18 @@ async fn check(port: Arc<dyn CoverT3>, h: Harness, mode: &'static str, limit: Du
 /// Considers every enabled instance with a model but `failed.instance`, best first (`routing::failover`'s order): known
 /// spent (`spent`, until when, and T3's live quotas), else checked, all at once. `found` hears each result as it comes;
 /// the handles end with each check's thread.
-pub async fn scan(port: Arc<dyn CoverT3>, failed: routing::Failed, order: Vec<String>, spent: BTreeMap<String, u64>, ended: BTreeMap<String, u64>, limit: Duration, found: Arc<dyn Fn(Found) + Send + Sync>) -> Vec<(String, tokio::task::JoinHandle<Thread>)> {
+pub async fn scan(port: Arc<dyn CoverT3>, pinned: Option<&str>, failed: routing::Failed, order: Vec<String>, spent: BTreeMap<String, u64>, ended: BTreeMap<String, u64>, limit: Duration, found: Arc<dyn Fn(Found) + Send + Sync>) -> Vec<(String, tokio::task::JoinHandle<Thread>)> {
     let (catalog, quotas) = tokio::join!(tokio::time::timeout(LIST_LIMIT, port.catalog()), tokio::time::timeout(QUOTA_LIMIT, port.quotas()));
     let Ok(Ok(catalog)) = catalog else { found(Found::Listed(Scan::default())); return vec![] };
     let quotas = quotas.unwrap_or_default();
     let now = agent::now_ms();
     // No quota filter here: each instance is accounted for, spent or checked.
-    let mut all = routing::failover(&catalog, &Quotas::new(), &failed, &order, true);
+    let mut all = match pinned {
+        Some(a) if failed.instance.as_deref() == Some(a) => vec![],
+        Some(a) => routing::initial(&catalog, &Quotas::new(), &order, failed.model.as_deref(), Some(a))
+            .into_iter().filter(|h| h.instance == a).collect(),
+        None => routing::failover(&catalog, &Quotas::new(), &failed, &order, true),
+    };
     // An account past its subscription's end comes last, and only if it passes now.
     all.sort_by_key(|h| ended.get(&h.instance).is_some_and(|end| *end <= now));
     let mut checks = vec![];
@@ -412,6 +417,10 @@ impl Running {
         let first = !std::mem::replace(&mut self.live.seen, true);
         let Some(o) = s.outage.clone().filter(|o| o.down.at_ms == down.at_ms && o.thread == thread) else {
             self.close_outage();
+            if self.em.relay_fail_streak.swap(0, Ordering::AcqRel) > 0 {
+                self.em.last_fail_notify_ms.store(0, Ordering::Release);
+                self.side.dismiss(super::RELAY_FAIL_NOTICE_ID);
+            }
             self.live.seen = true;
             let route = self.route_for(&down, &s);
             eprintln!("emergency: the relay is down on {} ({}); checking what works", down.from.instance, said(down.kind));
@@ -560,7 +569,9 @@ impl Running {
         // What failed runs reported spent, here and on any other thread (the engine's).
         let mut spent: BTreeMap<String, u64> = s.spent_now(now).map(|x| (x.instance.clone(), x.reset_ms.unwrap_or(u64::MAX))).collect();
         for (i, until) in &o.down.limits { spent.entry(i.clone()).or_insert(*until); }
-        let order = self.em.options.lock().unwrap().order.clone();
+        let options = self.em.options.lock().unwrap().clone();
+        let pinned = options.pinned_account().map(str::to_owned);
+        let order = options.order;
         // ---- night1206 fallback ---- a local relay without the yes checks only its own app: no cloud check, no switch.
         let order = if self.local_hold(&o) { vec![failed.driver.clone().unwrap_or_default()] } else { order };
         // ---- end ----
@@ -570,7 +581,7 @@ impl Running {
             let stray = port.clone();
             tokio::spawn(async move { sweep(&*stray).await });
             let tell = em.clone();
-            let ends = scan(port.clone(), failed, order, spent, ends, CHECK_LIMIT, Arc::new(move |f| tell.send(Msg::Checked(id, f)))).await;
+            let ends = scan(port.clone(), pinned.as_deref(), failed, order, spent, ends, CHECK_LIMIT, Arc::new(move |f| tell.send(Msg::Checked(id, f)))).await;
             let mut open = false;
             for (_, end) in ends { open |= matches!(end.await, Ok(Thread::Open | Thread::Unknown) | Err(_)); }
             if open { sweep_until_done(port).await; }
@@ -643,7 +654,9 @@ impl Running {
         let now = agent::now_ms();
         let failures = self.em.state.lock().unwrap().relay_memory.failures.clone();
         let handover_failed = self.em.state.lock().unwrap().relay_memory.handover_failed.clone();
+        let options = self.em.options.lock().unwrap().clone();
         let mut list: Vec<(Route, bool)> = self.live.scan.checks.iter().filter(|c| c.verdict == Verdict::Passed)
+            .filter(|c| options.permits_recovery(&c.route.instance, &c.route.model))
             .filter(|c| c.route.instance != o.down.from.instance || c.at_ms > o.down.at_ms)
             .filter(|c| o.down.failed.get(&c.route.instance).is_none_or(|t| c.at_ms > *t))
             // night1130 relay-switch: a blank check proves nothing of a handover that just failed there.
@@ -846,6 +859,10 @@ impl Running {
     /// The relay goes to `route`: the engine makes the move (or resumes it in place) and checks it.
     fn go(&mut self, route: Route, by_hand: bool) {
         let Some(o) = self.em.outage() else { return };
+        if !by_hand && !self.em.options.lock().unwrap().permits_recovery(&route.instance, &route.model) {
+            self.put_away();
+            return self.later(&o, agent::now_ms());
+        }
         self.stop_sign_in();
         self.put_away();
         let now = agent::now_ms();
@@ -869,6 +886,7 @@ impl Running {
         let why = o.down.why.clone();
         if let Err(e) = self.hop(route.harness(), &why, o.by_hand).await {
             eprintln!("emergency: {} did not take over in a new thread ({}); asking again without it", route.label(), bounded(&e, 300));
+            if e == super::MISSING_CODEX_HOST { self.speak(super::MISSING_CODEX_HOST); }
             self.hop_failed(&route);
         }
     }
@@ -1221,7 +1239,7 @@ async fn choices_report(port: Arc<dyn CoverT3>, model: Option<String>, limit: Du
             Found::Done(i, v) => if let Some(c) = scan.checks.iter_mut().find(|c| c.route.instance == i) { c.verdict = v },
         }
     });
-    let ends = scan(port, failed, em::default_order(), BTreeMap::new(), BTreeMap::new(), limit, found).await;
+    let ends = scan(port, None, failed, em::default_order(), BTreeMap::new(), BTreeMap::new(), limit, found).await;
     let mut threads = vec![];
     for (instance, end) in ends {
         threads.push(format!("{instance} {}", match end.await.unwrap_or(Thread::Unknown) {

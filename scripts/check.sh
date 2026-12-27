@@ -4,7 +4,7 @@
 #   scripts/check.sh --change [BASE]   check my change: the tests of every crate the change can reach (scripts/
 #                                      affected_crates.py; BASE defaults to main), their doctests, the script tests
 #   scripts/check.sh --tests           every workspace test, doctest and gate; works on an uncommitted tree
-#   scripts/check.sh                   ready to install on the owner's Mac (the short one): every test above, except the
+#   scripts/check.sh                   ready to install on Toby's Mac (the short one): every test above, except the
 #                                      public edition's gates unless public code changed since his last install (tag
 #                                      installed-t3-*), the signed personal candidate in the fast build profile and its
 #                                      verify, then the model tests one at a time under the GPU lock
@@ -21,7 +21,7 @@
 # nothing is overwritten or truncated.
 #
 # Every step runs at normal priority with every core, and the public edition's build and the doctests run beside the
-# suite (no nice and no job caps unless he asks). HEIMDALL_JOBS overrides.
+# suite (Toby, 4 Dec 11:42: no nice and no job caps unless he asks). HEIMDALL_JOBS overrides.
 #
 # Tests run under cargo-nextest (all test binaries at once, one process per test) with TMPDIR on a private RAM disk:
 # the archive journal commits with F_FULLFSYNC, which costs milliseconds per commit on the SSD and, with every test
@@ -53,11 +53,22 @@ if [[ -z "${HEIMDALL_CHECK_LOCKED:-}" ]]; then
   fi
   exit $status
 fi
+# A suite launches AppKit test executables even for offscreen assertions.
+# Fail the gate instead of skipping tests or interrupting a fullscreen game.
+check_game_session() {
+  local names
+  names="$(/bin/ps -axo comm=)" || { echo "Cannot check for an active game." >&2; return 1; }
+  if printf '%s\n' "$names" | tr '\\' '/' | grep -Eiv '[.]log[[:space:]]*$' | grep -Ei '(/steamapps/common/.+|(^|/)(Democracy ?4([.]exe)?|Sikarugir|wine(64)?(-preloader)?))[[:space:]]*$' >/dev/null; then
+    echo "Game active. Defer the full check and all UI tests." >&2
+    return 1
+  fi
+}
+check_game_session || exit 1
 command -v cargo-nextest >/dev/null || { echo 'cargo-nextest is missing (docs/contributing.md).' >&2; exit 1; }
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN="$PWD/target/check/$STAMP-${MODE#--}"
-# "short ones for just fixing bugs and checking whether it works, and for the public release we only
+# Toby, 4 Dec 19:53: "short ones for just fixing bugs and checking whether it works, and for the public release we only
 # have the long one." --release is the full run with the release profile and every edition; from here on it runs as full.
 RELEASE=0; if [[ "$MODE" == --release ]]; then RELEASE=1 MODE=full; fi
 mkdir -p "$RUN"; : >"$RUN/failed"
@@ -112,7 +123,7 @@ if [[ ! -e "$TEST_TARGET" ]]; then
   fi
 fi
 
-# Build jobs: every core, in each lane ("Why the fuck do we have priorities?"; no caps unless he asks).
+# Build jobs: every core, in each lane (Toby, 4 Dec 11:42: "Why the fuck do we have priorities?"; no caps unless he asks).
 if [[ -n "${HEIMDALL_JOBS:-}" ]]; then JOBS="$HEIMDALL_JOBS" WHY="HEIMDALL_JOBS"
 else JOBS="$(sysctl -n hw.ncpu)" WHY="every core"; fi
 LANE_JOBS=$JOBS
@@ -134,6 +145,7 @@ JUNIT="$PWD/target/nextest/default/junit.xml"
 nextest() {
   local name=$1; shift
   local status=0
+  check_game_session || { echo "$name-game-active" >>"$RUN/failed"; return 1; }
   rm -f "$JUNIT"
   step "$name" "${TESTENV[@]}" cargo nextest run "$@" || status=1
   if [[ -f "$JUNIT" ]]; then mv "$JUNIT" "$RUN/$name.junit.xml"; fi
@@ -165,10 +177,20 @@ diskutil mount -mountOptions nobrowse -mountPoint "$RAM_MNT" "$VOLUME" >/dev/nul
 mkdir -p "$RAM_MNT/tmp"
 TESTENV=(env TMPDIR="$RAM_MNT/tmp/" CARGO_TARGET_DIR="$TEST_TARGET")
 
+# Opt-in numerical upgrade gate. Default workspace tests never load Drama 3.
+if [[ "${HEIMDALL_CHECK_DRAMA3:-0}" == 1 ]]; then
+  DRAMA_LAB="${HEIMDALL_DRAMA3_LAB:-$PWD/lab/drama3}"
+  # One GPU lock for every worktree: the main checkout's target folder.
+  lockf -k "${HEIMDALL_GPU_LOCK:-$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/target/.gpu-measure.lock}" \
+    python3 -B scripts/drama3_gate.py --lab "$DRAMA_LAB" --output "$RUN/drama3-gate.json"
+fi
 
 # The Python tests of the build, release and voice scripts: seconds, so every mode runs them all.
 script_tests() {
   local status=0
+  step drama3-contract python3 -B -m unittest discover -s crates/speak/drama3 -p test_sidecar.py || status=1
+  step drama3-preparation python3 -B scripts/test_drama3_prepare.py || status=1
+  step drama3-asr python3 -B scripts/test_drama3_asr.py || status=1
   step ack-clips python3 -B scripts/test_ack_clips.py || status=1   # install-time ack generation (voice lane, 22 Oct)
   step release-docs python3 scripts/test_release_docs.py || status=1
   step release-verify-rules python3 -B scripts/test_verify_release_candidate.py || status=1   # Floating Islands bundle content (night 1022)
@@ -182,11 +204,10 @@ script_tests() {
   step build-profile python3 -B scripts/test_build_profile.py || status=1   # the short build for his install, the long one for a release
   step install-watchdog zsh scripts/test_install_watchdog.sh || status=1   # stale marks never roll back (incident 12 Nov 15:47)
   step move-heimdall bash scripts/test_move_heimdall.sh || status=1   # t3native: the one-folder move (manifest, verify, refusals)
-  [[ ! -f scripts/test_switchover_to_t3.sh ]] || step switchover bash scripts/test_switchover_to_t3.sh || status=1   # t3native: the switchover copy, lab only (lab/t3native/switchover.md)
   [[ ! -f scripts/test_rename_t3_data.sh ]] || step rename-t3-data bash scripts/test_rename_t3_data.sh || status=1   # the rename of 4 Dec: status, dry run, rollback on fake homes
   [[ -f lab/rename-1204/test_runbook.sh ]] && { step rename-runbook zsh lab/rename-1204/test_runbook.sh || status=1; }   # the rename install's blocks in fake homes
   step model-test-selection python3 -B scripts/test_model_tests.py || status=1   # the full check's model step
-  step speaker-fetch python3 -B crates/speakers/scripts/test_fetch_models.py || status=1   # models only; test data on request (Morgan item 11)
+  step speaker-fetch python3 -B crates/speakers/scripts/test_fetch_models.py || status=1   # models only; test data on request (Foster item 11)
   step bundle-models python3 -B scripts/test_bundle_models.py && python3 -B scripts/test_pinned_models.py || status=1   # pinned models (30 Nov)   # clones and the Drama engine stamp (14 Nov)
   return $status
 }
@@ -197,11 +218,8 @@ PUBLIC_TESTS='test(edition) | test(the_public) | test(the_prompt_s_worked) | tes
 # ---- t3native ---- The third edition, Heimdall T3 (docs/editions.md), built with its feature: every test of the crates
 # its feature reaches (the app's `t3native` fans out to each of them). Tests that cannot hold there are ignored in that
 # build only, each with its reason (`cfg_attr(feature = "t3native", ignore = …)`).
-T3NATIVE=(-p app -p agent -p t3 -p ui -p keychain -p heimdall-home -p heimdall-emergency -p heimdall-journal --features app/t3native)
-T3NATIVE_CRATES='app|agent|t3|ui|keychain|heimdall-home|heimdall-emergency|heimdall-journal'
-# The public source release has no Heimdall T3 (its sources and the personal modules it builds are not part of it):
-# its steps run only where crates/app/t3native is present.
-T3N_SOURCE=0; [[ -d crates/app/t3native ]] && T3N_SOURCE=1
+T3NATIVE=(-p app -p agent -p decide -p t3 -p ui -p keychain -p heimdall-home -p heimdall-emergency -p heimdall-journal --features app/t3native)
+T3NATIVE_CRATES='app|agent|decide|t3|ui|keychain|heimdall-home|heimdall-emergency|heimdall-journal'
 # ---- end t3native ----
 # ---- public-t3 (t3pub/edition, 28 Nov) ---- The public edition as it ships from 0.2: `public` + `relay-only`
 # (docs/editions.md, "The parts of t3native"), the same gates as `public-edition` plus the relay-only and alpha.2
@@ -214,7 +232,6 @@ PUBLIC_RELAY_CRATES='app|agent|t3|ui|heimdall-emergency|heimdall-journal'
 app_bins() {
   local f status=0
   for f in "" "--features app/t3native" "--no-default-features --features app/public" "--no-default-features --features app/public,app/relay-only"; do
-    [[ "$f" != *t3native* ]] || (( T3N_SOURCE )) || continue
     echo "== app binary: ${f:-default features}"
     "${TESTENV[@]}" cargo check -p app --bin heimdall $f || status=1
   done
@@ -239,7 +256,7 @@ beside_suite() {
   return $status
 }
 ran() { grep -q "^$1: " "$RUN/times"; }
-# The public edition's gates in the short full run: only when the change since the owner's last install touches public code
+# The public edition's gates in the short full run: only when the change since Toby's last install touches public code
 # (a `public` or `relay-only` cfg, the edition module, or the public build and split scripts). No install tag: run them.
 public_changed() {
   local since file
@@ -276,7 +293,7 @@ run_tests() {
     nextest public-edition "${PUBLIC[@]}" -E "$PUBLIC_TESTS" || status=1
     nextest public-relay-edition "${PUBLIC_RELAY[@]}" -E "$PUBLIC_RELAY_TESTS" --no-fail-fast || status=1   # public-t3
   fi
-  if (( T3N_SOURCE )); then nextest t3native-edition "${T3NATIVE[@]}" --no-fail-fast --final-status-level slow || status=1; fi   # t3native
+  nextest t3native-edition "${T3NATIVE[@]}" --no-fail-fast --final-status-level slow || status=1   # t3native: his install
   step app-bins app_bins || status=1   # public-t3
   wait "$scripts" || status=1
   return $status
@@ -292,7 +309,7 @@ run_change() {
     local packages=() rest=() splash=0 name public=0 t3n=0 pubrelay=0
     for name in $crates; do if [[ "$name" == splash ]]; then splash=1; else packages+=(-p "$name"); rest+=("$name"); fi; done
     [[ " ${rest[*]:-} " =~ \ (app|agent|listen|t3)\  ]] && public=1
-    (( T3N_SOURCE )) && [[ " ${rest[*]:-} " =~ \ ($T3NATIVE_CRATES)\  ]] && t3n=1   # t3native
+    [[ " ${rest[*]:-} " =~ \ ($T3NATIVE_CRATES)\  ]] && t3n=1   # t3native
     [[ " ${rest[*]:-} " =~ \ ($PUBLIC_RELAY_CRATES)\  ]] && pubrelay=1   # public-t3
     # Doctests exist only in libraries (app is a binary).
     local libs=() lib
@@ -300,6 +317,9 @@ run_change() {
       [[ " ${rest[*]:-} " == *" $lib "* ]] && libs+=(-p "$lib")
     done
     if (( ${#packages[@]} )); then
+      # The app's fixture-Pi tests run under agent's test guardian binary, which `-p app` alone never builds (a
+      # fresh worktree failed them on 12 Dec; bug note 2026-12-04T02-10-00). The full run builds it with agent's tests.
+      if [[ " ${rest[*]} " == *" app "* ]]; then step agent-runtime "${TESTENV[@]}" cargo build -p agent --bin heimdall-agent-runtime || status=1; fi
       if (( JOBS > 2 )); then beside_suite "$public" ${libs[@]+"${libs[@]}"} & beside=$!; fi
       nextest tests "${packages[@]}" --no-fail-fast --final-status-level slow || status=1
       if [[ -n "$beside" ]]; then wait "$beside" || status=1; fi
@@ -317,11 +337,11 @@ run_change() {
 # the full check runs every one of them, after both lanes, one at a time, under the GPU lock every agent on this Mac
 # shares (Assistant/Temp/gpu-lock: created with the holder's name, polled every 2 minutes while someone else holds it;
 # a lock whose holder pid is dead is removed straight away, by scripts/gpu_lock_stale.sh).
-# Stopped if swap grows by more than 512 MB (the user's rules: one heavy GPU job at a time; no swap growth).
+# Stopped on any measured swap growth (Toby's rules: one heavy GPU job at a time; no swap growth).
 VAULT_TEMP="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/../../Assistant/Temp"
-[[ -d "$VAULT_TEMP" ]] || VAULT_TEMP="$PWD/target"   # a checkout outside the user's Vault
+[[ -d "$VAULT_TEMP" ]] || VAULT_TEMP="$PWD/target"   # a checkout outside Toby's Vault
 GPU_LOCK="${HEIMDALL_GPU_LOCK_FILE:-$VAULT_TEMP/gpu-lock}"
-swap_mb() { sysctl -n vm.swapusage | awk '{sub("M", "", $6); print int($6)}'; }
+swap_kib() { sysctl -n vm.swapusage | awk '{sub("M", "", $6); printf "%.0f\n", $6*1024}'; }
 kill_tree() { local child; for child in $(pgrep -P "$1"); do kill_tree "$child"; done; kill -TERM "$1" 2>/dev/null || true; }
 model_tests() {
   local filter splash waited=0 status=0
@@ -339,25 +359,29 @@ model_tests() {
   done
   GPU_HELD=1
   local swap0 job name args
-  swap0=$(swap_mb)
+  swap0=$(swap_kib)
+  echo "model-tests: starting swap $swap0 KiB" >>"$RUN/times"
   for name in model-tests model-tests-splash; do
     if [[ "$name" == model-tests ]]; then [[ -n "$filter" ]] || continue; args=(--workspace --exclude splash -E "$filter")
     else [[ -n "$splash" ]] || continue; args=(-p splash -E "$splash"); fi
     nextest "$name" "${args[@]}" --run-ignored only --test-threads 1 --no-tests warn --no-fail-fast --final-status-level slow & job=$!
     while kill -0 "$job" 2>/dev/null; do
-      if (( $(swap_mb) > swap0 + 512 )); then
-        echo "$name: stopped, swap grew from $swap0 MB to $(swap_mb) MB" >>"$RUN/times"; kill_tree "$job"; break
+      if (( $(swap_kib) > swap0 )); then
+        echo "$name: stopped, swap grew from $swap0 KiB to $(swap_kib) KiB" >>"$RUN/times"; status=1; kill_tree "$job"; break
       fi
       sleep 2
     done
     wait "$job" || status=1
+    if (( $(swap_kib) > swap0 )); then status=1; break; fi
   done
+  echo "model-tests: final swap $(swap_kib) KiB" >>"$RUN/times"
   rm -f "$GPU_LOCK"; GPU_HELD=0
   return $status
 }
 run_candidate() {
-  local profile=fast; (( RELEASE )) && profile=release   # the short one for the user's install, the long one for a release
-  step candidate-build env CARGO_TARGET_DIR="$CANDIDATE_TARGET" HEIMDALL_BUILD_PROFILE=$profile scripts/bundle.sh --edition personal &&   # The user's install (docs/editions.md)
+  local profile=fast; (( RELEASE )) && profile=release   # the short one for his install, the long one for a release
+  step candidate-build env CARGO_TARGET_DIR="$CANDIDATE_TARGET" HEIMDALL_BUILD_PROFILE=$profile scripts/bundle.sh --edition personal &&   # Toby's install (docs/editions.md)
+  { check_game_session || { echo "candidate-verify-game-active" >>"$RUN/failed"; return 1; }; } &&
   step candidate-verify python3 scripts/verify_release_candidate.py \
     --evidence "dist/check-$(git rev-parse --short HEAD)-$STAMP" --lab "$RUN/candidate-lab"
 }

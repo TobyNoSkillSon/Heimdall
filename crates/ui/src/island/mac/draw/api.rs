@@ -12,7 +12,7 @@ fn main_thread() -> Result<MainThreadMarker, String> {
     MainThreadMarker::new().ok_or_else(|| "drawing mode runs on the main thread".to_string())
 }
 
-/// Opens the user's drawing mode on the display he is on. Returns the line the agent reads.
+/// Opens Toby's drawing mode on the display he is on. Returns the line the agent reads.
 pub fn open() -> Result<String, String> {
     let mtm = main_thread()?;
     let was_open = super::overlay::is_open();
@@ -49,7 +49,7 @@ pub fn composite_rgb(rgb: &[u8], w: u32, h: u32, view: (f64, f64), strokes: &[Ve
     super::ink::composite_rgb(rgb, w, h, view, strokes)
 }
 
-/// A PNG screenshot of `marks.display` with the user's strokes composited (take-a-look while drawing mode is up).
+/// A PNG screenshot of `marks.display` with Toby's strokes composited (take-a-look while drawing mode is up).
 pub fn mark_png(png: &[u8], marks: &Marks) -> Result<Vec<u8>, String> {
     super::ink::mark_png(png, marks)
 }

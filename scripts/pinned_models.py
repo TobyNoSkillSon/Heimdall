@@ -25,20 +25,14 @@ def pinned(root=ROOT):
     """The models/-relative paths the personal and t3 bundles ship (the public edition ships a subset)."""
     read = lambda p: json.loads((root / p).read_text())
     out = [r['path'] for r in read('crates/listen/scripts/models.lock.json')['files']]
-    out += ['supertonic-3/' + r['file'] for r in read('crates/speak/scripts/models.lock.json')['assets']]
     out += ['phonon-31m-en/' + r['file'] for r in read('crates/speak/scripts/phonon.lock.json')['assets']]
-    out += ['decide/' + r['path'] for r in read('crates/decide/scripts/models.lock.json')['files']
-            if r['path'].startswith('d1/') and r.get('bundle', True)]
-    runtime = read('crates/decide/scripts/runtime.lock.json')
-    if runtime.get('bundle', True):
-        out.append('decide/' + runtime['path'])
-    out += ['decide/' + r['path'] for r in read('crates/decide/scripts/runtime-v5.lock.json')['files'] if r.get('bundle', True)]
+    out += ['decide/' + r['path'] for r in read('crates/decide/scripts/runtime-v13.lock.json')['files']]
     out += ['speakers/Nemotron-3-Diarization.q8_0.gguf', 'speakers/ReDimNet2B6.onnx']
     out += [r['path'] for r in read('scripts/extra-models.lock.json')]
     embedding = read('crates/archive/embedding/assets.lock.json')
     out.append(embedding.get('runtime_directory', 'embeddinggemma2/runtime') + '/')
     out += [r['path'] for r in embedding['files']]
-    out += ['smart-turn/owner-turn.onnx', 'smart-turn/owner-policy.json', 'smart-turn/owner-turn.metal.json', 'smart-turn/owner-turn.metal.bin']
+    out += ['smart-turn/toby-turn.onnx', 'smart-turn/toby-policy.json', 'smart-turn/toby-turn.metal.json', 'smart-turn/toby-turn.metal.bin']
     return sorted(set(out))
 
 

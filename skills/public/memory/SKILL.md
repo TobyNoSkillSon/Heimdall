@@ -1,6 +1,6 @@
 ---
 name: memory
-description: Your quick-access memory folder of small Markdown notes (the user's people, projects, paths, preferences, recurring answers) and its MEMORY.md index. Use whenever you need a fact, before searching anywhere else, and when the user says "remember this" or "forget that", or when a note is wrong or stale.
+description: Use to read/write `HEIMDALL_MEMORY_DIR` notes and `MEMORY.md` index before searching elsewhere, or when asked to remember/forget a fact.
 metadata:
   class: public
 ---

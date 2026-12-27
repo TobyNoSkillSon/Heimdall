@@ -1,7 +1,4 @@
-# Builds the public edition and runs its tests on every pull request and every push to main.
-# No secrets, read-only token, no model downloads (the default suite loads no model; model tests are #[ignore]d).
 name: CI
-
 on:
   pull_request:
   push:
@@ -11,46 +8,28 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   public-edition:
-    runs-on: xcode-27
-    timeout-minutes: 180
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-
-      - name: Xcode 27.2 (the Apple clang pinned in crates/speakers/native/build-lock.json)
+      # No dependency fetch or Cargo target to cache. Native builds run on the release Mac.
+      - name: Check public sources, notices and standalone Rust modules
+        shell: bash
         run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          /usr/bin/clang --version | head -1
-          xcrun --find metal >/dev/null 2>&1 && xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-
-      - name: Rust and cargo-nextest
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          curl -LsSf https://get.nexte.st/latest/mac | tar zxf - -C "$HOME/.cargo/bin"
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/test
-          key: check-xcode27.2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: check-xcode27.2-
-
-      - name: scripts/check.sh --tests
-        run: HEIMDALL_JOBS="$(sysctl -n hw.ncpu)" scripts/check.sh --tests
-
-      - name: Keep the run's logs and JUnit reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: check-logs
-          path: target/check/latest/
-          if-no-files-found: ignore
+          set -euo pipefail
+          cargo metadata --offline --locked --no-deps --format-version 1 > /dev/null
+          python3 -IB scripts/check_public_split.py --tree .
+          python3 -IB scripts/test_check_public_split.py
+          python3 -IB scripts/package_notices.py
+          python3 -IB scripts/test_package_notices.py
+          for module in crates/decide/src/names.rs crates/update/src/version.rs crates/computer/src/electron.rs; do
+            rustc --edition 2021 --test "$module" -o "$RUNNER_TEMP/heimdall-smoke"
+            "$RUNNER_TEMP/heimdall-smoke"
+          done

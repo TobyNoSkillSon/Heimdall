@@ -1,5 +1,5 @@
 //! Drawing mode's overlay: a borderless, transparent, non-activating panel over the whole display under the pointer
-//! that takes every click, drag, right click and scroll, so nothing reaches the apps below; the app the user was in stays
+//! that takes every click, drag, right click and scroll, so nothing reaches the apps below; the app Toby was in stays
 //! frontmost and gets the keyboard back when it closes.
 //!
 //! It is part of the island ("the prototype UI is also part of the island"): its keys and Send are the
@@ -39,7 +39,7 @@ use crate::island::object::{Event, Light, Shape, Target};
 use crate::mac::island::{self, paint::LightLayers};
 use crate::mac::util::{overlay_behavior, pointer_screen, rect};
 
-/// How the overlay is shown: for the user (key, takes input), or for the self-check (input through `sendEvent` only:
+/// How the overlay is shown: for Toby (key, takes input), or for the self-check (input through `sendEvent` only:
 /// alpha 0, parked outside every display, never key).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
@@ -188,7 +188,7 @@ pub(crate) fn open_held(screen: Retained<NSScreen>, mode: Mode, hold: Hold, mtm:
     };
     match mode {
         Mode::Check => {
-            // Never on a display: input arrives through `sendEvent` only, and the user never sees it.
+            // Never on a display: input arrives through `sendEvent` only, and Toby never sees it.
             panel.setFrame_display(rect(-40_000.0, -40_000.0, w, h), false);
             panel.setAlphaValue(0.0);
         }
@@ -509,7 +509,7 @@ pub(crate) fn send_now() {
     });
 }
 
-/// Send over a held still: the strokes drawn on the still the user drew on (the menu in it), not on the screen now. Seeing
+/// Send over a held still: the strokes drawn on the still Toby drew on (the menu in it), not on the screen now. Seeing
 /// turned off since the still was taken: nothing is sent, as a capture would be refused.
 fn send_held(image: CFRetained<CGImage>, strokes: Vec<Vec<Pt>>, display: u32, view: (f64, f64)) {
     if !crate::drawing::seeing() {

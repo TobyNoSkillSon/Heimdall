@@ -1,4 +1,4 @@
-//! Embedding scheme v2: embed each thing once (lab/embedding-map-1207/SPEC.md, final revision 3, approved by the user).
+//! Embedding scheme v2: embed each thing once (lab/embedding-map-1207/SPEC.md, final revision 3, approved by Toby).
 //!
 //! Four item kinds (`screen_span`, `audio_chunk`, `line_text`, `command_text`) in their own tables beside the archive.
 //! Every v2 row is derived from archive tables, so dropping the v2 tables loses no archive data; nothing here ever

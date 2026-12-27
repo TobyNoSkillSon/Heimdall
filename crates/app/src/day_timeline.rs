@@ -18,7 +18,7 @@
 //! Storage: `<data>/day-timeline/YYYY-MM-DD.json`, one file per day, kept (blocks, model calls, tokens). `version`
 //! 2 added `meta`; a version 1 file reads as before, its details empty until a pass on that day fills them.
 //! Island: `day` on the left dock after Settled (`preset: note`, title "Today", a `timeline` part the islands app
-//! draws as a day ribbon and one row per block). The user's place, and whether it is open, are his.
+//! draws as a day ribbon and one row per block). Toby's place, and whether it is open, are his.
 
 use crate::islands::files::Root;
 use anyhow::{ensure, Context, Result};
@@ -31,7 +31,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const PERIOD: Duration = Duration::from_secs(15 * 60);
-/// The first pass after a start.
+/// Freshness guard for lazy on-open refresh: skip re-running if already fresh within 15 minutes.
+pub const FRESHNESS_S: i64 = 15 * 60;
+/// The first pass after a start (used only in legacy/test paths).
+#[allow(dead_code)]
 const FIRST: Duration = Duration::from_secs(60);
 pub const ISLAND: &str = "day";
 pub const TITLE: &str = "Today";
@@ -46,9 +49,9 @@ const SCREEN_LOOKBACK_S: i64 = 6 * 3600;
 /// Blocks that ended this long ago are fixed.
 const FREEZE_AFTER_S: i64 = 60 * 60;
 /// What one segment carries to the model.
-const LINES_PER_SEGMENT: usize = 14;
-const LINE_CHARS: usize = 220;
-const TITLES_PER_SEGMENT: usize = 6;
+const LINES_PER_SEGMENT: usize = 8;
+const LINE_CHARS: usize = 140;
+const TITLES_PER_SEGMENT: usize = 4;
 pub const BLOCK_TITLE_CHARS: usize = 32;
 pub const BLOCK_LINE_CHARS: usize = 60;
 pub const KINDS: [&str; 6] = ["build", "talk", "people", "web", "play", "other"];
@@ -59,7 +62,7 @@ pub const VERSION: u32 = 2;
 const ABOUT_CHARS: usize = 400;
 const META_ITEM_CHARS: usize = 120;
 const META_ITEMS: usize = 8;
-const EFFORT: &str = "medium";
+const EFFORT: &str = "high";
 /// The log and ledger label.
 pub const JOB: &str = "day timeline";
 
@@ -131,7 +134,7 @@ pub fn day_of(at: i64) -> (String, i64) {
     (date.format("%Y-%m-%d").to_string(), start)
 }
 
-/// An app's name as the user knows it, from its bundle id (the day timeline and `timeline_search` alike):
+/// An app's name as Toby knows it, from its bundle id (the day timeline and `timeline_search` alike):
 /// `com.hnc.Discord` → "Discord", `com.citrolabs.ego.lite` → "Ego Lite".
 pub fn app_name(bundle: &str) -> String {
     const NAMES: [(&str, &str); 28] = [
@@ -170,7 +173,7 @@ pub fn app_kind(bundle: &str) -> &'static str {
     else { "other" }
 }
 
-/// Speakers that are the user, Heimdall or nobody in particular.
+/// Speakers that are Toby, Heimdall or nobody in particular.
 fn is_guest(speaker: &str) -> bool {
     !(speaker == agent::identity::DEFAULT_USER || speaker == "Heimdall") && !speaker.to_ascii_lowercase().starts_with("unknown")
 }
@@ -388,6 +391,18 @@ pub fn file_names(title: &str) -> Vec<String> {
         .collect()
 }
 
+/// One completed T3 worker run folded into Today's zero-token Shipped Today section (replacing Settled).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShippedItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub outcome: String,
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Day {
     /// The file's layout (`VERSION`; missing: 1).
@@ -397,6 +412,9 @@ pub struct Day {
     pub start: i64,
     pub updated: i64,
     pub blocks: Vec<Block>,
+    /// Zero-token completed T3 worker runs shipped today (newest first).
+    #[serde(default)]
+    pub shipped: Vec<ShippedItem>,
     /// Blocks before this index never change.
     #[serde(default)]
     pub frozen: usize,
@@ -541,7 +559,7 @@ Group consecutive segments into blocks of one project or activity, and name each
 Rules:\n\
 - Cover every segment exactly once, in order; a block is consecutive segments. Never join across a gap of more than 30 minutes.\n\
 - Prefer fewer, longer blocks: split only where the project or activity clearly changes (a call starts, another project). A block is usually 30 minutes to 2 hours. A block of a single segment only when that quarter is clearly its own thing; a short aside joins the block around it.\n\
-- title: 1 to 4 words, the project first when there is one (\"Heimdall islands\", \"Arsenal site\", \"Call with Morgan\", \"YouTube\", \"Dota\"). No dates, no times, no \"{user}\".\n\
+- title: 1 to 4 words, the project first when there is one (\"Heimdall islands\", \"Arsenal site\", \"Call with Foster\", \"YouTube\", \"Dota\"). No dates, no times, no \"{user}\".\n\
 - line: one short past-tense line on what got done or decided, concrete (\"Menu branch merged; ack voices picked\"). At most 40 characters: it shows on one short line; drop words rather than run long. Empty when nothing can be said.\n\
 - kind: build (projects, coding, agents at work), talk (planning or talking things through with Heimdall), people (calls and chats with others), web (reading, browsing, watching), play (games, music, fun), other.\n\
 The rest is kept for when {user} opens the block; never guess, leave a field empty when the segments do not say:\n\
@@ -592,7 +610,7 @@ fn segment_text(s: &Segment) -> String {
     }
     if !s.titles.is_empty() { t += &format!("windows: {}\n", s.titles.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ")) }
     if !s.people.is_empty() { t += &format!("heard: {}\n", s.people.iter().map(|p| format!("{} ({})", p.0, p.1)).collect::<Vec<_>>().join(", ")) }
-    // The user's and Heimdall's lines first (the work), then a few of everyone else's, kept in time order.
+    // Toby's and Heimdall's lines first (the work), then a few of everyone else's, kept in time order.
     let own: Vec<usize> = (0..s.lines.len()).filter(|&i| matches!(s.lines[i].speaker.as_str(), agent::identity::DEFAULT_USER | "Heimdall")).collect();
     let others: Vec<usize> = (0..s.lines.len()).filter(|&i| !own.contains(&i)).collect();
     let mut pick: Vec<usize> = spread(&own, LINES_PER_SEGMENT - LINES_PER_SEGMENT.min(others.len()).min(4));
@@ -821,21 +839,30 @@ pub fn update(prev: Option<Day>, ev: &Evidence, now: i64, ask: Option<&Ask>, mod
     (day, pass)
 }
 
-/// The island for `day`: title, icon, the left dock after Settled (only when it is new: the user's place and open state
-/// are his), and the timeline part.
+/// The island for `day`: title, icon, the left dock after Schedule (`order: 2`), the timeline part with
+/// zero-token `shipped` items and lazy `status` (`"fresh"`, `"loading"`, or `"idle"`).
 pub fn island(day: &Day, now: i64, existing: Option<&Map<String, Value>>) -> Map<String, Value> {
+    island_with_status(day, now, existing, if day.blocks.is_empty() { "idle" } else { "fresh" })
+}
+
+pub fn island_with_status(day: &Day, now: i64, existing: Option<&Map<String, Value>>, status: &str) -> Map<String, Value> {
     let blocks: Vec<Value> = day.blocks.iter().map(|b| {
         let mut o = json!({"start": b.start, "end": b.end, "kind": b.kind, "title": b.title, "line": b.line});
         if let Some(m) = island_meta(b) { o["meta"] = m }
         o
     }).collect();
+    let shipped: Vec<Value> = day.shipped.iter().take(12).map(|s| {
+        let mut o = json!({"id": s.id, "title": s.title, "outcome": s.outcome, "at": s.at});
+        if let Some(open) = &s.open { o["open"] = json!(open); }
+        o
+    }).collect();
     let mut o = json!({
         "preset": "note", "title": TITLE, "icon": ICON, "day": day.date,
-        "parts": [{"type": "timeline", "from": day.start, "now": now, "blocks": blocks}],
+        "parts": [{"type": "timeline", "from": day.start, "now": now, "status": status, "updated": day.updated, "shipped": shipped, "blocks": blocks}],
         "updated": now, "hidden": null,
     }).as_object().unwrap().clone();
     if existing.is_none() {
-        for (k, v) in [("side", json!("left")), ("order", json!(3)), ("expanded", json!(false)), ("started", json!(now))] { o.insert(k.into(), v); }
+        for (k, v) in [("side", json!("left")), ("order", json!(2)), ("expanded", json!(false)), ("started", json!(now))] { o.insert(k.into(), v); }
     }
     o
 }
@@ -849,37 +876,60 @@ fn island_meta(b: &Block) -> Option<Value> {
     let tags: Vec<&String> = [&m.project].into_iter().filter(|p| !p.is_empty() && !named(p)).collect();
     let people: Vec<&String> = m.people.iter().filter(|p| !named(p)).collect();
     let mut o = Map::new();
-    if !m.about.is_empty() { o.insert("about".into(), json!(m.about)); }
+    let source = if b.named { "Inferred from activity" } else { "Estimated from active apps" };
+    let about = if m.about.is_empty() { source.to_owned() } else { format!("{} · {source}", m.about) };
+    o.insert("about".into(), json!(about));
     for (k, v) in [("tags", json!(tags)), ("people", json!(people)), ("threads", json!(m.threads)), ("tasks", json!(m.tasks)), ("files", json!(m.files)), ("decisions", json!(m.decisions))] {
         if v.as_array().is_some_and(|a| !a.is_empty()) { o.insert(k.into(), v); }
     }
     (!o.is_empty()).then_some(Value::Object(o))
 }
 
-/// Write the island. Before anything happened today, yesterday's island is hidden, not removed: its place and open
-/// state stay the user's, and it shows again with today's first block.
+/// Write the island. Shows whenever today has either shipped items or timeline blocks; before anything happens
+/// today, yesterday's island stays hidden without losing Toby's dock place.
 pub fn show(root: &Root, day: &Day, now: i64) -> Result<()> {
+    show_status(root, day, now, if day.blocks.is_empty() { "idle" } else { "fresh" })
+}
+
+pub fn show_status(root: &Root, day: &Day, now: i64, status: &str) -> Result<()> {
     let existing = root.read(ISLAND);
-    if day.blocks.is_empty() {
+    if day.blocks.is_empty() && day.shipped.is_empty() && status != "loading" {
         if existing.as_ref().is_some_and(|o| o.get("day").and_then(Value::as_str) != Some(day.date.as_str())) {
-            let mut o = island(day, now, existing.as_ref());
+            let mut o = island_with_status(day, now, existing.as_ref(), status);
             o.insert("hidden".into(), json!(true));
             root.put(ISLAND, &o)?;
         }
         return Ok(());
     }
-    root.put(ISLAND, &island(day, now, existing.as_ref()))?;
+    root.put(ISLAND, &island_with_status(day, now, existing.as_ref(), status))?;
     Ok(())
 }
 
+/// Record a completed T3 worker run into Today's zero-token Shipped Today feed and refresh `day.json` immediately
+/// without calling any LLM.
+pub fn record_shipped(data: &Path, root: &Root, item: ShippedItem, now: i64) -> Result<()> {
+    let (date, start) = day_of(now);
+    let mut day = load_day(data, &date).unwrap_or(Day { date, start, ..Default::default() });
+    day.shipped.retain(|s| s.id != item.id);
+    day.shipped.insert(0, item);
+    day.shipped.truncate(24);
+    save_day(data, &day)?;
+    show(root, &day, now)
+}
+
+/// Freshness guard for lazy on-open refresh: skip re-running when updated within `FRESHNESS_S` and blocks exist.
+pub fn is_fresh(day: &Day, now: i64) -> bool {
+    day.updated > 0 && now.saturating_sub(day.updated) < FRESHNESS_S && !day.blocks.is_empty()
+}
+
 // ---------------------------------------------------------------------------------------------------------
-// The background loop.
+// The lazy on-open background loop.
 
 pub struct Config {
     /// Heimdall's data folder: `archive/` and `day-timeline/`.
     pub data: PathBuf,
     pub islands: Root,
-    /// Background Tasks ▸ Day Timeline.
+    /// Background Tasks ▸ Today (on-open).
     pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     /// The model this pass (`None`: name by app), and its id.
     pub model: Arc<dyn Fn() -> Option<(Ask, String)> + Send + Sync>,
@@ -897,26 +947,82 @@ pub fn run_pass(cfg: &Config, now: i64) -> Result<Pass> {
     Ok(pass)
 }
 
+static REFRESH_TX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>> = std::sync::Mutex::new(None);
+static LIVE_DATA: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static OPEN_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record a completed T3 worker into Today's zero-token Shipped Today feed when the live loop has initialized.
+pub fn record_shipped_live(root: &Root, item: ShippedItem, now: i64) {
+    let data = LIVE_DATA.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(data) = data {
+        if let Err(e) = record_shipped(&data, root, item, now) {
+            eprintln!("Day timeline: shipped item not recorded: {e:#}");
+        }
+    }
+}
+
+/// Request a lazy Day Timeline refresh (`force = true` bypasses the 15-minute freshness guard).
+pub fn request_refresh(force: bool) {
+    if let Some(tx) = REFRESH_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(force);
+    }
+}
+
+/// Lazy on-open pass: respects `FRESHNESS_S` unless `force` is set, marks `"loading"` while running, then writes
+/// `"fresh"` on completion.
+pub fn run_lazy_pass(cfg: &Config, now: i64, force: bool) -> Result<Option<Pass>> {
+    let (date, start) = day_of(now);
+    let existing = load_day(&cfg.data, &date);
+    if !force {
+        if let Some(day) = existing.as_ref() {
+            if is_fresh(day, now) {
+                return Ok(None);
+            }
+        }
+    }
+    let loading_day = existing.unwrap_or(Day { date, start, ..Default::default() });
+    let _ = show_status(&cfg.islands, &loading_day, now, "loading");
+    let pass = run_pass(cfg, now)?;
+    Ok(Some(pass))
+}
+
 pub fn spawn(cfg: Config, mut stop: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     let cfg = Arc::new(cfg);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + FIRST, PERIOD);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                // Emergency mode ended: the pass it held back runs now, then the usual period.
-                _ = crate::background_gate::resumed() => { tick.reset(); }
-                r = stop.changed() => { if r.is_err() || *stop.borrow() { break } else { continue } }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    *REFRESH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    if !OPEN_WATCHED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let was_open = std::sync::Mutex::new(false);
+        crate::islands::subscribe(move |ev| {
+            if let crate::islands::IslandsEvent::Changed(all) = ev {
+                let open = all.iter().find(|(id, _)| id == ISLAND).and_then(|(_, o)| o.get("expanded")).and_then(Value::as_bool).unwrap_or(false);
+                let mut prev = was_open.lock().unwrap_or_else(|e| e.into_inner());
+                let flipped_open = open && !*prev;
+                *prev = open;
+                if flipped_open {
+                    request_refresh(false);
+                }
             }
+        });
+    }
+    tokio::spawn(async move {
+        // Lazy on-open only (23 Dec 2026 audit): zero periodic background polling.
+        loop {
+            let force = tokio::select! {
+                req = rx.recv() => match req { Some(f) => f, None => break },
+                r = stop.changed() => { if r.is_err() || *stop.borrow() { break } else { continue } }
+            };
             if *stop.borrow() { break }
-            // Emergency mode's pause: no pass at all (no request, no "naming failed").
+            // Coalesce burst triggers into one pass (preferring force=true if any asked for it).
+            let mut do_force = force;
+            while let Ok(f) = rx.try_recv() {
+                do_force |= f;
+            }
             if !(cfg.enabled)() || crate::background_gate::emergency_paused().is_some() { continue }
             let c = cfg.clone();
-            match tokio::task::spawn_blocking(move || run_pass(&c, chrono::Utc::now().timestamp())).await {
+            match tokio::task::spawn_blocking(move || run_lazy_pass(&c, chrono::Utc::now().timestamp(), do_force)).await {
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => eprintln!("Day timeline: pass failed: {e:#}"),
-                Err(e) => eprintln!("Day timeline: pass panicked: {e}"),
+                Ok(Err(e)) => eprintln!("Day timeline: on-open pass failed: {e:#}"),
+                Err(e) => eprintln!("Day timeline: on-open pass panicked: {e}"),
             }
         }
     })
@@ -926,6 +1032,7 @@ pub fn spawn(cfg: Config, mut stop: tokio::sync::watch::Receiver<bool>) -> tokio
 /// No islands host: nothing runs.
 pub fn spawn_live(data: &Path, gate: Arc<agent::delivery::DeliveryGate>, stop: tokio::sync::watch::Receiver<bool>) -> Option<tokio::task::JoinHandle<()>> {
     if cfg!(test) { return None }
+    *LIVE_DATA.lock().unwrap_or_else(|e| e.into_inner()) = Some(data.to_path_buf());
     let host = crate::islands::host()?;
     let cfg = Config {
         data: data.into(),
@@ -934,7 +1041,7 @@ pub fn spawn_live(data: &Path, gate: Arc<agent::delivery::DeliveryGate>, stop: t
         // The conversation leaves the Mac only for the chosen Anthropic model, and only while the agent is on.
         model: Arc::new(move || {
             gate.check().ok()?;
-            // Its own model when the user gave it one (Background Tasks ▸ Day Timeline), else the shared one.
+            // Its own model when Toby gave it one (Background Tasks ▸ Day Timeline), else the shared one.
             let e = crate::background_model::task_endpoint(crate::background_model::Task::DayTimeline);
             e.key.as_ref()?;
             let model = e.model.clone().unwrap_or_else(crate::background_model::anthropic_model);

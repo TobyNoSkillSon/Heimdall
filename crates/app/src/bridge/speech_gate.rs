@@ -1,31 +1,32 @@
 //! The speech gate: the one place that decides whether, when and what Heimdall plays, for every line it makes heard:
 //! the agent's `speak` lines and final replies, persona and Loki lines, Heimdall's own app lines (quota, emergency
-//! mode), lines held for the user's silence or the arrival settle, the wake sound, and acknowledgements (bug note
-//! 2026-11-30T10-26-47; "I would treat you talking and the short ack as one thing so we don't have
+//! mode), lines held for Toby's silence or the arrival settle, the wake sound, and acknowledgements (bug note
+//! 2026-11-30T10-26-47; Toby, 30 Nov: "I would treat you talking and the short ack as one thing so we don't have
 //! parallel systems on the same thing. We reworked recently when you can talk and when not, so it takes priority. For
 //! the next build there should be one place in code that decides when and what is played").
 //!
 //! Until 30 Nov acknowledgements had rules of their own (pipeline/ack.rs, voice_bank.rs `blocked`) and typed messages a
 //! second ack system (typed_arrival.rs). Now every line asks this module, and the main voice's rules come first:
 //!
-//! - **Whether** (`main_voice`, `bank_blocked`). Speaking off shows the main voice's words on the island and plays no
-//!   recorded line. Another Heimdall listening (Heimdall T3 beside the installed app) keeps it quiet. Stop drops what
-//!   plays and what waits (the bank's epoch and the queue's interrupt both move) and keeps the rest of that run unsaid.
-//!   While the phone owns the output every line goes to the phone.
-//! - **When** (`turn`). The user's turn first; bridge/hold.rs carries it out. After a decider send his turn stays open
+//! - **Whether** (`main_voice`, `bank_blocked`). Speaking off shows the main voice's words on the island (on both the
+//!   Mac and the phone; bug note 2026-12-16T11-51-00) and plays no recorded line. Another Heimdall listening (Heimdall
+//!   T3 beside the installed app) keeps it quiet. Stop drops what plays and what waits (the bank's epoch and the
+//!   queue's interrupt both move) and keeps the rest of that run unsaid. While the phone owns the output and Speaking is
+//!   on, every line goes to the phone.
+//! - **When** (`turn`). Toby's turn first; bridge/hold.rs carries it out. After a decider send his turn stays open
 //!   until it has really ended (night1206 silentsend, bridge/hold.rs `open_turn`): every line waits meanwhile. A line that would start while he talks is
 //!   skipped; one ready in his pause (`hold::QUIET_AFTER`), or while the speaker check has not judged an onset, waits
 //!   it out. A reply's skip latches for the rest of that reply, and his words reaching the agent drop its waiting lines;
 //!   an acknowledgement belongs to the newest wake, so neither of those two applies to it. Calls hold nothing (night
 //!   1127): no rule here looks at a call. Own sound: Heimdall's own voice and sounds on the microphone are never his
-//!   turn (`hold::OwnerVoice::set`'s `over_heimdall`, `SpeechPolicy::own_sound_until` and `cue_covers`).
+//!   turn (`hold::TobyVoice::set`'s `over_heimdall`, `SpeechPolicy::own_sound_until` and `cue_covers`).
 //! - **What** (`ack`). An acknowledgement is a short recorded line chosen by one chooser for spoken and typed messages
 //!   alike: the decider's line for a spoken wake. A typed message has no decider verdict; the rule's line for its
 //!   words' language and pool stands in (what his name on a call already used). Either must fit his words
 //!   (`voicebank::ack_gate`), be in their language, and not come just before an answer expected within `REPLY_SOON_MS`
-//!   (the reply-soon rule; his name on a call is exempt from the fit and reply-soon checks).
+//!   (the reply-soon rule; his name on a call is exempt from the fit and reply-soon checks, Toby 5 Nov).
 //!   Rules that are about acknowledgements by nature: one voice at a time (an ack never plays once agent speech is
-//!   queued or playing: the reply answers by itself), Jarvis's recordings only, and the user talking over one through
+//!   queued or playing: the reply answers by itself), Jarvis's recordings only, and Toby talking over one through
 //!   headphones stops it (pipeline/ack.rs `ack_speech_start`).
 //! - **The journal** (`Journal`). Every play or skip is written once as `speech_line`, in one shape for every line:
 //!   `{"schema":1,"line":…,"outcome":"played"|"stopped"|"skipped"|"shown"|"failed","reason":…}` plus what is known
@@ -33,7 +34,7 @@
 //!   `voice_ack_playback`, `voice_reply_playback`) are no longer written; diagnostics still read them in older sessions.
 //!
 //! Gone with this: the ack's ten-minute silence after any call line (`ACK_CALL_NS`; the main voice speaks at once on a
-//! call since night 1127), and dropping an ack outright where the main voice would wait (the user in his pause, or the user
+//! call since night 1127), and dropping an ack outright where the main voice would wait (Toby in his pause, or Toby
 //! having talked again since the wake and quiet now).
 pub(crate) use super::hold::Floor;
 use super::Tools;
@@ -65,7 +66,7 @@ pub(crate) enum Line {
     Final,
     /// A persona's line (persona mode).
     Persona,
-    /// A line held for the user's silence or the arrival settle, said or dropped later.
+    /// A line held for Toby's silence or the arrival settle, said or dropped later.
     Held,
     /// Heimdall's own app lines (quota, emergency mode).
     App,
@@ -93,7 +94,7 @@ impl Line {
             Line::BankLine => "bank_line",
         }
     }
-    /// The agent's run speaks it, or a line held from one: a skip latches for the rest of it, and the user's words
+    /// The agent's run speaks it, or a line held from one: a skip latches for the rest of it, and Toby's words
     /// reaching the agent drop it while it waits.
     fn of_a_reply(self) -> bool {
         !matches!(self, Line::Ack | Line::Wake | Line::BankLine)
@@ -116,16 +117,16 @@ impl Line {
     }
 }
 
-// ---- When: the user's turn first.
+// ---- When: Toby's turn first.
 
-/// What the hold knows at one look (bridge/hold.rs `look`, `OwnerVoice::ack_floor`).
+/// What the hold knows at one look (bridge/hold.rs `look`, `TobyVoice::ack_floor`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Turn {
-    /// His words reached the agent since the line began waiting (`OwnerVoice::drop_held`).
+    /// His words reached the agent since the line began waiting (`TobyVoice::drop_held`).
     pub(crate) dropped: bool,
     /// An earlier line of this reply was skipped.
     pub(crate) latched: bool,
-    /// Confirmed the user speech on a microphone now.
+    /// Confirmed Toby speech on a microphone now.
     pub(crate) talking: bool,
     /// He stopped less than `QUIET_AFTER` ago, or an onset waits for the speaker check.
     pub(crate) pause: bool,
@@ -157,14 +158,14 @@ pub(crate) fn turn(line: Line, t: Turn) -> Floor {
 /// The facts `main_voice` decides on (mcp_actions.rs `say_as` reads them).
 #[derive(Clone, Copy)]
 pub(crate) struct MainFacts<'a> {
-    /// Speaking on (the Mac's speaker switch).
+    /// Speaking on (applies to both the Mac and the phone; bug note 2026-12-16T11-51-00).
     pub(crate) speaking_on: bool,
     /// The phone owns the output (a phone turn, or the phone route).
     pub(crate) phone: bool,
     /// Another Heimdall listens on this Mac (Heimdall T3 beside the installed app): one voice.
     pub(crate) other_heimdall: bool,
     pub(crate) line: Line,
-    /// The user pressed Stop on this run's speech.
+    /// Toby pressed Stop on this run's speech.
     pub(crate) run_stopped: bool,
     /// A notice run's line right after he got home: how long it waits (`SpeechPolicy::arrival_settling`). Asked only
     /// when nothing earlier decides.
@@ -186,7 +187,8 @@ pub(crate) fn main_voice(f: &MainFacts) -> MainVoice {
     // The agent's run reply (a `speak` line or its final reply), not app lines, a held line said later, a persona's or
     // Loki's line.
     let run_reply = matches!(f.line, Line::Reply | Line::Final);
-    if !f.speaking_on && !f.phone {
+    if !f.speaking_on {
+        // Bug note 2026-12-16T11-51-00: Speaking off silences replies on both the Mac and the phone (text only).
         MainVoice::Shown("speaking_off")
     } else if f.other_heimdall {
         MainVoice::Shown("another_heimdall_listening")
@@ -214,12 +216,12 @@ pub(crate) fn bank_blocked(tools: &Tools, epoch: u64) -> Option<&'static str> {
         Some("interrupted")
     } else if !tools.enabled.load(Ordering::Acquire) {
         Some("speaking_off")
-    } else if tools.owner.ack_floor() == Floor::Skipped {
-        // The user's turn first, as for the main voice (`turn`).
-        Some("owner_talking")
-    } else if tools.agent_speech_busy() && !tools.owner.defers() && !(tools.voice_bank.ack_waiting() && !tools.heimdall_audible()) {
+    } else if tools.toby.ack_floor() == Floor::Skipped {
+        // Toby's turn first, as for the main voice (`turn`).
+        Some("toby_talking")
+    } else if tools.agent_speech_busy() && !tools.toby.defers() && !(tools.voice_bank.ack_waiting() && !tools.heimdall_audible()) {
         // One voice at a time: the reply already speaks (or is about to), and answers by itself. A reply that has not
-        // started (waiting for the user, or still being synthesized while an ack waits its moment) does not: the ack goes
+        // started (waiting for Toby, or still being synthesized while an ack waits its moment) does not: the ack goes
         // first and the reply waits behind it (bridge/hold.rs `link_ack`; night1130 review-fixes, the integrator's
         // ack tests).
         Some("agent_speech")
@@ -232,7 +234,7 @@ pub(crate) fn bank_blocked(tools: &Tools, epoch: u64) -> Option<&'static str> {
         None
     }
 }
-/// What stops a recorded line already playing: only Stop or another interruption, and Speaking off. The user talking does
+/// What stops a recorded line already playing: only Stop or another interruption, and Speaking off. Toby talking does
 /// not by itself; the barge-in judges it, as for the main voice (pipeline/barge_in.rs).
 pub(crate) fn bank_stopped(tools: &Tools, epoch: u64) -> Option<&'static str> {
     bank_blocked(tools, epoch).filter(|r| matches!(*r, "interrupted" | "speaking_off"))
@@ -296,7 +298,7 @@ pub(crate) struct AckAsk<'a> {
     pub(crate) wait: Duration,
     /// Through speakers its echo reaches the microphone (`voice_bank::play_ack`).
     pub(crate) speakers: bool,
-    /// His name on a call: the line always plays, past the fit and reply-soon checks.
+    /// His name on a call: the line always plays, past the fit and reply-soon checks (Toby, 5 Nov).
     pub(crate) named: bool,
     /// The recent answers start within `REPLY_SOON_MS` of the ack's moment (`reply_soon`).
     pub(crate) reply_soon: bool,
@@ -393,10 +395,10 @@ fn decide_ack(tools: &Arc<Tools>, ask: AckAsk, record: &mut Value) -> Result<(),
     if let Some(reason) = ask.closed {
         return Err(reason.into());
     }
-    // The user's turn first: as the main voice, never started while he talks; in his pause it waits (`voice_bank`).
-    let floor = tools.owner.ack_floor();
+    // Toby's turn first: as the main voice, never started while he talks; in his pause it waits (`voice_bank`).
+    let floor = tools.toby.ack_floor();
     if floor == Floor::Skipped {
-        return Err("owner_talking".into());
+        return Err("toby_talking".into());
     }
     let bank = &tools.voice_bank;
     let (voice, generator) = tools.bank_identity();
@@ -435,10 +437,10 @@ fn decide_ack(tools: &Arc<Tools>, ask: AckAsk, record: &mut Value) -> Result<(),
     let waits = !ask.wait.is_zero() || floor == Floor::Held;
     record["wait_ms"] = json!(ask.wait.as_secs_f64() * 1000.);
     if floor == Floor::Held {
-        record["waited_for_owner"] = json!(true);
+        record["waited_for_toby"] = json!(true);
     }
-    // Played now, the wake waits for it to start (tens of ms), so it only ever says what the user actually hears. Still
-    // waiting, the wake says when it will be said and that the user talking first skips it (the wake usually takes its
+    // Played now, the wake waits for it to start (tens of ms), so it only ever says what Toby actually hears. Still
+    // waiting, the wake says when it will be said and that Toby talking first skips it (the wake usually takes its
     // line before the ack's moment); a skip withdraws the line while the wake has not taken it.
     let at = agent::clock::local_hms(agent::now_ms() + ask.wait.as_millis() as u64);
     let said = if !waits {
@@ -471,9 +473,9 @@ fn decide_ack(tools: &Arc<Tools>, ask: AckAsk, record: &mut Value) -> Result<(),
                 line.take();
             }
         }
-        // The wake went without its sound for this ack (review 23 Oct): the sound stands in, unless the user is talking
+        // The wake went without its sound for this ack (review 23 Oct): the sound stands in, unless Toby is talking
         // again, Heimdall is already speaking or was interrupted, or Speaking is off.
-        if matches!(reason, "owner_talking" | "interrupted" | "speaking_off" | "agent_speech" | "line_playing") {
+        if matches!(reason, "toby_talking" | "interrupted" | "speaking_off" | "agent_speech" | "line_playing") {
             told.speech_policy.wake_skipped(reason);
         } else {
             told.speech_policy.wake_sent(capture::host_now_ns());
@@ -527,12 +529,21 @@ impl Journal {
     pub(crate) fn new(session: Arc<Mutex<Option<PathBuf>>>) -> Self {
         Self { session, tx: Mutex::new(None), pending: Arc::new(AtomicUsize::new(0)) }
     }
+    /// The diagnostic has no timed source for a main-voice reply. Keep the
+    /// outcome and routing evidence without duplicating its words.
+    fn diagnostic(utterance: &str, mut payload: Value) -> Value {
+        if utterance.is_empty() && payload["line"] != "ack" && !payload["output_end_wall_ns"].is_u64() {
+            if let Some(fields)=payload.as_object_mut() { fields.remove("text"); }
+        }
+        payload
+    }
+
     /// A record in the one shape (`record`), with its outcome and reason set. `utterance`: the words it answers, if any.
     pub(crate) fn write(&self, source: &str, utterance: &str, payload: Value) {
         let Some(session) = self.session.lock().unwrap().clone() else { return };
         let source = if source.is_empty() { "heimdall:speech".to_owned() } else { source.to_owned() };
         let utterances = if utterance.is_empty() { vec![] } else { vec![utterance.to_owned()] };
-        let entry = Entry { session, source, utterances, at: capture::host_now_ns(), payload };
+        let entry = Entry { session, source, utterances, at: capture::host_now_ns(), payload: Self::diagnostic(utterance, payload) };
         let mut tx = self.tx.lock().unwrap();
         if tx.is_none() {
             let (sender, rx) = mpsc::channel::<Entry>();
@@ -587,6 +598,8 @@ struct Job {
     text: String,
     /// Why it will end unheard, set before its cancellation arrives (Stop, his words reaching the agent).
     reason: Option<&'static str>,
+    /// Bug note 2026-12-15T02-53-07: the task result's relay input it is the reply to (`Provenance::answers`).
+    answers: Option<String>,
 }
 /// The most jobs remembered: one whose end never came (a retired queue) is forgotten with the oldest.
 const JOBS: usize = 128;
@@ -614,7 +627,9 @@ impl Gate {
                 jobs.remove(&oldest);
             }
         }
-        jobs.insert(job, Job { line, op: op.into(), text: text.into(), reason: None });
+        // Queued inside the line's provenance (`mcp_actions::Host::say_as`): what it answers is read now.
+        let answers = super::speech_policy::Provenance::current().answers;
+        jobs.insert(job, Job { line, op: op.into(), text: text.into(), reason: None, answers });
     }
     /// `job` will end unheard for `reason` (its cancellation follows).
     pub(crate) fn ending(&self, job: u64, reason: &'static str) {
@@ -623,15 +638,20 @@ impl Gate {
         }
     }
     /// A main-voice job ended: `outcome` and `reason` as journalled. A job the gate never saw queued is the agent's
-    /// reply (`Tools::speak` called directly).
-    pub(crate) fn ended(&self, job: u64, outcome: &str, reason: Option<&str>, text: Option<&str>) {
+    /// reply (`Tools::speak` called directly). Returns, for a job that is a task result's reply (`Job::answers`), that
+    /// relay input and the reason the job ended for (its own, or the one set before its cancellation).
+    pub(crate) fn ended(&self, job: u64, outcome: &str, reason: Option<&str>, text: Option<&str>) -> Option<(String, Option<String>)> {
         let known = self.jobs.lock().unwrap().remove(&job);
         let line = known.as_ref().map_or(Line::Reply, |j| j.line);
         let reason = reason.or(known.as_ref().and_then(|j| j.reason));
+        let answered = known.as_ref().and_then(|j| j.answers.clone()).map(|a| (a, reason.map(str::to_owned)));
         let mut rec = record(line);
         rec["outcome"] = json!(outcome);
         rec["reason"] = json!(reason);
         rec["job"] = json!(job);
+        if matches!(outcome,"played"|"stopped") {
+            rec["output_end_wall_ns"] = json!(heimdall_archive::wall_ns());
+        }
         if let Some(op) = known.as_ref().map(|j| j.op.as_str()).filter(|op| !op.is_empty()) {
             rec["op"] = json!(op);
         }
@@ -639,6 +659,7 @@ impl Gate {
             rec["text"] = json!(text);
         }
         self.journal.write("", "", rec);
+        answered
     }
     /// A main-voice line that never reached the queue: shown as text, sent to the phone, or dropped while held.
     pub(crate) fn line(&self, line: Line, outcome: &str, reason: Option<&str>, text: &str, op: &str) {
@@ -655,9 +676,86 @@ impl Gate {
     }
 }
 
+/// Bug note 2026-12-15T02-53-07: what a line's end, as the gate journals it (`Gate::ended`, `Gate::line`), says of the
+/// task result it is the reply to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Played to its end (on the Mac, or sent whole to the phone that owns the voice): the result is told.
+    Played,
+    /// Held back by his own choice: Speaking off, his Stop, another Heimdall as the voice, Loki's phone mode, the voice
+    /// itself refusing the line (Jarvis's memory refusal). Settled, never offered again, never counted as heard.
+    Quiet,
+    /// Skipped because he was talking: held for his silence or carried to his next words; its replay decides.
+    Waits,
+    /// Failed, cut part-way (talked over), dropped unheard, or its route went: offered to the relay once more.
+    Unheard,
+}
+/// The rule for `Reach`. A line cut after it started (`stopped` for a barge-in) is not played: only a whole line is.
+pub(crate) fn reach(outcome: &str, reason: Option<&str>) -> Reach {
+    match (outcome, reason) {
+        ("played", _) => Reach::Played,
+        (_, Some("speaking_off" | "another_heimdall_listening" | "loki_not_on_the_phone" | "stopped" | "stop_pressed" | "stopped_on_the_phone")) => Reach::Quiet,
+        ("failed", Some(r)) if memory_refusal(r) => Reach::Quiet,
+        ("skipped", Some("toby_talking")) => Reach::Waits,
+        _ => Reach::Unheard,
+    }
+}
+
+/// Review of the first fix (15 Dec): a speech failure is the voice's own memory refusal only in the words that refusal
+/// uses (speak/src/drama3.rs: the admission line, the sidecar's `memory_refusal` and exit 73, a load cancelled for
+/// memory, the engine's "Need … GB available before loading"). Any other failure that names Jarvis (a crash, a lost
+/// device, a sidecar that died) is a miss, not his quiet.
+pub(crate) fn memory_refusal(reason: &str) -> bool {
+    reason.contains("Not enough free memory for Jarvis")
+        || reason.contains(speak::drama3::LOAD_CANCELLED_MEMORY)
+        || reason.contains("Memory unload (exit 73)")
+        || (reason.contains("Need ") && reason.contains(" GB available before loading"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of the first fix (15 Dec): only the voice's memory refusal is quiet; a crash that names Jarvis is a miss.
+    #[test]
+    fn only_a_memory_refusal_counts_as_quiet_never_a_jarvis_crash() {
+        for refusal in ["Not enough free memory for Jarvis right now (needs 31.1 GB, 15.7 GB free)", "Not enough free memory for Jarvis (40.0 GB free, he needs 55.0 GB). Phonon S speaks.",
+            "load cancelled for memory", "sidecar load: closed; Memory unload (exit 73)", "Need 55 GB available before loading Drama 3"] {
+            assert_eq!(reach("failed", Some(refusal)), Reach::Quiet, "{refusal}");
+        }
+        for crash in ["Jarvis sidecar exited (signal 9)", "jarvis: Metal device lost", "Jarvis crashed while rendering", "sidecar load: closed",
+            "free memory check failed", "output device unavailable", "speech queue unavailable: closed"] {
+            assert_eq!(reach("failed", Some(crash)), Reach::Unheard, "{crash}");
+        }
+    }
+
+    /// Bug note 2026-12-15T02-53-07: only a whole played line tells a result; his own quiet settles it without being
+    /// heard; a cut, a failure or a lost route offers it once more; a line skipped while he talked waits for its replay.
+    #[test]
+    fn a_result_reply_counts_only_when_it_played_whole_or_his_quiet_held_it() {
+        assert_eq!(reach("played", None), Reach::Played);
+        for (outcome, reason) in [("shown", "speaking_off"), ("shown", "another_heimdall_listening"), ("shown", "stopped"), ("stopped", "stop_pressed"),
+            ("skipped", "stop_pressed"), ("skipped", "stopped_on_the_phone"), ("failed", "Not enough free memory for Jarvis right now")] {
+            assert_eq!(reach(outcome, Some(reason)), Reach::Quiet, "{outcome} {reason}");
+        }
+        assert_eq!(reach("skipped", Some("toby_talking")), Reach::Waits);
+        for (outcome, reason) in [("stopped", Some("toby_talked_over")), ("stopped", Some("guest_talked_over")), ("skipped", Some("his_words_reached_the_agent")),
+            ("failed", Some("no_audio_played")), ("failed", Some("queue_failed")), ("failed", Some("audio device lost")), ("shown", Some("mac_output_moved")), ("skipped", Some("phone_route_gone")), ("skipped", None)] {
+            assert_eq!(reach(outcome, reason), Reach::Unheard, "{outcome} {reason:?}");
+        }
+    }
+
+    #[test]
+    fn unbound_speech_diagnostic_keeps_outcome_without_copying_words() {
+        for outcome in ["played","skipped","stopped","failed"] {
+            let item=json!({"line":"reply","text":"private marker","outcome":outcome,"job":41});
+            let clean=Journal::diagnostic("", item.clone());
+            assert!(clean.get("text").is_none());
+            assert_eq!(clean["outcome"],outcome);
+            assert_eq!(clean["job"],41);
+            assert_eq!(Journal::diagnostic("linked",item.clone()),item);
+        }
+    }
 
     /// Bug note 2026-11-30T10-26-47: one rule decides when every line starts. An acknowledgement waits out his pause and
     /// is skipped while he talks, exactly as a reply line; only a reply's latch and his words' drop are a reply's own.
@@ -685,7 +783,7 @@ mod tests {
         let base = MainFacts { speaking_on: true, phone: false, other_heimdall: false, line: Line::Reply, run_stopped: false, arrival: &never };
         assert_eq!(main_voice(&base), MainVoice::Queue);
         assert_eq!(main_voice(&MainFacts { speaking_on: false, ..base }), MainVoice::Shown("speaking_off"));
-        assert_eq!(main_voice(&MainFacts { speaking_on: false, phone: true, ..base }), MainVoice::Phone, "the phone has its own switch");
+        assert_eq!(main_voice(&MainFacts { speaking_on: false, phone: true, ..base }), MainVoice::Shown("speaking_off"), "Speaking off keeps the phone silent too");
         assert_eq!(main_voice(&MainFacts { other_heimdall: true, ..base }), MainVoice::Shown("another_heimdall_listening"));
         assert_eq!(main_voice(&MainFacts { run_stopped: true, ..base }), MainVoice::Shown("stopped"));
         assert_eq!(main_voice(&MainFacts { run_stopped: true, line: Line::App, ..base }), MainVoice::Queue, "Stop mutes the run, not the app");

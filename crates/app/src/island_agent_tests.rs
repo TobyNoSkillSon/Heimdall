@@ -4,6 +4,10 @@ use super::*;
 use crate::islands::train::{Status, Train};
 use std::sync::Mutex;
 
+/// Every thread verified direct (the synthetic control for the tests that are not about ancestry).
+fn direct() -> Surface { Arc::new(|_: &str| Some(true)) }
+fn triggers() -> Triggers { Triggers::new(direct()) }
+
 fn snap(island: &str, stage: &str, state: &str) -> Snapshot {
     Snapshot {
         island: island.into(),
@@ -25,7 +29,7 @@ fn training(loss_n: usize, evals: usize) -> Train {
 
 #[test]
 fn a_stage_change_calls_once_after_the_coalescing_window_and_not_again_within_two_minutes() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(snap("a", "Starting", "running"), 0.0);
     assert_eq!(t.next(1000.0), None, "a new island at Starting has nothing to draw");
     t.observe(snap("a", "Reading", "running"), 10.0);
@@ -44,7 +48,7 @@ fn a_stage_change_calls_once_after_the_coalescing_window_and_not_again_within_tw
 
 #[test]
 fn a_run_end_a_picture_and_an_eval_wake_it_and_loss_is_throttled() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     let mut s = snap("d", "Training", "running");
     s.signals.train = Some(training(10, 0));
     t.observe(s.clone(), 0.0);
@@ -71,11 +75,10 @@ fn a_run_end_a_picture_and_an_eval_wake_it_and_loss_is_throttled() {
     t.observe(s.clone(), 3000.0);
     assert_eq!(t.next(3000.0 + COALESCE), Some(("d".into(), Reason::Picture)));
     t.begin("d", 3000.0 + COALESCE).unwrap();
-    // A helper finished (any helper's state changing is news).
+    // own1810: a helper finished is no news of the parent's: no wake.
     s.raw.children = vec![json!({"title": "Judge", "status": "completed", "settled": true})];
     t.observe(s.clone(), 3500.0);
-    assert_eq!(t.next(3500.0 + COALESCE), Some(("d".into(), Reason::Helper)));
-    t.begin("d", 3500.0 + COALESCE).unwrap();
+    assert_eq!(t.next(3500.0 + COALESCE), None);
     // The run ends while another reason waits: the end wins.
     s.signals.stage = "Testing".into();
     t.observe(s.clone(), 4000.0);
@@ -89,7 +92,7 @@ fn a_run_end_a_picture_and_an_eval_wake_it_and_loss_is_throttled() {
 /// without a change; a job at rest gets none.
 #[test]
 fn the_heartbeat_comes_every_ten_minutes_while_the_job_works_and_never_at_rest() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     let mut s = snap("h", "Testing", "running");
     s.raw.read = json!({"thread": {"status": "running"}});
     t.observe(s.clone(), 0.0);
@@ -103,7 +106,7 @@ fn the_heartbeat_comes_every_ten_minutes_while_the_job_works_and_never_at_rest()
     assert_eq!(t.next(5000.0 + DEFER - 1.0), None);
     assert_eq!(t.next(5000.0 + DEFER), Some(("h".into(), Reason::Heartbeat)));
     // At rest (its turn over, nothing known to run): no heartbeat, however long.
-    let mut r = Triggers::default();
+    let mut r = triggers();
     let mut rest = snap("r", "Testing", "running");
     rest.raw.read = json!({"thread": {"status": "completed"}});
     r.observe(rest.clone(), 0.0);
@@ -116,17 +119,17 @@ fn the_heartbeat_comes_every_ten_minutes_while_the_job_works_and_never_at_rest()
     assert_eq!(r.next(100.0 + 3.0 * HEARTBEAT + 1.0 + COALESCE), Some(("r".into(), Reason::Heartbeat)));
 }
 
-/// Review 18 Nov: a helper waiting on the user is not work, and heartbeats stop after `QUIET_BEATS` in a row with the thread
+/// Review 18 Nov: a helper waiting on Toby is not work, and heartbeats stop after `QUIET_BEATS` in a row with the thread
 /// unmoved (a background command left open), until the thread moves again.
 #[test]
 fn heartbeats_skip_waiting_helpers_and_stop_on_a_quiet_thread_until_it_moves() {
     use crate::islands::helpers::State;
-    // Its turn over, one helper asking the user: at rest.
+    // Its turn over, one helper asking Toby: at rest.
     let mut w = snap("w", "Testing", "running");
     w.raw.read = json!({"thread": {"status": "completed"}});
     w.raw.children = vec![json!({"threadId": "c1", "title": "Ideas", "status": "waiting", "updatedAt": "2026-11-18T01:00:00Z"})];
     assert!(helpers_of(&w).iter().any(|h| h.state == State::Waiting), "{:?}", helpers_of(&w));
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(w.clone(), 0.0);
     t.begin("w", 100.0).unwrap();
     t.observe(w.clone(), 100.0 + 3.0 * HEARTBEAT);
@@ -139,7 +142,7 @@ fn heartbeats_skip_waiting_helpers_and_stop_on_a_quiet_thread_until_it_moves() {
     let mut q = snap("q", "Testing", "running");
     q.raw.read = json!({"thread": {"status": "completed", "itemCount": 40}, "items": [{"type": "command", "updatedAt": "2026-11-18T01:00:00Z"}]});
     q.signals.background_open = 1;
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(q.clone(), 0.0);
     let mut now = 100.0;
     t.begin("q", now).unwrap();
@@ -179,7 +182,7 @@ fn heartbeats_skip_waiting_helpers_and_stop_on_a_quiet_thread_until_it_moves() {
 /// same sentence again does not.
 #[test]
 fn something_new_the_agent_said_wakes_the_writer() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     let mut s = snap("s", "Testing", "running");
     s.signals.say = Some("Reading the transcript of the channel.".into());
     t.observe(s.clone(), 0.0);
@@ -189,17 +192,16 @@ fn something_new_the_agent_said_wakes_the_writer() {
     s.signals.say = Some("Writing the channel notes.".into());
     t.observe(s.clone(), 300.0);
     assert_eq!(t.next(300.0 + COALESCE), Some(("s".into(), Reason::Said)));
-    // A helper stopped: news too, as itself.
+    // own1810: a helper stopped is not the parent's news: no wake.
     t.begin("s", 400.0).unwrap();
     s.raw.native = vec![json!({"type": "subagent", "itemId": "i1", "title": "Ideas", "status": "interrupted", "updatedAt": "2026-11-17T11:22:43Z"})];
     t.observe(s.clone(), 450.0);
-    assert_eq!(t.next(450.0 + COALESCE - 1.0), None, "the coalescing window first");
-    assert_eq!(t.next(450.0 + COALESCE), Some(("s".into(), Reason::Helper)));
+    assert_eq!(t.next(450.0 + COALESCE + MIN_GAP), None);
 }
 
 #[test]
 fn the_longest_waiting_island_goes_first() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(snap("b", "Testing", "running"), 50.0);
     t.observe(snap("a", "Testing", "running"), 10.0);
     assert_eq!(t.next(500.0).unwrap().0, "a");
@@ -227,15 +229,16 @@ fn the_signals_carry_the_contracts_fields_and_the_pictures_age() {
     s.image = Some("/x/pictures/d-1.png".into());
     let island = json!({"title": "Decider V5", "sent": "Train Decider V5 on the new data"}).as_object().unwrap().clone();
     let v = signals(&s, &island, Some(&json!({"title": "Decider V5", "icon": "brain"})));
-    for k in ["task", "goal", "now", "elapsed_min", "state_hint", "stage", "history", "recent", "subagents", "counters", "metrics", "previous_island", "sent"] {
+    for k in ["task", "goal", "now", "elapsed_min", "state_hint", "stage", "history", "recent", "counters", "metrics", "previous_island", "sent"] {
         assert!(v.get(k).is_some(), "{k} in {v}");
     }
+    assert!(v.get("subagents").is_none() && v.get("helper_counts").is_none(), "own1810: no helper in the signals");
     assert_eq!(v["counters"]["latest_picture"], "/x/pictures/d-1.png");
     assert_eq!(v["counters"]["picture_min_ago"], json!(5.0), "named at 300 s, now 600 s");
     assert_eq!(v["metrics"]["evals_percent"]["suggest_auc"], json!(87.7));
     assert_eq!(v["elapsed_min"], json!(10.0));
     assert!(message(&v).starts_with("<signals>\n{") && message(&v).ends_with("</signals>\n\nDraw the island for this moment."));
-    // A failed job's history ends in a red Failed stage; a question is Your answer.
+    // A failed job's history ends in a red Failed stage; a question is Asks Heimdall.
     let mut f = snap("d", "Testing", "failed");
     f.signals.changes.push((500.0, "Failed".into()));
     let h = signals(&f, &island, None)["history"].clone();
@@ -244,7 +247,8 @@ fn the_signals_carry_the_contracts_fields_and_the_pictures_age() {
     q.question = Some(binding::Question { request: "r".into(), items: vec![binding::Item { id: "q1".into(), header: Some("Dangerous rm".into()), text: "rm -rf /tmp/x".into(),
         multi_select: false, allow_other: false, options: vec![binding::Opt { label: "Allow".into(), description: None }, binding::Opt { label: "Deny".into(), description: None }] }] });
     let v = signals(&q, &island, None);
-    assert_eq!((v["stage"].as_str(), v["question"]["prompt"].as_str(), v["question"]["options"][1].as_str()), (Some("Your answer"), Some("rm -rf /tmp/x"), Some("Deny")));
+    // Bug note 2026-12-13T00-19-34: Heimdall's to answer, so no options to draw as buttons.
+    assert_eq!((v["stage"].as_str(), v["question"]["prompt"].as_str(), v["question"]["to"].as_str(), v["question"].get("options")), (Some("Asks Heimdall"), Some("rm -rf /tmp/x"), Some("Heimdall"), None));
 }
 
 #[test]
@@ -286,14 +290,13 @@ fn checks_catch_long_lines_banned_counters_invented_numbers_and_unreal_paths() {
     let c = check(&json!({"title": "Decider V5", "icon": "brain", "summary": "Training; step 400 is the new best"}).to_string(), &sig, &s);
     assert!(c.failures.is_empty(), "{:?}", c.failures);
     assert_eq!(c.summary.as_deref(), Some("Training; step 400 is the new best"));
-    // Helpers: short names by the ids the signals give; no id, an unknown id or five words name nothing; a state is
-    // ignored (code's).
+    // own1810: helpers' names in an answer are accepted and dropped, never a failure and never kept.
     let mut h = s.clone();
     h.raw.children = vec![json!({"title": "Fresh review of the fix", "status": "running"}), json!({"title": "Curate the models", "status": "completed", "settled": true})];
     let hsig = signals(&h, &Map::new(), None);
-    let c = check(&answer(json!({"helpers": [{"id": "a", "title": "Curate models", "state": "now"}, {"id": "b", "title": "Fresh review"},
-        {"id": "zz", "title": "Ghost"}, {"title": "No id"}, {"id": "a", "title": "a b c d e"}]})), &hsig, &h);
-    assert_eq!(c.helpers.unwrap(), vec![json!({"id": "a", "title": "Curate models"}), json!({"id": "b", "title": "Fresh review"})]);
+    let c = check(&answer(json!({"helpers": [{"id": "a", "title": "Curate models", "state": "now"}, {"id": "b", "title": "Fresh review"}]})), &hsig, &h);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(c.helpers, Some(vec![]));
 }
 
 #[test]
@@ -307,28 +310,31 @@ fn applying_writes_the_checked_island_and_hands_the_now_line_to_the_agent() {
         {"type": "band", "code": true, "segments": []}]}).as_object().unwrap()).unwrap();
     let c = Checked { title: Some("Decider V5".into()), icon: Some("brain".into()), summary: Some("Training; step 400 is the new best".into()),
         parts: vec![json!({"type": "line", "points": [1.0, 0.5], "unit": "loss", OWN_PART: true})], helpers: Some(vec![json!({"title": "Fresh review", "state": "now"})]), ..Default::default() };
-    assert!(apply(&root, "d", "run-1", "Training", "", &c).unwrap());
+    assert!(apply(&root, "d", "run-1", "Training", "", None, &c).unwrap());
     let o = root.read("d").unwrap();
     let types: Vec<&str> = o["parts"].as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap()).collect();
     assert_eq!(types, ["line", "text", "band"], "its graphic first, the question, the band last; the refresher's and its old part go");
     assert_eq!((o["title"].as_str(), o["icon"].as_str()), (Some("Decider V5"), Some("brain")), "an island still called Task takes the agent's title");
     assert_eq!((o["summary"].as_str(), o["summaryRun"].as_str(), o["summaryStage"].as_str()), (Some("Training; step 400 is the new best"), Some("run-1"), Some("Training")));
-    assert_eq!(o["helpers"][0]["title"], "Fresh review");
+    assert!(o.get("helpers").is_none(), "own1810: a helper name handed to apply is never written");
     assert_eq!(o["state"], "running", "state is code's");
-    assert!(!apply(&root, "d", "run-1", "Training", "", &c).unwrap(), "unchanged: not rewritten");
+    assert!(!apply(&root, "d", "run-1", "Training", "", None, &c).unwrap(), "unchanged: not rewritten");
     // The now line's first writing is kept with it (`summaryAt`); the same line again keeps its time.
     let at = root.read("d").unwrap()["summaryAt"].as_f64().unwrap();
     assert!(at > 0.0);
     // A done island stays done whatever the answer said (the state is code's, islands audit 17 Nov).
     root.patch("d", |o| { o.insert("state".into(), json!("done")); }).unwrap();
-    apply(&root, "d", "run-1", "end", "", &Checked { summary: Some("Stopped at the usage limit".into()), ..c.clone() }).unwrap();
+    apply(&root, "d", "run-1", "end", "", None, &Checked { summary: Some("Stopped at the usage limit".into()), ..c.clone() }).unwrap();
     assert_eq!(root.read("d").unwrap()["state"], "done");
     assert!(root.read("d").unwrap()["summaryAt"].as_f64().unwrap() >= at, "a new line, a new time");
-    assert!(!apply(&root, "gone", "run-1", "Training", "", &c).unwrap(), "a removed island stays removed");
+    assert!(!apply(&root, "d", "run-1", "Training", "", None, &c).unwrap(), "late working answer after completion");
+    root.patch("d", |o| { o.insert("boundRun".into(), json!("run-2")); }).unwrap();
+    assert!(!apply(&root, "d", "run-1", "end", "", None, &c).unwrap(), "old run");
+    assert!(!apply(&root, "gone", "run-1", "Training", "", None, &c).unwrap(), "a removed island stays removed");
     // Bug note 2026-11-06T12-02-01: the title is code's, from the task; an agent naming it after its latest lines
-    // ("Acme CVs" on a four-CV task) changes nothing.
+    // ("Talkie CVs" on a four-CV task) changes nothing.
     root.put("cvs", json!({"title": "CVs", "state": "running", "thread": {"id": "t2", "title": "CVs"}}).as_object().unwrap()).unwrap();
-    apply(&root, "cvs", "run-1", "Editing", "", &Checked { title: Some("Acme CVs".into()), ..c.clone() }).unwrap();
+    apply(&root, "cvs", "run-1", "Editing", "", None, &Checked { title: Some("Talkie CVs".into()), ..c.clone() }).unwrap();
     assert_eq!(root.read("cvs").unwrap()["title"], "CVs");
 }
 
@@ -352,18 +358,18 @@ fn the_island_agent_names_the_island_and_heimdalls_name_sticks_through_new_runs(
     assert!(crate::islands::names::named(&root, "th-office").is_none());
     let named = |t: &str| Checked { title: Some(t.into()), ..Default::default() };
     // The worker's first update names it; a later one corrects it when the work changed.
-    assert!(apply(&root, id, "run-1", "Building", task, &named("Hardware page")).unwrap());
+    assert!(apply(&root, id, "run-1", "Building", task, None, &named("Hardware page")).unwrap());
     assert_eq!((root.read(id).unwrap()["title"].as_str(), root.read(id).unwrap()["titleBy"].as_str()), (Some("Hardware page"), Some("worker")));
-    apply(&root, id, "run-1", "Building", task, &named("Hardware bench")).unwrap();
+    apply(&root, id, "run-1", "Building", task, None, &named("Hardware bench")).unwrap();
     assert_eq!(root.read(id).unwrap()["title"], "Hardware bench");
     // Never a name another island shows.
     root.put("other", json!({"title": "Heimdall bench", "state": "running"}).as_object().unwrap()).unwrap();
-    apply(&root, id, "run-1", "Building", task, &named("heimdall bench")).unwrap();
+    apply(&root, id, "run-1", "Building", task, None, &named("heimdall bench")).unwrap();
     assert_eq!(root.read(id).unwrap()["title"], "Hardware bench");
     // Heimdall renames it: the worker copies that from now on and cannot overwrite it.
     crate::islands::tools::put(&h, &json!({"id": id, "title": "AI hardware website"})).unwrap();
     assert_eq!(root.read(id).unwrap()["titleBy"], "agent");
-    apply(&root, id, "run-2", "Building", task, &named("Hardware page")).unwrap();
+    apply(&root, id, "run-2", "Building", task, None, &named("Hardware page")).unwrap();
     assert_eq!(root.read(id).unwrap()["title"], "AI hardware website");
     let mut sn = snap(id, "Building", "running");
     sn.island = id.into();
@@ -371,7 +377,19 @@ fn the_island_agent_names_the_island_and_heimdalls_name_sticks_through_new_runs(
     assert_eq!(sig["title_fixed"], true);
     let c = check(&answer(json!({"title": "Hardware page"})), &sig, &sn);
     assert!(c.failures.iter().any(|f| f.contains("copy it exactly")), "{:?}", c.failures);
-    // The island retires after the user saw it done; a message starts a new run and the island is made again: Heimdall's
+    // Bug note 2026-12-12T15-17-44: the thread is sent new work after Heimdall named it; the name is free again and
+    // the island agent renames it. A follow-up older than the name leaves it fixed.
+    let named_at = root.read(id).unwrap()["titleAt"].as_f64().expect("Heimdall's name carries when it was given");
+    sn.signals.toby_at = Some(named_at - 5.0);
+    assert_eq!(signals(&sn, &root.read(id).unwrap(), None)["title_fixed"], true);
+    apply(&root, id, "run-2", "Building", task, Some(named_at - 5.0), &named("Hardware page")).unwrap();
+    assert_eq!(root.read(id).unwrap()["title"], "AI hardware website");
+    sn.signals.toby_at = Some(named_at + 5.0);
+    assert!(signals(&sn, &root.read(id).unwrap(), None).get("title_fixed").is_none());
+    assert!(apply(&root, id, "run-2", "Building", task, Some(named_at + 5.0), &named("Release 0.2.2")).unwrap());
+    assert_eq!((root.read(id).unwrap()["title"].as_str(), root.read(id).unwrap()["titleBy"].as_str()), (Some("Release 0.2.2"), Some("worker")));
+    crate::islands::tools::put(&h, &json!({"id": id, "title": "AI hardware website"})).unwrap();
+    // The island retires after Toby saw it done; a message starts a new run and the island is made again: Heimdall's
     // name comes back, not the task title's.
     root.remove(id).unwrap();
     h.bindings.unbind(id);
@@ -383,7 +401,7 @@ fn the_island_agent_names_the_island_and_heimdalls_name_sticks_through_new_runs(
     crate::islands::binding::task_island(&h, "th-bench", "Report: how to build a Heimdall benchmark", "").unwrap();
     let bench = root.all().into_iter().find(|(_, o)| crate::islands::names::thread_of(o) == Some("th-bench")).unwrap();
     assert_eq!(bench.1["title"], "Heimdall benchmark");
-    apply(&root, &bench.0, "run-1", "Running", "Report: how to build a Heimdall benchmark", &named("Bench run")).unwrap();
+    apply(&root, &bench.0, "run-1", "Running", "Report: how to build a Heimdall benchmark", None, &named("Bench run")).unwrap();
     root.remove(&bench.0).unwrap();
     h.bindings.unbind(&bench.0);
     crate::islands::binding::task_island(&h, "th-bench", "Report: how to build a Heimdall benchmark", "").unwrap();
@@ -406,17 +424,18 @@ fn the_input_is_the_goal_a_recent_window_each_sub_agent_and_the_previous_island(
     let v = signals(&s, &Map::new(), Some(&prev));
     let goal = v["goal"].as_str().unwrap();
     assert!(goal.starts_with("Prepare the Arsenal promo for X. Run a beauty climb") && goal.chars().count() <= GOAL_CHARS, "{goal}");
-    let subs = v["subagents"].as_array().unwrap();
-    assert_eq!(subs.iter().map(|x| (x["name"].as_str().unwrap(), x["state"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("Sol judge round 2", "working"), ("Opus judge round 2", "failed"), ("Opus judge round 1", "finished")], "working first, then the newest");
-    assert_eq!(subs[0]["model"], "gpt-6.1-sol");
+    // own1810: no sub-agent reaches the parent's signals: no name, state, model or count; the parent still works.
+    let text = v.to_string();
+    for leak in ["judge round", "gpt-6.1-sol", "claude-opus-5-5", "subagents", "helper_counts", "helpers_at_work"] { assert!(!text.contains(leak), "{leak} in {text}") }
+    assert_eq!(v["job"]["state"], "working", "a helper at work keeps the parent working");
+    assert_eq!(v["stage"], "Sub-agents", "the parent's own stage stays");
     assert_eq!(v["previous_island"], json!({"title": "Arsenal promo", "summary": "Judging round 1", "html": "<x-line series=\"6.1\"></x-line>"}), "the history it carries, without its fallback");
     assert_eq!(v["counters"], json!({}), "no zero counters");
 }
 
-/// F7 (10 Nov): "4 sub-agents, 3 done" counts the `subagents` list; the signals carry those counts as a list, not as
-/// digits, and the html failed as "the html's 4 is not in the signals" (a repair turn each). A number no list or
-/// field carries still fails.
+/// F7 (10 Nov) grounded "4 sub-agents, 3 done" in the `subagents` list. own1810 (Toby, 14 Dec 18:10): that list is gone,
+/// so no helper count is grounded; a list the signals still carry is counted, and a number no list or field carries
+/// still fails.
 #[test]
 fn counts_of_the_signals_lists_are_grounded_and_invented_numbers_still_fail() {
     let mut s = snap("p", "Sub-agents", "running");
@@ -428,12 +447,14 @@ fn counts_of_the_signals_lists_are_grounded_and_invented_numbers_still_fail() {
         json!({"title": "Fresh review", "status": "running", "updatedAt": now}),
     ];
     let sig = signals(&s, &Map::new(), None);
-    // Islands audit, 17 Nov: the counts are code's, given as numbers (no model counts helpers).
-    assert_eq!(sig["helper_counts"], json!({"finished": 3, "working": 1, "total": 4}));
-    let c = check(&answer(json!({"summary": "Reviewing the solver port", "html": "<p>4 sub-agents, 3 done</p>",
-        "parts": [{"type": "stat", "value": "4", "unit": "sub-agents"}]})), &sig, &s);
-    assert!(c.failures.is_empty(), "{:?}", c.failures);
-    assert!(c.html.is_some() && c.parts.len() == 1);
+    // own1810: the helpers are not counted in the signals at all (no count the writer could draw).
+    assert!(sig.get("helper_counts").is_none() && sig.get("subagents").is_none() && sig["job"].get("helpers_at_work").is_none(), "{sig}");
+    assert!(!sig.to_string().contains("Port "), "no helper name: {sig}");
+    // A list the signals do carry is still counted (`implied_counts`): the parent's own recent lines.
+    let mut r = s.clone();
+    r.signals.recent = vec![(500.0, "said: a".into()), (510.0, "said: b".into()), (520.0, "said: c".into())];
+    let rsig = signals(&r, &Map::new(), None);
+    assert!(implied_counts(&rsig).contains(&3.0));
     let c = check(&answer(json!({"summary": "Reviewing the solver port", "html": "<p>57 sub-agents</p>"})), &sig, &s);
     assert_eq!(c.failures, vec!["the html's 57 is not in the signals".to_string()]);
 }
@@ -441,7 +462,7 @@ fn counts_of_the_signals_lists_are_grounded_and_invented_numbers_still_fail() {
 struct FakeModel { answers: Mutex<Vec<String>>, messages: Mutex<Vec<String>> }
 #[async_trait::async_trait]
 impl Model for FakeModel {
-    async fn ask(&self, _: &crate::plan_refresher::Endpoint, message: String) -> Result<String> {
+    async fn ask(&self, _: &crate::background_call::Endpoint, message: String) -> Result<String> {
         self.messages.lock().unwrap().push(message);
         let mut a = self.answers.lock().unwrap();
         Ok(if a.len() > 1 { a.remove(0) } else { a[0].clone() })
@@ -451,9 +472,10 @@ impl Model for FakeModel {
 fn lab_cfg(root: &Root, model: Arc<FakeModel>, on: Arc<std::sync::atomic::AtomicBool>, key: Arc<Mutex<Option<String>>>) -> Config {
     Config {
         root: root.clone(),
-        endpoint: Arc::new(move || crate::plan_refresher::Endpoint { key: key.lock().unwrap().clone(), ..Default::default() }),
+        endpoint: Arc::new(move || crate::background_call::Endpoint { key: key.lock().unwrap().clone(), ..Default::default() }),
         enabled: Arc::new(move || on.load(std::sync::atomic::Ordering::Acquire)),
         model,
+        surface: direct(),
     }
 }
 
@@ -470,12 +492,12 @@ async fn one_call_carries_the_signals_a_failed_check_gets_one_repair_turn_and_no
     let model = Arc::new(FakeModel { answers: Mutex::new(vec![long.clone(), good.clone()]), messages: Mutex::new(vec![]) });
     let (on, key) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(Mutex::new(None::<String>)));
     let cfg = lab_cfg(&root, model.clone(), on.clone(), key.clone());
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(s, 0.0);
     // Islands off, then no credential: no call, looked at later.
     assert_eq!(run_one(&cfg, &mut t, "d", Reason::Stage, 100.0).await.unwrap(), None);
     on.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(out_line(&root), None, "Islands off is User's choice, not an outage");
+    assert_eq!(out_line(&root), None, "Islands off is Toby's choice, not an outage");
     assert_eq!(run_one(&cfg, &mut t, "d", Reason::Stage, 100.0).await.unwrap(), None);
     assert!(model.messages.lock().unwrap().is_empty());
     // Night 1111 lane I: no usable account is said once, on Scheduled's guarantee, not left silent.
@@ -511,7 +533,6 @@ async fn one_call_carries_the_signals_a_failed_check_gets_one_repair_turn_and_no
 /// reach the main Claude account, spent since 6 Nov, and its update was lost on the weekly limit while Goals ran on
 /// Claude code 2. Now the call that meets the limit goes once more on the route Goals uses (`background_fallback`),
 /// at once, and the island is written; the next call starts on account 2 directly.
-#[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
 #[tokio::test]
 async fn a_call_that_meets_a_spent_account_runs_once_more_on_the_other_account() {
     use crate::background_call::t3 as bt3;
@@ -530,7 +551,7 @@ async fn a_call_that_meets_a_spent_account_runs_once_more_on_the_other_account()
     struct Accounts { asked: Mutex<Vec<String>>, good: String }
     #[async_trait::async_trait]
     impl Model for Accounts {
-        async fn ask(&self, e: &crate::plan_refresher::Endpoint, _: String) -> Result<String> {
+        async fn ask(&self, e: &crate::background_call::Endpoint, _: String) -> Result<String> {
             self.asked.lock().unwrap().push(e.provider.to_owned());
             if e.provider == ACCT1 {
                 crate::background_gate::quota_spent(e.provider, Some(agent::now_ms() + 36 * 3_600_000), agent::now_ms());
@@ -548,11 +569,12 @@ async fn a_call_that_meets_a_spent_account_runs_once_more_on_the_other_account()
         endpoint: Arc::new(|| bm::task_endpoint(Task::Islands)),
         enabled: Arc::new(|| true),
         model: model.clone(),
+        surface: direct(),
     };
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(snap("p", "Writing", "running"), 0.0);
     assert_eq!(run_one(&cfg, &mut t, "p", Reason::Stage, 100.0).await.unwrap(), Some(true), "the island is written");
-    let other = "t3:claudeAgent_2";
+    let other = "t3:claudeAgent_claude_code_2";
     let asked = model.asked.lock().unwrap().clone();
     assert_eq!(asked[..2], [ACCT1, other], "account 1 once, then account 2 at once");
     assert!(asked[2..].iter().all(|p| p == other), "the repair turn stays on account 2: {asked:?}");
@@ -587,16 +609,25 @@ fn a_null_progress_passes_the_shape_check() {
     assert!(crate::background_call::t3::check_shape(&counted, &schema()).is_err());
 }
 
-/// The prompt's reference islands parse; the public copy carries nothing of the user's. (The frozen copy of the 30 Oct
-/// agent prompt ended 6 Nov 12:03, when the user asked for structured design guidance in its place.)
+/// The prompt's reference islands parse; the public copy carries nothing of Toby's. (The frozen copy of the 30 Oct
+/// agent prompt ended 6 Nov 12:03, when Toby asked for structured design guidance in its place.)
 #[test]
 fn the_prompt_is_the_final_agent_prompt_and_its_reference_islands_parse() {
     let public = include_str!("../prompt/public/island-agent.md");
-    for private in ["Vault", "Arsenal", "Allegro", "iPad", "zł", "night pass", "B-29", "DDColor", "ModelLab"] {
+    for private in ["Toby", "Vault", "Arsenal", "Allegro", "iPad", "zł", "night pass", "B-29", "DDColor", "TrainingLab", concat!("toby", "noskillson")] {
         assert!(!public.contains(private), "public island agent prompt carries {private:?}");
     }
     for text in [SYSTEM, public] {
-        let islands: Vec<Map<String, Value>> = text.split("```json").skip(1).filter_map(|b| parse(b.split("```").next().unwrap()).ok()).filter(|o| o.contains_key("summary")).collect();
+        let mut islands: Vec<Map<String, Value>> = text.split("```json").skip(1).filter_map(|b| parse(b.split("```").next().unwrap()).ok()).filter(|o| o.contains_key("summary")).collect();
+        for line in text.lines() {
+            if let Some(j) = line.trim().strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                if j.starts_with('{') {
+                    if let Ok(o) = parse(j) {
+                        if o.contains_key("summary") { islands.push(o) }
+                    }
+                }
+            }
+        }
         assert!(islands.len() >= 6, "{}", islands.len());
         for o in islands {
             for k in ["title", "icon", "summary"] { assert!(o.contains_key(k), "{k} in {o:?}") }
@@ -632,7 +663,7 @@ fn the_now_lines_numbers_are_checked_and_only_written_counters_are_banned() {
 /// only when it does not already show this moment's line.
 #[test]
 fn first_sight_after_a_restart_calls_only_running_islands_that_need_it() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(snap("done", "Testing", "done"), 0.0);
     t.observe(snap("failed", "Testing", "failed"), 0.0);
     let mut drawn = snap("drawn", "Testing", "running");
@@ -648,8 +679,8 @@ fn first_sight_after_a_restart_calls_only_running_islands_that_need_it() {
 /// code stage word (the final prompt is not rewritten).
 #[test]
 fn every_code_stage_word_is_given_and_accepted() {
-    for stage in ["Downloading", "Labelling", "Drafting", "Background", "Needs approval", "Sub-agents", "Your answer"] {
-        let mut s = snap("d", "Reading", if stage == "Needs approval" || stage == "Your answer" { "waiting" } else { "running" });
+    for stage in ["Downloading", "Labelling", "Drafting", "Background", "Needs approval", "Sub-agents", "Asks Heimdall"] {
+        let mut s = snap("d", "Reading", if stage == "Needs approval" || stage == "Asks Heimdall" { "waiting" } else { "running" });
         s.signals.train = None;
         let island = json!({"title": "Task", "stage": stage}).as_object().unwrap().clone();
         let sig = signals(&s, &island, None);
@@ -659,7 +690,7 @@ fn every_code_stage_word_is_given_and_accepted() {
     }
 }
 
-/// a job island's open target goes to the island viewer on click; the agent may name it with
+/// Toby, 30 Oct 07:48: a job island's open target goes to the island viewer on click; the agent may name it with
 /// `~/` (expanded) and any kind the viewer shows.
 #[test]
 fn an_open_target_under_home_is_accepted() {
@@ -722,7 +753,7 @@ fn an_island_without_its_errand_gets_one_sent_line_once_and_keeps_it() {
     let c = check(&answer(json!({"sent": "Train Decider V5 on the new data", "summary": "Training the decider"})), &v, &s);
     assert!(c.failures.is_empty(), "{:?}", c.failures);
     assert_eq!(c.sent.as_deref(), Some("Train Decider V5 on the new data"));
-    assert!(apply(&root, "d", "run-1", "Training", "", &c).unwrap());
+    assert!(apply(&root, "d", "run-1", "Training", "", None, &c).unwrap());
     let o = root.read("d").unwrap();
     assert_eq!((o["sent"].as_str(), o["summary"].as_str()), (Some("Train Decider V5 on the new data"), Some("Training the decider")), "apart from the now line");
     // Once it has one: not asked, an answer's other line is ignored, and nothing rewrites it.
@@ -731,7 +762,7 @@ fn an_island_without_its_errand_gets_one_sent_line_once_and_keeps_it() {
     assert!(!message(&v).contains("`sent`"));
     let c = check(&answer(json!({"sent": "Report the test score", "summary": "Training the decider"})), &v, &s);
     assert!(c.sent.is_none() && c.failures.is_empty());
-    apply(&root, "d", "run-1", "Testing", "", &Checked { sent: Some("Report the test score".into()), ..c }).unwrap();
+    apply(&root, "d", "run-1", "Testing", "", None, &Checked { sent: Some("Report the test score".into()), ..c }).unwrap();
     assert_eq!(root.read("d").unwrap()["sent"], "Train Decider V5 on the new data", "written once");
 }
 
@@ -741,7 +772,7 @@ fn an_island_without_its_errand_gets_one_sent_line_once_and_keeps_it() {
 fn a_status_file_reaches_the_signals_and_wakes_the_island() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("island-status.json");
-    std::fs::write(&path, json!({"kind": "climb", "progress": {"done": 12, "total": 16, "unit": "rounds"}, "target": {"value": 8.6},
+    std::fs::write(&path, json!({"kind": "climb", "progress": {"done": 11, "total": 16, "unit": "rounds"}, "target": {"value": 8.5},
         "series": [{"name": "Opus", "points": [5.79, 6.38]}], "values": [{"label": "mean, round 11", "value": 6.09}]}).to_string()).unwrap();
     let text = format!("$ mv /tmp/s.json {}", path.display());
     assert_eq!(stages::status_in(&text).as_deref(), Some(path.to_str().unwrap()));
@@ -750,7 +781,7 @@ fn a_status_file_reaches_the_signals_and_wakes_the_island() {
     s.signals.status = Some(path.to_string_lossy().into_owned());
     let sig = signals(&s, &Map::new(), None);
     assert_eq!(sig["status"]["values"][0]["value"], 6.09);
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(s.clone(), 0.0);
     t.begin("c", 100.0).unwrap();
     std::fs::write(&path, json!({"kind": "climb", "values": [{"label": "mean, round 12", "value": 6.4}]}).to_string()).unwrap();
@@ -795,14 +826,14 @@ fn html_is_written_first_with_the_parts_as_its_fallback() {
     let root = Root(d.path().to_path_buf());
     root.put("c", json!({"title": "Climb", "state": "running", "parts": [{"type": "band", "code": true, "segments": []}]}).as_object().unwrap()).unwrap();
     let c = Checked { html: Some("<p>6.09</p>".into()), parts: vec![json!({"type": "stat", "value": "6.09", OWN_PART: true})], ..Default::default() };
-    assert!(apply(&root, "c", "run-1", "Reviewing", "", &c).unwrap());
+    assert!(apply(&root, "c", "run-1", "Reviewing", "", None, &c).unwrap());
     let o = root.read("c").unwrap();
     assert_eq!(o["parts"][0]["type"], "html");
     assert_eq!(o["parts"][0]["fallback"][0]["value"], "6.09");
     assert_eq!(o["parts"][1]["type"], "band");
     // The next answer without HTML replaces it (it is this job's own part).
     let plain = Checked { parts: vec![json!({"type": "stat", "value": "7", OWN_PART: true})], ..Default::default() };
-    apply(&root, "c", "run-1", "Reviewing", "", &plain).unwrap();
+    apply(&root, "c", "run-1", "Reviewing", "", None, &plain).unwrap();
     let types: Vec<String> = root.read("c").unwrap()["parts"].as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap().to_owned()).collect();
     assert_eq!(types, ["stat", "band"]);
 }
@@ -810,21 +841,50 @@ fn html_is_written_first_with_the_parts_as_its_fallback() {
 #[test]
 fn the_design_guide_follows_the_prompt_and_its_examples_pass_the_gate() {
     assert!(SYSTEM.starts_with(include_str!("../prompt/island-agent.md")));
-    for text in [include_str!("../prompt/island-agent-html.md"), include_str!("../prompt/public/island-agent-html.md")] {
-        let bodies: Vec<&str> = text.split("```html").skip(1).map(|b| b.split("```").next().unwrap()).collect();
-        assert_eq!(bodies.len(), 7);
-        for b in bodies {
-            let c = island_html::sanitize(b, &|_| true).unwrap();
-            assert!(c.stripped.is_empty(), "{:?}", c.stripped);
+    for text in [include_str!("../prompt/island-agent.md"), include_str!("../prompt/public/island-agent.md")] {
+        let mut checked = 0usize;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(json_str) = trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                if json_str.starts_with('{') {
+                    let obj = parse(json_str).expect("prompt example must be valid JSON");
+                    if let Some(html) = obj.get("html").and_then(Value::as_str) {
+                        let c = island_html::sanitize(html, &|_| true).unwrap();
+                        assert!(c.stripped.is_empty(), "stripped: {:?}", c.stripped);
+                        checked += 1;
+                    }
+                }
+            }
         }
+        assert!(checked >= 5, "expected at least 5 HTML examples, got {checked}");
     }
-    let public = include_str!("../prompt/public/island-agent-html.md");
-    for private in ["Vault", "Arsenal"] { assert!(!public.contains(private), "{private}") }
-    // Guidance, not a template; the 11-pt pill row was the unreadable island.
-    for text in [SYSTEM, public] {
-        for rule in ["One focal element", "Readability", "Colour", "Sub-agents", "History", "Bad and good"] { assert!(text.contains(rule), "{rule}") }
+    let public_all = concat!(include_str!("../prompt/public/island-agent.md"), "\n", include_str!("../prompt/public/island-agent-html.md"));
+    for private in ["Toby", "Vault", "Arsenal", concat!("toby", "noskillson"), "Sikarugir", "JobRadar"] {
+        assert!(!public_all.contains(private), "{private}");
+    }
+    for text in [SYSTEM, public_all] {
+        for rule in ["Match Form to Signal Shape", "One Fact, One Home", "Semantic Color Discipline"] {
+            assert!(text.contains(rule), "{rule}");
+        }
         assert!(!text.contains("x-steps"), "no pill rows to copy");
     }
+}
+
+#[test]
+fn local_endpoint_uses_faster_refresh_cadence_and_run_end_is_immediate() {
+    let mut t = triggers();
+    t.set_local(true);
+    t.observe(snap("l", "Testing", "running"), 10.0);
+    assert_eq!(t.next(10.0 + LOCAL_COALESCE - 1.0), None);
+    assert_eq!(t.next(10.0 + LOCAL_COALESCE), Some(("l".into(), Reason::Stage)));
+    t.begin("l", 10.0 + LOCAL_COALESCE).unwrap();
+    t.observe(snap("l", "Reviewing", "running"), 20.0);
+    assert_eq!(t.next(10.0 + LOCAL_COALESCE + LOCAL_MIN_GAP - 1.0), None);
+    assert_eq!(t.next(10.0 + LOCAL_COALESCE + LOCAL_MIN_GAP), Some(("l".into(), Reason::Stage)));
+    t.begin("l", 10.0 + LOCAL_COALESCE + LOCAL_MIN_GAP).unwrap();
+    // Run end fires immediately (0s coalesce) once min_gap has elapsed.
+    t.observe(snap("l", "Done", "done"), 200.0);
+    assert_eq!(t.next(200.0), Some(("l".into(), Reason::End)));
 }
 
 /// Night review H3, 6 Nov: the sleep pass's island needed a repair turn on 5 of 7 wakes after the install ("stat \"3\"
@@ -849,13 +909,13 @@ fn a_count_the_signals_spell_out_is_grounded() {
     assert_eq!(word_numbers("Three fixes, two commits; someone, often, twenty-one"), vec![1.0, 2.0, 3.0, 20.0]);
 }
 
-/// Islands audit, 17 Nov, the live case (island task-mediadesk-renders, thread
+/// Islands audit, 17 Nov, the live case (island task-socialhub-renders, thread
 /// mcp:2908c865-3462-4abc-810b-3ae52e381e42): "Haiku: space-series ideas with primary sources" was interrupted at
 /// 11:22:43Z and "Haiku: map of space missions and moments" started 8 s later. The writer was told "failed" and drew
 /// "Space-idea agent failed; two Opus builds run" with a red ✗ row. Now it is told "replaced", and a cross is refused.
 #[test]
 fn the_space_series_helper_reaches_the_writer_as_replaced_and_a_cross_for_it_is_refused() {
-    let mut s = snap("task-mediadesk-renders", "Sub-agents", "running");
+    let mut s = snap("task-socialhub-renders", "Sub-agents", "running");
     let it = |title: &str, status: &str, started: &str, updated: &str| json!({"type": "subagent", "itemId": title, "title": title, "status": status, "startedAt": started, "updatedAt": updated});
     s.raw.native = vec![
         it("Opus: finish the Mars helicopter Short", "running", "2026-11-17T11:20:10Z", "2026-11-17T11:23:00Z"),
@@ -866,10 +926,8 @@ fn the_space_series_helper_reaches_the_writer_as_replaced_and_a_cross_for_it_is_
     s.raw.children = vec![json!({"title": "Haiku: space-series ideas with primary sources", "status": "interrupted", "settled": true,
         "createdAt": "2026-11-17T11:22:32Z", "updatedAt": "2026-11-17T11:22:43Z"})];
     let sig = signals(&s, &Map::new(), None);
-    let space = sig["subagents"].as_array().unwrap().iter().find(|a| a["name"].as_str().unwrap().contains("space-series")).unwrap();
-    assert_eq!(space["state"], "replaced");
-    assert!(sig["subagents"].as_array().unwrap().iter().all(|a| a["state"] != "failed" && a["state"] != "done"), "{sig}");
-    assert_eq!(sig["helper_counts"], json!({"working": 3, "replaced": 1, "total": 4}));
+    // own1810: none of the four reaches the parent's signals.
+    assert!(sig.get("subagents").is_none() && sig.get("helper_counts").is_none() && !sig.to_string().contains("space-series"), "{sig}");
     // The 12:23 island's body, with its ✗ row: refused (the repair turn), so it is never written.
     let html = r#"<div class="rows"><div class="r now"><span class="dot"></span>Eiffel with real materials</div><div class="r"><span class="bad">✗</span>Space-series ideas</div></div>"#;
     let c = check(&answer(json!({"summary": "Mapping space missions", "html": html})), &sig, &s);
@@ -879,10 +937,15 @@ fn the_space_series_helper_reaches_the_writer_as_replaced_and_a_cross_for_it_is_
     let ok = r#"<div class="rows"><div class="r now"><span class="dot"></span>Eiffel with real materials</div><div class="r wait"><span class="hollow"></span>Space-series ideas<span class="v">replaced</span></div></div>"#;
     let c = check(&answer(json!({"summary": "Mapping space missions", "html": ok})), &sig, &s);
     assert!(c.failures.is_empty(), "{:?}", c.failures);
-    // A helper that really failed may carry its cross.
+    // own1810: a helper that really failed is still not the parent's failure: no cross on the parent.
     s.raw.native[2]["status"] = json!("failed");
     let sig = signals(&s, &Map::new(), None);
-    assert!(check(&answer(json!({"summary": "Mapping space missions", "html": html})), &sig, &s).failures.is_empty());
+    assert!(check(&answer(json!({"summary": "Mapping space missions", "html": html})), &sig, &s).failures.iter().any(|f| f.contains("where nothing failed")));
+    // The parent's own failure may carry it.
+    let mut f = s.clone();
+    f.state = "failed".into();
+    let fsig = signals(&f, &Map::new(), None);
+    assert!(check(&answer(json!({"summary": "Mapping space missions", "html": html})), &fsig, &f).failures.is_empty());
 }
 
 /// Islands audit, 17 Nov: the job's own state is code's, from the thread: T3's run, the helpers at work, background
@@ -897,7 +960,7 @@ fn the_jobs_state_comes_from_the_run_its_helpers_and_its_background_commands() {
         job_of(&s, &helpers_of(&s))
     };
     assert_eq!(job("running", "running", vec![], 0), json!({"state": "working", "run": "running"}));
-    assert_eq!(job("completed", "running", vec![json!({"title": "Judge", "status": "running"})], 0), json!({"state": "working", "run": "completed", "helpers_at_work": 1}));
+    assert_eq!(job("completed", "running", vec![json!({"title": "Judge", "status": "running"})], 0), json!({"state": "working", "run": "completed"}), "own1810: working, never how many helpers");
     assert_eq!(job("completed", "running", vec![], 2), json!({"state": "working", "run": "completed", "background_commands": 2}));
     assert_eq!(job("completed", "running", vec![json!({"title": "Delegated", "status": "idle", "settled": false})], 0), json!({"state": "unknown", "run": "completed"}));
     assert_eq!(job("completed", "done", vec![], 0)["state"], "finished");
@@ -921,7 +984,7 @@ fn the_previous_island_carries_its_age_and_an_old_line_is_marked() {
     age_previous(&mut none, 600.0);
     assert!(none.get("previous_island").is_none());
     // The loop records when the drawn island was drawn.
-    let mut t = Triggers::default();
+    let mut t = triggers();
     t.observe(snap("p", "Testing", "running"), 0.0);
     t.begin("p", 100.0).unwrap();
     t.drew("p", prev.clone());
@@ -982,7 +1045,7 @@ fn a_quit_wait_shows_only_while_the_newest_lines_say_it() {
 /// 80 minutes. A working job is drawn once it has something to show; then its heartbeat and its plan's steps follow.
 #[test]
 fn a_working_job_that_never_leaves_preparing_is_drawn_once_it_has_work_to_show() {
-    let mut t = Triggers::default();
+    let mut t = triggers();
     let mut s = snap("n", "Reading", "running");
     s.raw.read = json!({"thread": {"status": "running"}});
     t.observe(s.clone(), 0.0);
@@ -1000,7 +1063,7 @@ fn a_working_job_that_never_leaves_preparing_is_drawn_once_it_has_work_to_show()
     t.observe(s.clone(), beat + 200.0);
     assert_eq!(t.next(beat + 200.0 + COALESCE), Some(("n".into(), Reason::Plan)), "a new plan step is news");
     // A job at rest with something to show is not called on first sight (its turn is over).
-    let mut r = Triggers::default();
+    let mut r = triggers();
     let mut rest = s.clone();
     rest.raw.read = json!({"thread": {"status": "completed"}});
     r.observe(rest, 0.0);
@@ -1027,4 +1090,171 @@ fn the_writer_reads_the_actions_the_plan_the_reasoning_and_the_counts() {
     let bare = signals(&snap("b", "Building", "running"), &Map::new(), None);
     assert!(bare.get("thinking").is_none() && bare.get("plan").is_none() && bare["counters"].get("tool_calls").is_none());
     assert!(bare.get("actions").is_none());
+}
+
+// ---- own1810 (Toby, 14 Dec 18:10): only the workers the relay manages directly reach Toby ----
+// The thread's place comes from a synthetic surface (T3's record of ancestry, injected): no title or text is read for it.
+
+/// A synthetic record of ancestry the test changes as it goes.
+fn places(init: &[(&str, Option<bool>)]) -> (Surface, Arc<Mutex<HashMap<String, Option<bool>>>>) {
+    let m: Arc<Mutex<HashMap<String, Option<bool>>>> = Arc::new(Mutex::new(init.iter().map(|(t, v)| (t.to_string(), *v)).collect()));
+    let r = m.clone();
+    (Arc::new(move |t: &str| r.lock().unwrap().get(t).copied().flatten()), m)
+}
+
+#[test]
+fn a_nested_thread_is_never_due_and_a_queued_wake_goes_once_it_proves_nested() {
+    // snap("x", ..) follows thread "t-x".
+    let (surface, place) = places(&[("t-direct", Some(true)), ("t-nested", Some(false))]);
+    let mut t = Triggers::new(surface);
+    t.observe(snap("direct", "Testing", "running"), 0.0);
+    t.observe(snap("nested", "Testing", "running"), 0.0);
+    t.observe(snap("unknown", "Testing", "running"), 0.0);
+    assert_eq!(t.next(1000.0), Some(("direct".into(), Reason::Stage)));
+    t.begin("direct", 1000.0).unwrap();
+    assert_eq!(t.next(5000.0), None, "nested and never-verified unknown threads are never due");
+    assert!(t.begin("nested", 5000.0).is_none() && t.begin("unknown", 5000.0).is_none(), "nothing kept for them");
+    // A wake queued for a direct thread, then T3 says the thread is nested: the queued wake goes with it.
+    place.lock().unwrap().insert("t-q".into(), Some(true));
+    t.observe(snap("q", "Testing", "running"), 6000.0);
+    assert!(t.wake_at().is_some());
+    place.lock().unwrap().insert("t-q".into(), Some(false));
+    assert!(!t.admits("q", "t-q"));
+    assert_eq!(t.next(9000.0), None);
+    assert!(t.begin("q", 9000.0).is_none());
+    // Verified direct once, a later unknown keeps it followed (a slow lookup never freezes a parent).
+    place.lock().unwrap().insert("t-direct".into(), None);
+    let mut d = snap("direct", "Reviewing", "running");
+    d.signals.say = Some("Checking the fix.".into());
+    t.observe(d, 9000.0);
+    assert_eq!(t.next(9000.0 + COALESCE), Some(("direct".into(), Reason::Stage)));
+    t.begin("direct", 9000.0 + COALESCE).unwrap();
+    // Unknown before it was ever verified, then verified: first sight then.
+    place.lock().unwrap().insert("t-unknown".into(), Some(true));
+    t.observe(snap("unknown", "Testing", "running"), 9500.0);
+    assert_eq!(t.next(9500.0 + COALESCE), Some(("unknown".into(), Reason::Stage)));
+}
+
+#[test]
+fn a_helper_moving_wakes_no_parent_and_keeps_no_heartbeat_going() {
+    let mut t = triggers();
+    let mut p = snap("p", "Sub-agents", "running");
+    p.raw.read = json!({"thread": {"status": "completed", "itemCount": 10}});
+    p.raw.children = vec![json!({"threadId": "c1", "title": "Port parser", "status": "running", "itemCount": 1, "updatedAt": "2026-12-14T18:00:00Z"})];
+    t.observe(p.clone(), 0.0);
+    let mut now = 100.0;
+    t.begin("p", now).unwrap();
+    // The parent works while its helper works (its real status): heartbeats, until its own thread stays quiet.
+    for _ in 1..=QUIET_BEATS {
+        now += HEARTBEAT + 1.0;
+        t.observe(p.clone(), now);
+        assert_eq!(t.next(now + COALESCE), Some(("p".into(), Reason::Heartbeat)));
+        now += COALESCE;
+        t.begin("p", now).unwrap();
+    }
+    // Only the child moves: no news of the parent's, no more heartbeats.
+    for n in 2..5 {
+        now += HEARTBEAT + 1.0;
+        p.raw.children[0]["itemCount"] = json!(n);
+        p.raw.children[0]["updatedAt"] = json!(format!("2026-12-14T18:0{n}:00Z"));
+        t.observe(p.clone(), now);
+        assert_eq!(t.next(now + COALESCE), None, "a child's move is no wake of the parent's");
+    }
+    // A child finishing is none either.
+    p.raw.children[0]["status"] = json!("completed");
+    p.raw.children[0]["settled"] = json!(true);
+    now += 10.0;
+    t.observe(p.clone(), now);
+    assert_eq!(t.next(now + COALESCE + MIN_GAP), None);
+}
+
+#[test]
+fn the_parents_signals_keep_its_task_status_and_metrics_and_name_no_helper() {
+    let mut s = snap("parent", "Training", "running");
+    s.raw.read = json!({"thread": {"title": "Train Decider V5", "status": "running"}});
+    s.signals.train = Some(training(20, 1));
+    s.signals.brief = Some("Train Decider V5 on the new data".into());
+    s.signals.actions = vec![(60.0, "Started 3 helpers".into()), (90.0, "Started a review".into()), (100.0, "Started a helper".into()),
+        (110.0, "Started 2 reviews".into()), (120.0, "Compiled pocket_kernels.metal".into())];
+    s.raw.children = vec![json!({"threadId": "c1", "title": "Fresh review of the trainer", "status": "running", "model": "claude-opus-5-5"})];
+    s.raw.native = vec![json!({"type": "subagent", "itemId": "i1", "title": "Curate eval set", "status": "completed", "updatedAt": "2026-12-14T18:00:00Z"})];
+    let v = signals(&s, &Map::new(), None);
+    let msg = message(&v);
+    for leak in ["Fresh review", "Curate eval", "claude-opus-5-5", "Started 3 helpers", "Started a review", "Started a helper", "Started 2 reviews",
+        "subagents", "helper_counts", "helpers_at_work"] {
+        assert!(!msg.contains(leak), "{leak} reaches the writer: {msg}");
+    }
+    assert_eq!(v["task"], "Train Decider V5", "the top-level task");
+    assert_eq!(v["job"], json!({"state": "working", "run": "running"}), "the parent's real status");
+    assert_eq!(v["metrics"]["step"], json!(400));
+    assert_eq!(v["stage"], "Training");
+    assert_eq!(v["actions"].as_array().unwrap().len(), 1, "its own work stays: {}", v["actions"]);
+    // Only the work log's own helper wording is left out, nothing that merely starts alike.
+    for (line, helper) in [("Started a helper", true), ("Started 12 reviews", true), ("Started the build", false), ("Started 3 ports", false), ("Started  helpers", false)] {
+        assert_eq!(helper_action(line), helper, "{line}");
+    }
+}
+
+#[test]
+fn an_island_hidden_as_nested_is_never_written() {
+    let d = tempfile::tempdir().unwrap();
+    let root = Root(d.path().to_path_buf());
+    root.put("n", json!({"title": "Task", "state": "running", "thread": {"id": "t-n"}, "hidden": true, crate::islands::surface::NESTED_KEY: true}).as_object().unwrap()).unwrap();
+    let before = root.read("n").unwrap();
+    let c = Checked { title: Some("Port parser".into()), summary: Some("Porting the parser".into()), ..Default::default() };
+    assert!(!apply(&root, "n", "run-1", "Testing", "", None, &c).unwrap());
+    assert_eq!(root.read("n").unwrap(), before, "untouched: hidden in place, no line, no name");
+}
+
+/// A model that, while it answers, lets T3 learn the thread is nested (the in-flight case).
+struct Flip { place: Arc<Mutex<HashMap<String, Option<bool>>>>, thread: String, asked: Mutex<u32>, answer: String }
+#[async_trait::async_trait]
+impl Model for Flip {
+    async fn ask(&self, _: &crate::background_call::Endpoint, _: String) -> Result<String> {
+        *self.asked.lock().unwrap() += 1;
+        self.place.lock().unwrap().insert(self.thread.clone(), Some(false));
+        Ok(self.answer.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_queued_or_in_flight_update_of_a_thread_that_proves_nested_is_never_published() {
+    let d = tempfile::tempdir().unwrap();
+    let root = Root(d.path().to_path_buf());
+    let fresh = |id: &str| root.put(id, json!({"title": "Task", "state": "running", "stage": "Testing", "thread": {"id": format!("t-{id}")}}).as_object().unwrap()).unwrap();
+    fresh("q");
+    fresh("f");
+    fresh("h");
+    let (surface, place) = places(&[("t-q", Some(true)), ("t-f", Some(true)), ("t-h", Some(true))]);
+    let model = Arc::new(FakeModel { answers: Mutex::new(vec![answer(json!({"summary": "Porting the parser"}))]), messages: Mutex::new(vec![]) });
+    let mut cfg = lab_cfg(&root, model.clone(), Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(Mutex::new(Some("k".into()))));
+    cfg.surface = surface.clone();
+    let mut t = Triggers::new(surface.clone());
+    // Queued while direct; T3 then says nested: no call, nothing written.
+    t.observe(snap("q", "Testing", "running"), 0.0);
+    place.lock().unwrap().insert("t-q".into(), Some(false));
+    assert_eq!(run_one(&cfg, &mut t, "q", Reason::Stage, 100.0).await.unwrap(), None);
+    assert!(model.messages.lock().unwrap().is_empty(), "no call for a nested thread");
+    assert!(root.read("q").unwrap().get("summary").is_none());
+    assert_eq!(t.next(10_000.0), None, "and nothing queued for it after");
+    // The binding hid the island as nested (the record not yet updated here): no call either.
+    t.observe(snap("h", "Testing", "running"), 0.0);
+    root.patch("h", |o| { crate::islands::surface::hide(o); }).unwrap();
+    assert_eq!(run_one(&cfg, &mut t, "h", Reason::Stage, 100.0).await.unwrap(), None);
+    assert!(model.messages.lock().unwrap().is_empty());
+    // In flight: the call ran while direct, the thread proved nested before the answer came: not written.
+    let flip = Arc::new(Flip { place: place.clone(), thread: "t-f".into(), asked: Mutex::new(0), answer: answer(json!({"summary": "Porting the parser"})) });
+    let mut cfg2 = cfg.clone();
+    cfg2.model = flip.clone();
+    t.observe(snap("f", "Testing", "running"), 0.0);
+    assert_eq!(run_one(&cfg2, &mut t, "f", Reason::Stage, 100.0).await.unwrap(), None);
+    assert_eq!(*flip.asked.lock().unwrap(), 1, "one call, no repair");
+    let o = root.read("f").unwrap();
+    assert!(o.get("summary").is_none() && o["title"] == "Task", "the answer is dropped: {o:?}");
+    // The direct parent beside them is still drawn.
+    fresh("p");
+    place.lock().unwrap().insert("t-p".into(), Some(true));
+    t.observe(snap("p", "Testing", "running"), 0.0);
+    assert_eq!(run_one(&cfg, &mut t, "p", Reason::Stage, 100.0).await.unwrap(), Some(true));
+    assert_eq!(root.read("p").unwrap()["summary"], "Porting the parser");
 }

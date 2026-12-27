@@ -18,6 +18,17 @@ impl std::fmt::Display for GpuError {
     }
 }
 impl std::error::Error for GpuError {}
+
+/// Permanent hardware/self-test incompatibility (e.g. M1/M2 lacking Apple9+ or failed startup self-test).
+/// `Recovery::load` falls back cleanly with `wants_gpu = false`, no 30-second retry loop, and no GPU-error banner.
+#[derive(Clone, Debug)]
+pub struct GpuUnsupported(pub String);
+impl std::fmt::Display for GpuUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GPU backend unsupported: {}", self.0)
+    }
+}
+impl std::error::Error for GpuUnsupported {}
 thread_local! {
     static FAULT: RefCell<Option<GpuError>> = const { RefCell::new(None) };
     #[cfg(test)]
@@ -120,6 +131,9 @@ impl<T> Recovery<T> {
     pub fn load(gpu: bool, mut load: impl FnMut(bool) -> Result<T>) -> Result<Self> {
         match load(gpu) {
             Ok(model) => Ok(Self::new(model, gpu)),
+            Err(e) if gpu && e.downcast_ref::<GpuUnsupported>().is_some() => {
+                Ok(Self::new(load(false)?, false))
+            }
             Err(_) if gpu => {
                 if let Ok(model) = load(true) { return Ok(Self::new(model, true)); }
                 let mut state = Self::new(load(false)?, false);
@@ -292,6 +306,42 @@ mod tests {
         assert!(a.run(Ok, |gpu| Ok(*gpu)).unwrap());
         assert!(gpu_status().is_some()); // b still owns fallback.
         assert!(!b.is_gpu());
+    }
+    #[test]
+    fn unsupported_gpu_falls_back_cleanly_without_retry_loop_or_banner() {
+        let mut gpu_attempts = 0usize;
+        let mut state = Recovery::load(true, |gpu| {
+            if gpu {
+                gpu_attempts += 1;
+                return Err(GpuUnsupported("Apple7/Apple8 lacks Apple9+".into()).into());
+            }
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(gpu_attempts, 1, "must not retry permanent GpuUnsupported during load");
+        assert!(!state.is_gpu());
+        assert!(!state.wants_gpu, "wants_gpu must be cleared on permanent fallback");
+        assert!(state.retry_at.is_none(), "no 30-second retry timer on permanent fallback");
+        assert!(
+            !state.cpu_reported,
+            "no GPU-error fallback banner for graceful M1/M2 or self-test fallback"
+        );
+        // Even if retry_now() is triggered, run() must never attempt to reload GPU.
+        state.retry_now();
+        let mut reloaded_gpu = false;
+        let out = state
+            .run(
+                |gpu| {
+                    if gpu {
+                        reloaded_gpu = true;
+                    }
+                    Ok(gpu)
+                },
+                |gpu| Ok(*gpu),
+            )
+            .unwrap();
+        assert!(!out);
+        assert!(!reloaded_gpu, "must never retry GPU after GpuUnsupported fallback");
     }
     #[test]
     fn concurrent_streams_fault_without_cross_contamination() {

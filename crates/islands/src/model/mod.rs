@@ -1,12 +1,9 @@
 //! The island file format, shared by the app and the `islands` CLI (Swift: `IslandModel`).
 //! One JSON object per island in `<root>/islands/<id>.json`; clicks go to `<root>/responses/<id>-<ms>-<pid>-<n>.json`.
 
-// The Crew island.
-pub mod crew;
 pub mod due;
 pub mod file;
 pub mod flash;
-pub mod goals;
 // A job card's header: its motion and its provider mark as a link to the thread (23 Nov).
 pub mod header;
 pub mod geometry;
@@ -14,20 +11,23 @@ pub mod glance;
 pub mod html;
 pub mod html_charts;
 pub mod island;
+pub mod job_control;
 pub mod jsonfmt;
 pub mod layout;
 pub mod onesys;
 pub mod plan;
 pub mod provider;
+// The shared resize and the card pieces that ride it; Reduce Motion lands it at once (Mac crew VM, 15 Dec).
+pub mod resize;
 // The left islands' pictures: Scheduled's week, Settled's mosaic, Goals' momentum (bug note 2026-11-17T17-25-02).
 pub mod runway;
+pub mod schedule;
 pub mod share;
 // What a shared copy may take along, and its build off the main thread (review 22 Nov, B4 and S11).
 pub mod share_bounds;
 pub mod share_build;
 // night1203 islands (bug note 2026-12-02T11-09-23): what a click on the handle puts on the clipboard.
 pub mod share_copy;
-pub mod settled;
 pub mod tidy;
 pub mod time;
 pub mod timeline;
@@ -41,11 +41,11 @@ pub mod viewer_size;
 pub mod viewer_refresh;
 // What a viewer island actually showed, for `islands_view`'s answer (night 1120).
 pub mod viewer_loaded;
+pub mod viewer_paint;
 pub mod zoom;
 
 pub use due::Due;
 pub use file::{DisplayLock, IslandFile, Paths, Visibility};
-pub use goals::{Goal, GoalState, GoalTask, Goals, TaskState};
 pub use geometry::{Point, Rect, Size, Vector};
 pub use island::{Dock, FrameOrigin, Island, OpenButton, OpenRoute, OpenTarget, Presets, Step, TodoGroup};
 pub use layout::{auto_column, edge_column, edge_drop, left_column, left_edge_column, snap, top_row};

@@ -1,11 +1,11 @@
-//! The user's turn comes first (night pass V1). 19 Oct 18:28–18:51 Heimdall started five replies while the user was still
+//! Toby's turn comes first (night pass V1). 19 Oct 18:28–18:51 Heimdall started five replies while Toby was still
 //! talking ("Got it.", "Noted.", "The desktop"); his speech cut each after a few words and four were never said.
 //! Agent speech never starts over him: before its first sample (and before its synthesis, when he is already
 //! talking as its line comes up) it looks at his microphone.
 //!
 //! Night pass 1022 (bug notes 21 Oct 18:41 and its 18:42 correction, which wins): a reply that would play while he
-//! is talking is skipped: never said, never shown, never replayed later. The user: "The response should go back to you,
-//! and you should know this was skipped, it was never shown to the user, so you can talk to me and actually answer. I
+//! is talking is skipped: never said, never shown, never replayed later. Toby: "The response should go back to you,
+//! and you should know this was skipped, it was never shown to Toby, so you can talk to me and actually answer. I
 //! don't want to hear old messages." So:
 //! - He is talking when a line would start (counted speech on a microphone now): the line is skipped (`Skipped`,
 //!   `hold_skipped`). A skip latches: every later line of that reply is skipped too, even once he is quiet, so the
@@ -29,34 +29,35 @@
 //! and a synthesizer blocked on a held speaker missed them and moved the reply to the lighter voice. The held speaker
 //! takes the synthesizer's audio into its own buffer instead (`speak::PlaybackStream::take_ready`).
 //!
-//! Calls change nothing here (bug notes 2026-11-27T13-08-25, 13-10-31, 13-10-42, 13-11-43: Heimdall talks to the user
-//! even when they are on a call, keeps exactly the old behaviour toward the user's own voice, and other people's voices
-//! never hold or queue Heimdall's speech). The 5–14 Nov call rules (a line waiting up to 10 s for a gap in the guests'
-//! talk, the user's answers waiting only for their pause, `now` skipping the guests) made replies pile up and land as a
-//! burst after the call: they are gone. Only the user's own microphone holds or skips a line, the same way in a call
-//! and out of one. The island's Stop button is the "shut up": it ends what plays and drops everything queued
-//! (`Tools::stop_pressed`).
+//! Calls change nothing here (night 1127, bug notes 2026-11-27T13-08-25, 13-10-31, 13-10-42, 13-11-43; Toby, 27 Nov
+//! 13:10: "maybe you can just talk to me always, even when I'm on a call… and I can just click 'shut up'… no checks";
+//! 13:11: keep exactly today's behaviour toward his own voice, and other people's voices must not hold or queue
+//! Heimdall's speech). The 5–14 Nov call rules (a line waiting up to 10 s for a gap in the guests' talk, his answers
+//! waiting only for his pause, `now` skipping the guests) made replies pile up and land as a burst after the call:
+//! they are gone. Only his own microphone holds or skips a line, the same way in a call and out of one. The island's
+//! Stop button is the "shut up": it ends what plays and drops everything queued (`Tools::stop_pressed`).
 //!
-//! Persona mode (bug note 2026-11-27T18-56-00): a persona's line skipped because the user was talking is his own, not the
+//! Persona mode (bug note 2026-11-27T18-56-00): a persona's line skipped because Toby was talking is his own, not the
 //! agent's reply. It never wakes the agent or joins its "not said" note (the notch's persona panel shows the whole
-//! answer), and the skip is released when the user's words reach the persona (`Tools::persona_heard`), so the persona's
+//! answer), and the skip is released when Toby's words reach the persona (`Tools::persona_heard`), so the persona's
 //! answer to them plays.
 //!
 //! Speech that starts while Heimdall is audible does not hold or skip the next line: it is Heimdall's own voice on
-//! the microphone, or the user talking over it, which the barge-in decides (pipeline/barge_in.rs). When the barge-in
-//! stops Heimdall, whoever is talking is the user from then on (`claim`).
+//! the microphone, or Toby talking over it, which the barge-in decides (pipeline/barge_in.rs). When the barge-in
+//! stops Heimdall, whoever is talking is Toby from then on (`claim`).
 //!
-//! Only confirmed the user speech skips a line (bug note 2026-11-07T04-31-47; the user, 04:31 on 7 Nov: "I wasn't talking, so
+//! Only confirmed Toby speech skips a line (bug note 2026-11-07T04-31-47; Toby, 04:31 on 7 Nov: "I wasn't talking, so
 //! that was a bug"). At 04:30:56 a 1.2-second onset on the Shure that never held a word (game sound or the room) skipped
 //! a reply he wanted to hear. On a microphone the speaker check can judge (`verify`: his primary microphone, with the
 //! encoder and a voice print ready), an onset is `Unverified`: a line coming up then waits (`Held`, never `Skipped`)
 //! while the barge-in's own window check (pipeline/barge_in.rs) scores the speech, at most `VERIFY_MAX` from its
-//! first look. His voice makes it `the user` and the line is skipped as before; another voice or Heimdall's echo makes it
+//! first look. His voice makes it `Toby` and the line is skipped as before; another voice or Heimdall's echo makes it
 //! `NotUser` (a quiet or unsure window decides nothing) and the line plays (the barge-in still judges it once audible). Speech no check can judge
 //! counts as his from its onset, as before. Each skip logs what triggered it: the source, how long it had been
-//! speaking, and what made it the user's.//!
-//! ---- night1206 silentsend ---- Silent send (bug note 2026-12-06T21-17-24, point 2): when the decider sends one of his lines, the agent starts at once,
-//! but his turn stays open (`OwnerVoice::open_turn`) until it has really ended: no speech of his open, Smart Turn's
+//! speaking, and what made it Toby's.//!
+//! ---- night1206 silentsend ---- Silent send (bug note 2026-12-06T21-17-24, point 2; Toby approved the consultation's
+//! proposal on 6 Dec 21:17, "okay, yeah, sure"): when the decider sends one of his lines, the agent starts at once,
+//! but his turn stays open (`TobyVoice::open_turn`) until it has really ended: no speech of his open, Smart Turn's
 //! final in for every utterance of his (`final_arrived`, at most `FINAL_WAIT` after its end of speech), and
 //! `TURN_RELEASE` of quiet since his last end of speech; never longer than `TURN_MAX` from the send. While it is open
 //! every line waits (`Held`, the speech gate's `Turn::open`), never skipped or dropped, acknowledgements included;
@@ -65,18 +66,10 @@
 //! ---- end ----
 use std::{
     collections::HashMap,
-    sync::{atomic::Ordering, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Mutex},
     time::{Duration, Instant},
 };
 
-/// Heimdall's audio is reaching the speaker: from the first sample to the last (speak's speaking flag, set in
-/// `attach_speech_level`). Speech that starts meanwhile is not the user's turn by itself.
-pub(crate) static AUDIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// `AUDIBLE` is maintained (the speaking hook is installed: the app with its island; not unit tests).
-pub(crate) static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) fn audible() -> bool {
-    AUDIBLE.load(Ordering::Acquire)
-}
 /// Quiet needed after the speech detector's end of speech before Heimdall starts talking. 2.5 s after his last voice
 /// in all, as before 11 Nov, when the detector reported his pause at 1.5 s and this was 1 s; it now reports it at
 /// 300 ms (Smart Turn ends his turns early, crates/listen/README.md). Only an answer ready that soon waits.
@@ -88,7 +81,7 @@ pub(crate) fn hold_skipped() -> String {
 }
 /// How often waiting speech looks again (only while it waits; nothing polls otherwise).
 const POLL: Duration = Duration::from_millis(40);
-/// How often a speaker waiting for a line's first audio, with the user quiet, looks at him again (the audio itself wakes
+/// How often a speaker waiting for a line's first audio, with Toby quiet, looks at him again (the audio itself wakes
 /// it at once).
 const FIRST_POLL: Duration = Duration::from_millis(10);
 /// How long a dropped line waits for the queue interrupt that follows `drop_held` before it gives up by itself: past
@@ -98,9 +91,9 @@ const DROP_GRACE: Duration = Duration::from_millis(QUIET_AFTER.as_millis() as u6
 /// about 1.5 s after the onset, or after the line's first look at speech already going on).
 pub(crate) const VERIFY_MAX: Duration = Duration::from_millis(3_000);
 // ---- night1206 silentsend ----
-/// Quiet after his last end of speech that ends a turn a decider send opened (`OwnerVoice::open_turn`). The same as
+/// Quiet after his last end of speech that ends a turn a decider send opened (`TobyVoice::open_turn`). The same as
 /// `QUIET_AFTER`, so the turn closes exactly when a reply may start: 2.5 s after his last voice in all (the speech
-/// detector reports the end 300 ms after it), the user's own number for the first words after he finishes (26 Oct: the
+/// detector reports the end 300 ms after it), Toby's own number for the first words after he finishes (26 Oct: the
 /// short acknowledgement about 2.5 s after he finishes, not faster). It also outlasts Smart Turn's last say on a pause
 /// on his microphones (its 2.5 s silence ceiling, crates/listen/README.md).
 pub(crate) const TURN_RELEASE: Duration = QUIET_AFTER;
@@ -115,9 +108,9 @@ pub(crate) const FINAL_WAIT: Duration = Duration::from_millis(3_000);
 /// What waiting agent speech does now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Floor {
-    /// The user is quiet: go on.
+    /// Toby is quiet: go on.
     Free,
-    /// The user stopped less than `QUIET_AFTER` ago: wait out the pause.
+    /// Toby stopped less than `QUIET_AFTER` ago: wait out the pause.
     Held,
     /// He is talking as the line would start, or an earlier line of this reply was skipped: it never plays and is
     /// never shown; the agent is told.
@@ -131,8 +124,8 @@ pub(crate) enum Floor {
 pub(crate) enum Heard {
     /// The speaker check has not answered yet.
     Unverified,
-    /// The user's, and why the hold believes it.
-    Owner(&'static str),
+    /// Toby's, and why the hold believes it.
+    Toby(&'static str),
     /// Another voice, Heimdall's echo, or too quiet to be speech.
     NotUser(&'static str),
 }
@@ -140,7 +133,7 @@ pub(crate) enum Heard {
 const UNCHECKED: &str = "speech onset (no speaker check on this microphone)";
 /// One microphone's open speech.
 struct Talk {
-    /// It counts as the user's turn (it did not start over Heimdall, or the barge-in claimed it).
+    /// It counts as Toby's turn (it did not start over Heimdall, or the barge-in claimed it).
     counted: bool,
     heard: Heard,
     since: Instant,
@@ -149,18 +142,18 @@ struct Talk {
 }
 impl Talk {
     fn user(&self) -> bool {
-        self.counted && matches!(self.heard, Heard::Owner(_))
+        self.counted && matches!(self.heard, Heard::Toby(_))
     }
 }
 #[derive(Default)]
 struct State {
-    /// Microphones in speech now: whether it counts as the user's turn, and whose voice it is.
+    /// Microphones in speech now: whether it counts as Toby's turn, and whose voice it is.
     talking: HashMap<String, Talk>,
     /// Microphones whose speech the speaker check judges (`verify`).
     verified: std::collections::HashSet<String>,
     /// `VERIFY_MAX`, unless a test shortens it.
     verify_max: Option<Duration>,
-    /// When the user's last counted speech ended.
+    /// When Toby's last counted speech ended.
     ended: Option<Instant>,
     /// Agent speech waiting for him (each waiting synthesizer or speaker counts once).
     waiting: usize,
@@ -174,7 +167,7 @@ struct State {
     /// behind it: the ack is the newest wake's first word, the reply comes after it.
     ack: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     // ---- night1206 silentsend ----
-    /// When a decider send opened his turn (`OwnerVoice::open_turn`); None once it has ended.
+    /// When a decider send opened his turn (`TobyVoice::open_turn`); None once it has ended.
     turn: Option<Instant>,
     /// His microphones whose speech ended with Smart Turn's final not in yet, and when it ended.
     awaiting: HashMap<String, Instant>,
@@ -190,7 +183,7 @@ struct State {
     // ---- end ----
 }
 impl State {
-    /// Confirmed the user speech on a microphone now.
+    /// Confirmed Toby speech on a microphone now.
     fn talking(&self) -> bool {
         self.talking.values().any(Talk::user)
     }
@@ -199,10 +192,10 @@ impl State {
         let max = self.verify_max.unwrap_or(VERIFY_MAX);
         self.talking.values().any(|t| t.counted && t.heard == Heard::Unverified && t.looked.is_none_or(|at| now.saturating_duration_since(at) < max))
     }
-    /// What made the hold count the user as talking, for its log line.
+    /// What made the hold count Toby as talking, for its log line.
     fn trigger(&self, now: Instant) -> String {
         self.talking.iter().filter(|(_, t)| t.user()).map(|(source, t)| {
-            let why = match t.heard { Heard::Owner(why) => why, _ => "" };
+            let why = match t.heard { Heard::Toby(why) => why, _ => "" };
             format!("{source}, speaking for {:.1} s, {why}", now.saturating_duration_since(t.since).as_secs_f64())
         }).collect::<Vec<_>>().join("; ")
     }
@@ -235,7 +228,7 @@ impl State {
         // steer (review 7 Dec); only a new turn clears them (`open_turn`).
         if self.turn.take().is_some() {
             let held = if self.waiting > 0 { format!("; {} waiting line(s) may play now", self.waiting) } else { String::new() };
-            eprintln!("Hold: the user's turn ended ({why}){held}");
+            eprintln!("Hold: user's turn ended ({why}){held}");
         }
     }
     // ---- end ----
@@ -243,8 +236,26 @@ impl State {
 #[derive(Default)]
 pub(crate) struct OwnerVoice {
     state: Mutex<State>,
+    /// Heimdall's audio is reaching the speaker: from the first sample to the last (speak's speaking flag, set in
+    /// `attach_speech_level`). Speech that starts meanwhile is not Toby's turn by itself.
+    audible: AtomicBool,
+    /// `audible` is maintained: speak's speaking hook reports to these `Tools` (the app with its island; not unit
+    /// tests). Per instance, not per process: a test that attached the hooks made every later `Tools` in the same
+    /// test process defer to an `audible` nobody kept (bug note 2026-12-04T02-10-00, the barge-in test beside the
+    /// supervisor tests).
+    hooked: AtomicBool,
 }
 impl OwnerVoice {
+    /// Speak's speaking hook reports to this hold from now on (`attach_speech_level`).
+    pub(crate) fn hook(&self) {
+        self.hooked.store(true, Ordering::Release);
+    }
+    pub(crate) fn set_audible(&self, on: bool) {
+        self.audible.store(on, Ordering::Release);
+    }
+    pub(crate) fn audible(&self) -> bool {
+        self.audible.load(Ordering::Acquire)
+    }
     /// A microphone's speech started (`on`) or ended. `over_heimdall`: Heimdall was speaking when it started.
     pub(crate) fn set(&self, source: &str, on: bool, over_heimdall: bool) {
         let mut state = self.state.lock().unwrap();
@@ -252,7 +263,7 @@ impl OwnerVoice {
         if on {
             // The worker thread and the pipeline both report an onset; the first report decides, unless a later one
             // finds Heimdall quiet.
-            let heard = if state.verified.contains(source) { Heard::Unverified } else { Heard::Owner(UNCHECKED) };
+            let heard = if state.verified.contains(source) { Heard::Unverified } else { Heard::Toby(UNCHECKED) };
             let talk = state.talking.entry(source.into()).or_insert(Talk { counted: false, heard, since: now, looked: None });
             talk.counted |= !over_heimdall;
         } else if let Some(talk) = state.talking.remove(source) {
@@ -272,24 +283,24 @@ impl OwnerVoice {
         // The worker thread may have reported this onset a moment before the pipeline said whether it is checked.
         if let Some(talk) = state.talking.get_mut(source) {
             match talk.heard {
-                Heard::Owner(UNCHECKED) if on => talk.heard = Heard::Unverified,
-                Heard::Unverified if !on => talk.heard = Heard::Owner(UNCHECKED),
+                Heard::Toby(UNCHECKED) if on => talk.heard = Heard::Unverified,
+                Heard::Unverified if !on => talk.heard = Heard::Toby(UNCHECKED),
                 _ => {}
             }
         }
     }
     /// The speaker check's verdict on the open speech on `source`: `Some(true)` his voice, `Some(false)` not (another
     /// voice, Heimdall's echo, too quiet), `None` unsure (it stays as it was). Speech confirmed as his stays his.
-    pub(crate) fn heard(&self, source: &str, owner: Option<bool>, why: &'static str) {
+    pub(crate) fn heard(&self, source: &str, toby: Option<bool>, why: &'static str) {
         let mut state = self.state.lock().unwrap();
         let waiting = state.waiting;
         let Some(talk) = state.talking.get_mut(source) else { return };
-        match (owner, talk.heard) {
-            (Some(true), Heard::Unverified | Heard::NotUser(_)) => talk.heard = Heard::Owner(why),
+        match (toby, talk.heard) {
+            (Some(true), Heard::Unverified | Heard::NotUser(_)) => talk.heard = Heard::Toby(why),
             (Some(false), Heard::Unverified) => {
                 talk.heard = Heard::NotUser(why);
                 if waiting > 0 && talk.counted {
-                    eprintln!("Hold: speech on {source} is not User's ({why}); the reply waiting for it plays");
+                    eprintln!("Hold: speech on {source} is not the user's ({why}); the reply waiting for it plays");
                 }
             }
             _ => {}
@@ -304,19 +315,19 @@ impl OwnerVoice {
     pub(crate) fn set_verify_max(&self, max: Duration) {
         self.state.lock().unwrap().verify_max = Some(max);
     }
-    /// The barge-in stopped Heimdall for this speech: it is the user's turn now.
+    /// The barge-in stopped Heimdall for this speech: it is Toby's turn now.
     pub(crate) fn claim(&self) {
         let mut state = self.state.lock().unwrap();
         for talk in state.talking.values_mut() {
             talk.counted = true;
-            talk.heard = Heard::Owner("the barge-in stopped Heimdall for his voice");
+            talk.heard = Heard::Toby("the barge-in stopped Heimdall for his voice");
         }
     }
-    /// How long ago the user's last own speech on a microphone ended (None: none since start; arrival settle).
+    /// How long ago Toby's last own speech on a microphone ended (None: none since start; arrival settle).
     pub(crate) fn spoke_ago(&self) -> Option<Duration> {
         self.state.lock().unwrap().ended.map(|at| at.elapsed())
     }
-    /// The user is talking, or stopped less than `QUIET_AFTER` ago.
+    /// Toby is talking, or stopped less than `QUIET_AFTER` ago.
     pub(crate) fn holds(&self) -> bool {
         self.state.lock().unwrap().holds(Instant::now())
     }
@@ -327,16 +338,16 @@ impl OwnerVoice {
     /// Agent speech is not audible yet and will wait for him before its first sample: it is not Heimdall speaking, so
     /// no barge-in judges (and cuts) a line he has not heard while it is still being synthesized.
     pub(crate) fn defers(&self) -> bool {
-        self.defers_given(HOOKED.load(Ordering::Acquire), audible())
+        self.defers_given(self.hooked.load(Ordering::Acquire), self.audible())
     }
     fn defers_given(&self, hooked: bool, audible: bool) -> bool {
         self.waiting() || (hooked && !audible && self.holds())
     }
     /// One waiting line's view of the hold (`Waiter::floor`).
     pub(crate) fn waiter(&self) -> Waiter<'_> {
-        Waiter { owner: self, counted: false, dropped: self.state.lock().unwrap().dropped }
+        Waiter { toby: self, counted: false, dropped: self.state.lock().unwrap().dropped }
     }
-    /// Blocks until the user's pause is over (`Free`), the line is skipped because he is talking (`Skipped`), or it is
+    /// Blocks until Toby's pause is over (`Free`), the line is skipped because he is talking (`Skipped`), or it is
     /// dropped or `cancelled` says to give up (Stop, Speaking off, a newer interrupt) (`Dropped`). Never `Held`.
     pub(crate) fn wait(&self, cancelled: &dyn Fn() -> bool) -> Floor {
         let mut waiter = self.waiter();
@@ -356,7 +367,7 @@ impl OwnerVoice {
         let mut state = self.state.lock().unwrap();
         if state.ack.as_ref().is_none_or(|a| !std::sync::Arc::ptr_eq(a, &waiting)) { state.ack = Some(waiting); }
     }
-    /// The user's turn for an acknowledgement now, by the same rule as every line (bridge/speech_gate.rs `turn`): `Skipped`
+    /// Toby's turn for an acknowledgement now, by the same rule as every line (bridge/speech_gate.rs `turn`): `Skipped`
     /// while he talks, `Held` in his pause or while an onset waits for the speaker check, else `Free`. An ack is the
     /// newest wake's, so a reply's latch and his words' drop do not apply, and it counts in no waiting line.
     pub(crate) fn ack_floor(&self) -> Floor {
@@ -376,7 +387,7 @@ impl OwnerVoice {
         let facts = super::speech_gate::Turn { talking: state.talking(), pause: state.holds(now) || open, open: turn, ..Default::default() };
         super::speech_gate::turn(super::speech_gate::Line::Ack, facts)
     }
-    /// A wake carrying the user's words is being delivered: the lines waiting for him now never play (the caller
+    /// A wake carrying Toby's words is being delivered: the lines waiting for him now never play (the caller
     /// cancels them next). Whether any was waiting; a line already playing is the barge-in's.
     pub(crate) fn drop_held(&self) -> bool {
         let mut state = self.state.lock().unwrap();
@@ -417,6 +428,11 @@ impl OwnerVoice {
     /// Ends the open turn now (Stop, a send that never went out).
     pub(crate) fn close_turn(&self, why: &str) {
         self.state.lock().unwrap().close_turn(why);
+    }
+    pub(crate) fn awaiting_final(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.awaiting.values().any(|&end| now.saturating_duration_since(end) < FINAL_WAIT)
     }
     /// Smart Turn's final for his speech on `source` is in: that utterance no longer keeps the turn open.
     pub(crate) fn final_arrived(&self, source: &str) {
@@ -489,9 +505,9 @@ impl OwnerVoice {
     // ---- end ----
 }
 
-/// A waiting line, counted in `OwnerVoice::waiting` while it is held (and dropped, until its interrupt arrives).
+/// A waiting line, counted in `TobyVoice::waiting` while it is held (and dropped, until its interrupt arrives).
 pub(crate) struct Waiter<'a> {
-    owner: &'a OwnerVoice,
+    toby: &'a OwnerVoice,
     counted: bool,
     /// `State::dropped` when it began waiting.
     dropped: u64,
@@ -500,20 +516,20 @@ impl Waiter<'_> {
     /// Looks at the hold now. Free and the count are decided under one lock, so `drop_held` never drops a line that
     /// has started.
     pub(crate) fn floor(&mut self) -> Floor {
-        look(self.owner, &mut self.counted, self.dropped)
+        look(self.toby, &mut self.counted, self.dropped)
     }
 }
 impl Drop for Waiter<'_> {
     fn drop(&mut self) {
         if self.counted {
-            self.owner.state.lock().unwrap().waiting -= 1;
+            self.toby.state.lock().unwrap().waiting -= 1;
         }
     }
 }
-/// One waiting line's look at the hold (`Waiter::floor`, `StartWaiter::floor`). Only the user's own microphone counts,
+/// One waiting line's look at the hold (`Waiter::floor`, `StartWaiter::floor`). Only Toby's own microphone counts,
 /// in a call or not (night 1127).
-fn look(owner: &OwnerVoice, counted: &mut bool, dropped: u64) -> Floor {
-    let mut state = owner.state.lock().unwrap();
+fn look(toby: &OwnerVoice, counted: &mut bool, dropped: u64) -> Floor {
+    let mut state = toby.state.lock().unwrap();
     let now = Instant::now();
     // Unverified speech this line now waits on: `VERIFY_MAX` counts from this first look.
     for talk in state.talking.values_mut() {
@@ -528,7 +544,7 @@ fn look(owner: &OwnerVoice, counted: &mut bool, dropped: u64) -> Floor {
     let facts = super::speech_gate::Turn { dropped: state.dropped != dropped, latched: state.skipping, talking: state.talking(), pause: state.holds(now) || ack_first, open };
     let floor = super::speech_gate::turn(super::speech_gate::Line::Reply, facts);
     if floor == Floor::Skipped && !state.skipping {
-        eprintln!("Hold: User was talking when a reply would have played ({}); it is skipped unheard and unshown, and the agent is told", state.trigger(now));
+        eprintln!("Hold: user was talking when a reply would have played ({}); it is skipped unheard and unshown, and the agent is told", state.trigger(now));
         state.skipping = true;
     }
     let waits = matches!(floor, Floor::Held | Floor::Dropped);
@@ -541,13 +557,13 @@ fn look(owner: &OwnerVoice, counted: &mut bool, dropped: u64) -> Floor {
 /// The same look, owned by the stream (`speak::PlaybackStream::with_start_check`): the output asks it right before
 /// its first sample, after its pre-buffer (night 1022 review: up to 1.2 s passed after the hold said Free).
 struct StartWaiter {
-    owner: std::sync::Arc<OwnerVoice>,
+    toby: std::sync::Arc<OwnerVoice>,
     counted: bool,
     dropped: u64,
 }
 impl StartWaiter {
     fn may_start(&mut self) -> speak::MayStart {
-        match look(&self.owner, &mut self.counted, self.dropped) {
+        match look(&self.toby, &mut self.counted, self.dropped) {
             Floor::Free => speak::MayStart::Start,
             Floor::Held => speak::MayStart::Wait,
             Floor::Skipped => speak::MayStart::Skip(anyhow::anyhow!(hold_skipped())),
@@ -558,20 +574,20 @@ impl StartWaiter {
 impl Drop for StartWaiter {
     fn drop(&mut self) {
         if self.counted {
-            self.owner.state.lock().unwrap().waiting -= 1;
+            self.toby.state.lock().unwrap().waiting -= 1;
         }
     }
 }
 
-/// Agent speech output that starts no sample while the user holds the floor. Meanwhile it takes the synthesizer's audio
+/// Agent speech output that starts no sample while Toby holds the floor. Meanwhile it takes the synthesizer's audio
 /// into the stream's own buffer, so synthesis never waits on it.
 pub(super) struct HeldOutput<O> {
     pub(super) inner: O,
-    pub(super) owner: std::sync::Arc<OwnerVoice>,
+    pub(super) toby: std::sync::Arc<OwnerVoice>,
 }
 impl<O: speak::AudioOutput> speak::AudioOutput for HeldOutput<O> {
     fn output(&mut self, audio: &speak::Audio, cancel: &dyn Fn() -> bool) -> anyhow::Result<()> {
-        match self.owner.wait(cancel) {
+        match self.toby.wait(cancel) {
             Floor::Free => self.inner.output(audio, cancel),
             Floor::Skipped => Err(anyhow::anyhow!(hold_skipped())),
             Floor::Held | Floor::Dropped => Ok(()),
@@ -579,11 +595,11 @@ impl<O: speak::AudioOutput> speak::AudioOutput for HeldOutput<O> {
     }
     fn output_stream(&mut self, mut chunks: speak::PlaybackStream, cancel: &dyn Fn() -> bool, signal: speak::Cancellation) -> anyhow::Result<()> {
         let stop = || cancel() || signal.cancelled();
-        let mut waiter = self.owner.waiter();
+        let mut waiter = self.toby.waiter();
         // The producer is still sending.
         let mut open = true;
         let mut dropped = None;
-        // Until the first audio is here and the user is quiet. Dropping the stream unplayed ends its producer; the queue
+        // Until the first audio is here and Toby is quiet. Dropping the stream unplayed ends its producer; the queue
         // reports the job cancelled (Stop, a drop) or failed (`hold_skipped`), unheard.
         loop {
             if stop() {
@@ -607,20 +623,20 @@ impl<O: speak::AudioOutput> speak::AudioOutput for HeldOutput<O> {
         let dropped = waiter.dropped;
         drop(waiter);
         // Asked again right before the first sample, after the output's pre-buffer.
-        let mut start = StartWaiter { owner: self.owner.clone(), counted: false, dropped };
+        let mut start = StartWaiter { toby: self.toby.clone(), counted: false, dropped };
         self.inner.output_stream(chunks.with_start_check(move || start.may_start()), cancel, signal)
     }
 }
 
-/// Agent speech synthesis that starts only once the user's pause is over, and never when he is talking as its line comes
+/// Agent speech synthesis that starts only once Toby's pause is over, and never when he is talking as its line comes
 /// up (the line is skipped unsynthesized). Once started it never waits for him: the speaker does (`HeldOutput`).
 pub(super) struct HeldSynth<S> {
     pub(super) inner: S,
-    pub(super) owner: std::sync::Arc<OwnerVoice>,
+    pub(super) toby: std::sync::Arc<OwnerVoice>,
 }
 impl<S> HeldSynth<S> {
     fn turn(&self, cancel: &dyn Fn() -> bool) -> anyhow::Result<()> {
-        match self.owner.wait(cancel) {
+        match self.toby.wait(cancel) {
             Floor::Free => Ok(()),
             Floor::Skipped => Err(anyhow::anyhow!(hold_skipped())),
             Floor::Held | Floor::Dropped => anyhow::bail!("speech interrupted"),
@@ -666,14 +682,14 @@ mod tests {
         tx.send(speak::PlaybackChunk { audio: speak::Audio { samples: vec![0.1; 64], sample_rate: 44_100, first_audio_ms: 0., synthesis_ms: 0. }, generation: 0, label: None }).unwrap();
         speak::PlaybackStream::new(rx, Arc::new(AtomicU64::new(0)))
     }
-    fn play(owner: &Arc<OwnerVoice>, cancel: Arc<AtomicBool>) -> (std::thread::JoinHandle<()>, Arc<Mutex<Option<Instant>>>) {
-        let (thread, heard) = try_play(owner, cancel);
+    fn play(toby: &Arc<OwnerVoice>, cancel: Arc<AtomicBool>) -> (std::thread::JoinHandle<()>, Arc<Mutex<Option<Instant>>>) {
+        let (thread, heard) = try_play(toby, cancel);
         (std::thread::spawn(move || thread.join().unwrap().unwrap()), heard)
     }
     /// `play`, with the speaker's result (a line given up at the limit fails).
-    fn try_play(owner: &Arc<OwnerVoice>, cancel: Arc<AtomicBool>) -> (std::thread::JoinHandle<anyhow::Result<()>>, Arc<Mutex<Option<Instant>>>) {
+    fn try_play(toby: &Arc<OwnerVoice>, cancel: Arc<AtomicBool>) -> (std::thread::JoinHandle<anyhow::Result<()>>, Arc<Mutex<Option<Instant>>>) {
         let heard = Arc::new(Mutex::new(None));
-        let mut output = HeldOutput { inner: Speaker(heard.clone()), owner: owner.clone() };
+        let mut output = HeldOutput { inner: Speaker(heard.clone()), toby: toby.clone() };
         let thread = std::thread::spawn(move || {
             let c = cancel.clone();
             output.output_stream(stream(), &|| c.load(Ordering::Acquire), speak::Cancellation::new(move || cancel.load(Ordering::Acquire)))
@@ -681,37 +697,37 @@ mod tests {
         (thread, heard)
     }
 
-    /// The user's pause in these tests (`OwnerVoice::set_quiet`), so they do not sleep out the real `QUIET_AFTER` (2.2 s)
+    /// Toby's pause in these tests (`TobyVoice::set_quiet`), so they do not sleep out the real `QUIET_AFTER` (2.2 s)
     /// again and again. `DROP_GRACE` stays derived from the real one, so a dropped line's grace still outlasts it.
     const QUIET: Duration = Duration::from_millis(300);
     /// A hold whose pause is `QUIET`.
     fn quick() -> Arc<OwnerVoice> {
-        let owner = Arc::new(OwnerVoice::default());
-        owner.set_quiet(QUIET);
-        owner
+        let toby = Arc::new(OwnerVoice::default());
+        toby.set_quiet(QUIET);
+        toby
     }
 
-    /// The user, in his pause (`set` on then off): the window in which a line waits instead of being skipped.
-    fn pause(owner: &OwnerVoice) {
-        owner.set("mic:1", true, false);
-        owner.set("mic:1", false, false);
+    /// Toby, in his pause (`set` on then off): the window in which a line waits instead of being skipped.
+    fn pause(toby: &OwnerVoice) {
+        toby.set("mic:1", true, false);
+        toby.set("mic:1", false, false);
     }
 
-    /// Bug note 21 Oct 18:42: a reply that would start while the user is talking is skipped, not held for later: it never
+    /// Bug note 21 Oct 18:42: a reply that would start while Toby is talking is skipped, not held for later: it never
     /// reaches the speaker, fails with `hold_skipped` at once, and nothing waits.
     #[test]
-    fn a_reply_that_would_start_while_owner_talks_is_skipped() {
-        let owner = Arc::new(OwnerVoice::default());
-        owner.set("mic:1", true, false);
+    fn a_reply_that_would_start_while_toby_talks_is_skipped() {
+        let toby = Arc::new(OwnerVoice::default());
+        toby.set("mic:1", true, false);
         let began = Instant::now();
-        let (thread, heard) = try_play(&owner, Arc::new(AtomicBool::new(false)));
+        let (thread, heard) = try_play(&toby, Arc::new(AtomicBool::new(false)));
         let error = thread.join().unwrap().expect_err("skipped, not played");
         assert_eq!(error.to_string(), hold_skipped());
         assert!(began.elapsed() < Duration::from_millis(200), "skipped at once, not held: {:?}", began.elapsed());
         assert!(heard.lock().unwrap().is_none(), "never over him");
-        assert!(!owner.waiting() && owner.skipping());
+        assert!(!toby.waiting() && toby.skipping());
         // Synthesis that has not started is skipped the same way (`HeldSynth`).
-        assert_eq!(owner.wait(&|| false), Floor::Skipped);
+        assert_eq!(toby.wait(&|| false), Floor::Skipped);
     }
     /// Bug note 2026-11-07T04-31-47: on a microphone the speaker check judges, an onset alone never skips a reply. The
     /// line waits for the check: another voice (game sound, the room) lets it play while that speech goes on, his
@@ -720,68 +736,68 @@ mod tests {
     #[test]
     fn an_onset_the_speaker_check_has_not_confirmed_never_skips_a_reply() {
         // Another voice: the waiting line plays, with the speech still open.
-        let owner = Arc::new(OwnerVoice::default());
-        owner.verify("mic:1", true);
-        owner.set("mic:1", true, false);
-        assert!(owner.unverified("mic:1") && owner.holds());
-        let (thread, heard) = try_play(&owner, Arc::new(AtomicBool::new(false)));
+        let toby = Arc::new(OwnerVoice::default());
+        toby.verify("mic:1", true);
+        toby.set("mic:1", true, false);
+        assert!(toby.unverified("mic:1") && toby.holds());
+        let (thread, heard) = try_play(&toby, Arc::new(AtomicBool::new(false)));
         std::thread::sleep(Duration::from_millis(150));
-        assert!(heard.lock().unwrap().is_none() && owner.waiting() && !owner.skipping(), "held for the check, not skipped");
-        owner.heard("mic:1", Some(false), "another voice by speaker check");
+        assert!(heard.lock().unwrap().is_none() && toby.waiting() && !toby.skipping(), "held for the check, not skipped");
+        toby.heard("mic:1", Some(false), "another voice by speaker check");
         thread.join().unwrap().expect("played");
-        assert!(heard.lock().unwrap().is_some() && !owner.skipping());
-        owner.set("mic:1", false, false);
-        assert!(!owner.holds(), "speech that was not his starts no pause");
+        assert!(heard.lock().unwrap().is_some() && !toby.skipping());
+        toby.set("mic:1", false, false);
+        assert!(!toby.holds(), "speech that was not his starts no pause");
         // His voice: the waiting line is skipped.
-        let owner = Arc::new(OwnerVoice::default());
-        owner.verify("mic:1", true);
-        owner.set("mic:1", true, false);
-        let (thread, heard) = try_play(&owner, Arc::new(AtomicBool::new(false)));
+        let toby = Arc::new(OwnerVoice::default());
+        toby.verify("mic:1", true);
+        toby.set("mic:1", true, false);
+        let (thread, heard) = try_play(&toby, Arc::new(AtomicBool::new(false)));
         std::thread::sleep(Duration::from_millis(100));
-        owner.heard("mic:1", None, "");
+        toby.heard("mic:1", None, "");
         std::thread::sleep(Duration::from_millis(100));
-        assert!(owner.waiting(), "an unsure window decides nothing");
-        owner.heard("mic:1", Some(true), "his voice by speaker check");
+        assert!(toby.waiting(), "an unsure window decides nothing");
+        toby.heard("mic:1", Some(true), "his voice by speaker check");
         assert_eq!(thread.join().unwrap().expect_err("skipped").to_string(), hold_skipped());
-        assert!(heard.lock().unwrap().is_none() && owner.skipping());
-        owner.heard("mic:1", Some(false), "another voice by speaker check");
-        assert!(owner.holds(), "confirmed speech stays his");
+        assert!(heard.lock().unwrap().is_none() && toby.skipping());
+        toby.heard("mic:1", Some(false), "another voice by speaker check");
+        assert!(toby.holds(), "confirmed speech stays his");
         // No answer: it plays after `VERIFY_MAX` from its first look.
-        let owner = Arc::new(OwnerVoice::default());
-        owner.set_verify_max(Duration::from_millis(300));
-        owner.verify("mic:1", true);
-        owner.set("mic:1", true, false);
+        let toby = Arc::new(OwnerVoice::default());
+        toby.set_verify_max(Duration::from_millis(300));
+        toby.verify("mic:1", true);
+        toby.set("mic:1", true, false);
         let began = Instant::now();
-        let (thread, heard) = play(&owner, Arc::new(AtomicBool::new(false)));
+        let (thread, heard) = play(&toby, Arc::new(AtomicBool::new(false)));
         thread.join().unwrap();
         let at = heard.lock().unwrap().expect("played");
-        assert!(at.duration_since(began) >= Duration::from_millis(300) && !owner.skipping());
+        assert!(at.duration_since(began) >= Duration::from_millis(300) && !toby.skipping());
         // Unverified speech that ends leaves his pause.
-        owner.set("mic:1", false, false);
-        assert!(owner.holds());
+        toby.set("mic:1", false, false);
+        assert!(toby.holds());
         // The pipeline says a moment after the worker's onset whether the check runs; no check: his at once.
-        let owner = OwnerVoice::default();
-        owner.set("mic:2", true, false);
-        owner.verify("mic:2", true);
-        assert!(owner.unverified("mic:2"));
-        owner.verify("mic:2", false);
-        assert!(!owner.unverified("mic:2") && owner.state.lock().unwrap().talking());
+        let toby = OwnerVoice::default();
+        toby.set("mic:2", true, false);
+        toby.verify("mic:2", true);
+        assert!(toby.unverified("mic:2"));
+        toby.verify("mic:2", false);
+        assert!(!toby.unverified("mic:2") && toby.state.lock().unwrap().talking());
     }
     /// The skip latches: the reply's next line is skipped even once he is quiet (never the second half of a reply
     /// without its first), until `resume`; then lines play again.
     #[test]
     fn a_skip_covers_the_rest_of_the_reply_until_resumed() {
-        let owner = quick();
-        owner.set("mic:1", true, false);
-        assert!(try_play(&owner, Arc::new(AtomicBool::new(false))).0.join().unwrap().is_err());
-        owner.set("mic:1", false, false);
+        let toby = quick();
+        toby.set("mic:1", true, false);
+        assert!(try_play(&toby, Arc::new(AtomicBool::new(false))).0.join().unwrap().is_err());
+        toby.set("mic:1", false, false);
         std::thread::sleep(QUIET + POLL);
-        assert!(!owner.holds());
-        let (thread, heard) = try_play(&owner, Arc::new(AtomicBool::new(false)));
+        assert!(!toby.holds());
+        let (thread, heard) = try_play(&toby, Arc::new(AtomicBool::new(false)));
         assert_eq!(thread.join().unwrap().expect_err("still the skipped reply").to_string(), hold_skipped());
         assert!(heard.lock().unwrap().is_none());
-        owner.resume();
-        let (thread, heard) = play(&owner, Arc::new(AtomicBool::new(false)));
+        toby.resume();
+        let (thread, heard) = play(&toby, Arc::new(AtomicBool::new(false)));
         thread.join().unwrap();
         assert!(heard.lock().unwrap().is_some(), "a new reply plays");
     }
@@ -795,60 +811,60 @@ mod tests {
         let end = state.ended.expect("his speech ended");
         assert!(state.holds(end + QUIET_AFTER - Duration::from_millis(1)) && !state.holds(end + QUIET_AFTER));
         drop(state);
-        let owner = quick();
-        pause(&owner);
+        let toby = quick();
+        pause(&toby);
         let ended = Instant::now();
-        let (thread, heard) = play(&owner, Arc::new(AtomicBool::new(false)));
+        let (thread, heard) = play(&toby, Arc::new(AtomicBool::new(false)));
         std::thread::sleep(Duration::from_millis(150));
         assert!(heard.lock().unwrap().is_none(), "not inside his pause");
-        assert!(owner.waiting(), "waiting speech is not Heimdall speaking");
+        assert!(toby.waiting(), "waiting speech is not Heimdall speaking");
         thread.join().unwrap();
         let started = heard.lock().unwrap().expect("played after the pause");
         assert!(started.duration_since(ended) >= QUIET, "a pause shorter than the turn end is not the end");
         assert!(started.duration_since(ended) < QUIET + Duration::from_millis(300));
-        assert!(!owner.waiting() && !owner.skipping());
+        assert!(!toby.waiting() && !toby.skipping());
     }
     /// He takes up his sentence again inside the pause: the waiting line is skipped, never played afterwards.
     #[test]
     fn he_resumes_within_the_pause_and_the_waiting_reply_is_skipped() {
-        let owner = quick();
-        pause(&owner);
-        let (thread, heard) = try_play(&owner, Arc::new(AtomicBool::new(false)));
+        let toby = quick();
+        pause(&toby);
+        let (thread, heard) = try_play(&toby, Arc::new(AtomicBool::new(false)));
         std::thread::sleep(QUIET / 2);
-        owner.set("mic:1", true, false);
+        toby.set("mic:1", true, false);
         assert_eq!(thread.join().unwrap().expect_err("skipped").to_string(), hold_skipped());
-        owner.set("mic:1", false, false);
+        toby.set("mic:1", false, false);
         std::thread::sleep(QUIET + POLL);
         assert!(heard.lock().unwrap().is_none(), "never replayed later");
-        assert!(!owner.waiting());
+        assert!(!toby.waiting());
     }
     #[test]
     fn quiet_microphone_plays_at_once_and_stop_while_waiting_plays_nothing() {
-        let owner = Arc::new(OwnerVoice::default());
-        let (thread, heard) = play(&owner, Arc::new(AtomicBool::new(false)));
+        let toby = Arc::new(OwnerVoice::default());
+        let (thread, heard) = play(&toby, Arc::new(AtomicBool::new(false)));
         thread.join().unwrap();
         assert!(heard.lock().unwrap().is_some(), "nobody talking: no delay");
-        pause(&owner);
+        pause(&toby);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (thread, heard) = play(&owner, cancel.clone());
+        let (thread, heard) = play(&toby, cancel.clone());
         std::thread::sleep(Duration::from_millis(100));
         cancel.store(true, Ordering::Release);
         thread.join().unwrap();
         assert!(heard.lock().unwrap().is_none(), "Stop while waiting: nothing plays");
-        assert!(!owner.waiting());
+        assert!(!toby.waiting());
     }
     #[test]
     fn speech_over_heimdall_holds_nothing_until_the_barge_in_claims_it() {
-        let owner = Arc::new(OwnerVoice::default());
-        // Heimdall's own voice on the microphone (or the user over it): the next line is not held or skipped.
-        owner.set("mic:1", true, true);
-        assert!(!owner.holds());
-        let (thread, heard) = play(&owner, Arc::new(AtomicBool::new(false)));
+        let toby = Arc::new(OwnerVoice::default());
+        // Heimdall's own voice on the microphone (or Toby over it): the next line is not held or skipped.
+        toby.set("mic:1", true, true);
+        assert!(!toby.holds());
+        let (thread, heard) = play(&toby, Arc::new(AtomicBool::new(false)));
         thread.join().unwrap();
-        assert!(heard.lock().unwrap().is_some() && !owner.skipping());
+        assert!(heard.lock().unwrap().is_some() && !toby.skipping());
         // A second report of the same onset after Heimdall went quiet counts it.
-        owner.set("mic:1", true, false);
-        assert!(owner.holds());
+        toby.set("mic:1", true, false);
+        assert!(toby.holds());
         let claimed = OwnerVoice::default();
         claimed.set("mic:2", true, true);
         assert!(!claimed.holds());
@@ -866,8 +882,29 @@ mod tests {
         assert!(!fresh.holds());
     }
 
+    /// Bug note 2026-12-04T02-10-00: `speech_the_hold_rejected_never_stops_the_reply_it_released` failed whenever a
+    /// supervisor test had attached the speech hooks earlier in the same test process: the process-wide "hooked" flag
+    /// made its hold defer to an audible flag nobody kept, so Heimdall counted as silent and his talk-over as a hold
+    /// check. The hooks mark the `Tools` they report to, and only that one.
+    #[test]
+    fn speech_hooks_attached_for_one_tools_leave_anothers_hold_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(crate::bridge::Tools::new(d.path(), &d.path().join("data")));
+        crate::bridge::attach_speech_level(Some(ui::Ui::handle()), Arc::downgrade(&app));
+        let other = OwnerVoice::default();
+        other.set("mic:2", true, true);
+        other.claim();
+        assert!(other.holds() && !other.waiting());
+        assert!(!other.defers(), "no hook reports to it: its line is Heimdall speaking, as before any hook");
+        app.toby.set("mic:1", true, true);
+        app.toby.claim();
+        assert!(app.toby.defers(), "the hooked one waits for its audio to be audible");
+        app.toby.set_audible(true);
+        assert!(!app.toby.defers());
+    }
+
     /// Night review 20 Oct (1): the held speaker takes the synthesizer's audio as it comes, so a synthesizer far ahead
-    /// of the speech queue's bounded channel never waits on the user's pause; all of it plays, in order, after it.
+    /// of the speech queue's bounded channel never waits on Toby's pause; all of it plays, in order, after it.
     #[test]
     fn a_held_line_never_blocks_its_synthesizer() {
         struct Chunks(Arc<Mutex<Vec<f32>>>);
@@ -877,10 +914,10 @@ mod tests {
                 Ok(())
             }
         }
-        let owner = Arc::new(OwnerVoice::default());
+        let toby = Arc::new(OwnerVoice::default());
         // Longer than the 400 ms the synthesizer may take below, so its audio is all in before the pause ends.
-        owner.set_quiet(Duration::from_millis(800));
-        pause(&owner);
+        toby.set_quiet(Duration::from_millis(800));
+        pause(&toby);
         // The speech queue's channel: eight chunks.
         let (tx, rx) = mpsc::sync_channel(8);
         let synthesizer = std::thread::spawn(move || {
@@ -892,12 +929,12 @@ mod tests {
             began.elapsed()
         });
         let heard = Arc::new(Mutex::new(vec![]));
-        let mut output = HeldOutput { inner: Chunks(heard.clone()), owner: owner.clone() };
+        let mut output = HeldOutput { inner: Chunks(heard.clone()), toby: toby.clone() };
         let speaker = std::thread::spawn(move || {
             output.output_stream(speak::PlaybackStream::new(rx, Arc::new(AtomicU64::new(0))), &|| false, speak::Cancellation::new(|| false))
         });
         let sent = synthesizer.join().unwrap();
-        assert!(sent < Duration::from_millis(400), "the synthesizer waited on User: {sent:?}");
+        assert!(sent < Duration::from_millis(400), "the synthesizer waited on Toby: {sent:?}");
         assert!(heard.lock().unwrap().is_empty(), "nothing inside his pause");
         speaker.join().unwrap().unwrap();
         assert_eq!(*heard.lock().unwrap(), (0..60).map(|n| n as f32).collect::<Vec<_>>());
@@ -907,32 +944,32 @@ mod tests {
     /// plays, not even when the pause ends before the queue interrupt arrives; with nothing waiting, nothing is dropped.
     #[test]
     fn a_dropped_line_never_plays() {
-        let owner = quick();
-        assert!(!owner.drop_held(), "nothing waiting");
-        pause(&owner);
+        let toby = quick();
+        assert!(!toby.drop_held(), "nothing waiting");
+        pause(&toby);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (thread, heard) = play(&owner, cancel.clone());
+        let (thread, heard) = play(&toby, cancel.clone());
         std::thread::sleep(Duration::from_millis(100));
-        assert!(owner.drop_held());
+        assert!(toby.drop_held());
         // His pause ends long before `DROP_GRACE`, with the queue interrupt still to come.
         std::thread::sleep(QUIET + Duration::from_millis(200));
         assert!(heard.lock().unwrap().is_none(), "dropped: never plays");
-        assert!(owner.waiting(), "still not Heimdall speaking until it is cancelled");
+        assert!(toby.waiting(), "still not Heimdall speaking until it is cancelled");
         cancel.store(true, Ordering::Release);
         thread.join().unwrap();
-        assert!(heard.lock().unwrap().is_none() && !owner.waiting());
+        assert!(heard.lock().unwrap().is_none() && !toby.waiting());
         // A later line is not affected.
-        let (thread, heard) = play(&owner, Arc::new(AtomicBool::new(false)));
+        let (thread, heard) = play(&toby, Arc::new(AtomicBool::new(false)));
         thread.join().unwrap();
         assert!(heard.lock().unwrap().is_some());
-        assert!(!owner.drop_held(), "a line that is playing or done is not dropped");
+        assert!(!toby.drop_held(), "a line that is playing or done is not dropped");
     }
 
     /// Night 1022 review (2): the speaker's pre-buffer (up to 1.2 s) runs after the hold said the line may start.
-    /// The user starting during it skips the line before its first sample; the user pausing during it makes it wait out his
+    /// Toby starting during it skips the line before its first sample; Toby pausing during it makes it wait out his
     /// pause, counted as waiting.
     #[test]
-    fn owner_starting_during_the_pre_buffer_skips_the_line_before_its_first_sample() {
+    fn toby_starting_during_the_pre_buffer_skips_the_line_before_its_first_sample() {
         /// Gathers (blocked on `go`), then asks the start check as `CoreAudioOutput` does.
         struct Prebuffering { gathering: mpsc::Sender<()>, go: mpsc::Receiver<()>, heard: Arc<Mutex<Option<Instant>>> }
         impl speak::AudioOutput for Prebuffering {
@@ -950,37 +987,37 @@ mod tests {
                 }
             }
         }
-        let run = |owner: &Arc<OwnerVoice>| {
+        let run = |toby: &Arc<OwnerVoice>| {
             let (gathering, gathered) = mpsc::channel();
             let (go, wait) = mpsc::channel();
             let heard = Arc::new(Mutex::new(None));
-            let mut output = HeldOutput { inner: Prebuffering { gathering, go: wait, heard: heard.clone() }, owner: owner.clone() };
+            let mut output = HeldOutput { inner: Prebuffering { gathering, go: wait, heard: heard.clone() }, toby: toby.clone() };
             let thread = std::thread::spawn(move || output.output_stream(stream(), &|| false, speak::Cancellation::new(|| false)));
             gathered.recv_timeout(Duration::from_secs(2)).unwrap();
             (thread, go, heard)
         };
         // He starts talking during the pre-buffer: skipped, never heard, and the rest of the reply with it.
-        let owner = Arc::new(OwnerVoice::default());
-        let (thread, go, heard) = run(&owner);
-        owner.set("mic:1", true, false);
+        let toby = Arc::new(OwnerVoice::default());
+        let (thread, go, heard) = run(&toby);
+        toby.set("mic:1", true, false);
         go.send(()).unwrap();
         let error = thread.join().unwrap().unwrap_err();
         assert_eq!(error.to_string(), hold_skipped());
-        assert!(heard.lock().unwrap().is_none() && owner.skipping());
+        assert!(heard.lock().unwrap().is_none() && toby.skipping());
         // He speaks and stops during the pre-buffer: it waits out his pause, then plays.
-        let owner = Arc::new(OwnerVoice::default());
-        owner.set_quiet(Duration::from_millis(200));
-        let (thread, go, heard) = run(&owner);
+        let toby = Arc::new(OwnerVoice::default());
+        toby.set_quiet(Duration::from_millis(200));
+        let (thread, go, heard) = run(&toby);
         // Taken before his pause ends, so a slow machine between the two can only lengthen what is measured.
         let ended = Instant::now();
-        pause(&owner);
+        pause(&toby);
         go.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(60));
-        assert!(owner.waiting(), "waiting for him, so his words can still drop it");
+        assert!(toby.waiting(), "waiting for him, so his words can still drop it");
         thread.join().unwrap().unwrap();
         let at = heard.lock().unwrap().expect("played after his pause");
         assert!(at.duration_since(ended) >= Duration::from_millis(200));
-        assert!(!owner.waiting() && !owner.skipping());
+        assert!(!toby.waiting() && !toby.skipping());
     }
 
     // ---- with the real Tools ----
@@ -989,7 +1026,6 @@ mod tests {
     /// pause as a main-voice line does, and the agent's reply arrives meanwhile. The reply has not started (it waits
     /// for him too), so it never cancels the ack: the ack plays first, then the reply. Until this fix the queued reply
     /// skipped the ack as `agent_speech` within ~120 ms.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn an_ack_waiting_out_his_pause_plays_before_a_reply_queued_behind_it() {
         struct Heard(std::sync::mpsc::Sender<()>);
@@ -999,16 +1035,16 @@ mod tests {
         let (_t, tools) = crate::voice_bank::tests::tools();
         let clip = crate::voice_bank::tests::add_clip(&tools, "on_it", 800);
         let log = crate::voice_bank::tests::probe(&tools, Duration::from_millis(1));
-        tools.owner.set_quiet(Duration::from_millis(250));
+        tools.toby.set_quiet(Duration::from_millis(250));
         tools.voice("mic:1", true);
         tools.voice("mic:1", false);
-        assert_eq!(tools.owner.ack_floor(), Floor::Held, "his pause");
+        assert_eq!(tools.toby.ack_floor(), Floor::Held, "his pause");
         let (done, outcome) = std::sync::mpsc::channel();
         let gate = crate::bridge::speech_gate::record(crate::bridge::speech_gate::Line::Ack);
         let start = crate::voice_bank::play_ack_after(&tools, clip, "s:1", false, Duration::ZERO, gate, move |r| { let _ = done.send(r); });
         assert_eq!(start.map_err(|s| s.reason), Ok(crate::voice_bank::AckStart::Waiting));
         let (reply, replied) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: tools.voice_bank.exclusive(Heard(reply)), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: tools.voice_bank.exclusive(Heard(reply)), toby: tools.toby.clone() });
         tools.test_speak("The island file is renamed.").unwrap();
         assert_eq!(outcome.recv_timeout(Duration::from_secs(3)).unwrap(), Ok(()), "the ack played");
         replied.recv_timeout(Duration::from_secs(3)).expect("then the reply");
@@ -1053,7 +1089,42 @@ mod tests {
         agent::notice::NoticeKind::classify(&told.0, &told.1).wakes()
     }
 
-    /// Night pass V1: a line the barge-in cuts reaches the agent as context ("the user talked over you…", a context
+    /// Mac reply speech routing: the pin `say_as` sets for a phone turn's line on the Mac's AirPods
+    /// (`speech_policy::NEXT_PIN`) reaches that line's stream, and a call that queues nothing (Speak Replies off) uses
+    /// it up, so it never pins a later line.
+    #[test]
+    fn a_pin_reaches_its_own_line_only() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Pins(std::sync::mpsc::Sender<Option<u32>>);
+        impl speak::AudioOutput for Pins {
+            fn output(&mut self, _: &speak::Audio, _: &dyn Fn() -> bool) -> anyhow::Result<()> { Ok(()) }
+            fn output_stream(&mut self, chunks: speak::PlaybackStream, _: &dyn Fn() -> bool, _: speak::Cancellation) -> anyhow::Result<()> {
+                let _ = self.0.send(chunks.pin().map(|p| p.device));
+                Ok(())
+            }
+        }
+        let next_pin = &crate::bridge::speech_policy::NEXT_PIN;
+        let pin = |device: u32| next_pin.with(|n| *n.borrow_mut() = Some((device, Arc::new(AtomicBool::new(true)))));
+        let dir = tempfile::tempdir()?;
+        let tools = crate::bridge::Tools::new(dir.path(), dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tools.test_guarded_speech_queue(Synth, Pins(tx));
+        let permit = tools.agent_enabled.permit()?;
+        tools.enabled.store(false, Ordering::Release);
+        pin(7);
+        assert!(agent::mcp::ToolHost::speak(&tools, "Not said.", "en", &permit).is_err(), "Speak Replies is off");
+        assert!(next_pin.with(|n| n.borrow().is_none()), "the refused call used the pin up");
+        tools.enabled.store(true, Ordering::Release);
+        agent::mcp::ToolHost::speak(&tools, "A line of the Mac's own.", "en", &permit)?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, None, "not pinned by an earlier call's pin");
+        pin(7);
+        agent::mcp::ToolHost::speak(&tools, "Said on his AirPods.", "en", &permit)?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, Some(7));
+        assert!(next_pin.with(|n| n.borrow().is_none()));
+        Ok(())
+    }
+
+    /// Night pass V1: a line the barge-in cuts reaches the agent as context ("Toby talked over you…", a context
     /// notice, no turn); a line Stop cuts does not.
     #[test]
     fn a_talked_over_line_is_told_to_the_agent_and_a_stopped_one_is_not() -> anyhow::Result<()> {
@@ -1066,18 +1137,18 @@ mod tests {
         let permit = tools.agent_enabled.permit()?;
         agent::mcp::ToolHost::speak(&tools, "Your dashboard is open in the browser.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
-        // The user starts talking over it while it is audible (what `Tools::voice` reports with speak's speaking flag up);
+        // Toby starts talking over it while it is audible (what `Tools::voice` reports with speak's speaking flag up);
         // the barge-in decides he is talking to Heimdall.
-        tools.owner.set("mic:1", true, true);
-        assert!(!tools.owner.holds(), "speech over Heimdall is the barge-in's to judge");
+        tools.toby.set("mic:1", true, true);
+        assert!(!tools.toby.holds(), "speech over Heimdall is the barge-in's to judge");
         tools.talked_over();
         tools.test_finish_speech()?;
         let told = notices(&mut rx);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].0.starts_with("unheard-speech:cut:"));
-        assert_eq!(told[0].1, "User talked over you; he heard only the start of: Your dashboard is open in the browser.");
+        assert_eq!(told[0].1, "The user talked over you; he heard only the start of: Your dashboard is open in the browser.");
         assert_eq!(agent::notice::NoticeKind::classify(&told[0].0, &told[0].1), agent::notice::NoticeKind::Context, "context, never a turn");
-        assert!(tools.owner.holds(), "the barge-in made it his turn: the next line waits");
+        assert!(tools.toby.holds(), "the barge-in made it his turn: the next line waits");
         tools.voice("mic:1", false);
         // Stop: nothing told.
         agent::mcp::ToolHost::speak(&tools, "Done.", "en", &permit)?;
@@ -1088,14 +1159,14 @@ mod tests {
         Ok(())
     }
 
-    /// Agent speech waiting out the user's pause is not Heimdall speaking (no barge-in arms on it) and plays after it.
+    /// Agent speech waiting out Toby's pause is not Heimdall speaking (no barge-in arms on it) and plays after it.
     #[test]
     fn waiting_speech_is_not_heimdall_speaking() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let tools = crate::bridge::Tools::new(dir.path(), dir.path());
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         tools.voice("mic:1", true);
         tools.voice("mic:1", false);
         tools.test_speak("Got it. Small jobs go to Haiku.")?;
@@ -1109,7 +1180,7 @@ mod tests {
         Ok(())
     }
 
-    /// The user starts talking while the line is still being synthesized: it is skipped at the speaker, and never plays
+    /// Toby starts talking while the line is still being synthesized: it is skipped at the speaker, and never plays
     /// after he is done.
     #[test]
     fn speech_that_starts_during_synthesis_skips_the_line() -> anyhow::Result<()> {
@@ -1122,10 +1193,10 @@ mod tests {
         }
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (ready, synthesized) = std::sync::mpsc::channel();
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(HeldSynth { inner: Slow(synthesized), owner: tools.owner.clone() }, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(HeldSynth { inner: Slow(synthesized), toby: tools.toby.clone() }, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         agent::mcp::ToolHost::speak(&tools, "The desktop widget is ready.", "en", &tools.agent_enabled.permit()?)?;
         std::thread::sleep(Duration::from_millis(50));
         tools.voice("mic:1", true);
@@ -1155,7 +1226,7 @@ mod tests {
 
     /// Night review 20 Oct (minor): talking over a reply sent one note per cut line; now one note for all of them.
     #[test]
-    fn the_lines_owner_talked_over_reach_the_agent_in_one_note() -> anyhow::Result<()> {
+    fn the_lines_toby_talked_over_reach_the_agent_in_one_note() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
         let (started, playing) = std::sync::mpsc::channel();
@@ -1165,24 +1236,24 @@ mod tests {
         agent::mcp::ToolHost::speak(&tools, "The chart shows last week.", "en", &permit)?;
         agent::mcp::ToolHost::speak(&tools, "Ask if you want more.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
-        tools.owner.set("mic:1", true, true);
+        tools.toby.set("mic:1", true, true);
         tools.talked_over();
         for _ in 0..3 { tools.test_finish_speech()?; }
         let told = notices(&mut rx);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].0.starts_with("unheard-speech:cut:"));
-        assert_eq!(told[0].1, "User talked over you; he heard only the start of: Your dashboard is open. He did not hear: The chart shows last week. Ask if you want more.");
+        assert_eq!(told[0].1, "The user talked over you; he heard only the start of: Your dashboard is open. He did not hear: The chart shows last week. Ask if you want more.");
         assert_eq!(heimdall(&tools), ["Your dashboard is open."], "only the line he heard the start of joins the conversation");
         Ok(())
     }
 
     /// Night review 20 Oct (1), with Jarvis's real line logic (`speak_line`, `Service::stream`) and a fake worker that
-    /// gives each sentence check 0.3 s (the real one 4 s). The hold blocked Jarvis's packets inside synthesis while the user
-    /// talked, his checks missed their deadline, and the reply moved to the lighter voice mid-sentence. Now: the user
+    /// gives each sentence check 0.3 s (the real one 4 s). The hold blocked Jarvis's packets inside synthesis while Toby
+    /// talked, his checks missed their deadline, and the reply moved to the lighter voice mid-sentence. Now: Toby
     /// starting during synthesis, or already talking when the line comes up, never costs Jarvis a sentence, and nothing
     /// plays until his turn is over.
     #[test]
-    fn jarvis_keeps_his_voice_when_owner_talks_through_synthesis() -> anyhow::Result<()> {
+    fn jarvis_keeps_his_voice_when_toby_talks_through_synthesis() -> anyhow::Result<()> {
         const WORKER: &str = r#"import sys,json,base64,os,re,time,threading,queue
 log=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'requests.log'),'a')
 print(json.dumps({'event':'ready'}),flush=True)
@@ -1264,11 +1335,11 @@ while True:
         let tools = crate::bridge::Tools::new(dir.path(), dir.path());
         // His pause, three sentence deadlines long: packets held inside synthesis for it would miss their checks.
         let quiet = Duration::from_millis(1_000);
-        tools.owner.set_quiet(quiet);
+        tools.toby.set_quiet(quiet);
         let (lighter, heard) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::new())));
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Jarvis { service: service.clone(), lighter: lighter.clone() }, owner: tools.owner.clone() },
-            HeldOutput { inner: Heard(heard.clone()), owner: tools.owner.clone() });
+            HeldSynth { inner: Jarvis { service: service.clone(), lighter: lighter.clone() }, toby: tools.toby.clone() },
+            HeldOutput { inner: Heard(heard.clone()), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         let line = "One is fine. Two is fine. Three is fine.";
         let arrived = || {
@@ -1326,20 +1397,20 @@ while True:
         Ok(())
     }
 
-    /// Bug note 21 Oct 18:42, with the real Tools: lines that would play while the user talks are skipped, the reply's
+    /// Bug note 21 Oct 18:42, with the real Tools: lines that would play while Toby talks are skipped, the reply's
     /// later lines too even once he is quiet; speech is not reported unavailable, and the agent gets one note once its
     /// turn is over. The final reply of that turn is skipped with them. Bug note 2026-10-26T18-35-49 ("you didn't say
     /// it"): the final reply stays in the pull-down, and once the reply is over its lines show as one island line,
     /// which joins the decider's conversation like any line shown as text. After that, a new reply plays.
     #[test]
-    fn a_reply_skipped_while_owner_talks_is_shown_on_the_island_and_told_once() -> anyhow::Result<()> {
+    fn a_reply_skipped_while_toby_talks_is_shown_on_the_island_and_told_once() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.agent_working(true)?;
         tools.voice("mic:1", true);
@@ -1370,7 +1441,7 @@ while True:
         assert!(told[0].1.contains("was not said") && told[0].1.contains("shown on the island"));
         assert_eq!(agent::notice::NoticeKind::classify(&told[0].0, &told[0].1), agent::notice::NoticeKind::Event, "a wake");
         // The next reply plays.
-        assert!(!tools.owner.skipping());
+        assert!(!tools.toby.skipping());
         agent::mcp::ToolHost::speak(&tools, "Done.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
         tools.interrupt();
@@ -1384,16 +1455,16 @@ while True:
     fn a_skip_after_the_turn_ended_releases_itself() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.voice("mic:1", true);
         agent::mcp::ToolHost::speak(&tools, "Your reminder is set.", "en", &permit)?;
         tools.test_finish_speech()?;
-        assert!(!tools.owner.skipping(), "settled with the agent idle: released");
+        assert!(!tools.toby.skipping(), "settled with the agent idle: released");
         std::thread::sleep(Duration::from_millis(300));
         assert!(notices(&mut rx).is_empty(), "the retry waits for the end of his pause");
         tools.voice("mic:1", false);
@@ -1408,18 +1479,18 @@ while True:
         Ok(())
     }
 
-    /// Night review 20 Oct (6), with the real Tools: when the user's words reach the agent, the line waiting for him and
+    /// Night review 20 Oct (6), with the real Tools: when Toby's words reach the agent, the line waiting for him and
     /// the one queued behind it are dropped unsaid and shown as text, and the wake's note says so; they never play
     /// and nothing else is told. A line he is hearing is not dropped.
     #[test]
-    fn owner_s_words_drop_the_reply_waiting_for_him() -> anyhow::Result<()> {
+    fn toby_s_words_drop_the_reply_waiting_for_him() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         assert_eq!(tools.drop_held_speech(), None, "nothing waiting");
         tools.voice("mic:1", true);
@@ -1443,7 +1514,7 @@ while True:
         Ok(())
     }
 
-    /// Night pass 16-17 Nov, the logged case (16 Nov 17:39:26: "the agent asked to speak 97 words", 17:39:28 "the user's
+    /// Night pass 16-17 Nov, the logged case (16 Nov 17:39:26: "the agent asked to speak 97 words", 17:39:28 "Toby's
     /// words reached the agent; 1 waiting line(s) dropped unheard"): a final reply waiting out his pause, then his
     /// words wake the agent. It was withdrawn from the pull-down and never shown, and the agent told "neither said nor
     /// shown". Now it stays in the pull-down, shows on the island as text, and the wake's note says so.
@@ -1451,13 +1522,13 @@ while True:
     fn a_final_reply_his_words_made_stale_is_shown_as_text() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         tools.agent_working(true)?;
-        tools.speech_policy.owner_woke("Heimdall, what did the scan find?", capture::host_now_ns());
+        tools.speech_policy.toby_woke("Heimdall, what did the scan find?", capture::host_now_ns());
         tools.voice("mic:1", true);
         tools.voice("mic:1", false);
         let reply = "The scan found two stale branches.";
@@ -1480,23 +1551,23 @@ while True:
     /// the running turn): the wake carries the note, no separate note follows, and the skip is released so the
     /// agent's answer to his words plays.
     #[test]
-    fn owner_s_wake_carries_the_skipped_reply_and_releases_the_skip() -> anyhow::Result<()> {
+    fn toby_s_wake_carries_the_skipped_reply_and_releases_the_skip() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.agent_working(true)?;
         tools.voice("mic:1", true);
         agent::mcp::ToolHost::speak(&tools, "Three files changed.", "en", &permit)?;
         tools.test_finish_speech()?;
         tools.voice("mic:1", false);
-        assert!(tools.owner.skipping());
+        assert!(tools.toby.skipping());
         assert_eq!(tools.drop_held_speech(), Some(crate::bridge::tools::skipped_note(&["Three files changed.".into()])));
-        assert!(!tools.owner.skipping(), "released for the answer to his words");
+        assert!(!tools.toby.skipping(), "released for the answer to his words");
         std::thread::sleep(QUIET + POLL);
         agent::mcp::ToolHost::speak(&tools, "Yes, the login one too.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
@@ -1508,24 +1579,24 @@ while True:
         Ok(())
     }
 
-    /// Night 1022 review (1): a skipped reply whose note no wake of the user's carried (the call gate, a "wait" verdict)
+    /// Night 1022 review (1): a skipped reply whose note no wake of Toby's carried (the call gate, a "wait" verdict)
     /// wakes the agent once his pause is over, so he gets an answer. Exactly once: an answer skipped again is told as
     /// context only, until his words reach the agent (or a line reaches him); then a skip may retry once more.
     #[test]
-    fn a_skipped_reply_wakes_the_agent_once_after_owner_s_pause() -> anyhow::Result<()> {
+    fn a_skipped_reply_wakes_the_agent_once_after_toby_s_pause() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(Duration::from_millis(200));
+        tools.toby.set_quiet(Duration::from_millis(200));
         let (started, _playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         let skip = |line: &str| -> anyhow::Result<()> {
             tools.voice("mic:1", true);
             agent::mcp::ToolHost::speak(&tools, line, "en", &permit)?;
             tools.test_finish_speech()?;
-            assert!(!tools.owner.skipping(), "the agent is idle: settled at once");
+            assert!(!tools.toby.skipping(), "the agent is idle: settled at once");
             Ok(())
         };
         skip("Your reminder is set.")?;
@@ -1561,17 +1632,17 @@ while True:
     fn held_quiet(tools: &crate::bridge::Tools) -> Vec<(String, bool)> {
         tools.speech_policy.test_held().into_iter().map(|l| (l.text, l.quiet)).collect()
     }
-    /// A rig whose speaker reports each line it starts, the user's pause 200 ms.
+    /// A rig whose speaker reports each line it starts, Toby's pause 200 ms.
     fn quiet_rig(dir: &std::path::Path) -> anyhow::Result<(crate::bridge::Tools, tokio::sync::mpsc::UnboundedReceiver<crate::bridge::Command>, std::sync::mpsc::Receiver<()>)> {
         let (tools, rx) = tools_with_notices(dir)?;
-        tools.owner.set_quiet(Duration::from_millis(200));
+        tools.toby.set_quiet(Duration::from_millis(200));
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         Ok((tools, rx, playing))
     }
-    /// ("Yeah"): a task result that would play while he is talking is held, shown on the island at
+    /// Toby, 12 Nov 06:55 ("Yeah"): a task result that would play while he is talking is held, shown on the island at
     /// once, and said once he has been quiet a moment; the agent gets no "This was not said" note and no retry wake.
     #[test]
     fn a_notice_reply_he_talks_over_is_said_once_he_is_quiet() -> anyhow::Result<()> {
@@ -1589,6 +1660,14 @@ while True:
         assert!(playing.recv_timeout(Duration::from_millis(300)).is_err(), "said while he still talks");
         tools.voice("mic:1", false);
         std::thread::sleep(Duration::from_millis(250));
+        tools.mcp_actions.replay_held(&tools);
+        assert!(playing.try_recv().is_err());
+        assert_eq!(held_quiet(&tools).len(), 1, "the final has not arrived");
+        let decision = tools.speech_policy.mic_decision();
+        tools.toby.final_arrived("mic:1");
+        tools.mcp_actions.replay_held(&tools);
+        assert_eq!(held_quiet(&tools).len(), 1, "the decision is outstanding");
+        drop(decision); // no send or an error
         tools.mcp_actions.replay_held(&tools);
         playing.recv_timeout(Duration::from_secs(2))?;
         assert!(held_quiet(&tools).is_empty(), "said once");
@@ -1611,7 +1690,17 @@ while True:
         tools.mcp_actions.speak(&tools, "The Vella build finished.", "en", "speak-1", &permit)?;
         tools.test_finish_speech()?;
         tools.voice("mic:1", false);
+        let reservation = tools.speech_policy.mic_decision();
+        tools.toby.final_arrived("mic:1");
+        tools.toby.set_quiet(Duration::ZERO);
+        tools.mcp_actions.replay_held(&tools);
+        assert_eq!(held_quiet(&tools).len(), 1);
+        let retired = tools.queue.lock().unwrap().take();
         assert_eq!(tools.drop_held_speech(), Some(crate::bridge::tools::skipped_note(&["The Vella build finished.".into()])));
+        drop(reservation);
+        assert!(tools.drop_held_speech().is_none());
+        *tools.queue.lock().unwrap() = retired;
+        tools.toby.set_quiet(Duration::from_millis(200));
         assert!(held_quiet(&tools).is_empty());
 
         tools.voice("mic:1", true);
@@ -1628,7 +1717,7 @@ while True:
             [crate::bridge::speech_policy::quiet_dropped_note(&["Tests passed.".into()])], "{told:?}");
 
         // His words woke this run: talked over, it is skipped and answered fresh, not held.
-        tools.speech_policy.owner_woke("Heimdall, is the build done?", capture::host_now_ns());
+        tools.speech_policy.toby_woke("Heimdall, is the build done?", capture::host_now_ns());
         tools.voice("mic:1", true);
         tools.mcp_actions.speak(&tools, "Yes, it finished.", "en", "speak-3", &permit)?;
         tools.test_finish_speech()?;
@@ -1688,14 +1777,14 @@ while True:
     /// Night 1022 review (1): when his words do wake the agent before his pause is over, that wake carries the
     /// skipped reply and no retry follows.
     #[test]
-    fn owner_s_wake_takes_the_skipped_reply_before_the_retry() -> anyhow::Result<()> {
+    fn toby_s_wake_takes_the_skipped_reply_before_the_retry() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(Duration::from_millis(200));
+        tools.toby.set_quiet(Duration::from_millis(200));
         let (started, _playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         tools.voice("mic:1", true);
         agent::mcp::ToolHost::speak(&tools, "The tests are green.", "en", &tools.agent_enabled.permit()?)?;
         tools.test_finish_speech()?;
@@ -1706,7 +1795,7 @@ while True:
         Ok(())
     }
 
-    /// Night 1022 review (3, 4): the final reply is queued, then skipped at the speaker because the user started talking;
+    /// Night 1022 review (3, 4): the final reply is queued, then skipped at the speaker because Toby started talking;
     /// a T3 completion starts the next run right after, before anything settled the skip. The new run's speech plays
     /// (the latch belonged to the earlier reply). The skipped final reply stays in the pull-down and shows (bug note
     /// 2026-10-26T18-35-49).
@@ -1714,25 +1803,25 @@ while True:
     fn a_new_run_right_after_a_skip_is_not_silenced() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(Duration::from_millis(200));
+        tools.toby.set_quiet(Duration::from_millis(200));
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.agent_working(true)?;
         // His words woke this run (a notice run's reply would be held for his silence instead: quiet hold, lane S).
-        tools.speech_policy.owner_woke("Heimdall, is the branch ready?", capture::host_now_ns());
+        tools.speech_policy.toby_woke("Heimdall, is the branch ready?", capture::host_now_ns());
         tools.voice("mic:1", true);
         tools.agent_final_answer("Want me to merge it?", "stop")?;
         assert_eq!(*tools.test_island.lock().unwrap(), [ui::UiUpdate::LastReply("Want me to merge it?".into())]);
         std::thread::sleep(Duration::from_millis(150));
-        assert!(tools.owner.skipping(), "skipped at the speaker; its event not drained yet");
+        assert!(tools.toby.skipping(), "skipped at the speaker; its event not drained yet");
         // The run completes and a T3 completion starts the next one at once (supervisor: Complete, then the loop's
         // `agent_working`), with no speech poll in between.
         tools.agent_working(false)?;
         tools.agent_working(true)?;
-        assert!(!tools.owner.skipping(), "released by the new run");
+        assert!(!tools.toby.skipping(), "released by the new run");
         assert_eq!(*tools.test_island.lock().unwrap(), [ui::UiUpdate::LastReply("Want me to merge it?".into())], "not withdrawn");
         assert_eq!(heimdall(&tools), ["Want me to merge it?"], "shown as text");
         tools.voice("mic:1", false);
@@ -1747,18 +1836,18 @@ while True:
         Ok(())
     }
 
-    /// Bug note 22 Oct 15:13: a reply shown as text (Speaking off) that the user has probably not read stays in the
+    /// Bug note 22 Oct 15:13: a reply shown as text (Speaking off) that Toby has probably not read stays in the
     /// pull-down above the next reply. When that next reply is skipped at the speaker (he was talking), both stay
     /// (bug note 2026-10-26T18-35-49); the agent was told he probably missed the first.
     #[test]
     fn a_skipped_reply_stays_in_the_pull_down_below_the_unread_one() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(Duration::from_millis(200));
+        tools.toby.set_quiet(Duration::from_millis(200));
         let (started, _playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(
-            HeldSynth { inner: Synth, owner: tools.owner.clone() },
-            HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let first = "The Mistral demo runs three stages at once: transcription, reasoning and speech.";
         tools.enabled.store(false, std::sync::atomic::Ordering::Release);
         tools.agent_final_answer(first, "stop")?;
@@ -1767,7 +1856,7 @@ while True:
         tools.voice("mic:1", true);
         tools.agent_final_answer("Want me to merge it?", "stop")?;
         std::thread::sleep(Duration::from_millis(150));
-        assert!(tools.owner.skipping(), "skipped at the speaker");
+        assert!(tools.toby.skipping(), "skipped at the speaker");
         tools.agent_working(false)?;
         tools.agent_working(true)?;
         let both = format!("{first}\n\nWant me to merge it?");
@@ -1783,7 +1872,7 @@ while True:
 
     // ---- calls hold nothing (night 1127); guests interrupt again (night 1128) ----
 
-    /// Bug note 2026-11-28T05-39-06 item 1, narrowed night 1130 (bug note 2026-11-29T08-17-16: only a guest the user
+    /// Bug note 2026-11-28T05-39-06 item 1, narrowed night 1130 (bug note 2026-11-29T08-17-16: only a guest Toby
     /// listens to): on a live Discord call the listened guest's voice, still open `GUEST_CUT_AFTER` later, stops
     /// Heimdall's audible speech, and the agent hears it was a guest; a voice that already ended (a cough) stops nothing.
     /// The night 1127 rules stand: the line queued behind the cut one never plays later, nothing is held for after the
@@ -1796,10 +1885,10 @@ while True:
         let tools = Arc::new(tools);
         crate::bridge::speech::install_call_voice_hook(&Arc::downgrade(&tools));
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, owner: tools.owner.clone() }, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, toby: tools.toby.clone() }, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         let now = capture::host_now_ns();
-        tools.speech_policy.owner_talked_to_others(now.saturating_sub(6_000_000_000));
+        tools.speech_policy.toby_talked_to_others(now.saturating_sub(6_000_000_000));
         tools.speech_policy.other_line(now);
         tools.speech_policy.set_listening_guests(true);
         assert!(tools.speech_policy.in_conversation(capture::host_now_ns()), "the call is live");
@@ -1812,17 +1901,17 @@ while True:
         tools.speech_policy.other_voice("process:discord", None);
         std::thread::sleep(crate::bridge::speech_policy::GUEST_CUT_AFTER + Duration::from_millis(200));
         assert!(tools.heimdall_speaking(), "a cough stops nothing");
-        // Robin, listened to, starts talking and keeps talking; the tracker names her.
-        let robin = capture::host_now_ns();
-        tools.speech_policy.other_voice("process:discord", Some(robin));
-        tools.speech_policy.voice_attributed("process:discord", robin, crate::bridge::call_interrupt::CallVoiceWho::MayInterrupt("Robin".into()));
+        // Angel, listened to, starts talking and keeps talking; the tracker names her.
+        let angel = capture::host_now_ns();
+        tools.speech_policy.other_voice("process:discord", Some(angel));
+        tools.speech_policy.voice_attributed("process:discord", angel, crate::bridge::call_interrupt::CallVoiceWho::MayInterrupt("Angel".into()));
         // (`test_finish_speech` holds the queue while it waits: the cut must come first.)
         std::thread::sleep(crate::bridge::speech_policy::GUEST_CUT_AFTER + Duration::from_millis(300));
         // Both lines end: the one playing and the one queued behind it.
         tools.test_finish_speech()?;
         tools.test_finish_speech()?;
         tools.test_audible.store(false, std::sync::atomic::Ordering::Release);
-        assert!(!tools.heimdall_speaking(), "Robin's voice did not stop Heimdall");
+        assert!(!tools.heimdall_speaking(), "Angel's voice did not stop Heimdall");
         assert!(!tools.agent_speech_busy(), "the line queued behind the cut one is still waiting");
         assert!(tools.speech_policy.test_held().is_empty() && !tools.speech_policy.has_held(), "the cut held a line for later");
         let told = notices_within(&mut rx, 1, Duration::from_secs(2));
@@ -1830,14 +1919,14 @@ while True:
         assert!(told[0].0.starts_with("unheard-speech:cut:") && !wakes(&told[0]), "{told:?}");
         assert_eq!(told[0].1, "Someone on the call started talking, so you stopped; he heard only the start of: The deploy finished and the site is live. He did not hear: The logs are clean too.");
         assert!(playing.recv_timeout(Duration::from_millis(300)).is_err(), "the cut line replayed");
-        // His next line plays at once over Robin: a guest's voice holds nothing.
+        // His next line plays at once over Angel: a guest's voice holds nothing.
         agent::mcp::ToolHost::speak(&*tools, "Anything else?", "en", &permit)?;
         playing.recv_timeout(Duration::from_millis(500)).map_err(|_| anyhow::anyhow!("the line waited for the guest's gap"))?;
-        assert!(!tools.owner.skipping(), "a guest's cut claimed User's turn");
+        assert!(!tools.toby.skipping(), "a guest's cut claimed Toby's turn");
         tools.speech_policy.other_voice("process:discord", None);
         tools.interrupt();
         tools.test_finish_speech()?;
-        // Robin's voice ended: nothing comes back.
+        // Angel's voice ended: nothing comes back.
         std::thread::sleep(Duration::from_millis(500));
         tools.speech_status();
         assert!(playing.try_recv().is_err(), "something replayed after the guest stopped");
@@ -1846,8 +1935,8 @@ while True:
     }
 
     /// Fresh review S1 (night 1114), bug note 2026-11-13T15-32-42, restored night 1128: once his named answer plays on
-    /// the call, Morgan's next sentences (a new voice opening every ~0.7 s, each longer than `GUEST_CUT_AFTER`) never
-    /// cut it; it plays to its end, even with Morgan listened to. The user's own talk-over still stops it. Unprompted speech
+    /// the call, Foster's next sentences (a new voice opening every ~0.7 s, each longer than `GUEST_CUT_AFTER`) never
+    /// cut it; it plays to its end, even with Foster listened to. Toby's own talk-over still stops it. Unprompted speech
     /// is still cut by the listened guest (night 1130: only a listened guest cuts at all).
     #[test]
     fn in_a_call_his_named_answer_plays_on_over_guest_sentences_and_only_he_stops_it() -> anyhow::Result<()> {
@@ -1856,21 +1945,21 @@ while True:
         let tools = Arc::new(tools);
         crate::bridge::speech::install_call_voice_hook(&Arc::downgrade(&tools));
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: LongBlocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: LongBlocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.speech_policy.other_line(capture::host_now_ns());
         tools.speech_policy.set_listening_guests(true);
-        let morgan = |tools: &crate::bridge::Tools| {
+        let foster = |tools: &crate::bridge::Tools| {
             let at = capture::host_now_ns();
             tools.speech_policy.other_voice("process:discord", Some(at));
-            tools.speech_policy.voice_attributed("process:discord", at, crate::bridge::call_interrupt::CallVoiceWho::MayInterrupt("Morgan".into()));
+            tools.speech_policy.voice_attributed("process:discord", at, crate::bridge::call_interrupt::CallVoiceWho::MayInterrupt("Foster".into()));
         };
         // Unprompted speech (a notice's run): the listened guest's first sentence cuts it.
         agent::mcp::ToolHost::speak(&*tools, "Your T3 task finished.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
         tools.test_audible.store(true, std::sync::atomic::Ordering::Release);
         assert!(!tools.answer_playing());
-        morgan(&tools);
+        foster(&tools);
         let from = Instant::now();
         while !tools.cut_by_guest.load(std::sync::atomic::Ordering::Acquire) {
             assert!(from.elapsed() < GUEST_CUT + Duration::from_millis(500), "a guest cuts unprompted speech");
@@ -1882,19 +1971,19 @@ while True:
         tools.cut_by_guest.store(false, std::sync::atomic::Ordering::Release);
         // His answer: plays to its end over five guest sentences.
         tools.speech_policy.addressed_wake();
-        agent::mcp::ToolHost::speak(&*tools, "Morgan's figure is off: the study he means found the opposite.", "en", &permit)?;
+        agent::mcp::ToolHost::speak(&*tools, "Foster's figure is off: the study he means found the opposite.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
         tools.test_audible.store(true, std::sync::atomic::Ordering::Release);
         assert!(tools.answer_playing());
         for _ in 0..5 {
-            morgan(&tools);
+            foster(&tools);
             std::thread::sleep(GUEST_CUT + Duration::from_millis(250));
             tools.speech_policy.other_voice("process:discord", None);
             std::thread::sleep(Duration::from_millis(50));
             assert!(!tools.cut_by_guest.load(std::sync::atomic::Ordering::Acquire), "a guest never cuts his answer");
             assert!(tools.heimdall_speaking(), "still answering");
         }
-        // The user talks over it: that stops it.
+        // Toby talks over it: that stops it.
         tools.talked_over();
         tools.test_finish_speech()?;
         assert!(!tools.heimdall_speaking(), "his own voice stops it");
@@ -1903,7 +1992,7 @@ while True:
         Ok(())
     }
 
-    // ---- listening mode: only the user and the listened guest may interrupt (bridge/call_interrupt.rs), restored night 1128 ----
+    // ---- listening mode: only Toby and the listened guest may interrupt (bridge/call_interrupt.rs), restored night 1128 ----
 
     /// Plays until interrupted (at most 8 s), reporting its first sample.
     struct LongBlocking(std::sync::mpsc::Sender<()>);
@@ -1925,7 +2014,7 @@ while True:
     }
     /// Heimdall speaks in a call (listening to a guest when `listening`); a voice opens on the Discord tap and the
     /// speaker tracker's verdicts arrive at the given offsets after it began (`voice_attributed`, as the pipeline sends
-    /// them). Watches for `watch` whether and when the speech is cut. The user's microphone is not involved.
+    /// them). Watches for `watch` whether and when the speech is cut. Toby's microphone is not involved.
     fn call_voice_scenario(listening: bool, verdicts: Vec<(Duration, crate::bridge::call_interrupt::CallVoiceWho)>, watch: Duration) -> anyhow::Result<CallOutcome> {
         let dir = tempfile::tempdir()?;
         let (tools, rx) = tools_with_notices(dir.path())?;
@@ -1933,10 +2022,10 @@ while True:
         crate::bridge::speech::install_call_voice_hook(&Arc::downgrade(&tools));
         tools.speech_policy.set_listening_guests(listening);
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: LongBlocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: LongBlocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.speech_policy.other_line(capture::host_now_ns());
-        agent::mcp::ToolHost::speak(&*tools, "Alex, the server is back up and the logs look clean.", "en", &permit)?;
+        agent::mcp::ToolHost::speak(&*tools, "Kanan, the server is back up and the logs look clean.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
         tools.test_audible.store(true, std::sync::atomic::Ordering::Release);
         let begun = Instant::now();
@@ -1974,14 +2063,67 @@ while True:
     use crate::bridge::call_interrupt::{CallVoiceWho, NOISE, POLL as VERDICT_POLL, UNLABELLED};
     const GUEST_CUT: Duration = crate::bridge::speech_policy::GUEST_CUT_AFTER;
 
-    /// ("Build it so only you and the listened-to guest can interrupt me"): while he listens to Alex, Alex
+    // Exercise the commitment boundary directly, after the poll read its verdict.
+    #[test]
+    fn guest_cut_rechecks_the_voice_and_output_at_commit() -> anyhow::Result<()> {
+        use crate::bridge::call_interrupt::CallVoiceWho::MayInterrupt;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir()?;
+        let (tools, _rx) = tools_with_notices(dir.path())?;
+        let (started, playing) = std::sync::mpsc::channel();
+        tools.test_guarded_speech_queue(Synth, HeldOutput { inner: LongBlocking(started), toby: tools.toby.clone() });
+        let permit = tools.agent_enabled.permit()?;
+        agent::mcp::ToolHost::speak(&tools, "The build finished.", "en", &permit)?;
+        playing.recv_timeout(Duration::from_secs(2))?;
+        tools.test_audible.store(true, Ordering::Release);
+        let output = tools.queue.lock().unwrap().as_ref().unwrap().output_job().unwrap();
+        let p = &tools.speech_policy;
+        let source = "process:discord";
+        let at = capture::host_now_ns();
+        let open = || {
+            p.set_listening_guests(true);
+            p.other_voice(source, Some(at));
+            p.voice_attributed(source, at, MayInterrupt("Angel".into()));
+        };
+        let commit = || tools.guest_cut(source, at, "Angel", &output);
+        open();
+        assert!(!tools.answer_playing());
+        p.other_voice(source, None);
+        assert!(!commit());
+        open();
+        p.other_voice(source, Some(at + 1));
+        assert!(!commit());
+        open();
+        p.voice_attributed(source, at, MayInterrupt("Foster".into()));
+        assert!(!commit());
+        open();
+        p.set_listening_guests(false);
+        assert!(!commit());
+        open();
+        tools.addressed_jobs.lock().unwrap().insert(output.id);
+        assert!(!commit());
+        tools.addressed_jobs.lock().unwrap().remove(&output.id);
+        assert!(!tools.cut_by_guest.load(Ordering::Acquire));
+        p.addressed_wake();
+        agent::mcp::ToolHost::speak(&tools, "The answer you asked for.", "en", &permit)?;
+        assert!(commit());
+        assert!(!commit());
+        tools.test_finish_speech()?;
+        playing.recv_timeout(Duration::from_secs(2))?;
+        assert!(!commit(), "the old snapshot cannot stop the next answer");
+        tools.interrupt();
+        tools.test_finish_speech()?;
+        Ok(())
+    }
+
+    /// Toby, 13 Nov ("Build it so only you and the listened-to guest can interrupt me"): while he listens to Kanan, Kanan
     /// talking on the call stops Heimdall once the tracker attributes the voice to him, and the agent hears it was a
     /// guest. A verdict landing after `GUEST_CUT_AFTER` cuts within one `POLL` of it.
     #[test]
     fn listening_the_listened_guest_talking_stops_heimdall() -> anyhow::Result<()> {
         let verdict_at = Duration::from_millis(700);
-        let o = call_voice_scenario(true, vec![(Duration::from_millis(100), CallVoiceWho::Pending), (verdict_at, CallVoiceWho::MayInterrupt("Alex".into()))], Duration::from_secs(3))?;
-        let after = o.stopped_after.expect("Alex stops him");
+        let o = call_voice_scenario(true, vec![(Duration::from_millis(100), CallVoiceWho::Pending), (verdict_at, CallVoiceWho::MayInterrupt("Kanan".into()))], Duration::from_secs(3))?;
+        let after = o.stopped_after.expect("Kanan stops him");
         assert!(after >= verdict_at && after < verdict_at + VERDICT_POLL + Duration::from_millis(250), "{after:?}");
         let told = o.end()?;
         assert!(told.len() == 1 && told[0].0.starts_with("unheard-speech:cut:"), "{told:?}");
@@ -1992,18 +2134,18 @@ while True:
     /// A verdict already in before `GUEST_CUT_AFTER` still waits for it: a click or a cough never stops him.
     #[test]
     fn listening_an_early_verdict_still_waits_out_a_click() -> anyhow::Result<()> {
-        let o = call_voice_scenario(true, vec![(Duration::ZERO, CallVoiceWho::MayInterrupt("Alex".into()))], Duration::from_secs(2))?;
+        let o = call_voice_scenario(true, vec![(Duration::ZERO, CallVoiceWho::MayInterrupt("Kanan".into()))], Duration::from_secs(2))?;
         let after = o.stopped_after.expect("stopped");
         assert!(after >= GUEST_CUT && after < GUEST_CUT + Duration::from_millis(250), "{after:?}");
         o.end()?;
         Ok(())
     }
 
-    /// Another guest talking, however long, does not stop Heimdall while the user listens to Alex.
+    /// Another guest talking, however long, does not stop Heimdall while he listens to Kanan.
     #[test]
     fn listening_another_guest_talking_does_not_stop_heimdall() -> anyhow::Result<()> {
-        let o = call_voice_scenario(true, vec![(Duration::from_millis(300), CallVoiceWho::Pending), (Duration::from_millis(800), CallVoiceWho::Bystander("Robin".into()))], Duration::from_millis(3_200))?;
-        assert_eq!(o.stopped_after, None, "Robin never stops him");
+        let o = call_voice_scenario(true, vec![(Duration::from_millis(300), CallVoiceWho::Pending), (Duration::from_millis(800), CallVoiceWho::Bystander("Angel".into()))], Duration::from_millis(3_200))?;
+        assert_eq!(o.stopped_after, None, "Angel never stops him");
         assert!(o.tools.heimdall_speaking(), "still talking");
         assert!(o.end()?.is_empty(), "nothing cut, nothing told");
         Ok(())
@@ -2018,7 +2160,7 @@ while True:
         Ok(())
     }
 
-    /// Night 1130 (bug note 2026-11-29T08-17-16, Only a voice he is supposed to listen to): a voice
+    /// Night 1130 (bug note 2026-11-29T08-17-16, Toby 29 Nov 08:17: only a voice he is supposed to listen to): a voice
     /// the tracker has not named yet is not identified as the listened guest, so it never stops him.
     #[test]
     fn listening_an_unlabelled_voice_does_not_stop_heimdall() -> anyhow::Result<()> {
@@ -2028,12 +2170,12 @@ while True:
         Ok(())
     }
 
-    /// Alex starting over another guest within the same open voice: the verdict turns, and he stops Heimdall.
+    /// Kanan starting over another guest within the same open voice: the verdict turns, and he stops Heimdall.
     #[test]
     fn listening_the_listened_guest_joining_another_voice_stops_heimdall() -> anyhow::Result<()> {
-        let o = call_voice_scenario(true, vec![(Duration::from_millis(700), CallVoiceWho::Bystander("Robin".into())), (Duration::from_millis(1_600), CallVoiceWho::MayInterrupt("Alex".into()))], Duration::from_secs(3))?;
-        let after = o.stopped_after.expect("Alex stops him");
-        assert!(after >= Duration::from_millis(1_600), "not on Robin: {after:?}");
+        let o = call_voice_scenario(true, vec![(Duration::from_millis(700), CallVoiceWho::Bystander("Angel".into())), (Duration::from_millis(1_600), CallVoiceWho::MayInterrupt("Kanan".into()))], Duration::from_secs(3))?;
+        let after = o.stopped_after.expect("Kanan stops him");
+        assert!(after >= Duration::from_millis(1_600), "not on Angel: {after:?}");
         o.end()?;
         Ok(())
     }
@@ -2048,12 +2190,12 @@ while True:
         Ok(())
     }
 
-    /// Night 1130 (bug note 2026-11-29T08-17-16; "Anything else doesn't interrupt you and doesn't
+    /// Night 1130 (bug note 2026-11-29T08-17-16; Toby, 29 Nov 08:17: "Anything else doesn't interrupt you and doesn't
     /// stop you"): with nobody listened to, no call voice stops Heimdall, whatever the tracker says (until 30 Nov any
     /// voice open `GUEST_CUT_AFTER` did).
     #[test]
     fn not_listening_no_call_voice_stops_heimdall() -> anyhow::Result<()> {
-        let o = call_voice_scenario(false, vec![(Duration::from_millis(100), CallVoiceWho::Bystander("Robin".into()))], Duration::from_secs(2))?;
+        let o = call_voice_scenario(false, vec![(Duration::from_millis(100), CallVoiceWho::Bystander("Angel".into()))], Duration::from_secs(2))?;
         assert_eq!(o.stopped_after, None, "a guest not listened to never stops him");
         assert!(o.tools.heimdall_speaking(), "still talking");
         assert!(o.end()?.is_empty());
@@ -2063,7 +2205,7 @@ while True:
     /// Listening turned off while another guest's voice is open: nothing cuts then either (night 1130).
     #[test]
     fn listening_turned_off_mid_voice_cuts_nothing() -> anyhow::Result<()> {
-        let o = call_voice_scenario(true, vec![(Duration::from_millis(100), CallVoiceWho::Bystander("Robin".into()))], Duration::from_millis(800))?;
+        let o = call_voice_scenario(true, vec![(Duration::from_millis(100), CallVoiceWho::Bystander("Angel".into()))], Duration::from_millis(800))?;
         assert_eq!(o.stopped_after, None);
         o.tools.speech_policy.set_listening_guests(false);
         std::thread::sleep(Duration::from_millis(500));
@@ -2072,32 +2214,32 @@ while True:
         Ok(())
     }
 
-    /// The user's own voice still stops Heimdall at once while he listens to a guest and another guest is talking: his
+    /// Toby's own voice still stops Heimdall at once while he listens to a guest and another guest is talking: his
     /// microphone's barge-in (pipeline/barge_in.rs, `talked_over`) does not wait for the call's tracker.
     #[test]
-    fn listening_owner_talking_still_stops_heimdall() -> anyhow::Result<()> {
-        let o = call_voice_scenario(true, vec![(Duration::from_millis(100), CallVoiceWho::Bystander("Robin".into()))], Duration::from_millis(900))?;
-        assert_eq!(o.stopped_after, None, "Robin does not");
+    fn listening_toby_talking_still_stops_heimdall() -> anyhow::Result<()> {
+        let o = call_voice_scenario(true, vec![(Duration::from_millis(100), CallVoiceWho::Bystander("Angel".into()))], Duration::from_millis(900))?;
+        assert_eq!(o.stopped_after, None, "Angel does not");
         o.tools.talked_over();
         o.tools.test_finish_speech()?;
-        assert!(!o.tools.heimdall_speaking(), "User does");
+        assert!(!o.tools.heimdall_speaking(), "Toby does");
         o.tools.speech_policy.other_voice("process:discord", None);
         Ok(())
     }
 
-    /// Bug note 2026-11-27T13-11-43 (the user, 13:11: "keep exactly the current behaviour toward HIS OWN voice"): in a call,
-    /// a reply that would play while the user himself talks is shown as text instead, as outside a call; it is never queued
+    /// Bug note 2026-11-27T13-11-43 (Toby, 13:11: "keep exactly the current behaviour toward HIS OWN voice"): in a call,
+    /// a reply that would play while Toby himself talks is shown as text instead, as outside a call; it is never queued
     /// to play later.
     #[test]
-    fn in_a_call_owner_talking_turns_a_reply_into_text() -> anyhow::Result<()> {
+    fn in_a_call_toby_talking_turns_a_reply_into_text() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, _rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, owner: tools.owner.clone() }, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, toby: tools.toby.clone() }, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         let now = capture::host_now_ns();
-        tools.speech_policy.owner_talked_to_others(now.saturating_sub(6_000_000_000));
+        tools.speech_policy.toby_talked_to_others(now.saturating_sub(6_000_000_000));
         tools.speech_policy.other_line(now);
         tools.agent_working(true)?;
         tools.voice("mic:1", true);
@@ -2110,16 +2252,16 @@ while True:
         Ok(())
     }
 
-    /// Bug note 2026-11-27T13-10-42 (the user, 13:10:37: the stop button next to the notch is the "shut up"; make sure it
+    /// Bug note 2026-11-27T13-10-42 (Toby, 13:10:37: the stop button next to the notch is the "shut up"; make sure it
     /// drops queued speech so nothing replays later): Stop cuts what plays and what is queued, drops a line held for his
     /// silence and a skipped reply's retry still waiting, so nothing of it is said or woken later.
     #[test]
     fn stop_drops_the_queue_and_nothing_replays_later() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, owner: tools.owner.clone() }, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, toby: tools.toby.clone() }, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         // A reply skipped while he talked; it is over, and its retry waits for his pause.
         tools.voice("mic:1", true);
@@ -2128,13 +2270,13 @@ while True:
         tools.speech_status();
         assert!(tools.skip_retry.lock().unwrap().pending.is_some(), "no retry waiting");
         // A line held for his silence (a notice run's line he talked over).
-        tools.speech_policy.hold_quiet("The deploy is done.", crate::bridge::speech_policy::NoticeJob { language: "en".into(), permit: permit.clone(), first_held: None }, capture::host_now_ns());
+        tools.speech_policy.hold_quiet("The deploy is done.", crate::bridge::speech_policy::NoticeJob { language: "en".into(), permit: permit.clone(), first_held: None, provenance: Default::default() }, capture::host_now_ns());
         assert!(tools.speech_policy.has_held());
         // He presses Stop.
         tools.stop_pressed();
         assert!(!tools.speech_policy.has_held(), "a held line survived Stop");
         assert!(tools.skip_retry.lock().unwrap().pending.is_none(), "the skipped reply's retry survived Stop");
-        assert!(!tools.owner.skipping(), "the skip outlived Stop");
+        assert!(!tools.toby.skipping(), "the skip outlived Stop");
         // He goes quiet: nothing comes due, no retry wakes the agent.
         tools.voice("mic:1", false);
         std::thread::sleep(QUIET + Duration::from_millis(1_500));
@@ -2156,17 +2298,17 @@ while True:
 
     // ---- persona mode (bug note 2026-11-27T18-56-00) ----
 
-    /// Dukaj, 27 Nov 18:17-19:14: each persona answer skipped while the user talked woke the agent with a "not said, answer
+    /// Dukaj, 27 Nov 18:17-19:14: each persona answer skipped while Toby talked woke the agent with a "not said, answer
     /// fresh" notice (the five notices the relay got), though the persona, not the agent, answers his words. A persona's
     /// line skipped while he talks is shown on the island as his text and never told to the agent; his next words to
     /// the persona release the skip, so the answer to them is spoken.
     #[test]
-    fn a_persona_line_skipped_while_owner_talks_never_wakes_the_agent_and_his_next_words_release_it() -> anyhow::Result<()> {
+    fn a_persona_line_skipped_while_toby_talks_never_wakes_the_agent_and_his_next_words_release_it() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, mut rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, owner: tools.owner.clone() }, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, toby: tools.toby.clone() }, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         // The agent is busy with something else (the latch then waited for its turn to end).
         tools.agent_working(true)?;
@@ -2181,7 +2323,7 @@ while True:
         std::thread::sleep(QUIET + POLL);
         // His words reach the persona; the persona answers them.
         tools.persona_heard();
-        assert!(!tools.owner.skipping(), "the skip outlived his new words");
+        assert!(!tools.toby.skipping(), "the skip outlived his new words");
         assert!(tools.mcp_actions.say(&tools, "To jest zdrowsze.", "pl", "persona:dukaj:2", &permit)?.starts_with("Speech queued"));
         playing.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow::anyhow!("the persona's answer to his new words was not spoken"))?;
         tools.stop_pressed();
@@ -2194,15 +2336,15 @@ while True:
         Ok(())
     }
 
-    /// Night 1127 review: Heimdall's own reply skipped while the user talks to a persona keeps its latch when his words
+    /// Night 1127 review: Heimdall's own reply skipped while Toby talks to a persona keeps its latch when his words
     /// reach the persona, so the rest of that reply never plays without its first half.
     #[test]
     fn his_words_to_a_persona_do_not_release_a_skip_of_heimdalls_own_reply() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, _rx) = tools_with_notices(dir.path())?;
-        tools.owner.set_quiet(QUIET);
+        tools.toby.set_quiet(QUIET);
         let (started, playing) = std::sync::mpsc::channel();
-        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, owner: tools.owner.clone() }, HeldOutput { inner: Blocking(started), owner: tools.owner.clone() });
+        tools.test_guarded_speech_queue(HeldSynth { inner: Synth, toby: tools.toby.clone() }, HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
         let permit = tools.agent_enabled.permit()?;
         tools.agent_working(true)?;
         tools.voice("mic:1", true);
@@ -2210,11 +2352,11 @@ while True:
         tools.test_finish_speech()?;
         assert!(playing.try_recv().is_err(), "said over him");
         tools.speech_status();
-        assert!(tools.owner.skipping() && !tools.skipped.lock().unwrap().is_empty(), "Heimdall's line was skipped");
+        assert!(tools.toby.skipping() && !tools.skipped.lock().unwrap().is_empty(), "Heimdall's line was skipped");
         tools.voice("mic:1", false);
         std::thread::sleep(QUIET + POLL);
         tools.persona_heard();
-        assert!(tools.owner.skipping(), "his words to the persona released Heimdall's own skip");
+        assert!(tools.toby.skipping(), "his words to the persona released Heimdall's own skip");
         tools.agent_working(false)?;
         Ok(())
     }
@@ -2238,14 +2380,14 @@ while True:
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(Synth, Blocking(started));
         let permit = tools.agent_enabled.permit()?;
-        assert!(tools.mcp_actions.say(&tools, "Well, it's not so simple.", "en", "persona:marlowe:1", &permit)?.starts_with("Speech queued"));
+        assert!(tools.mcp_actions.say(&tools, "Well, it's not so simple.", "en", "persona:peterson:1", &permit)?.starts_with("Speech queued"));
         playing.recv_timeout(Duration::from_secs(2))?;
         let press = tools.stop_pressed();
         assert!(press.persona && press.run.is_none(), "{press:?}");
         tools.test_finish_speech()?;
         assert!(!tools.speech_policy.run_stopped(), "no run is muted");
         assert!(notices(&mut rx).is_empty(), "the agent is not told it was talking");
-        assert!(tools.mcp_actions.say(&tools, "Let me put it another way.", "en", "persona:marlowe:2", &permit)?.starts_with("Speech queued"), "his next line is said");
+        assert!(tools.mcp_actions.say(&tools, "Let me put it another way.", "en", "persona:peterson:2", &permit)?.starts_with("Speech queued"), "his next line is said");
         playing.recv_timeout(Duration::from_secs(2))?;
         tools.stop_pressed();
         tools.test_finish_speech()?;
@@ -2260,7 +2402,7 @@ while True:
         let permit = tools.agent_enabled.permit()?;
         let (started, playing) = std::sync::mpsc::channel();
         tools.test_guarded_speech_queue(Synth, Blocking(started));
-        for op in ["persona:marlowe:1", "persona:marlowe:2", "persona-note:1"] {
+        for op in ["persona:peterson:1", "persona:peterson:2", "persona-note:1"] {
             assert!(tools.mcp_actions.say(&tools, "Well, it's not so simple.", "en", op, &permit)?.starts_with("Speech queued"));
         }
         playing.recv_timeout(Duration::from_secs(2))?;
@@ -2281,7 +2423,7 @@ while True:
         let dir = tempfile::tempdir()?;
         let (tools, _rx) = tools_with_notices(dir.path())?;
         let permit = tools.agent_enabled.permit()?;
-        for (op, his) in [("persona:marlowe:1", true), ("persona-note:1", false)] {
+        for (op, his) in [("persona:peterson:1", true), ("persona-note:1", false)] {
             let (started, playing) = std::sync::mpsc::channel();
             tools.test_guarded_speech_queue(Synth, Blocking(started));
             assert!(tools.mcp_actions.say(&tools, "Well, it's not so simple.", "en", op, &permit)?.starts_with("Speech queued"));
@@ -2294,22 +2436,22 @@ while True:
     }
 
     /// Review 23 Nov: a persona's line, heard in full, joins the conversation record as his, not Heimdall's, and is not
-    /// recorded as something Heimdall told the user; shown as text it is his too.
+    /// recorded as something Heimdall told Toby; shown as text it is his too.
     #[test]
     fn a_persona_line_is_recorded_as_his() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tools, _rx) = tools_with_notices(dir.path())?;
         tools.test_guarded_speech_queue(Synth, Speaker(Arc::new(Mutex::new(None))));
         let permit = tools.agent_enabled.permit()?;
-        let r = tools.mcp_actions.say(&tools, "Well, it's not so simple.", "en", "persona:marlowe:1", &permit)?;
+        let r = tools.mcp_actions.say(&tools, "Well, it's not so simple.", "en", "persona:peterson:1", &permit)?;
         assert!(r.starts_with("Speech queued"), "{r}");
         tools.test_finish_speech()?;
         let speakers = || tools.send_context.lock().unwrap().snapshot().turns.iter().map(|t| (t.speaker.clone(), t.text.clone())).collect::<Vec<_>>();
-        assert_eq!(speakers(), [("marlowe".to_string(), "Well, it's not so simple.".to_string())]);
+        assert_eq!(speakers(), [("peterson".to_string(), "Well, it's not so simple.".to_string())]);
         assert!(heimdall(&tools).is_empty() && tools.test_told.lock().unwrap().is_empty());
         tools.enabled.store(false, std::sync::atomic::Ordering::Release);
-        tools.mcp_actions.say(&tools, "Shown, not said.", "en", "persona:marlowe:2", &permit)?;
-        assert_eq!(speakers().last().unwrap().0, "marlowe", "shown as text: still his");
+        tools.mcp_actions.say(&tools, "Shown, not said.", "en", "persona:peterson:2", &permit)?;
+        assert_eq!(speakers().last().unwrap().0, "peterson", "shown as text: still his");
         tools.mcp_actions.say(&tools, "Jordan couldn't answer.", "en", "persona-note:1", &permit)?;
         assert_eq!(heimdall(&tools), ["Jordan couldn't answer."], "Heimdall's own line about the mode is Heimdall's");
         Ok(())

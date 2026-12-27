@@ -4,9 +4,9 @@
 #   scripts/bundle.sh [--edition public|personal|both|t3] [--probe] [--legacy-agent]
 #
 # Editions (docs/editions.md): public, the default, is the clean build for other people: dist/public/Heimdall.app,
-# Phonon S as its only voice, no Drama 3, Supertonic, Jarvis or the user's tuned Smart Turn, and no Python.
-# personal is the user's install, built by the night pass (scripts/check.sh): dist/Heimdall.app, as before.
-# ---- t3native ---- t3 is the user's daily Heimdall (app feature `t3native`; named Heimdall T3 until the rename of 4 Dec):
+# Phonon S as its only voice, no Drama 3, Supertonic, Jarvis or Toby's tuned Smart Turn, and no Python.
+# personal is Toby's install, built by the night pass (scripts/check.sh): dist/Heimdall.app, as before.
+# ---- t3native ---- t3 is Toby's daily Heimdall (app feature `t3native`; named Heimdall T3 until the rename of 4 Dec):
 # dist/t3/Heimdall.app, name Heimdall, ID dev.heimdall.t3app (unchanged: his permissions and Keychain items follow it), the
 # personal edition's voice and models with no Pi runtime and no Splash engine; `--edition t3 --test-fixture` builds it
 # ad-hoc signed with no models into dist/t3-fixture/ (a lab build; never installed by this script).
@@ -75,7 +75,7 @@ fi
 # One version for both editions: the workspace's (Cargo.toml [workspace.package]).
 VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
 [[ -n "$VERSION" ]] || { echo 'No workspace version in Cargo.toml.' >&2; exit 1; }
-# The capture probe replaces the user's app for a TCC test (docs/capture.md): personal unless asked otherwise.
+# The capture probe replaces Toby's app for a TCC test (docs/capture.md): personal unless asked otherwise.
 [[ -n "$EDITION" ]] || { [[ "$MODE" == --probe ]] && EDITION=personal || EDITION=public; }
 case "$EDITION" in public) EDITIONS=(public) ;; personal) EDITIONS=(personal) ;; both) EDITIONS=(personal public) ;; t3) EDITIONS=(t3) ;; *) usage ;; esac
 # ---- t3native ---- Heimdall T3 alone: no Pi runtime and no Splash engine are built or bundled.
@@ -87,7 +87,7 @@ NO_BUILTIN=1; for e in "${EDITIONS[@]}"; do relay_only "$e" || NO_BUILTIN=""; do
 [[ "$MODE" != --probe || -n "$T3_ONLY" ]] || NO_BUILTIN=""
 PUBLIC_FEATURES=app/public PUBLIC_CLI_FEATURES=heimdall-emergency/public
 [[ -n "$LEGACY_AGENT" ]] || PUBLIC_FEATURES=app/public,app/relay-only PUBLIC_CLI_FEATURES=heimdall-emergency/public,heimdall-emergency/relay-only
-# Build profile: the public edition is the long, fully optimised release build; his own editions
+# Build profile (Toby, 4 Dec 19:53): the public edition is the long, fully optimised release build; his own editions
 # (personal, t3) use the fast profile ([profile.fast] in Cargo.toml). HEIMDALL_BUILD_PROFILE=release|fast overrides.
 if [[ -n "${HEIMDALL_BUILD_PROFILE:-}" ]]; then PROFILE="$HEIMDALL_BUILD_PROFILE"
 elif [[ " ${EDITIONS[*]} " == *" public "* ]]; then PROFILE=release
@@ -110,7 +110,7 @@ SHIPPED=(-p speakers --bin heimdall-speakers-worker -p heimdall-archive --bin he
 # ---- t3native ---- Heimdall T3 builds its CLI once, with its feature (below; review 20 Nov, F32).
 [[ -n "$T3_ONLY" ]] || SHIPPED+=(-p heimdall-emergency --bin heimdall-emergency)
 [[ -n "$NO_BUILTIN" ]] || SHIPPED+=(-p agent --bin heimdall-agent-runtime)
-[[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || SHIPPED+=(-p app --bin heimdall)
+[[ " ${EDITIONS[*]} " != *" personal "* ]] || SHIPPED+=(-p app --bin heimdall)
 [[ "$MODE" != --probe ]] || SHIPPED+=(-p capture --bin heimdall-capture-probe)
 # Floating Islands (scripts/bundle_islands.sh packages what this call builds).
 SHIPPED+=(-p islands --bin FloatingIslands --bin islands); export ISLANDS_BIN="$OUT"
@@ -120,7 +120,7 @@ mkdir -p dist
 [[ -e dist/.gitignore ]] || printf '*\n' > dist/.gitignore
 BINARIES="$(mktemp -d "$PWD/dist/.heimdall-binaries.XXXXXX")"
 trap 'rm -rf "$BINARIES"' EXIT
-[[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || cp "$OUT/heimdall" "$BINARIES/heimdall-personal"
+[[ " ${EDITIONS[*]} " != *" personal "* ]] || cp "$OUT/heimdall" "$BINARIES/heimdall-personal"
 # Each edition's CLI is built with its own features (approval grants are on in both since 4 Dec; docs/harness-autonomy.md).
 [[ -n "$T3_ONLY" ]] || cp "$OUT/heimdall-emergency" "$BINARIES/heimdall-emergency-personal"
 # ---- t3native ---- Heimdall T3's app and CLI, each with its feature (its MCP server is `heimdall_t3`).
@@ -159,6 +159,14 @@ if [[ "$MODE" == --probe ]]; then
   cp "$OUT/heimdall-capture-probe" "$BUNDLE/Contents/MacOS/Heimdall"
 else
   cp "$BINARIES/heimdall-$EDITION" "$BUNDLE/Contents/MacOS/Heimdall"
+  # No helper or additional signing surface until a reviewed reference runtime exists.
+  if grep -Eq '"approved_runtime_sha256":[[:space:]]*"[a-f0-9]{64}"' scripts/optional-voices.json; then
+    cp scripts/optional-voices.json "$BUNDLE/Contents/Resources/optional-voices.json"
+    preview="$BUNDLE/Contents/MacOS/heimdall-voice-preview"
+    xcrun swiftc -parse-as-library scripts/VoicePreview.swift -o "$preview"
+    codesign --force --sign "$IDENTITY" --identifier "$HELPER_ID.voice-preview" "$preview"
+    codesign --verify --strict "$preview"
+  fi
   cp "$OUT/heimdall-speakers-worker" "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
   codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
   codesign --verify --strict "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
@@ -233,7 +241,7 @@ DOCS_TREE="$STAGE/docs-tree"
 mkdir -p "$DOCS_TREE"
 DOCS_LEFT_OUT=()
 if [[ "$EDITION" == public ]]; then
-  DOCS_LEFT_OUT=(':(exclude)docs/personal' ':(exclude)docs/archive' ':(exclude)docs/briefs' ':(exclude)docs/drafts')
+  DOCS_LEFT_OUT=(':(exclude)crates/gaze' ':(exclude)crates/speak/drama3' ':(exclude)crates/splash/lab' ':(exclude)crates/friends' ':(exclude)docs/personas.md' ':(exclude)docs/t3native' ':(exclude)docs/personal' ':(exclude)docs/archive' ':(exclude)docs/briefs' ':(exclude)docs/drafts' ':(exclude)docs/engines' ':(exclude)docs/harness-autonomy.md')
 fi
 git archive --format=tar "$SOURCE_COMMIT" docs ':(glob)crates/**/README.md' ':(exclude,glob)crates/**/vendor/**' \
   islands/README.md islands/docs ${DOCS_LEFT_OUT[@]+"${DOCS_LEFT_OUT[@]}"} | tar -x -C "$DOCS_TREE"   # empty list safe under set -u (bash 3.2)
@@ -254,6 +262,11 @@ if [[ "$MODE" != --probe ]]; then
   # Heimdall's own licence and the third-party credits (NOTICE, THIRD_PARTY_NOTICES.md, full texts in licenses/).
   cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$BUNDLE/Contents/Resources/"
   cp licenses/* "$BUNDLE/Contents/Resources/licenses/"
+  if [[ "$EDITION" == public ]]; then
+    python3 -I scripts/package_notices.py --resources "$BUNDLE/Contents/Resources"
+    cp crates/app/src/model_downloads.lock.json "$BUNDLE/Contents/Resources/"
+    cp crates/capture/vendor/flexaudio/NOTICE.md "$BUNDLE/Contents/Resources/licenses/flexaudio-NOTICE.md"
+  fi
   cp crates/speakers/vendor/nemo-speech/LICENSE "$BUNDLE/Contents/Resources/licenses/nemo-LICENSE.txt"
   cp crates/speakers/vendor/nemo-speech/NOTICE "$BUNDLE/Contents/Resources/licenses/nemo-NOTICE.txt"
   cp crates/speakers/vendor/nemo-speech/THIRD_PARTY_NOTICES.md "$BUNDLE/Contents/Resources/licenses/nemo-third-party.md"
@@ -326,6 +339,9 @@ PYDISCLAIM
     python3 -B scripts/bundle_models.py --edition "$EDITION" "$BUNDLE/Contents/Resources/models"   # t3native: t3 = the personal models, its own Drama 3 weights path
   fi
   cp crates/night/third-party/* "$BUNDLE/Contents/Resources/licenses/"
+  if [[ "$EDITION" == public && -z "$FIXTURE" ]]; then
+    python3 -I scripts/check_model_credits.py "$BUNDLE/Contents/Resources"
+  fi
   sign_macho "$BUNDLE/Contents/Resources/models" > "$STAGE/signed-models"
   # Sealed hashes: signing changed only the files it signed; every other file keeps the hash bundle_models.py checked
   # on the staged copy itself. scripts/verify_release_candidate.py re-hashes every row independently.
@@ -346,12 +362,19 @@ PYMANIFEST
   # The work screen's helper (docs/workscreen.md), signed inner-first like the islands.
   scripts/bundle_workscreen.sh "$BUNDLE" "$IDENTITY" "$BUNDLE_ID"
   printf '%s\n' "$SOURCE_COMMIT" > "$BUNDLE/Contents/Resources/source-commit.txt"
-  # The public edition carries no Python and nothing of the user's: refuse the bundle otherwise.
+  if [[ "$EDITION" == public && -n "${HEIMDALL_SPARKLE_FRAMEWORK:-}${HEIMDALL_SPARKLE_FEED:-}${HEIMDALL_SPARKLE_PUBLIC_KEY:-}${HEIMDALL_SPARKLE_BUILD:-}" ]]; then
+    [[ -z "$FIXTURE$ADHOC" ]] || { echo "Sparkle requires a signed public release" >&2; exit 1; }
+    python3 scripts/sparkle_package.py embed "$BUNDLE"
+  fi
+  # The public edition carries no Python and nothing of Toby's: refuse the bundle otherwise.
   if [[ "$EDITION" == public ]]; then python3 scripts/check_public_bundle.py --source-root "$PWD" ${LEGACY_AGENT:+--legacy-agent} "$BUNDLE"; fi
 fi
 plutil -lint "$BUNDLE/Contents/Info.plist"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$BUNDLE"
 codesign --verify --deep --strict "$BUNDLE"
+if [[ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]]; then
+  python3 scripts/sparkle_package.py verify "$BUNDLE"
+fi
 codesign -d -r- "$BUNDLE" > "$STAGE/new-requirement" 2>&1
 sed -n 's/^designated => //p' "$STAGE/new-requirement" > "$STAGE/new-dr"
 # An ad-hoc test fixture has no certificate requirement to keep (codesign prints it as a comment).

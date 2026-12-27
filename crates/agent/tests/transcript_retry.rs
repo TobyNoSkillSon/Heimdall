@@ -19,7 +19,7 @@ fn speech() -> Observation {
         id: "speech-1".into(),
         timestamp_ms: 1,
         source: "Mic".into(),
-        speaker: "User".into(),
+        speaker: "Toby".into(),
         language: "en".into(),
         text: "remember the blue folder".into(),
     }

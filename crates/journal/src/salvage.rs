@@ -244,26 +244,6 @@ fn pi_user(e: &Value, id: &str, t: u64, sink: &dyn ImageSink, out: &mut Vec<Reco
 
 /// Transcript lines `[HH:MM:SS Source · Speaker] words` in `text`, as `heard` records dated by the entry (`t`). Keyed
 /// by their own content so the same line carried by several deliveries is one record.
-thread_local! {
-    static OWNER_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with `names` counted as the user's own label. Night 1203 (VM run B): alpha.2's transcripts label the user's
-/// lines with the name chosen in Setup ("Tester"), or the internal `User` when none was chosen; the carry had filed
-/// them under `speaker:<name>`.
-pub fn with_owner_names<R>(names: &[String], f: impl FnOnce() -> R) -> R {
-    OWNER_NAMES.with(|n| *n.borrow_mut() = names.iter().filter(|x| !x.trim().is_empty()).cloned().collect());
-    let r = f();
-    OWNER_NAMES.with(|n| n.borrow_mut().clear());
-    r
-}
-
-/// The user's own label: the internal `User` (agent::identity::DEFAULT_USER in this edition) or a name given to
-/// `with_owner_names`.
-fn is_owner(speaker: &str) -> bool {
-    speaker.eq_ignore_ascii_case("user") || OWNER_NAMES.with(|n| n.borrow().iter().any(|x| speaker.eq_ignore_ascii_case(x.trim())))
-}
-
 pub fn heard_lines(text: &str, t: u64, out: &mut Vec<Record>) {
     let entry = Local.timestamp_millis_opt(t as i64).single();
     for line in text.lines() {
@@ -278,7 +258,7 @@ pub fn heard_lines(text: &str, t: u64, out: &mut Vec<Record>) {
         }
         let Some(ms) = Local.from_local_datetime(&at).earliest().map(|d| d.timestamp_millis().max(0) as u64) else { continue };
         let key = format!("heard:{}", &images::sha256(format!("{ms}|{source}|{speaker}|{words}").as_bytes())[..32]);
-        let actor = if is_owner(speaker) { "owner".to_owned() } else { format!("speaker:{speaker}") };
+        let actor = if speaker.eq_ignore_ascii_case("toby") { "toby".to_owned() } else { format!("speaker:{speaker}") };
         out.push(Record::at(key, ms, Kind::Heard, &actor).text(words).data(json!({"source": source, "speaker": speaker})));
     }
 }

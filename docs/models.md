@@ -146,43 +146,31 @@ arrow and the model answering now on a fallback, and the provider, account and l
 
 ## First-run downloads (public edition)
 
-The public app bundles only small models (Phonon S, Silero VAD, the stock Smart Turn) and the helpers' runtimes (the
-decider's MLX engine and metallib, the memory-search worker). Setup downloads the rest from
+The public app bundles only small models (Phonon S 31M Q8 with Edwin, Silero VAD, the stock Smart Turn) and the helpers' runtimes (the
+decider's native engine and metallib, the memory-search worker). Setup downloads the rest from
 Hugging Face at pinned revisions into `<data>/models` ([home.md](home.md)). Sizes are the sums in
 `model_downloads.lock.json`:
 
 | Model | Lock group | Size | Needed for |
 |---|---|---|---|
-| Parakeet | `parakeet` | 632 MB | listening |
+| Parakeet Ultra | `parakeet` | 632 MB | listening |
 | Speakers (Nemotron 3 diarization, ReDimNet2 B6) | `speakers` | 158 MB | listening |
-| Decider V8 4-bit (default); Decider V6 8-bit / 16-bit | `decider-4bit`, `decider-8bit`, `decider-16bit` | 1.37 / 2.10 / 3.48 GB | listening |
+| Decider V13 mmBERT INT8 W8A8 | `decider-v13` | 335 MB | listening |
 | MossFormer2 | `night` | 91 MB | speech separation |
-| EmbeddingGemma 2 | `embedding` | 1.53 GB | memory search |
-| Qwen3-Reranker-0.6B | `reranker` | 1.20 GB | memory search (reranking) |
+| EmbeddingGemma 2 | `embedding` | 1.53 GB | optional archive meaning search, by request only |
 
-Total at the default precision: 4.98 GB (5.71 GB at 8-bit, 7.09 GB at 16-bit). Each precision is published, so the chosen one downloads directly; nothing is
-converted on the Mac.
-
-The 4-bit decider is Decider V8 from `Toby-NoSkillSon/heimdall-d1-v8`, published in 4-bit only; 8-bit and 16-bit stay Decider V6 from `Toby-NoSkillSon/heimdall-d1-v6`. Decider V7 stays published, 4-bit
-only, at `Toby-NoSkillSon/heimdall-d1-v7`. The public edition runs the decider its download at the chosen precision holds
-(`settings::public_decider_model`, applied on load and on every settings change): V8 at 4 bits, the default, V6 at 8 and
-16 bits. An earlier settings file ("v6" or "v7" at 4 bits) moves to V8 on its first load.
-
-Both editions run Decider V8 4-bit by default (since 4 Dec 2026): `decide::precision::Pick::DEFAULT`. The personal edition bundles it (`d1/d1-2B-heimdall-v8-4bit`, 4-bit only, with V7, V6
-and V5 in every precision, `scripts/bundle_models.py`); a personal settings file without `decider_model` runs V8, and one
-that names `v7`, `v6` or `v5` keeps it ([settings.md](settings.md)). The 4-bit export reproduces V7's shipped 4-bit byte for byte from V7.
+The four required download groups total 1.22 GB. Setup verifies all seven Decider V13 files against the pinned revision before use. The bundle includes its CPU and NAX runtime.
 
 - The pins: `crates/app/src/model_downloads.lock.json` (each file's URL with its revision, size and SHA-256), written by
   `scripts/downloads_lock.py` from the listen, decide, embedding and speaker locks. `scripts/downloads_lock.py --check`
   says whether it is current; a test holds it to those locks.
-- How (`model_store.rs`): three models at once (`PARALLEL`), the ones listening waits for (Parakeet, the speakers, the
-  decider) first; within a model one file at a time to `<path>.part`, resumed with an HTTP Range request, its size and SHA-256
+- How (`model_store.rs`): four required groups at once (`PARALLEL`), including speech separation. within a model one file at a time to `<path>.part`, resumed with an HTTP Range request, its size and SHA-256
   checked from disk, then renamed into place. Each request is capped at 90 s and the next resumes where it stopped; a
   checksum mismatch fails the file at once. A failed model retries by itself after 2 minutes, then twice as long each
   time up to 30 minutes, and the menu says why listening is off. One Heimdall downloads at a time (a lock file in
   `<data>/models`). A finished model is recorded in `<data>/models/downloads.json` and never fetched again.
   `<data>/models` links the bundled models from the app, so every loader reads one folder.
-- When: Continue on Setup's listening page starts them (the precision is known then); they run while Setup continues.
+- When: Continue on Setup’s Voice page starts the required downloads. Restoring that page waits for Continue.
   A later launch resumes any not finished. Getting ready shows one row per model with size, progress, a check when in
   place, and the reason with Retry when it failed. Start never waits.
 - Listening stays off until Parakeet, the speaker models and a decider are in place, and starts by itself when they
@@ -210,7 +198,8 @@ converted up.
 | EmbeddingGemma 2 | `google/embeddinggemma-2` @ `914f7f89` | BF16 | 1.53 GB | embeds chunks and queries |
 | Qwen3-Reranker-0.6B | `Qwen/Qwen3-Reranker-0.6B` @ `e61197ed` | BF16 | 1.19 GB | reorders the best worded hits |
 
-Both editions download the reranker at first run. When it is missing or cannot load, search keeps embedding order. Residency, memory caps and ranking: [chunk-index.md](chunk-index.md).
+The reranker ships in the personal edition only (`personal_only` in `scripts/extra-models.lock.json`); the public
+edition searches in embedding order. Residency, memory caps and ranking: [chunk-index.md](chunk-index.md).
 
 ## See also
 
@@ -220,3 +209,19 @@ Both editions download the reranker at first run. When it is missing or cannot l
 - [inference-engine.md](inference-engine.md): the built-in local engine
 - [chunk-index.md](chunk-index.md): timeline search and the reranker
 - [editions.md](editions.md): what each edition bundles
+
+## Optional archive search
+
+**Keyword search only** works offline. Listening, capture, transcript lookup and the agent's notes work without
+EmbeddingGemma 2. We strongly recommend it for finding a moment by meaning when you don't remember its exact words.
+
+1. Ask “Download and activate EmbeddingGemma 2 for archive search.” The public app downloads 1.53 GB once and
+   checks every file before activation. New recordings can then be indexed locally. If offline, keep using keywords
+   and repeat the request when connected. A verified installation works offline across launches.
+2. Ask “Index my whole archive and tell me the progress and estimated finish time.” The worker first prepares
+   earlier recordings, then processes the queue. It resumes after restart. The estimate uses the observed rate
+   and remaining queue once work advances. Waiting, skipped and retired items are reported separately.
+
+The agent uses `settings` with key `archive_search`, action `set` and value `enable` or `backfill` respectively.
+Action `get` reads progress without starting a download or a job. Only the public edition exposes these commands.
+Personal and T3 builds retain their bundled model and confirmed-sleep indexing policy.

@@ -1,4 +1,4 @@
-//! Copying and web searches from the viewer (bug note 2026-11-05T03-17-56: the user could not copy a robot model's name
+//! Copying and web searches from the viewer (bug note 2026-11-05T03-17-56: Toby could not copy a robot model's name
 //! from a report, and the context menu's "Search With Google" opened Safari, not his default browser, Ego Lite).
 //!
 //! - The helper app has no main menu, so ⌘C and ⌘A never became `copy:` and `selectAll:` (AppKit sends those from
@@ -178,7 +178,11 @@ pub fn web_view_class() -> &'static AnyClass {
         unsafe extern "C-unwind" fn smart_magnify(this: &AnyObject, _cmd: Sel, event: *mut NSEvent) {
             pinch_or_super(this, event, true);
         }
+        unsafe extern "C-unwind" fn accepts_first_mouse(_this: &AnyObject, _cmd: Sel, _event: *mut NSEvent) -> objc2::runtime::Bool {
+            objc2::runtime::Bool::YES
+        }
         unsafe {
+            b.add_method(sel!(acceptsFirstMouse:), accepts_first_mouse as unsafe extern "C-unwind" fn(_, _, _) -> objc2::runtime::Bool);
             b.add_method(sel!(willOpenMenu:withEvent:), will_open as unsafe extern "C-unwind" fn(_, _, _, _));
             b.add_method(sel!(magnifyWithEvent:), magnify as unsafe extern "C-unwind" fn(_, _, _));
             b.add_method(sel!(smartMagnifyWithEvent:), smart_magnify as unsafe extern "C-unwind" fn(_, _, _));

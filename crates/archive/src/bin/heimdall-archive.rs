@@ -400,8 +400,8 @@ let db=store::open(root)?;
     Ok(())
 }
 
-/// `audio-cost`: groups hot blocks as compaction does (one segment and source, at most 10 s, split at a discontinuity or
-/// the speech/non-speech boundary) and sums each policy's cold bytes per source kind and class.
+/// `audio-cost`: groups hot blocks for diagnostics (one segment and source, at most 10 s, split at a discontinuity or
+/// the speech/non-speech boundary) and counts lossless bytes for each source kind and class.
 fn audio_cost(root: &Path, from: i64, to: i64) -> Result<()> {
     let db = store::read_index(root)?;
     let _reader = compact::reader_lock(root)?;
@@ -410,7 +410,7 @@ fn audio_cost(root: &Path, from: i64, to: i64) -> Result<()> {
         .query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as usize, r.get(5)?, r.get(6)?, r.get(7)?)))?
         .collect::<rusqlite::Result<_>>()?;
     rows.sort_by(|a, b| (a.1, &a.2, a.3).cmp(&(b.1, &b.2, b.3)));
-    let mut totals = std::collections::BTreeMap::<(String, bool), [f64; 5]>::new();
+    let mut totals = std::collections::BTreeMap::<(String, bool), [f64; 3]>::new();
     let mut cache = audio::ObjectCache::default();
     let started = std::time::Instant::now();
     let mut i = 0;
@@ -420,7 +420,6 @@ fn audio_cost(root: &Path, from: i64, to: i64) -> Result<()> {
         let metadata: String = db.query_row("SELECT metadata_json FROM sources WHERE segment=?1 AND id=?2", rusqlite::params![segment, source], |r| r.get(0)).unwrap_or_default();
         let kind = heimdall_archive::clip::describe_source(&source, &metadata).0;
         let kind = if kind == "audio" && source.starts_with("mic") { "mic".to_owned() } else { kind };
-        let voice = matches!(kind.as_str(), "mic" | "call" | "heimdall");
         let ranges = heimdall_archive::records::non_speech_ranges_in(&db, session, &source, start, start + compact::GROUP_NS)?;
         let is_low = |a: u64, b: u64| ranges.iter().any(|(x, y)| *x <= a && *y >= b);
         let span = |r: &(i64, i64, String, u64, usize, u32, u16, bool)| (r.3, r.3 + r.4 as u64 * 1_000_000_000 / r.5 as u64);
@@ -437,23 +436,16 @@ fn audio_cost(root: &Path, from: i64, to: i64) -> Result<()> {
             expected = b;
             i += 1;
         }
-        let mono = audio::mono_16k(&pcm, rate, channels)?;
-        if mono.is_empty() || !mono.iter().all(|x| x.is_finite()) {
-            continue;
-        }
-        let old = compact::encode_cold(&pcm, rate, channels, &mono, false, low)?;
-        let new = compact::encode_cold(&pcm, rate, channels, &mono, true, low)?;
+        let cold = compact::encode_cold(&pcm, rate, channels, &[], false, low)?;
         let t = totals.entry((kind, low)).or_default();
         t[0] += frames as f64 / rate as f64;
-        t[1] += old.bytes.len() as f64;
-        t[2] += new.bytes.len() as f64;
-        t[3] += if voice { new.bytes.len() } else { old.bytes.len() } as f64;
-        t[4] += (channels == 2 && compact::cold_channels(&pcm, channels) == 1) as u8 as f64 * frames as f64 / rate as f64;
+        t[1] += cold.bytes.len() as f64;
+        t[2] += (channels == 2 && pcm.chunks_exact(2).all(|p| p[0].to_bits() == p[1].to_bits())) as u8 as f64 * frames as f64 / rate as f64;
     }
     for ((kind, low), t) in &totals {
-        println!("{}", serde_json::json!({"kind":kind,"class":if *low {"non-speech"} else {"speech"},"seconds":t[0],"old_bytes":t[1],"native_bytes":t[2],"shipped_bytes":t[3],"identical_stereo_seconds":t[4]}));
+        println!("{}", serde_json::json!({"kind":kind,"class":if *low {"non-speech"} else {"speech"},"seconds":t[0],"old_bytes":null,"native_bytes":t[1],"shipped_bytes":t[1],"identical_stereo_seconds":t[2]}));
     }
-    println!("{}", serde_json::json!({"cpu_seconds":started.elapsed().as_secs_f64()}));
+    println!("{}", serde_json::json!({"elapsed_seconds":started.elapsed().as_secs_f64()}));
     Ok(())
 }
 

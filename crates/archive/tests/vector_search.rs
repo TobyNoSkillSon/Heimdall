@@ -50,7 +50,7 @@ fn archive(n: usize) -> Result<(tempfile::TempDir, Connection, Lcg)> {
         let text = if kind == "screen" { String::new() } else { format!("words {} {}", i % 7, if i % 5 == 0 { "jarvis" } else { "" }) };
         let v = rng.vector();
         put_chunk(&db, &format!("c{i:04}"), 1 + (i % 3) as i64, kind, WALL + i as i64 * 1_000_000_000, &text, Some(&v))?;
-        if i % 6 == 0 { db.execute("INSERT INTO chunk_tags VALUES(?1,'speaker','User')", [format!("c{i:04}")])?; }
+        if i % 6 == 0 { db.execute("INSERT INTO chunk_tags VALUES(?1,'speaker','Toby')", [format!("c{i:04}")])?; }
     }
     // Duplicate vectors: equal scores must break ties by id exactly like the scan.
     let twin = rng.vector();
@@ -90,7 +90,7 @@ fn memory_ranking_matches_the_scan_with_and_without_filters() -> Result<()> {
     for q in [
         Search { kinds: vec!["screen".into(), "moment".into()], ..base.clone() },
         Search { session: Some(2), ..base.clone() },
-        Search { tags: vec![Tag { key: "speaker".into(), value: "User".into() }], ..base.clone() },
+        Search { tags: vec![Tag { key: "speaker".into(), value: "Toby".into() }], ..base.clone() },
         Search { text: Some("JARVIS".into()), ..base.clone() },
         Search { start_wall_ns: Some((WALL + 100_000_000_000) as u64), end_wall_ns: Some((WALL + 400_000_000_000) as u64), ..base.clone() },
         Search { kinds: vec!["text".into()], session: Some(1), text: Some("words".into()), ..base.clone() },

@@ -1,4 +1,4 @@
-//! Night 1111 [input]: secrets the user hands Heimdall through the composer's lock (bug note 2026-11-10T16-30-03: "there
+//! Night 1111 [input]: secrets Toby hands Heimdall through the composer's lock (bug note 2026-11-10T16-30-03: "there
 //! is no safe way to hand Heimdall a secret; pasting a key into the conversation stores it in the transcript").
 //!
 //! The island's secure field sends the value as `ui::UiAction::Secret` (its `Debug` prints `<secret>`). It is written
@@ -43,7 +43,7 @@ pub fn keep(data: &Path, secret: &ui::SecretText, local: &str) -> Result<PathBuf
     sweep(data, std::time::SystemTime::now());
     let dir = data.join(DIR);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    // A folder made before (or by hand) is narrowed to the user alone.
+    // A folder made before (or by hand) is narrowed to Toby alone.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     for n in 1..1000 {
         let name = if n == 1 { format!("secret-{local}.txt") } else { format!("secret-{local}-{n}.txt") };

@@ -1,4 +1,4 @@
-//! Text at the caret of whatever has focus, as a paste ("I select the field and you just blindly
+//! Text at the caret of whatever has focus, as a paste (Toby, 16 Nov 12:44: "I select the field and you just blindly
 //! paste in, mimic the keyboard typing or equivalent. I don't want you to know where you're sending this."). Used by the
 //! spoken "write …" fast path and the agent's `write_at_caret` tool.
 //!

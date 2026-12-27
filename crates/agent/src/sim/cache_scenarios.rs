@@ -1,4 +1,4 @@
-//! Day pass 26 Oct (the user, 00:40 and 00:53): keep the provider's one-hour prompt cache warm. After 55 minutes without
+//! Day pass 26 Oct (Toby, 00:40 and 00:53): keep the provider's one-hour prompt cache warm. After 55 minutes without
 //! a request Heimdall sends one short cache-refresh message; the agent checks for anything stalled and otherwise
 //! answers `NO_REPLY`, which nobody hears or reads. Pings stop 3 hours after the last real request, and none goes out
 //! with the Agent off or on a provider without the hour cache.
@@ -22,8 +22,8 @@ fn minutes(sim: &mut Sim, n: u64) {
     for _ in 0..n { sim.advance(MIN); }
 }
 
-/// P1: the user asks something, then nothing for an hour. At 55 minutes one ping goes out with its instructions; the
-/// agent answers NO_REPLY and the user hears and sees nothing.
+/// P1: Toby asks something, then nothing for an hour. At 55 minutes one ping goes out with its instructions; the
+/// agent answers NO_REPLY and Toby hears and sees nothing.
 #[test]
 fn p1_a_ping_after_55_idle_minutes_answers_silently() {
     let mut sim = Sim::new(EVENING_MS);
@@ -53,7 +53,7 @@ fn p1_a_ping_after_55_idle_minutes_answers_silently() {
 }
 
 /// P2: Pings at 55, 110 and 165 minutes after the last real request, then none (3 hours); the cache goes cold.
-/// The user's next words reset the window.
+/// Toby's next words reset the window.
 #[test]
 fn p2_pings_stop_three_hours_after_the_last_real_request() {
     let mut sim = Sim::new(EVENING_MS);
@@ -115,7 +115,7 @@ fn p5_no_ping_while_a_turn_runs() {
 }
 
 /// P6 (review 26 Oct): after a start the 3-hour window still counts from the last real request; the pings' own
-/// requests never move it, and until the user talks the ping asks only for NO_REPLY.
+/// requests never move it, and until Toby talks the ping asks only for NO_REPLY.
 #[test]
 fn p6_after_a_start_pings_stop_three_hours_after_the_last_real_request() {
     let mut sim = Sim::new(EVENING_MS);
@@ -129,12 +129,12 @@ fn p6_after_a_start_pings_stop_three_hours_after_the_last_real_request() {
     minutes(&mut sim, 6 * 60);
     let sent: Vec<u64> = pings(&sim).iter().map(|t| (t - request) / MIN).collect();
     assert_eq!(sent.len(), 3, "pings at {sent:?} minutes");
-    assert!(sim.wakes().iter().filter(|i| i.text.contains("[Heimdall cache refresh]")).all(|i| i.text.contains(&ping_text_after_start())), "NO_REPLY only until User talks");
+    assert!(sim.wakes().iter().filter(|i| i.text.contains("[Heimdall cache refresh]")).all(|i| i.text.contains(&ping_text_after_start())), "NO_REPLY only until Toby talks");
     assert!(sim.heard_texts().is_empty() || sim.heard_texts().iter().all(|h| !h.contains("NO_REPLY")));
     sim.check_global();
 }
 
-/// P7 (review 26 Oct): a ping the provider fails is dropped: never resent, never reported to the user, and the agent stays
+/// P7 (review 26 Oct): a ping the provider fails is dropped: never resent, never reported to Toby, and the agent stays
 /// idle for his next words.
 #[test]
 fn p7_a_failed_ping_is_dropped_silently() {

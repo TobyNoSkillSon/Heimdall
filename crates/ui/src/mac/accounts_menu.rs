@@ -1,6 +1,6 @@
 //! ---- night1130 accounts-routing ---- Two menu controls from the 30 Nov fix round.
 //!
-//! - Agent ▸ Allowed Accounts: a checkbox per T3 account (provider instance). "only this, that and
+//! - Agent ▸ Allowed Accounts: a checkbox per T3 account (provider instance). Toby, 30 Nov 10:05: "only this, that and
 //!   that sub is available to you, and that will be enforced unless I tell you to change it". All checked is the empty
 //!   list (every account, also one T3 adds later); unchecking one keeps the others. `UiAction::SetAllowedAccounts`.
 //! - Background Tasks ▸ All Background Tasks: one switch for every recurring background job (bug note
@@ -109,12 +109,12 @@ mod tests {
     /// checked one cannot be unchecked.
     #[test]
     fn a_click_changes_one_account_and_all_checked_is_every_account() {
-        let all = ids(&["claudeAgent", "claudeAgent_2", "codex"]);
+        let all = ids(&["claudeAgent", "claudeAgent_claude_code_2", "codex"]);
         assert!(checked(&[], "codex"), "no list: every account");
-        let one_off = toggled(&[], &all, "claudeAgent_2");
+        let one_off = toggled(&[], &all, "claudeAgent_claude_code_2");
         assert_eq!(one_off, ids(&["claudeAgent", "codex"]));
-        assert!(!checked(&one_off, "claudeAgent_2"));
-        assert_eq!(toggled(&one_off, &all, "claudeAgent_2"), Vec::<String>::new(), "all checked again: every account");
+        assert!(!checked(&one_off, "claudeAgent_claude_code_2"));
+        assert_eq!(toggled(&one_off, &all, "claudeAgent_claude_code_2"), Vec::<String>::new(), "all checked again: every account");
         let only = ids(&["claudeAgent"]);
         assert_eq!(toggled(&only, &all, "claudeAgent"), only, "never none");
         assert_eq!(toggled(&only, &all, "codex"), ids(&["claudeAgent", "codex"]));

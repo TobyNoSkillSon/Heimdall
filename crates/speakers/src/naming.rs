@@ -28,7 +28,7 @@ pub enum SpeakerEvent {
         track: TrackId,
         code: String,
         new: bool,
-        /// A new voice that sounds somewhat like a named person (`NearMiss::Ask`): the host may ask the user who it was.
+        /// A new voice that sounds somewhat like a named person (`NearMiss::Ask`): the host may ask Toby who it was.
         /// Absent in older records.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         near: Option<NearVoice>,
@@ -142,7 +142,7 @@ impl NamingFlow {
             self.labels.insert(track.clone(), name.clone());
             return vec![SpeakerEvent::LabelChanged { track, name }];
         }
-        // A voice the user said not to ask about on the old prompt: left as it was (a named voice above still wins).
+        // A voice Toby said not to ask about on the old prompt: left as it was (a named voice above still wins).
         if self.store.ignored_match(&embedding).is_some() {
             self.ignored_tracks.insert(track);
             return vec![];
@@ -345,14 +345,14 @@ mod tests {
         let mut f = flow(EnrollmentStore::default());
         let (c, _) = code(&f.clean_voice_samples(track(1), 1., vec![emb(), emb()], 12., ""));
         let mut store = f.store.clone();
-        store.name_voice(&c, "Dave").unwrap();
+        store.name_voice(&c, "Kuba").unwrap();
         assert!(store.voices.is_empty());
-        assert_eq!(store.names["Dave"].embeddings.len(), 2);
-        assert!(store.name_voice(&c, "Dave").is_err(), "the code is retired");
+        assert_eq!(store.names["Kuba"].embeddings.len(), 2);
+        assert!(store.name_voice(&c, "Kuba").is_err(), "the code is retired");
         f.set_store(store);
-        assert_eq!(f.rename_name(&c, "Dave").len(), 1);
+        assert_eq!(f.rename_name(&c, "Kuba").len(), 1);
         let events = f.clean_voice_samples(in_session(2, 3), 1., vec![emb()], 3., "");
-        assert!(matches!(&events[..], [SpeakerEvent::LabelChanged { name, .. }] if name == "Dave"));
+        assert!(matches!(&events[..], [SpeakerEvent::LabelChanged { name, .. }] if name == "Kuba"));
     }
     #[test]
     fn a_name_saved_meanwhile_wins_over_coding() {
@@ -360,10 +360,10 @@ mod tests {
         let lock = Arc::new(Mutex::new(()));
         let mut f = flow(EnrollmentStore::default()).persist_to(path.clone(), lock);
         let mut other = EnrollmentStore::default();
-        other.enroll("Dave", emb()).unwrap();
+        other.enroll("Kuba", emb()).unwrap();
         other.save(&path).unwrap();
         // f's in-memory store has no names yet (its Work::Store has not arrived): the file's name still wins.
-        assert!(matches!(&f.clean_voice_samples(track(1), 1., vec![emb()], 3., "")[..], [SpeakerEvent::LabelChanged { name, .. }] if name == "Dave"));
+        assert!(matches!(&f.clean_voice_samples(track(1), 1., vec![emb()], 3., "")[..], [SpeakerEvent::LabelChanged { name, .. }] if name == "Kuba"));
         assert!(EnrollmentStore::load(&path).unwrap().voices.is_empty());
         std::fs::remove_file(&path).unwrap();
     }
@@ -410,12 +410,12 @@ mod tests {
     fn stores_without_coded_voices_read_and_write_as_before() {
         let path = temp("coded-compat");
         let mut store = EnrollmentStore::default();
-        store.enroll("Dave", emb()).unwrap();
+        store.enroll("Kuba", emb()).unwrap();
         store.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("ignored") && !text.contains("voices"), "no new keys while empty");
         let back = EnrollmentStore::load(&path).unwrap();
-        assert!(back.voices.is_empty() && back.names.contains_key("Dave"));
+        assert!(back.voices.is_empty() && back.names.contains_key("Kuba"));
         let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
         v["voices"] = serde_json::json!({"Speaker x #1": {"embeddings": []}});
         std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
@@ -439,7 +439,7 @@ mod tests {
     fn threshold() -> f32 {
         EnrollmentStore::default().calibration.unwrap().threshold
     }
-    /// "Add another point to expand that circle a little bit" (~08:15): a sample just outside a named
+    /// "Add another point to expand that circle a little bit" (Toby, 12 Nov ~08:15): a sample just outside a named
     /// person's set labels them and joins their set, tagged with where it was heard; the next sample near it is them.
     #[test]
     fn a_near_miss_widens_that_persons_set_instead_of_a_new_code() {
@@ -478,7 +478,7 @@ mod tests {
         v[1] = threshold() - 0.06;
         v[2] = (1. - v[0] * v[0] - v[1] * v[1]).sqrt();
         let between = Embedding::new(v).unwrap();
-        store.enroll("Dave", at(0., 1)).unwrap();
+        store.enroll("Kuba", at(0., 1)).unwrap();
         let mut f = flow(store);
         let events = f.clean_voice_samples(track(3), 10., vec![between.clone(), between], 12., "hey");
         assert!(code(&events).1);
@@ -525,9 +525,9 @@ mod tests {
         assert_eq!(code(&events), (c.clone(), false));
         assert_eq!(f.store.voices[&c].embeddings.len(), 1, "no second hop");
     }
-    /// Never by voice alone: the user, Heimdall and a guest Heimdall listens to.
+    /// Never by voice alone: Toby, Heimdall and a guest Heimdall listens to.
     #[test]
-    fn owner_heimdall_and_listened_guests_are_never_widened() {
+    fn toby_heimdall_and_listened_guests_are_never_widened() {
         let near = at(threshold() - 0.03, 2);
         for name in ["User", "Vim"] {
             let mut store = EnrollmentStore::default();
@@ -540,7 +540,7 @@ mod tests {
         }
         assert!(EnrollmentStore::default().widen("Heimdall", near, "Discord", 1, 0.4).is_err());
     }
-    /// Not sure: a new voice somewhat like a named person carries that name, so the user can be asked who it was; a code
+    /// Not sure: a new voice somewhat like a named person carries that name, so Toby can be asked who it was; a code
     /// is never asked about, and a far voice carries nothing.
     #[test]
     fn an_unsure_new_voice_carries_the_name_it_sounds_like() {
@@ -574,9 +574,9 @@ mod tests {
         assert!(older.names["Vim"].widened.is_empty());
     }
     /// Review 12 Nov: a widening done before listening was turned on never lets a stranger count as that guest, and
-    /// naming a coded voice the user carries none of its widened samples.
+    /// naming a coded voice Toby carries none of its widened samples.
     #[test]
-    fn widened_samples_never_speak_for_a_listened_guest_or_owner() {
+    fn widened_samples_never_speak_for_a_listened_guest_or_toby() {
         let near = at(threshold() - 0.03, 2);
         let mut store = EnrollmentStore::default();
         store.enroll("Vim", at(1., 1)).unwrap();

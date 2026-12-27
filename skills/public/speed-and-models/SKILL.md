@@ -1,6 +1,6 @@
 ---
 name: speed-and-models
-description: Explain why Heimdall's speed depends on the model it runs on, and which model to run it on. Use when the user says Heimdall is slow, laggy or takes too long, or asks which model or speed tier Heimdall should use.
+description: Use to explain how Heimdall's speed depends on its model and recommend which model or speed tier to use.
 metadata:
   class: public
 ---
@@ -39,6 +39,7 @@ never memory, and say when a pick has changed.
 
 Say the Heimdall bench is coming and will give a measured recommendation; it has no page yet.
 
+<!-- TODO: add the Heimdall bench link here once its site exists, and tell the agent to point to it. -->
 
 ## What you can change
 

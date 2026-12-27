@@ -11,6 +11,7 @@ pub enum Provider {
     Claude,
     Codex,
     Antigravity,
+    Muse,
     Other,
 }
 
@@ -26,6 +27,8 @@ impl Provider {
                 Some(Provider::Codex)
             } else if s.contains("antigravity") || s.contains("gemini") {
                 Some(Provider::Antigravity)
+            } else if s.contains("muse") || s.contains("glimmer") || s.contains("meta-models") {
+                Some(Provider::Muse)
             } else {
                 None
             }
@@ -41,6 +44,7 @@ impl Provider {
             Provider::Claude => Some("claude"),
             Provider::Codex => Some("codex"),
             Provider::Antigravity => Some("antigravity"),
+            Provider::Muse => Some("muse"),
             Provider::Other => None,
         }
     }
@@ -51,6 +55,7 @@ impl Provider {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
             Provider::Antigravity => "Antigravity",
+            Provider::Muse => "Muse Code",
             Provider::Other => "",
         }
     }
@@ -187,6 +192,13 @@ mod tests {
         assert_eq!(Provider::of(Some("antigravity"), Some("antigravity-default")), Some(Provider::Antigravity));
         // A custom instance id says nothing; the model does.
         assert_eq!(Provider::of(Some("work"), Some("gemini-3-pro")), Some(Provider::Antigravity));
+        assert_eq!(Provider::of(Some("muse"), None), Some(Provider::Muse));
+        assert_eq!(Provider::of(Some("t3:muse"), Some("meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K")), Some(Provider::Muse));
+        assert_eq!(Provider::of(Some("muse-code"), None), Some(Provider::Muse));
+        assert_eq!(Provider::of(Some("Muse"), None), Some(Provider::Muse));
+        assert_eq!(Provider::of(Some("local"), Some("Glimmer 1.5")), Some(Provider::Muse));
+        assert_eq!(Provider::Muse.asset(), Some("muse"));
+        assert_eq!(Provider::Muse.name(), "Muse Code");
         assert_eq!(Provider::of(Some("grok"), Some("grok-5")), Some(Provider::Other));
         assert_eq!(Provider::of(Some("cursor"), None), Some(Provider::Other));
         assert_eq!(Provider::of(None, None), None);

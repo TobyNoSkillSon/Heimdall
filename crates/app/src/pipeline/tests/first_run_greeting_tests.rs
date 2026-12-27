@@ -1,4 +1,4 @@
-//! The first-run greeting: Setup's Done wakes the agent with one greeting, once ever per profile;
+//! The first-run greeting (Toby, 28 Oct): Setup's Done wakes the agent with one greeting, once ever per profile;
 //! a later launch and an upgraded profile that was set up before this build get none. Through the real `Pipeline`
 //! and its saved settings.json, with the fake Pi (no model).
 use super::*;
@@ -66,7 +66,7 @@ fn setup_done_greets_once_per_profile_and_never_an_upgraded_one() {
     launch_and_finish_setup(&data, true);
     assert_eq!(greetings(&data), 1, "a second launch sends no greeting");
 
-    // A profile set up by an older build (no greeting field, as the user's): upgraded to this one, Done sends nothing.
+    // A profile set up by an older build (no greeting field, as Toby's): upgraded to this one, Done sends nothing.
     let (_old, data) = profile();
     std::fs::write(data.join("settings.json"), r#"{"dry_run":false,"setup_requested":true}"#).unwrap();
     let saved = launch_and_finish_setup(&data, true);
@@ -98,7 +98,7 @@ fn setup_done_greets_once_per_profile_and_never_an_upgraded_one() {
 
 #[test]
 fn the_greeting_wakes_the_agent_before_anyone_has_spoken() {
-    // 5 Nov: the message says the intent plainly, and asks for a short spoken welcome, not a tour.
+    // Toby, 5 Nov 04:11: the message says the intent in his words, and asks for a short spoken welcome, not a tour.
     for public in [false, true] {
         let text = crate::setup_wizard::greeting(public, None);
         assert!(text.starts_with("The user just finished setting you up. Greet them and talk to them."), "{text}");
@@ -131,7 +131,7 @@ fn the_coding_agents_choice_is_saved() {
     }
 }
 
-/// Setup ends with the user's own words, and the first message quotes them and asks for a short
+/// Toby, 5 Nov 09:44: Setup ends with the user's own words, and the first message quotes them and asks for a short
 /// spoken demo; without them (Start without speaking) it is the greeting.
 #[test]
 fn the_first_message_quotes_what_the_user_said() {

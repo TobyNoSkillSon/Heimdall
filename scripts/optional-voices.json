@@ -1,0 +1,645 @@
+{
+  "kokoro-82m": {
+    "model": "Kokoro 82M v1.0",
+    "default": "af_heart",
+    "speakers": [
+      "af_alloy",
+      "af_aoede",
+      "af_bella",
+      "af_heart",
+      "af_jessica",
+      "af_kore",
+      "af_nicole",
+      "af_nova",
+      "af_river",
+      "af_sarah",
+      "af_sky",
+      "am_adam",
+      "am_echo",
+      "am_eric",
+      "am_fenrir",
+      "am_liam",
+      "am_michael",
+      "am_onyx",
+      "am_puck",
+      "am_santa",
+      "bf_alice",
+      "bf_emma",
+      "bf_isabella",
+      "bf_lily",
+      "bm_daniel",
+      "bm_fable",
+      "bm_george",
+      "bm_lewis"
+    ],
+    "groups": {
+      "kokoro-82m": {
+        "repository": "mlx-community/Kokoro-82M-bf16",
+        "revision": "a71e4d38b236d968966a2002c4c895dbd12b1c3c",
+        "files": {
+          "config.json": [
+            2351,
+            "5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f"
+          ],
+          "kokoro-v1_0.safetensors": [
+            327115152,
+            "4e9ecdf03b8b6cf906070390237feda473dc13327cb8d56a43deaa374c02acd8"
+          ],
+          "voices/af_alloy.safetensors": [
+            522320,
+            "5bb848d02ade7e37981809acad52a1761ef7a586ff9f30d02d65fd71c4af95f9"
+          ],
+          "voices/af_aoede.safetensors": [
+            522320,
+            "23809148777f2a2378983dd856bc14b9c261018279f916f98c23d86e844409a5"
+          ],
+          "voices/af_bella.safetensors": [
+            522320,
+            "112d310468cbb3cf23404d3d0b50ad3adf017b87bf38bf9edd15f4ad572df6a3"
+          ],
+          "voices/af_heart.safetensors": [
+            522320,
+            "2c1c733b0e6576c810e268d3e440c21dea4e0f0131a3ba4cfc98d7fe6136d094"
+          ],
+          "voices/af_jessica.safetensors": [
+            522320,
+            "c358448e4277b79e8b13b92033711660a1a2205c3940c2dfb16698b99fed58a8"
+          ],
+          "voices/af_kore.safetensors": [
+            522320,
+            "c491174280cb1ad25210a842f2f34b46a9ef904ec6f6a8e784839531795fa278"
+          ],
+          "voices/af_nicole.safetensors": [
+            522320,
+            "574656386022c81a029e9a72558191925f44c3de2dad2fa2e45751938557d062"
+          ],
+          "voices/af_nova.safetensors": [
+            522320,
+            "242b9a0a01eac1ac2865c69fc617a756b20d86df82d5fae3970533e2312ca50e"
+          ],
+          "voices/af_river.safetensors": [
+            522320,
+            "82c866b0b976d50e82cbd781ac7bc771471ce5bd21decf05ab92812a08fb1c04"
+          ],
+          "voices/af_sarah.safetensors": [
+            522320,
+            "4940072182542f54c1035d1daf4c1cf3136ca9baa9ac57c8e006b4befcc50be6"
+          ],
+          "voices/af_sky.safetensors": [
+            522320,
+            "957af332330db8e9bd7f9dc449475a946cb0d7d689afef64b91007bbbf20eaa0"
+          ],
+          "voices/am_adam.safetensors": [
+            522320,
+            "a4f60a3b9c20353c2604a17485ba53260502a758681a84d41e8af53cc559d929"
+          ],
+          "voices/am_echo.safetensors": [
+            522320,
+            "031fc608a900332c4e1a29bd0884f5d0e84bd0348261fa79981e5cbd138c950d"
+          ],
+          "voices/am_eric.safetensors": [
+            522320,
+            "1fb4a61dcee1f114f90886ecf29bc2feed05e29eed9caa6ddb109f1934d73274"
+          ],
+          "voices/am_fenrir.safetensors": [
+            522320,
+            "9abed964b906c4cae6f404d9849e76260689aea862bc6ca85fc3f5207ba96538"
+          ],
+          "voices/am_liam.safetensors": [
+            522320,
+            "66b65a96e16c3d91035a6e9019d9986ed524d27ce35b487270cdf61c99e3ebad"
+          ],
+          "voices/am_michael.safetensors": [
+            522320,
+            "3940147ded35deba0bb52e8132f89b719298e0520258c34584358aa5a24da2ea"
+          ],
+          "voices/am_onyx.safetensors": [
+            522320,
+            "b5d6132a5747648d98c82c9c4aaa9cf52d7230e63e403c1cb9c12858446ca5f5"
+          ],
+          "voices/am_puck.safetensors": [
+            522320,
+            "9a8c2e56413bd2063f814cb4c3885fc425876157369117c3f8258d03c8a9ad89"
+          ],
+          "voices/am_santa.safetensors": [
+            522320,
+            "d1f433b57ffccf105ea9e434ea19af6c2a8a7916ba6d1a73c34f0046bd226084"
+          ],
+          "voices/bf_alice.safetensors": [
+            522320,
+            "9c77e390d93d9db7c4a7526c3b1f393290a2be46f233b89a00b8188e850c20a8"
+          ],
+          "voices/bf_emma.safetensors": [
+            522320,
+            "8878a75a6661305849eeb1d6293a7177250193616e161b4c3100636434dfe69f"
+          ],
+          "voices/bf_isabella.safetensors": [
+            522320,
+            "f7b6076f025649699fcfed1a6debf13049a87afdc7aafc8c72b7d81246db6ead"
+          ],
+          "voices/bf_lily.safetensors": [
+            522320,
+            "ee77a419046a765420ac82cb46e8b8cf5754a0b9d20c340fece1d4b18be7ecdb"
+          ],
+          "voices/bm_daniel.safetensors": [
+            522320,
+            "b195dec592ee024f57ddc5bf481464596082ba60998a2a295eba90bfc1064f4b"
+          ],
+          "voices/bm_fable.safetensors": [
+            522320,
+            "9fa80184e96d016a744bc13b0b2e7695e55d6b855556fa003325cb1e5ebf2c2b"
+          ],
+          "voices/bm_george.safetensors": [
+            522320,
+            "a3d9b8995cbbe5536f954b6be2a0f1f312f077118ba0d4d2178fc41dc8306672"
+          ],
+          "voices/bm_lewis.safetensors": [
+            522320,
+            "e1e68013c21a141efe527aaec561e1174c2f5a6951b3bcecc8396adab315b247"
+          ]
+        }
+      },
+      "asset-kokoro-english-g2p": {
+        "repository": "beshkenadze/kitten-tts-g2p",
+        "revision": "9c692b92682d959d9013a9cfe6a49541997add18",
+        "files": {
+          "us_bart.safetensors": [
+            3011692,
+            "dc4a02e62d4fcb4bb4097ecf00db89b8e1a12a549a52ab6adfbba220b80a55c5"
+          ],
+          "us_bart_config.json": [
+            1257,
+            "8deb3537fb29c63cd9f20d75515ae06e4c92f1b6db0703a2d45bca95b33a53a4"
+          ],
+          "us_gold.json": [
+            3001196,
+            "8507f89840f0813b10cf584740942f58e9cc9ad3660e24088b442ab0a6b126be"
+          ],
+          "us_silver.json": [
+            3105352,
+            "ea0e1abca0c9b18fb0d3402034633a337154a3153e9a9f49f97d668c908e140c"
+          ]
+        }
+      },
+      "asset-kokoro-british-lexicon": {
+        "repository": "hexgrad/misaki",
+        "revision": "7a6093fd11124188077f2dc16397cc465466d59a",
+        "files": {
+          "gb_gold.json": [
+            2841062,
+            "090cdecbe6bda9516a2cdc21563d62def0b91f5b55ea74fe6ef729eef682785f"
+          ],
+          "gb_silver.json": [
+            3677750,
+            "cb8655f5e614e6306146e0da1bf93522ac542ebd39dcd9892afcf51c9aa52e1a"
+          ]
+        }
+      }
+    },
+    "reference": null,
+    "approved_runtime_sha256": null,
+    "approved_notice_sha256": null,
+    "local_conversion": {
+      "precision": "fp16",
+      "recipe": "cast:kokoro-82m",
+      "files": {
+        "config.json": [
+          1629,
+          "c17157eb08c8b1a3975280eed5931b7f4fff0870a85d41ab23bf277cda92c605"
+        ],
+        "voices/af_bella.safetensors": [
+          261200,
+          "3bd56d28e57e34d2f0acf7cc78581586bd283a9cdb7ca0d0dcc32d96fbaf67f1"
+        ],
+        "voices/am_michael.safetensors": [
+          261200,
+          "10b83e8e658d964eb6394b4097655c2b2531ccade34306dfda24e4af811a7d56"
+        ],
+        "voices/af_sarah.safetensors": [
+          261200,
+          "4b539f07f47065a5e5313614f8e11791ee1f77dbf279eebe23dc6109b042a5ff"
+        ],
+        "voices/bf_alice.safetensors": [
+          261200,
+          "b61fafd0199d08c16a3e97c151e234d656edd005fab904fa882bda4c9165cae7"
+        ],
+        "voices/bf_lily.safetensors": [
+          261200,
+          "f26705c9acb797a905f694eee21a15025566947e00505a24b123acb45e1af6f8"
+        ],
+        "voices/af_nicole.safetensors": [
+          261200,
+          "8a419c54f373e2fa4b013285a0cdd416b1c551db41dd0784c75c748befe6f46c"
+        ],
+        "voices/bm_daniel.safetensors": [
+          261200,
+          "e6f6bb20993a7adc6e58e6b48b55e82b867398ed4a68907df48624cbb1410aaf"
+        ],
+        "voices/af_aoede.safetensors": [
+          261200,
+          "a70c412aa64ef1bdcd0dc5fe7a359322e96cb182fb5164a2b138a4ddc8f1ad10"
+        ],
+        "voices/af_kore.safetensors": [
+          261200,
+          "ace5097f0d4c2bc79237504b2ff67705fb98a59820c87f9f123ce95bfe4c2eaf"
+        ],
+        "voices/bf_emma.safetensors": [
+          261200,
+          "ea99dfe830fa3d5a5ec8aa0a9d3d6d02542f6e477a61105b9d240e36e594eb42"
+        ],
+        "voices/am_echo.safetensors": [
+          261200,
+          "21001a4c5ba8aab790de2fc1f30d179f12e48aa3e9444945b89b9a48cc24c781"
+        ],
+        "voices/am_eric.safetensors": [
+          261200,
+          "f8f568b3593db1dfe6316792932b28fb143821f173786c6b9b9462a461db7044"
+        ],
+        "voices/am_adam.safetensors": [
+          261200,
+          "dcc2a6c4b02869cdd94448a5699b12bdbb3675713414b0ca4f64d6c9b5c0a702"
+        ],
+        "voices/bm_george.safetensors": [
+          261200,
+          "16586120fa5b0542adf0622836d62171965a61abf82416ec96fe1bdb83dedaae"
+        ],
+        "voices/bf_isabella.safetensors": [
+          261200,
+          "5482d2db276e5725ea9ac69590d457ddd4066fad784e7a96bae8892de3c8b065"
+        ],
+        "voices/af_alloy.safetensors": [
+          261200,
+          "278d8ceb90580bebd65f24ecd0f43aedadb02838c10dbddb178c14f5faae0d13"
+        ],
+        "voices/af_nova.safetensors": [
+          261200,
+          "9f8f4156642d93839322ea3b1911c01e31c81b8fce3857f8caf44109983d8745"
+        ],
+        "voices/am_liam.safetensors": [
+          261200,
+          "6d1e6db59c030b69f1410dd5a447bf4aad1102766f36ff0a5ec2745cd0fd6afb"
+        ],
+        "voices/af_river.safetensors": [
+          261200,
+          "ca9b5e661a102a60f335bea86ce69c8283c1e98e2ec5b500afdb0ae6c8f985d3"
+        ],
+        "voices/am_puck.safetensors": [
+          261200,
+          "d3d60182ccd4c391723a179ff6f1d491ace66049186771817d8e6df5842e7266"
+        ],
+        "voices/am_onyx.safetensors": [
+          261200,
+          "85e87e0f2aefff3afdc5b18f03e980d4ec4d1376e956533707fc6135ede9b4e2"
+        ],
+        "voices/am_santa.safetensors": [
+          261200,
+          "ab2270dd2a4e9a93e95008fb8b3f87610816f642c79a1e5b70b09ab51ef30f25"
+        ],
+        "voices/bm_fable.safetensors": [
+          261200,
+          "34df24d4455751226c9b67e87fa8dd37bd7d92685bfc9c5a33d874d4ba222f15"
+        ],
+        "voices/af_sky.safetensors": [
+          261200,
+          "af1c2a7015dfb9afd75a03a6ac8fddd2e48fa908e075cb7829b65672ddf68403"
+        ],
+        "voices/am_fenrir.safetensors": [
+          261200,
+          "be9cc6b7cb72bbd44fc486dbfa526f651418c49ab407c573f9ccbaa637bde7a5"
+        ],
+        "voices/bm_lewis.safetensors": [
+          261200,
+          "d72b1f77d006ce3eeb5f5cdf72d34866ff0c624b11aa7b4e35efe9d39e2c8dec"
+        ],
+        "voices/af_heart.safetensors": [
+          261200,
+          "bb79ab2cde54502a08f579b211f45101f2c1fbe5a785eac00e8a8b02b1cd4b8a"
+        ],
+        "voices/af_jessica.safetensors": [
+          261200,
+          "14deaba7dfc5618a4708469850210c290b1e25a6c1ac92f1b6f186ac67dcc120"
+        ],
+        "kokoro-v1_0.safetensors": [
+          163587812,
+          "55227c3517a87cf7c85acb6ba3114e0bffc1950ebb2f8f04c6182c768405a39a"
+        ],
+        "conversion.json": [
+          87114,
+          "820cb660115542c38635226f1e37b2e7a31e9be7d869d7b3f4b1c81822720a90"
+        ]
+      },
+      "extra_sources": {}
+    }
+  },
+  "pocket-tts": {
+    "model": "Pocket TTS",
+    "default": "alba",
+    "speakers": [
+      "alba",
+      "azelma",
+      "eponine",
+      "fantine",
+      "javert",
+      "marius"
+    ],
+    "groups": {
+      "pocket-tts": {
+        "repository": "mlx-community/pocket-tts",
+        "revision": "cbf71d5f6657bbc3f4bc02f85ee408261225bec7",
+        "files": {
+          "config.json": [
+            1664,
+            "403ff12260596fbfa348c7b07237c378b9ad8db9d8acd04d671470421954a68e"
+          ],
+          "embeddings/alba.safetensors": [
+            512088,
+            "ad234695323e4030336b6afc8a050c97e3110603e11ecd8226d9562488300a50"
+          ],
+          "embeddings/azelma.safetensors": [
+            659544,
+            "ef33fad34437cb187d2702f0a946d8ba7a01efdb8efbc8088c770d49c181ba73"
+          ],
+          "embeddings/eponine.safetensors": [
+            573528,
+            "bb31940f62da665391de139da2e57d740757df26b73d7ec24152c78a3b8ac0c5"
+          ],
+          "embeddings/fantine.safetensors": [
+            540760,
+            "b6918a2ece002d2d9037ff53c4ea38730175e8798786658b0958443edf49d355"
+          ],
+          "embeddings/javert.safetensors": [
+            512088,
+            "2e857904ee76657e083b0e92664d21bd133e37df320af6eb04f752e679422d91"
+          ],
+          "embeddings/marius.safetensors": [
+            512088,
+            "33f75e45fac0005630671f4b1bb632d51b6a083b18417de94855bbd7596a0630"
+          ],
+          "model.safetensors": [
+            235739497,
+            "60ddd85019dddbe6c1d220e311ca5fc753972978a89f563c0bbe1ae943120072"
+          ],
+          "special_tokens_map.json": [
+            95,
+            "0655d856e7dd462048486aac66d4247753e5cab12480baeb9f4e8f7fe03f7d4c"
+          ],
+          "tokenizer.json": [
+            244993,
+            "ef29c4871fd62c7beb928150edc095be1327f0924c0eab9e06b95918b39eff5f"
+          ],
+          "tokenizer_config.json": [
+            220,
+            "ad6dc6a5790d0f94170998ab79921c97d28ea54602abcdb33cba3132d13ac233"
+          ]
+        }
+      }
+    },
+    "reference": {
+      "seconds": [
+        5,
+        30
+      ],
+      "transcript": false
+    },
+    "approved_runtime_sha256": null,
+    "approved_notice_sha256": null,
+    "local_conversion": {
+      "precision": "bf16",
+      "recipe": "cast:pocket-tts",
+      "files": {
+        "model.safetensors": [
+          235739500,
+          "78125d86a2ea1274daf4e87f5cf83219a53e6c15633d584318039b266d9c6698"
+        ],
+        "embeddings/javert.safetensors": [
+          256088,
+          "731010086f18c2ec1d78b0a574e397bf29302be46d2d1be2d93cbca1c996cf89"
+        ],
+        "embeddings/jean.safetensors": [
+          256088,
+          "65ba11001009c68fa547f8d5292419fb7575329a1e4c814abf427b980b050ec5"
+        ],
+        "embeddings/fantine.safetensors": [
+          270424,
+          "59c0f4def3984f1b128271f547d887ee7c081efe9140f6b872a8a5023cb78c85"
+        ],
+        "embeddings/alba.safetensors": [
+          256088,
+          "9b8bcee54b5fe2f210c417815c9abba44bc66042aa4e933587384875ce7f8381"
+        ],
+        "embeddings/azelma.safetensors": [
+          329816,
+          "64e239821285c9f34cac3c1cd8fb8dc4ac5d9a3ff7088b0788c9bba8aa1bdafa"
+        ],
+        "embeddings/cosette.safetensors": [
+          256088,
+          "8ed573a73772101403e37591b9e7ba10fb755cbbe3a057ebca757731d85c7c30"
+        ],
+        "embeddings/marius.safetensors": [
+          256088,
+          "fbd46eb91d16af3f96ec1dcfbeb047344148b70a922ff6530ff743500b25b9ba"
+        ],
+        "embeddings/eponine.safetensors": [
+          286808,
+          "6570f1bb49f7032812862e0dd66ca635efc502563776cedde5cd8240c61e51df"
+        ],
+        "tokenizer_config.json": [
+          220,
+          "ad6dc6a5790d0f94170998ab79921c97d28ea54602abcdb33cba3132d13ac233"
+        ],
+        "special_tokens_map.json": [
+          95,
+          "0655d856e7dd462048486aac66d4247753e5cab12480baeb9f4e8f7fe03f7d4c"
+        ],
+        "config.json": [
+          1338,
+          "e662ddf4141f2e4ef8d4e3f80dc2a5ed3b9c5d0f02d97481caba70b2e84bcc35"
+        ],
+        "tokenizer.json": [
+          244993,
+          "ef29c4871fd62c7beb928150edc095be1327f0924c0eab9e06b95918b39eff5f"
+        ],
+        "conversion.json": [
+          39839,
+          "e4d81d5fc2b2806301a69d7218b9686dc8f7423b2e3b70607d4e8ac27585b84a"
+        ]
+      },
+      "extra_sources": {
+        "embeddings/jean.safetensors": "329530f87ce503061acefca8669300963420ff97e43647a326aa46bd987b983c",
+        "embeddings/cosette.safetensors": "ca8926c4f234afa9d722173967e7bebdc6269538ca5910d65f41c3c1317717d3"
+      }
+    }
+  },
+  "ming-tts-native": {
+    "model": "Ming 3.0 TTS Tiny",
+    "default": "Default",
+    "speakers": [
+      "Default"
+    ],
+    "groups": {
+      "ming-tts-native": {
+        "repository": "inclusionAI/Ming-3.0-tts-tiny",
+        "revision": "7bd9446a8d47e462362261a0150258da6d458318",
+        "files": {
+          "campplus.onnx": [
+            28303423,
+            "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"
+          ],
+          "config.json": [
+            5873,
+            "751c41848f024c5774d839fd5830d624639d9d982b0f2f73128c99b80fdbd33c"
+          ],
+          "generation_config.json": [
+            133,
+            "fdede64f07be6d6b1c5d2547fa3101cc8bdc033291efcd38c13784fb0e0611e1"
+          ],
+          "model-00001-of-00030.safetensors": [
+            965741912,
+            "4ca80f04a78064932cbed455aa1a4cdee352feb4f6f758b5ec76329d2455d32e"
+          ],
+          "model-00002-of-00030.safetensors": [
+            80331128,
+            "3d18804ddcfb1a49fcbeb73c2c9f50bf61e2985e59809af1e2d4656e53e06dc2"
+          ],
+          "model-00003-of-00030.safetensors": [
+            647005032,
+            "028350cd0d60ca1aded89a008123998ca4af4dc0e77a774f75583c5881bbbb70"
+          ],
+          "model-00004-of-00030.safetensors": [
+            647005032,
+            "e6d57795f6ad969683d1920bbcb1e42cea760967bbf9203c52c9e8647efc48cb"
+          ],
+          "model-00005-of-00030.safetensors": [
+            623814136,
+            "88031f3afe410542edc79a50cf5779ee2371f8801702a11f81c9097903c4b129"
+          ],
+          "model-00006-of-00030.safetensors": [
+            647005032,
+            "9e8d7f4b149228105f46fb41388bd7e53596e0a0a82ca1a582b34ea9383c6e29"
+          ],
+          "model-00007-of-00030.safetensors": [
+            647005032,
+            "fa7161f8a58fd4a30ef7ad63edcffa719143787a2a7492a792ed2dd3fd34c370"
+          ],
+          "model-00008-of-00030.safetensors": [
+            647005032,
+            "55cbb4ad1e5cdbae03bfed256c5d3207277296ff9bb00e97380dbb41bf731db3"
+          ],
+          "model-00009-of-00030.safetensors": [
+            623814136,
+            "a0f88fe126825f6cc67551ae616256dfaf713916ab5e9983024d92ef21a506da"
+          ],
+          "model-00010-of-00030.safetensors": [
+            647005032,
+            "2b590fabb029f8653604ac81f0ce61f493713de6cdcefabe439014a7f0b63fc4"
+          ],
+          "model-00011-of-00030.safetensors": [
+            647005032,
+            "9cb2183e67d5df5325a5ec4620b5a8c02dc8b204c4c32f4b0c17e220655206b1"
+          ],
+          "model-00012-of-00030.safetensors": [
+            647005432,
+            "da309bc97964e6a591cdd66512e510013fb229ddb4b4a034e984cef917ef45a6"
+          ],
+          "model-00013-of-00030.safetensors": [
+            623814536,
+            "efb95b8a3dee7e647ef85a5f2d2962f6df3f077f00a9e9ca4afe50bda4a5df1a"
+          ],
+          "model-00014-of-00030.safetensors": [
+            647005432,
+            "261794f8c9e9eae56f57485393fa0705742c680721e421d770055b5bc1a89410"
+          ],
+          "model-00015-of-00030.safetensors": [
+            647005432,
+            "a1dc73be7c176dafa9a4c37f494a655faeb8713ece5522736f61c10151a3a0f0"
+          ],
+          "model-00016-of-00030.safetensors": [
+            647005432,
+            "cb87be885c8dbe6e9a7026320702a730cf3878bd0b87dd94db4dcd451d7779d8"
+          ],
+          "model-00017-of-00030.safetensors": [
+            623814536,
+            "366509ff79f509a712d096357f9ac6ce4c8ea0a9904b0f2919d0c0ec16ebfbbd"
+          ],
+          "model-00018-of-00030.safetensors": [
+            647005432,
+            "09a3d13f4640f4a506466175b5f4313d314c20e3080d9942a521c71697aeaf77"
+          ],
+          "model-00019-of-00030.safetensors": [
+            647005432,
+            "a03fd3321d21b2c7c6441c5d16f4a579bddda55e2fb8847f114eaa91b085cc13"
+          ],
+          "model-00020-of-00030.safetensors": [
+            647005432,
+            "8f53ace8fdc9e5bf75c208a337e2d1facd2a64a083e2b7c5e50a6fe2fc64edde"
+          ],
+          "model-00021-of-00030.safetensors": [
+            623814536,
+            "70b7b05b20976b77733168e0a2a5abb3a605cdf5a9f0599a5548c7281de7d6bd"
+          ],
+          "model-00022-of-00030.safetensors": [
+            647005432,
+            "c3c7c71925ae95762bea4313f87d92ace88d9d70579081765206c4a36011f403"
+          ],
+          "model-00023-of-00030.safetensors": [
+            647005432,
+            "845929a1b626c78f2ddd73def10c9646846f3c30df4e5a03e53dbf800aa5f2c9"
+          ],
+          "model-00024-of-00030.safetensors": [
+            647005432,
+            "938b2370dd0968f5d80b92d7b9f58f6f50ce5cbad4181d509a10d66a443546f8"
+          ],
+          "model-00025-of-00030.safetensors": [
+            623814536,
+            "4f87d70dd15509d48876ad2dfbce6cf91b91039ccee5252a92e0391ade1a4f71"
+          ],
+          "model-00026-of-00030.safetensors": [
+            1560859924,
+            "aabe4b48977064f3e5f40bf8e1ce44c36c7558facc5439904592e6a3a3bdf0ad"
+          ],
+          "model-00027-of-00030.safetensors": [
+            409081040,
+            "fc8672a7066615c307ec3db30543b2e5f38a83ed9bd19997704c1718acec8e17"
+          ],
+          "model-00028-of-00030.safetensors": [
+            204806616,
+            "274c04b50247a8a2b8412807aadee984e1fc2066011c977c037f6f808a0e1677"
+          ],
+          "model-00029-of-00030.safetensors": [
+            593096,
+            "27be5fc95f910e5515ee134a995109347f7fe97bc586c3b1ec08703d81281217"
+          ],
+          "model-00030-of-00030.safetensors": [
+            6332,
+            "2f438e9cb1290272ae03ba0fe96fa645adf865daffd3170ca39596327111820a"
+          ],
+          "model.safetensors.index.json": [
+            983055,
+            "81c4f438901705ddea66bc14efc5bdbc985fae5891b788a4cc3ac0925f796347"
+          ],
+          "special_tokens_map.json": [
+            722,
+            "97cb54787ce5ed537fe2b0211768bfce371defabe8241d39459493de9f23b1fc"
+          ],
+          "tokenizer.json": [
+            12210216,
+            "7e831c9b79b2cc4af0d3c7c7878a073371a5cbbaf1f4cb33f6fbce20417722f2"
+          ],
+          "tokenizer_config.json": [
+            60134,
+            "23b25d6e0fa85152cb3f3136a29e3d7787ecff7d3e6b224beabda9a4d10e4b31"
+          ]
+        }
+      }
+    },
+    "reference": {
+      "seconds": [
+        5,
+        30
+      ],
+      "transcript": true
+    },
+    "approved_runtime_sha256": null,
+    "approved_notice_sha256": null
+  }
+}

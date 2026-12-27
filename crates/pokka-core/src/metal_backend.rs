@@ -1,0 +1,588 @@
+//! Apple Silicon streaming inference for the Pokka 1.0 model layouts.
+//! Each stream has exclusive access to its KV cache and audio history.
+//! The portable WebGPU engine remains available for other configurations.
+mod flow;
+mod kernels;
+mod mimi;
+pub(crate) use mimi::MimiMetalEncoder;
+mod transformer;
+mod vocos;
+
+use crate::{model::SimpleRng, GenParams, GenStats, PokkaModel};
+pub use kernels::NaxPolicy;
+use kernels::Kernels;
+use metal::{Buffer, CommandBuffer, CommandBufferRef, MTLCommandBufferStatus};
+use objc::{msg_send, rc::autoreleasepool, sel, sel_impl};
+use std::time::Instant;
+
+const MAX_BATCH: usize = 8;
+const FRAME: usize = 1920;
+
+struct Output {
+    pcm: Buffer,
+    eos: Buffer,
+}
+struct Batch {
+    start: usize,
+    end: usize,
+    index: usize,
+    decode: CommandBuffer,
+    audio: CommandBuffer,
+    samples: usize,
+}
+
+/// A reusable, single-stream Metal engine. Weights are uploaded once.
+pub struct MetalEngine {
+    bos_emb: Vec<f32>,
+    g: Kernels,
+    capacity: usize,
+    transformer: transformer::Transformer,
+    flow: flow::Flow,
+    vocos: vocos::Vocos,
+    latents: Buffer,
+    noise_buf: Buffer,
+    prev_buf: Buffer,
+    outputs: [Output; 2],
+}
+
+fn wait(cmd: &CommandBufferRef) -> Result<(), String> {
+    cmd.wait_until_completed();
+    if cmd.status() != MTLCommandBufferStatus::Completed {
+        return Err("Metal command buffer failed".into());
+    }
+    Ok(())
+}
+
+// metal-rs 0.31 lacks the two MTLCommandBuffer timestamp accessors.
+#[allow(unexpected_cfgs)]
+fn gpu_ms(cmd: &CommandBufferRef) -> f64 {
+    // SAFETY: both properties are NSTimeInterval (double), valid after completion.
+    unsafe {
+        let start: f64 = msg_send![cmd, GPUStartTime];
+        let end: f64 = msg_send![cmd, GPUEndTime];
+        (end - start) * 1000.
+    }
+}
+
+impl Batch {
+    fn submit(&self) {
+        // Serial queue ordering ensures the vocoder sees the new latents.
+        self.decode.commit();
+        self.audio.commit();
+    }
+}
+
+impl Output {
+    fn read(buffer: &Buffer, start: usize, n: usize) -> &[f32] {
+        assert!(start + n <= buffer.length() as usize / 4);
+        // SAFETY: the caller has waited for the producer. This shared slot
+        // cannot be resubmitted until the synchronous callback has returned.
+        unsafe { std::slice::from_raw_parts(buffer.contents().cast::<f32>().add(start), n) }
+    }
+}
+
+impl MetalEngine {
+    fn validate(model: &PokkaModel, capacity: usize) -> Result<(), String> {
+        let a = &model.config.arch;
+        let d = a.d_model;
+        let cond = a.cond_dim();
+        let rotary = a.rope_dims();
+        let z_ok = match &model.z_proj {
+            Some(l) => l.in_dim == d && l.out_dim == cond,
+            None => cond == d,
+        };
+        if !(32..=4096).contains(&capacity)
+            || !matches!(d, 640 | 1024)
+            || a.num_heads != d / 64
+            || a.dim_feedforward != 3 * d
+            || !a.prefix_lm
+            || !a.four_norm
+            || a.ldim() != 32
+            || a.num_kv_heads == 0
+            || !a.num_heads.is_multiple_of(a.num_kv_heads)
+            || cond == 0
+            || !cond.is_multiple_of(64)
+            || rotary > 64
+            || !rotary.is_multiple_of(2)
+            || a.flow_dim != 768
+            || model.transformer.layers.is_empty()
+            || model.emb_std.len() != 32
+            || model.emb_mean.len() != 32
+            || model.bos_emb.len() != 32
+            || model.flow_net.t_const.len() != 768
+            || model.out_norm.len() != d
+            || model.bos_before_voice.len() != d
+            || model.embed_rows == 0
+            || model.embed_weight.len() != model.embed_rows * d
+            || (model.input_linear.in_dim, model.input_linear.out_dim) != (32, d)
+            || (model.speaker_proj.in_dim, model.speaker_proj.out_dim) != (32, d)
+            || !z_ok
+        {
+            return Err("unsupported Metal model or cache size".into());
+        }
+        Ok(())
+    }
+
+    pub fn new(model: &PokkaModel, capacity: usize) -> Result<Self, String> {
+        Self::validate(model, capacity)?;
+        autoreleasepool(|| {
+            let g = Kernels::new()?;
+
+            Ok(Self {
+                capacity,
+                transformer: transformer::Transformer::new(
+                    &g,
+                    model,
+                    capacity.next_multiple_of(32),
+                )?,
+                flow: flow::Flow::new(&g, model)?,
+                vocos: vocos::Vocos::new(&g, model)?,
+                bos_emb: model.bos_emb.clone(),
+                latents: g.scratch(capacity * 32 * 4),
+                noise_buf: g.shared_bytes(capacity * 32 * 4),
+                prev_buf: g.shared_bytes(32 * 2),
+                outputs: std::array::from_fn(|_| Output {
+                    pcm: g.readback(MAX_BATCH * FRAME),
+                    eos: g.readback(capacity),
+                }),
+                g,
+            })
+        })
+    }
+
+    /// Consume a CPU `PokkaModel`, freeing CPU transformer layers and embeddings
+    /// progressively as they are uploaded to Metal to minimize both peak and
+    /// steady-state RAM. Returns the intact model on any validation or upload failure.
+    pub fn from_owned(
+        mut model: Box<PokkaModel>,
+        capacity: usize,
+    ) -> Result<Self, (Box<PokkaModel>, String)> {
+        if let Err(e) = Self::validate(&model, capacity) {
+            return Err((model, e));
+        }
+        autoreleasepool(|| {
+            let g = match Kernels::new() {
+                Ok(g) => g,
+                Err(e) => return Err((model, e)),
+            };
+            // Upload smaller components first while `model` is still completely intact,
+            // so any error returns an unmutated `PokkaModel` for fallback backends.
+            let flow = match flow::Flow::new(&g, &model) {
+                Ok(f) => f,
+                Err(e) => return Err((model, e)),
+            };
+            let vocos = match vocos::Vocos::new(&g, &model) {
+                Ok(v) => v,
+                Err(e) => return Err((model, e)),
+            };
+            let bos_emb = model.bos_emb.clone();
+            let transformer = match transformer::Transformer::from_owned(
+                &g,
+                &mut model,
+                capacity.next_multiple_of(32),
+            ) {
+                Ok(t) => t,
+                Err(e) => return Err((model, e)),
+            };
+            drop(model);
+            crate::release_unused_heap();
+            Ok(Self {
+                capacity,
+                transformer,
+                flow,
+                vocos,
+                bos_emb,
+                latents: g.scratch(capacity * 32 * 4),
+                noise_buf: g.shared_bytes(capacity * 32 * 4),
+                prev_buf: g.shared_bytes(32 * 2),
+                outputs: std::array::from_fn(|_| Output {
+                    pcm: g.readback(MAX_BATCH * FRAME),
+                    eos: g.readback(capacity),
+                }),
+                g,
+            })
+        })
+    }
+
+    /// Load a Pokka bundle directory directly into Metal buffers without constructing a CPU
+    /// `PokkaModel`. Eliminates the ~140-370 MiB CPU weight copy and `xzone_malloc` bloat.
+    pub fn from_dir(
+        dir: impl AsRef<std::path::Path>,
+        capacity: usize,
+    ) -> Result<
+        (
+            Self,
+            Option<crate::config::VoicesRegistry>,
+            std::collections::HashMap<String, (usize, Vec<f32>)>,
+        ),
+        String,
+    > {
+        Self::from_dir_with_policy(dir, capacity, NaxPolicy::AutoSelfTest)
+    }
+
+    /// Load a Pokka bundle directory directly into Metal buffers using an explicit NAX policy
+    /// (e.g. `NaxPolicy::CachedPass` when Heimdall's cached startup self-test already passed).
+    pub fn from_dir_with_policy(
+        dir: impl AsRef<std::path::Path>,
+        capacity: usize,
+        policy: NaxPolicy,
+    ) -> Result<
+        (
+            Self,
+            Option<crate::config::VoicesRegistry>,
+            std::collections::HashMap<String, (usize, Vec<f32>)>,
+        ),
+        String,
+    > {
+        let dir = dir.as_ref();
+        let cfg_str = std::fs::read_to_string(dir.join("config.json"))
+            .map_err(|e| format!("Failed to read config.json: {e}"))?;
+        let config: crate::config::BundleConfig =
+            serde_json::from_str(&cfg_str).map_err(|e| format!("Invalid config.json: {e}"))?;
+        let a = &config.arch;
+        let d = a.d_model;
+        let cond = a.cond_dim();
+        let rotary = a.rope_dims();
+        if !(32..=4096).contains(&capacity)
+            || !matches!(d, 640 | 1024)
+            || a.num_heads != d / 64
+            || a.dim_feedforward != 3 * d
+            || !a.prefix_lm
+            || !a.four_norm
+            || a.ldim() != 32
+            || a.num_kv_heads == 0
+            || !a.num_heads.is_multiple_of(a.num_kv_heads)
+            || cond == 0
+            || !cond.is_multiple_of(64)
+            || rotary > 64
+            || !rotary.is_multiple_of(2)
+            || a.flow_dim != 768
+            || a.num_layers == 0
+        {
+            return Err("unsupported Metal model or cache size".into());
+        }
+        let vocos_sec = config
+            .vocos
+            .as_ref()
+            .ok_or_else(|| "Bundle config missing vocos section".to_string())?;
+
+        let st = crate::safetensors::SafeTensors::open(dir.join("model.safetensors"))?;
+        let engine = autoreleasepool(|| -> Result<Self, String> {
+            let g = Kernels::new_with_policy(policy)?;
+            let mut scratch_a = Vec::new();
+            let mut scratch_b = Vec::new();
+            let flow =
+                flow::Flow::from_safetensors(&g, &config, &st, &mut scratch_a, &mut scratch_b)?;
+            let vocos = vocos::Vocos::from_safetensors(
+                &g,
+                &vocos_sec.config,
+                &st,
+                &mut scratch_a,
+                &mut scratch_b,
+            )?;
+            let transformer = transformer::Transformer::from_safetensors(
+                &g,
+                &config,
+                &st,
+                capacity.next_multiple_of(32),
+                &mut scratch_a,
+                &mut scratch_b,
+            )?;
+            let (_, bos_emb) = st.load_f32("flow_lm.bos_emb")?;
+            if bos_emb.len() != 32 {
+                return Err("invalid bos_emb".into());
+            }
+            drop(scratch_a);
+            drop(scratch_b);
+            Ok(Self {
+                capacity,
+                transformer,
+                flow,
+                vocos,
+                bos_emb,
+                latents: g.scratch(capacity * 32 * 4),
+                noise_buf: g.shared_bytes(capacity * 32 * 4),
+                prev_buf: g.shared_bytes(32 * 2),
+                outputs: std::array::from_fn(|_| Output {
+                    pcm: g.readback(MAX_BATCH * FRAME),
+                    eos: g.readback(capacity),
+                }),
+                g,
+            })
+        })?;
+        drop(st);
+
+        // Load voice registry + preset latents (tiny: ~350-500 KB total).
+        let mut voices_registry = None;
+        let mut preset_voices = std::collections::HashMap::new();
+        let voices_dir = dir.join(&config.voices_dir);
+        if voices_dir.is_dir() {
+            let reg_path = voices_dir.join("voices.json");
+            if reg_path.is_file() {
+                if let Ok(reg_str) = std::fs::read_to_string(&reg_path) {
+                    if let Ok(reg) = serde_json::from_str::<crate::config::VoicesRegistry>(&reg_str)
+                    {
+                        voices_registry = Some(reg);
+                    }
+                }
+            }
+            let presets_dir = if voices_dir.join("presets").is_dir() {
+                voices_dir.join("presets")
+            } else {
+                voices_dir
+            };
+            if let Ok(entries) = std::fs::read_dir(&presets_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            if let Ok(bytes) = std::fs::read(&p) {
+                                if let Ok(vst) = crate::safetensors::SafeTensors::parse(&bytes) {
+                                    if let Ok((shape, data)) = vst.load_f32("voice_latents") {
+                                        if shape.len() == 2 && shape[1] == 32 {
+                                            preset_voices
+                                                .insert(stem.to_string(), (shape[0], data));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::release_unused_heap();
+        Ok((engine, voices_registry, preset_voices))
+    }
+
+    pub fn device_name(&self) -> &str {
+        self.g.device.name()
+    }
+
+    pub fn metal_tier(&self) -> &'static str {
+        self.g.tier.as_str()
+    }
+
+    pub fn tier_note(&self) -> &str {
+        &self.g.tier_note
+    }
+
+    pub fn self_test_ms(&self) -> f64 {
+        self.g.self_test_ms
+    }
+
+    pub fn self_test_rel_rms(&self) -> f64 {
+        self.g.self_test_rel_rms
+    }
+
+    pub fn is_tier1_nax(&self) -> bool {
+        self.g.tier == kernels::MetalTier::Tier1Nax
+    }
+
+    pub fn self_test_ran(&self) -> bool {
+        self.g.self_test_ran
+    }
+
+    fn audio(&self, from: usize, end: usize, flush: bool, index: usize) -> (CommandBuffer, usize) {
+        let cmd = self.g.queue.new_command_buffer();
+        let mut samples = 0;
+        self.g.encode(cmd, |pass| {
+            samples = self.vocos.encode(
+                pass,
+                &self.latents,
+                from,
+                end,
+                flush,
+                &self.outputs[index].pcm,
+            );
+        });
+        (cmd.to_owned(), samples)
+    }
+
+    fn prepare(
+        &self,
+        start: usize,
+        end: usize,
+        index: usize,
+        prefix: usize,
+        noise: &Buffer,
+        prev: &Buffer,
+    ) -> Batch {
+        let cmd = self.g.queue.new_command_buffer();
+        self.g.encode(cmd, |pass| {
+            for step in start..end {
+                let z = self.transformer.step(pass, prefix + step, prev);
+                self.flow.step(
+                    pass,
+                    step,
+                    z,
+                    noise,
+                    prev,
+                    &self.latents,
+                    &self.outputs[index].eos,
+                );
+            }
+        });
+        let (audio, samples) = self.audio(start, end, false, index);
+        Batch {
+            start,
+            end,
+            index,
+            decode: cmd.to_owned(),
+            audio,
+            samples,
+        }
+    }
+
+    /// Generate PCM for a tokenized sentence. Callback slices are valid
+    /// until return, when their output slot can be reused by Metal.
+    pub fn stream_tokens(
+        &mut self,
+        ids: &[u32],
+        voice: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut emit: impl FnMut(&[f32]),
+    ) -> Result<GenStats, String> {
+        self.stream_until(ids, voice, voice_frames, params, noise_override, |pcm| {
+            emit(pcm);
+            true
+        })
+    }
+    pub fn stream_until(
+        &mut self,
+        ids: &[u32],
+        voice: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut emit: impl FnMut(&[f32]) -> bool,
+    ) -> Result<GenStats, String> {
+        if voice_frames >= self.capacity
+            || voice.len() != voice_frames * 32
+            || ids.len() + 1 >= self.capacity - voice_frames
+        {
+            return Err("invalid Metal prefix or voice length".into());
+        }
+        autoreleasepool(|| {
+            let start = Instant::now();
+            let prefix = 1 + ids.len() + voice_frames;
+            let mut limit = params.max_steps.min(self.capacity - prefix);
+            let mut stats = GenStats::default();
+            if limit == 0 {
+                return Ok(stats);
+            }
+            self.transformer
+                .ensure_capacities(&self.g, prefix, prefix + limit);
+            let prefill = self.transformer.prefill(&self.g, ids, voice, voice_frames);
+            let mut rng = SimpleRng::new(params.seed);
+            let std_dev = params.temp.max(0.).sqrt();
+            let first_end = 3.min(limit);
+            // SAFETY: single-stream engine; batch 0 only reads noise_buf[0..first_end*32]
+            // and prev_buf. Fill batch 0 first so GPU starts immediately, then fill the
+            // remaining noise slots while prefill + batch 0 run on the GPU.
+            let noise_dst = unsafe {
+                std::slice::from_raw_parts_mut(self.noise_buf.contents().cast::<f32>(), limit * 32)
+            };
+            let mut fill_noise = |range: std::ops::Range<usize>| {
+                for i in range {
+                    let row = &mut noise_dst[i * 32..(i + 1) * 32];
+                    if let Some(v) = noise_override.and_then(|x| x.get(i * 32..i * 32 + 32)) {
+                        row.copy_from_slice(v);
+                    } else {
+                        rng.fill_normal(row, std_dev);
+                    }
+                }
+            };
+            fill_noise(0..first_end);
+            let prev_dst = unsafe {
+                std::slice::from_raw_parts_mut(self.prev_buf.contents().cast::<u16>(), 32)
+            };
+            for (o, &v) in prev_dst.iter_mut().zip(&self.bos_emb) {
+                *o = half::f16::from_f32(v).to_bits();
+            }
+            let prepare = |start, end, index| {
+                self.prepare(start, end, index, prefix, &self.noise_buf, &self.prev_buf)
+            };
+            let mut batch = prepare(0, first_end, 0);
+            batch.submit();
+            fill_noise(first_end..limit);
+            let chunk = params.chunk_frames.clamp(1, MAX_BATCH);
+            let mut decode_ms = 0.;
+            let mut vocos_ms = 0.;
+            loop {
+                // Encode N+1 on the CPU during N's GPU work. Wait only for
+                // EOS before submitting it, while N's vocoder is running.
+                let mut next = (batch.end < limit)
+                    .then(|| prepare(batch.end, (batch.end + chunk).min(limit), batch.index ^ 1));
+                wait(&batch.decode)?;
+                if batch.start == 0 {
+                    wait(&prefill)?;
+                    stats.prefill_ms = gpu_ms(&prefill);
+                }
+                decode_ms += gpu_ms(&batch.decode);
+                let out = &self.outputs[batch.index];
+                for (i, &score) in Output::read(&out.eos, batch.start, batch.end - batch.start)
+                    .iter()
+                    .enumerate()
+                {
+                    let step = batch.start + i;
+                    if step >= params.min_steps_before_eos && score > params.eos_threshold {
+                        limit = limit.min(step.saturating_add(params.steps_after_eos.max(1)));
+                        break;
+                    }
+                }
+                if batch.end >= limit {
+                    next = None;
+                } else if next.as_ref().is_some_and(|b| b.end > limit) {
+                    next = Some(prepare(batch.end, limit, batch.index ^ 1));
+                }
+                if let Some(b) = &next {
+                    b.submit();
+                }
+                wait(&batch.audio)?;
+                vocos_ms += gpu_ms(&batch.audio);
+                stats.steps = batch.end.min(limit);
+                // Only samples with two frames of accepted lookahead are valid.
+                let n = batch
+                    .samples
+                    .min((stats.steps.saturating_sub(2) * FRAME).saturating_sub(stats.samples));
+                if n > 0 {
+                    if stats.samples == 0 {
+                        stats.ttfa_ms = start.elapsed().as_secs_f64() * 1000.;
+                    }
+                    if !emit(Output::read(&out.pcm, 0, n)) {
+                        if let Some(b) = next {
+                            wait(&b.audio)?;
+                        }
+                        return Ok(stats);
+                    }
+                    stats.samples += n;
+                }
+                match next {
+                    Some(b) => batch = b,
+                    None => break,
+                }
+            }
+            let (tail, n) = self.audio(stats.steps, stats.steps, true, 0);
+            tail.commit();
+            wait(&tail)?;
+            vocos_ms += gpu_ms(&tail);
+            if n > 0 {
+                if stats.samples == 0 {
+                    stats.ttfa_ms = start.elapsed().as_secs_f64() * 1000.;
+                }
+                emit(Output::read(&self.outputs[0].pcm, 0, n));
+                stats.samples += n;
+            }
+            stats.total_ms = start.elapsed().as_secs_f64() * 1000.;
+            stats.decode_ms_per_step = decode_ms / stats.steps as f64;
+            stats.vocos_ms_per_step = vocos_ms / stats.steps as f64;
+            Ok(stats)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

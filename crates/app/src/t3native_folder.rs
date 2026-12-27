@@ -25,11 +25,10 @@ const DRAMA3_MODEL: &str = include_str!("../../speak/drama3/engine/model-path.tx
 #[cfg(feature = "public")]
 const DRAMA3_MODEL: &str = "";
 /// Where Heimdall T3's Drama 3 engine reads them: the bundle's `drama3/engine/model-path.txt` says this in Heimdall T3.
-#[cfg(not(feature = "public"))]
-const T3_DRAMA3_MODEL: &str = include_str!("../t3native/drama3-model-path.txt");
-// The public edition has no Drama 3; a public export leaves `crates/app/t3native/` out.
 #[cfg(feature = "public")]
 const T3_DRAMA3_MODEL: &str = "";
+#[cfg(not(feature = "public"))]
+const T3_DRAMA3_MODEL: &str = include_str!("../t3native/drama3-model-path.txt");
 /// The folder's own place for them.
 pub const DRAMA3_IN_FOLDER: &str = "models/drama3";
 

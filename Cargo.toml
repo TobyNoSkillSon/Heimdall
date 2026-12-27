@@ -6,7 +6,7 @@ exclude = ["crates/drama-engine"]
 
 [workspace.package]
 edition = "2021"
-version = "0.2.2"
+version = "0.2.3"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -23,10 +23,11 @@ dispatch2 = "0.3"
 lto = "thin"
 codegen-units = 1
 
-# The owner's own installs and bug-fix checks ("short ones for just fixing bugs and checking whether it
+# Toby's own installs and bug-fix checks (Toby, 4 Dec 19:53: "short ones for just fixing bugs and checking whether it
 # works, and for the public release we only have the long one"): release's opt-level 3 without its cross-crate LTO and
 # single codegen unit, incremental on. scripts/bundle.sh uses it for the personal and t3 editions; the public edition
-# and `scripts/check.sh --release` keep [profile.release]. Estimated 274 s -> about 40 s for a small app change.
+# and `scripts/check.sh --release` keep [profile.release]. Estimated 274 s -> about 40 s for a small app change
+# (Assistant/Research/rust-build-speed-2026-12-04).
 [profile.fast]
 inherits = "release"
 lto = false

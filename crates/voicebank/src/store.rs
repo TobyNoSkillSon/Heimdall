@@ -4,7 +4,7 @@
 //! Audio uses the archive's content-addressed `audio_objects` catalogue and lossless codec
 //! (`f32-zstd-planar-v1`, id = SHA-256 of rate + channels + float bits), so identical audio is stored once.
 //! `clips` holds one row per distinct (audio, origin, line, voice, generator) with its text and settings;
-//! an exact repeat adds nothing. Nothing is ever deleted: every generation is training data.
+//! an exact repeat adds nothing. Timed agent takes can be removed by Forget.
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -57,17 +57,92 @@ pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
 }
+// A second export or an existing empty directory must never be replaced
+// between the initial destination check and publication.
+fn publish_mini(stage: tempfile::TempDir, destination: &Path) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(stage.path().as_os_str().as_bytes())?;
+        let to = CString::new(destination.as_os_str().as_bytes())?;
+        // SAFETY: Both NUL-terminated paths are alive for the syscall.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        if rc != 0 { return Err(std::io::Error::last_os_error().into()); }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    std::fs::rename(stage.path(), destination)?;
+    let _ = stage.keep();
+    Ok(())
+}
+
 impl Store {
     /// The bank inside the archive store at `root`.
     pub fn open(root: &Path) -> Result<Self> {
         let db = heimdall_archive::store::open(root)?;
         Ok(Self { root: root.into(), db: Mutex::new(db) })
     }
+    /// Select a reported Mini clip by id. Leave the source untouched and publish
+    /// the pair together, only into a new private directory.
+    pub fn flag_mini(root:&Path, id:i64, destination:&Path) -> Result<()> {
+        let parent=destination.parent().context("missing export parent")?;
+        ensure!(!destination.exists(),"glitch export already exists");
+        let _lock=heimdall_archive::compact::reader_lock(root)?;
+        let store=Self {root:root.into(),db:Mutex::new(heimdall_archive::store::read_index(root)?)};
+        // Keep the text, surviving occurrence times and audio in one read snapshot.
+        store.db.lock().unwrap().execute_batch("BEGIN DEFERRED")?;
+        let mut meta=store.describe(id)?;
+        ensure!(meta["origin"]=="agent" && meta["generator"]=="Mini Jarvis Engine","not a Mini agent clip");
+        let audio=store.audio(id)?;
+        // Identical audio is deduplicated. created_wall_ns alone can identify an
+        // earlier delivery, so retain every surviving generation interval.
+        let spans = {
+            let db = store.db.lock().unwrap();
+            // Legacy read-only archives predate per-occurrence spans. Only absence
+            // of the table is optional. Don't turn damaged history into an empty list.
+            if db.table_exists(None, "agent_clip_spans")? {
+                let mut query = db.prepare(
+                    "SELECT start_ns,end_ns FROM agent_clip_spans WHERE clip_id=? ORDER BY start_ns,end_ns",
+                )?;
+                let rows = query.query_map([id], |r| {
+                    Ok(serde_json::json!({"start_ns": r.get::<_, i64>(0)?, "end_ns": r.get::<_, i64>(1)?}))
+                })?;
+                Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            } else {
+                Value::Null
+            }
+        };
+        store.db.lock().unwrap().execute_batch("COMMIT")?;
+        // Older clips predate request capture. Never re-expand their text with today's rules.
+        meta["worker_prompts"]=meta["settings"]["worker_prompts"].clone();
+        meta["written"]=meta["settings"]["written"].clone();
+        meta["normalized"]=meta["text"].clone();
+        meta["generation_spans"]=spans;
+        meta["flag"]=serde_json::json!("reported_glitch");
+        meta["wav"]=serde_json::json!("source.wav");
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let stage = builder.tempdir_in(parent)?;
+        audio.write_wav(stage.path().join("source.wav"))?;
+        std::fs::write(stage.path().join("clip.json"),serde_json::to_vec_pretty(&meta)?)?;
+        publish_mini(stage, destination)
+    }
     /// The archive store root.
     pub fn root(&self) -> &Path {
         &self.root
     }
     pub fn insert(&self, meta: &ClipMeta, audio: &speak::Audio) -> Result<Stored> {
+        let start=heimdall_archive::wall_ns();
+        self.insert_timed(meta,audio,start,start+1)
+    }
+    pub fn insert_timed(&self, meta:&ClipMeta, audio:&speak::Audio, start:u64,end:u64)->Result<Stored> {
+        ensure!(start<end && end<=i64::MAX as u64,"invalid clip span");
         ensure!(!audio.samples.is_empty() && audio.sample_rate > 0, "empty clip");
         ensure!(audio.samples.iter().all(|x| x.is_finite()), "nonfinite clip");
         ensure!(meta.origin != Origin::Bank || meta.line_id.is_some(), "bank clip without a line");
@@ -77,21 +152,42 @@ impl Store {
         let encoded = heimdall_archive::audio::encode_lossless(audio.sample_rate, 1, &audio.samples)?;
         let pack = heimdall_archive::store::month(heimdall_archive::wall_ns());
         let known = heimdall_archive::audio::catalogued(&self.db.lock().unwrap(), &encoded.id)?;
-        if !known {
+        if !known && meta.origin != Origin::Agent {
             heimdall_archive::store::put(&self.root, &pack, &[(heimdall_archive::store::audio_key(&encoded.id), &encoded.bytes)])?;
         }
         let (root, meta, sample_rate, samples) = (self.root.clone(), meta.clone(), audio.sample_rate, audio.samples.len() as i64);
         heimdall_archive::live::Queue::shared(&self.root)?.call(move |tx| {
+            if meta.origin==Origin::Agent {
+                ensure!(!heimdall_archive::forget::input_overlap(tx,start,end)?,"discarded forgotten speech");
+            }
             heimdall_archive::audio::publish(tx, &root, &pack, std::slice::from_ref(&encoded))?;
             let object = encoded.id.clone();
-            let existing: Option<i64> = tx
-                .query_row(
+            // The same PCM can come from different written lines, or an untimed
+            // import. Keep provenance on the clip so Forget removes it with the
+            // last matching span. The audio object itself stays deduplicated.
+            let mut line_id = meta.line_id.clone();
+            let captured = meta.origin == Origin::Agent && meta.generator == "Mini Jarvis Engine"
+                && meta.line_id.is_none() && start > 0 && meta.settings.get("worker_prompts").is_some();
+            let existing: Option<i64> = if captured {
+                let found = tx.query_row(
+                    "SELECT id FROM clips WHERE object_id=?1 AND origin='agent' AND voice=?2 AND generator=?3
+                     AND line_id GLOB 'mini-request:*' AND text=?4 AND language=?5 AND settings=?6
+                     AND EXISTS(SELECT 1 FROM agent_clip_spans WHERE clip_id=clips.id)",
+                    params![object, meta.voice, meta.generator, meta.text, meta.language, meta.settings.to_string()],
+                    |r| r.get(0),
+                ).optional()?;
+                if found.is_none() {
+                    line_id = Some(tx.query_row("SELECT 'mini-request:' || hex(randomblob(16))", [], |r| r.get(0))?);
+                }
+                found
+            } else {
+                tx.query_row(
                     "SELECT id FROM clips WHERE object_id=?1 AND origin=?2 AND ifnull(line_id,'')=ifnull(?3,'') AND voice=?4 AND generator=?5",
                     params![object, meta.origin.key(), meta.line_id, meta.voice, meta.generator],
                     |r| r.get(0),
-                )
-                .optional()?;
-            Ok(match existing {
+                ).optional()?
+            };
+            let stored=match existing {
                 Some(clip_id) => Stored { clip_id, audio_sha256: object, inserted: false },
                 None => {
                     tx.execute(
@@ -99,7 +195,7 @@ impl Store {
                         params![
                             object,
                             meta.origin.key(),
-                            meta.line_id,
+                            line_id,
                             meta.text,
                             meta.language,
                             meta.voice,
@@ -107,12 +203,18 @@ impl Store {
                             meta.settings.to_string(),
                             sample_rate,
                             samples,
-                            heimdall_archive::wall_ns() as i64
+                            start as i64
                         ],
                     )?;
                     Stored { clip_id: tx.last_insert_rowid(), audio_sha256: object, inserted: true }
                 }
-            })
+            };
+            // A legacy or imported take has no reliable source interval. Never turn it
+            // into a timed take just because a later generation reused its bytes.
+            if meta.origin==Origin::Agent && start>0 && (stored.inserted || tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_clip_spans WHERE clip_id=?)",[stored.clip_id],|r|r.get::<_,bool>(0))?) {
+                tx.execute("INSERT OR IGNORE INTO agent_clip_spans VALUES(?,?,?)",params![stored.clip_id,start as i64,end as i64])?;
+            }
+            Ok(stored)
         })
     }
     /// Bank takes for one voice and generator: line id → clip ids, oldest first.
@@ -156,7 +258,7 @@ impl Store {
         )?)
     }
     /// Copies clip `clip_id` (its audio, text, language, voice, generator and settings, the ASR pass included) into
-    /// `into`, bit-exact: the copy has the same audio id. For curating a lab bank down to chosen takes (the user's picks,
+    /// `into`, bit-exact: the copy has the same audio id. For curating a lab bank down to chosen takes (Toby's picks,
     /// 23 Oct) while the source bank keeps every generation.
     pub fn copy_clip(&self, clip_id: i64, into: &Store) -> Result<Stored> {
         let row = self.describe(clip_id)?;
@@ -176,7 +278,7 @@ impl Store {
             generator: text("generator")?,
             settings: row["settings"].clone(),
         };
-        let stored = into.insert(&meta, &self.audio(clip_id)?)?;
+        let stored = into.insert_timed(&meta, &self.audio(clip_id)?, 0, 1)?;
         ensure!(Some(stored.audio_sha256.as_str()) == row["audio_sha256"].as_str(), "clip {clip_id} changed in the copy");
         Ok(stored)
     }
@@ -210,6 +312,34 @@ mod tests {
             generator: "stub-a".into(),
             settings: serde_json::json!({"steps":5}),
         }
+    }
+    #[test]
+    fn forget_respects_source_time_and_shared_takes_after_reopen() -> Result<()> {
+        use heimdall_archive::{forget::{Kind,Request,run},store};
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path();
+        let db=Store::open(root)?;
+        let agent=ClipMeta{origin:Origin::Agent,line_id:None,text:"marker-cut".into(),..meta("x")};
+        let keep=ClipMeta{text:"outside".into(),..agent.clone()};
+        let only=db.insert_timed(&agent,&audio(0.01),100,110)?;
+        let shared=db.insert_timed(&agent,&audio(0.02),99,105)?;
+        let bank=db.insert(&meta("sure"),&audio(0.02))?;
+        let twice=db.insert_timed(&keep,&audio(0.03),102,103)?;
+        db.insert_timed(&keep,&audio(0.03),110,111)?;
+        let legacy=db.insert_timed(&keep,&audio(0.04),0,1)?;
+        let pack:String=db.db.lock().unwrap().query_row("SELECT pack FROM audio_objects WHERE id=?",[&only.audio_sha256],|r|r.get(0))?;
+        run(root,&Request::new(100,110,&[Kind::Screen],"fixture")?,true)?;
+        assert!(db.audio(only.clip_id).is_ok());
+        let report=run(root,&Request::new(100,110,&[Kind::All],"fixture")?,true)?;
+        assert_eq!(report.rows("clips"),2);
+        drop(db);
+        let reopened=Store::open(root)?;
+        assert!(reopened.insert_timed(&agent,&audio(0.05),109,120).is_err());
+        assert!(!store::has(root,&pack,&store::audio_key(&only.audio_sha256))?);
+        for id in [only.clip_id,shared.clip_id] {assert!(reopened.audio(id).is_err());}
+        for id in [twice.clip_id,legacy.clip_id,bank.clip_id] {reopened.audio(id)?;}
+        assert_eq!(reopened.db.lock().unwrap().query_row("SELECT count(*) FROM clips WHERE text='marker-cut'",[],|r|r.get::<_,i64>(0))?,0);
+        Ok(())
     }
     #[test]
     fn round_trip_is_bit_exact_and_identical_audio_is_stored_once() -> Result<()> {
@@ -248,6 +378,99 @@ mod tests {
         // Clips are permanent content: their audio sits in a month pack, never the rolling hot pack.
         let hot: i64 = store.db.lock().unwrap().query_row("SELECT count(*) FROM audio_objects WHERE pack='hot'", [], |r| r.get(0))?;
         assert_eq!(hot, 0);
+        Ok(())
+    }
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn mini_glitch_never_replaces_a_directory_created_during_export() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("late");
+        let stage = tempfile::tempdir_in(root.path())?;
+        std::fs::write(stage.path().join("clip.json"), b"fixture")?;
+        std::fs::create_dir(&destination)?;
+        assert!(super::publish_mini(stage, &destination).is_err());
+        assert_eq!(std::fs::read_dir(destination)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mini_glitch_repeats_keep_only_matching_prompts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path())?;
+        let mut m = ClipMeta { origin: Origin::Agent, line_id: None, generator: "Mini Jarvis Engine".into(),
+            text: "6.5 GB now".into(), settings: serde_json::json!({"written":"[calm] 6.5 GB now"}), ..meta("unused") };
+        let pcm = audio(0.01);
+        let old = store.insert_timed(&m, &pcm, 1, 2)?;
+        m.settings["worker_prompts"] = serde_json::json!(["six point five gigabytes","now"]);
+        let take = store.insert_timed(&m, &pcm, 3, 4)?;
+        assert_ne!(old.clip_id, take.clip_id);
+        assert_eq!(old.audio_sha256, take.audio_sha256);
+        assert_eq!(store.insert_timed(&m, &pcm, 5, 6)?.clip_id, take.clip_id);
+        m.settings["worker_prompts"] = serde_json::json!(["six point five gigabytes now"]);
+        let other = store.insert_timed(&m, &pcm, 7, 8)?;
+        assert_ne!(other.clip_id, take.clip_id);
+        let dest = root.path().join("take");
+        let export = |id: i64| crate::flag_mini_cli([
+            root.path().display().to_string(), id.to_string(), dest.display().to_string()
+        ].into_iter());
+        assert!(export(0).is_err() && !dest.exists());
+        export(take.clip_id)?;
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dest)?.permissions().mode() & 0o777, 0o700);
+        }
+        assert!(export(take.clip_id).is_err());
+        let info: Value = serde_json::from_slice(&std::fs::read(dest.join("clip.json"))?)?;
+        assert_eq!(info["written"], "[calm] 6.5 GB now");
+        assert_eq!(info["normalized"], m.text);
+        assert_eq!(info["worker_prompts"], serde_json::json!(["six point five gigabytes","now"]));
+        assert_eq!(info["generation_spans"], serde_json::json!([
+            {"start_ns":3,"end_ns":4},{"start_ns":5,"end_ns":6}
+        ]));
+        assert!(store.describe(old.clip_id)?["settings"].get("worker_prompts").is_none());
+        use heimdall_archive::forget::{Kind, Request, run};
+        run(root.path(), &Request::new(3, 6, &[Kind::All], "fixture")?, true)?;
+        assert!(store.describe(take.clip_id).is_err());
+        assert_eq!(store.describe(other.clip_id)?["settings"], m.settings);
+        store.audio(other.clip_id)?;
+        assert!(store.insert_timed(&m, &pcm, 3, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mini_glitch_export_preserves_original_and_refuses_overwrite() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let store=Store::open(root.path())?;
+        let m=ClipMeta{origin:Origin::Agent,line_id:None,generator:"Mini Jarvis Engine".into(),
+            text:"6.5 gigabytes".into(),..meta("unused")};
+        let mut original=audio(0.01);
+        original.samples=vec![f32::from_bits(1),-0.0,0.12345679];
+        let id=store.insert_timed(&m,&original,101,110)?.clip_id;
+        assert_eq!(store.insert_timed(&m,&original,201,220)?.clip_id,id);
+        let dest=root.path().join("flagged");
+        Store::flag_mini(root.path(),id,&dest)?;
+        let info:Value=serde_json::from_slice(&std::fs::read(dest.join("clip.json"))?)?;
+        assert_eq!(info["text"],m.text);
+        assert_eq!(info["created_wall_ns"],101);
+        assert_eq!(info["generation_spans"],serde_json::json!([
+            {"start_ns":101,"end_ns":110},{"start_ns":201,"end_ns":220}
+        ]));
+        let wav=std::fs::read(dest.join("source.wav"))?;
+        let bytes:Vec<_>=original.samples.iter().flat_map(|x|x.to_le_bytes()).collect();
+        assert!(wav.ends_with(&bytes));
+        assert!(Store::flag_mini(root.path(),id,&dest).is_err());
+        let legacy = root.path().join("legacy");
+        store.db.lock().unwrap().execute_batch("DROP TABLE agent_clip_spans")?;
+        Store::flag_mini(root.path(), id, &legacy)?;
+        let old: Value = serde_json::from_slice(&std::fs::read(legacy.join("clip.json"))?)?;
+        assert_eq!(old.get("worker_prompts"), Some(&Value::Null));
+        assert_eq!(old.get("generation_spans"), Some(&Value::Null));
+        assert_eq!(old["created_wall_ns"], 101);
+        assert_eq!(std::fs::read(legacy.join("source.wav"))?, wav);
+        store.db.lock().unwrap().execute_batch("CREATE TABLE agent_clip_spans(clip_id INTEGER)")?;
+        let damaged = root.path().join("damaged");
+        assert!(Store::flag_mini(root.path(), id, &damaged).is_err());
+        assert!(!damaged.exists());
         Ok(())
     }
     #[test]

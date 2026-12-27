@@ -5,18 +5,332 @@
   },
   {
     "path": "qwen3-reranker-0.6b/config.json",
-    "sha256": "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0"
+    "sha256": "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0",
+    "personal_only": true
   },
   {
     "path": "qwen3-reranker-0.6b/model.safetensors",
-    "sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b"
+    "sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b",
+    "personal_only": true
   },
   {
     "path": "qwen3-reranker-0.6b/tokenizer.json",
-    "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+    "personal_only": true
   },
   {
     "path": "qwen3-reranker-0.6b/tokenizer_config.json",
-    "sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+    "sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/blazegaze.mlmodelc/analytics/coremldata.bin",
+    "sha256": "1a1c7179d3db40834dbe84ac3f26639935b4e8c4cea01e7e8e999632c21dcc1c",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/blazegaze.mlmodelc/coremldata.bin",
+    "sha256": "32542ef038b7950053718a3c032f58da4379f83879a95536fb8cb3938d944aab",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/blazegaze.mlmodelc/metadata.json",
+    "sha256": "6d427d01982aa3c04f93bfa3156920cff73feb5e8b2c90bb3e9a48e832cf4fc5",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/blazegaze.mlmodelc/model.mil",
+    "sha256": "6b36125ccb88336d4f627a6fab1b43fcce89b2acd359effaff55caf67ddae93c",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/blazegaze.mlmodelc/weights/weight.bin",
+    "sha256": "c42886053fc9e0386bb07a2c038ef2239a0b2f417268886c1eb0837fbf5f240a",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze.mlmodelc/analytics/coremldata.bin",
+    "sha256": "10926e20f04b41c5ec750881c3d59e5b352d084cc231c7a2583dff59549690cb",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze.mlmodelc/coremldata.bin",
+    "sha256": "e25feacaa128ab56a110c2f65f0f35777c58d1457d4545ddb04cb25903a470d0",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze.mlmodelc/metadata.json",
+    "sha256": "1ac383e92972267641251acf2a8e9a64868427194583b699bb380f6952970e89",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze.mlmodelc/model.mil",
+    "sha256": "02ecf9da7cf6cd1c55619ac5c137998e64619c96a2423d4f0b2dfbd890e3f2d8",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze.mlmodelc/weights/weight.bin",
+    "sha256": "b9723f35758ee5604eff23b385771409faa24a785dec0ca1e2f55afdeafa74db",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-fp16.mlmodelc/coremldata.bin",
+    "sha256": "807f6712a23b046e033f6dd6a80a2ad96de6c77bcaaa850b0f423591c172930f",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-fp16.mlmodelc/metadata.json",
+    "sha256": "6762440d2ba719f2f8168d57b6af6bcced3fe14f80f5b9af43daad2b101e4a8b",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-fp16.mlmodelc/model.mil",
+    "sha256": "442aae07a9d4276ce62317927ff15d27a00b582ac919e1829888b710b9362439",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-fp16.mlmodelc/analytics/coremldata.bin",
+    "sha256": "48708027978f02bdbdcc4cb1fe5391099a0498a4227d2636625366d153263254",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-fp16.mlmodelc/weights/weight.bin",
+    "sha256": "ef85e80591709cec4a8c3d78134866ac2f5e6c7e783ff3a67cfdd3da115f6b89",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby.mlmodelc/analytics/coremldata.bin",
+    "sha256": "080960cc29268ed83d70a2ba44a697cce86cbfc3e01945b6fadedae785b29caf",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby.mlmodelc/coremldata.bin",
+    "sha256": "df65bc1aae0a5f61a231acf58d2a54348423ab0423ea9e556f559eef7777d377",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby.mlmodelc/metadata.json",
+    "sha256": "1ac383e92972267641251acf2a8e9a64868427194583b699bb380f6952970e89",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby.mlmodelc/model.mil",
+    "sha256": "618c2581769a8245014afd607b5978f8feaaa3adf2aedb47c567668a9145521b",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby.mlmodelc/weights/weight.bin",
+    "sha256": "51d6dc61aea2581c326f3033bd98dfd7825d1b10edcf91ffbb4f49b7d9a169d9",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby2.mlmodelc/coremldata.bin",
+    "sha256": "9a4784fa1e9d07fc6dbd53591d5e1414e1ee779064f9db6ca689c23a9571ed0a",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby2.mlmodelc/metadata.json",
+    "sha256": "7faa9981f59d1327ad9dd309da72dd720ca312fb76097b9d8e8464abc764cd7b",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby2.mlmodelc/model.mil",
+    "sha256": "3afd33132264d266f9198b609889c082a06679ce8462334d69588e751dddff81",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby2.mlmodelc/analytics/coremldata.bin",
+    "sha256": "cace79e4fdf1b07fa24827fcd1dae489bf29621eb597c92eec314c8339d3bbeb",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/mpiifacegaze-toby2.mlmodelc/weights/weight.bin",
+    "sha256": "325961d0cce97991bcaabb72af39717e197622d58c942cfe798c487d3df01cf1",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16.mlmodelc/coremldata.bin",
+    "sha256": "6265530c011f5af49ab05a904f776ffd280be378307f1a424bc5b9068f51deb8",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16.mlmodelc/metadata.json",
+    "sha256": "9c2c6803373b71805bec2230abe792ec1e38f2dab4d0a2dd39177306756174ce",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16.mlmodelc/model.mil",
+    "sha256": "848ce9bd99c6515b0dc10d1efd07d97092906caa2a7744ce3064294f1fcc6eb4",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16.mlmodelc/analytics/coremldata.bin",
+    "sha256": "ab075432503183491c851bd4496baa3cb04c7f7d091ad56dbbbaddc00c76a6b5",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16.mlmodelc/weights/weight.bin",
+    "sha256": "a591480dca171a95efeb7e36bbd5bf221219571253cd1ec0c373445096208345",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16-fp16.mlmodelc/coremldata.bin",
+    "sha256": "156aacb49a198922f3db276682f8ebe69ac9b3d47bb02f277e9dfb1af136b4d0",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16-fp16.mlmodelc/metadata.json",
+    "sha256": "d6310a9a5bb9f35c705d443a911450ee638c9c8399f5bf3fa18ef3d53805fd42",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16-fp16.mlmodelc/model.mil",
+    "sha256": "47378cef58580cfc3762af1a175d2ff95ab90e55556ed83d3ef9718c633d714a",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16-fp16.mlmodelc/analytics/coremldata.bin",
+    "sha256": "d332d45a711a52c90c519fb5d584be4422c2100a8dbd31ae3b059da243e4ae0e",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-b16-fp16.mlmodelc/weights/weight.bin",
+    "sha256": "c168a22fa26661ae5129879af2900d6974790505c1b370f1c4c94aea5fba4930",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby.mlmodelc/coremldata.bin",
+    "sha256": "0fb736692649fd52cae295498dc95dbc518650142540ac4c23483b25f718e876",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby.mlmodelc/metadata.json",
+    "sha256": "128fdf15f19d383b3f25176deff4ae6f713e049aa105f3cec308ff81e719218d",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby.mlmodelc/model.mil",
+    "sha256": "4315ce2bc0d7528825e2e758f466553bb54d7c1a738a6482ef5ebc37e78ff20e",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby.mlmodelc/analytics/coremldata.bin",
+    "sha256": "ae13b261349af63778f8b604594991c8ebccddb087347a40c1da2ff832aaa6aa",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby.mlmodelc/weights/weight.bin",
+    "sha256": "b4a97e4bbbd631628182470af62d73d99355a8b26f6019bc84e6399d033c0437",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby-fp16.mlmodelc/coremldata.bin",
+    "sha256": "2d82988da1341acc3b5284bde9bb90dd802f0404f6c4d6b2e891e2c474b438b6",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby-fp16.mlmodelc/metadata.json",
+    "sha256": "673b51fdce49165bb0bba2c049fd77dcd3e7a65a35e868a01899c1b4b9d7005b",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby-fp16.mlmodelc/model.mil",
+    "sha256": "47378cef58580cfc3762af1a175d2ff95ab90e55556ed83d3ef9718c633d714a",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby-fp16.mlmodelc/analytics/coremldata.bin",
+    "sha256": "6f927f2a76e85fd5a34f54f8bed42702d1261fd29ebcd3b2e552848403680828",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby-fp16.mlmodelc/weights/weight.bin",
+    "sha256": "262820531f21d64c7f03f51b3884686e535d92c241df7f4884d7145c815d0cd5",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5.mlmodelc/coremldata.bin",
+    "sha256": "47c4d30ecfc378e8eff2478d732a7139abc051853a503b811e1abdc9fc0f7364",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5.mlmodelc/metadata.json",
+    "sha256": "7e99267b4937f46d25431f9bade2445cc1a830824787db6e0ecf94e3776b4a9f",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5.mlmodelc/model.mil",
+    "sha256": "efc62126ec31a57bbf03d1fdddb0bc8ba15b0859a35dfe69c3bb8e94dd0dc9f9",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5.mlmodelc/analytics/coremldata.bin",
+    "sha256": "bb2bf97dbf0606f6f6ccf01dfc4840c219898970a18fa4259b5b8b9b81e86566",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5.mlmodelc/weights/weight.bin",
+    "sha256": "5fa1840ede8a1a8f71a66d06e36bcf6d7561f1ec84a277c272b752011e63dda7",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5-fp16.mlmodelc/coremldata.bin",
+    "sha256": "394a0aae89ec030e1b729630efb0563bbad877a1ef444d891d91c0968bf9a769",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5-fp16.mlmodelc/metadata.json",
+    "sha256": "009459e804cade4bc3a7622232c7822713a50edd15723d915f5bfff92a8e0f50",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5-fp16.mlmodelc/model.mil",
+    "sha256": "feff2b8ce32b4f81b2e1da0fe1111c2ed1d88d2cad67d99a04315fbcc7d14f24",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5-fp16.mlmodelc/analytics/coremldata.bin",
+    "sha256": "22ed97282a8ee1788827ff8793d8d4dc9d338aba1349824cff50f61ec514f8e6",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5-fp16.mlmodelc/weights/weight.bin",
+    "sha256": "0ee3fe41f0902e10e6c348325be1acee15723174fbd9b91c2ebcda5ec54349c1",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby5-alone.txt",
+    "sha256": "8a2de5a1f045566551a9d7491924a62de5705accc83eede53b90fbc7cf87716e",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby6-fp16.mlmodelc/coremldata.bin",
+    "sha256": "0e0c4569b3db9495575783f63c9d2dd96d1fa404ac8b134719281ae3a0813261",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby6-fp16.mlmodelc/metadata.json",
+    "sha256": "863ef08ac6ac217495b11dd64e45865513141ff66cd993b684277eeff644ece6",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby6-fp16.mlmodelc/model.mil",
+    "sha256": "5ff905bd9b89e341e744a3e95b02f7053d693d54afe4a4f266661d94a2c333ac",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby6-fp16.mlmodelc/analytics/coremldata.bin",
+    "sha256": "39aa535de178c995cfde543c86ca67313a25119c80591b51b2e867fd960eab47",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby6-fp16.mlmodelc/weights/weight.bin",
+    "sha256": "b914bf5c59a314e7bf73f39d81c23b6e430be0119370b2bc35cb766200abff46",
+    "personal_only": true
+  },
+  {
+    "path": "gaze/unigaze-toby6-alone.txt",
+    "sha256": "cf61a9cc2e7b09a54b0347df67c2b9c3f2e88db33a81797ad74e0d1c601f9377",
+    "personal_only": true
   }
 ]

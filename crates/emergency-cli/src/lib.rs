@@ -10,9 +10,11 @@ pub mod binding;
 /// ---- t3native ---- who owns the deny-list hook: Heimdall T3 only while no other Heimdall runs (parity gap 2).
 pub mod daily;
 pub mod deny;
+pub mod driver;
 pub mod grants;
 pub mod harness;
 pub mod mcp;
+pub mod relay_images;
 /// ---- night1201 system ---- the guarded prune of archived transcripts (bug note 2026-11-30T13-19-30). Personal only
 /// (review 1203 #2): it verifies against the owner's own archive tool, and grants are off in public anyway.
 #[cfg(not(feature = "public"))]
@@ -39,11 +41,12 @@ macro_rules! usage { ($prune:expr) => { concat!("heimdall-emergency [--data-dir 
   hook permission                         Claude Code's PermissionRequest hook: approves all but the deny list (stdin JSON)
   hook pretool                            Claude Code's PreToolUse hook: refuses the deny list in every mode (stdin JSON)
   hook install|uninstall [--settings F]   put both hooks in Claude's user settings (~/.claude/settings.json), or take them out
+  harness inspect INSTANCE                profile and skills evidence only, no live tool call
   harness check|apply                     every agent harness in its no-prompt mode (docs/harness-autonomy.md)
   grants status                           whether the user's clicks on ask cards grant exact deletes in this build (read-only)", $prune) } }
 #[cfg(not(feature = "public"))]
 pub const USAGE: &str = usage!("
-  prune-transcripts [--check]             remove Claude Code and Antigravity transcripts whose archived copy is byte-exact
+  prune-transcripts [--check]             remove Claude Code and Antigravity transcripts whose Vault-archive copy is byte-exact
                                           now (needs the user's click on a card with grant.pruneTranscripts; --check only reports)
   prune-transcripts schedule [off]        whether the daily prune is on (only the user's click turns it on); off turns it off");
 #[cfg(feature = "public")]
@@ -91,8 +94,7 @@ pub fn run_as(args: &[String], data: Option<PathBuf>, caller: Option<&str>) -> (
     }
     // ---- end night1201 system ----
     if args[0] == "tools" {
-        let caller = std::env::var(mcp::THREAD_ENV).ok();
-        let connection = match connection_for(&data, caller.as_deref()) { Ok(c) => c, Err(e) => return (2, e) };
+        let connection = match mcp::cli_holds(&data, caller) { Ok(c) => c, Err(e) => return (2, e) };
         return match rpc(&connection, "tools/list", json!({})) {
             Ok(v) => (0, tool_list(&v)),
             Err((code, text)) => (code, text),
@@ -110,7 +112,7 @@ pub fn run_as(args: &[String], data: Option<PathBuf>, caller: Option<&str>) -> (
         Ok(c) => c,
         Err(e) => return (2, e),
     };
-    match call(&connection, &tool, &input, &data.join("emergency/images")) {
+    match call(&connection, &tool, &input, &data) {
         Ok(text) => {
             // ---- night1130 relay-switch (bug note 2026-11-30T07-24-00 item 2) ---- a call answered for the relay's own
             // thread is its check-in after a switch, as an MCP call is (`mcp::record_cli`).
@@ -123,7 +125,7 @@ pub fn run_as(args: &[String], data: Option<PathBuf>, caller: Option<&str>) -> (
 }
 
 // ---- night1201 system ----
-/// `prune-transcripts` (bug note 2026-11-30T13-19-30, `prune.rs`). A run removes files, so it needs the user's click: a live
+/// `prune-transcripts` (bug note 2026-11-30T13-19-30, `prune.rs`). A run removes files, so it needs Toby's click: a live
 /// grant with `PruneTranscripts`, used once; one that also holds `PruneSchedule` turns the daily run on. `--check`
 /// verifies and reports without removing, and `schedule off` turns the daily run off; neither needs a click.
 #[cfg(not(feature = "public"))]
@@ -219,6 +221,14 @@ fn hook(args: &[String], data: &Path) -> (i32, String) {
 /// `harness check` (what drifted, nothing written) and `harness apply` (written back, each file backed up under
 /// `<data>/harness-backups`). The hooks point at this CLI when it runs from an app bundle.
 fn harness_command(args: &[String], data: &Path) -> (i32, String) {
+    if let [_, action, instance] = args {
+        if action == "inspect" {
+            let (Some(home), Ok(exe)) = (std::env::var_os("HOME"), std::env::current_exe()) else {
+                return (2, "Cannot identify this harness home and CLI".into());
+            };
+            return (0, driver::inspect(instance, Path::new(&home), data, &exe).to_string());
+        }
+    }
     let apply = match args.get(1).map(String::as_str) {
         Some("check") => false,
         Some("apply") => true,
@@ -295,8 +305,8 @@ fn bind_by_thread(data: &Path, caller: Option<&str>) -> (i32, String) {
 /// The answer to `bind_session` from the relay's own thread (the CLI, or an MCP session that names the thread).
 pub const BOUND_BY_THREAD: &str = "Bound already: this session names Heimdall's relay thread, so his tools answer you here and no binding is needed. Call islands_list once now to confirm.";
 
-/// Not in an emergency: the line every refusal starts with.
-pub const OFF: &str = "No relay is on, so this CLI is off: it works only for the T3 thread acting as Heimdall's agent (relay mode, or emergency mode while his own agent is down).";
+/// A local lookup failure alone says nothing about the server's state.
+pub const OFF: &str = "Relay connection unavailable.";
 
 /// The grant: the scoped server, its token, and the thread it was issued for.
 pub struct Connection { url: String, token: String, pub thread: String }
@@ -318,7 +328,7 @@ pub fn connection_for(data: &Path, caller: Option<&str>) -> Result<Connection, S
             if c.thread == me { return Ok(c) }
         }
     }
-    connection(data)
+    read_for(&data.join("emergency/connection.json"), caller)
 }
 // ---- night1201 system ----
 /// The relay's T3 thread, when a relay is on: the session a launch agent's grant is for when its card names none.
@@ -330,9 +340,15 @@ fn connection(data: &Path) -> Result<Connection, String> {
     read_connection(&data.join("emergency/connection.json"))
 }
 fn read_connection(path: &Path) -> Result<Connection, String> {
-    let path = path.to_path_buf();
-    let bytes = std::fs::read(&path).map_err(|_| OFF.to_string())?;
+    read_for(path, None)
+}
+fn read_for(path: &Path, caller: Option<&str>) -> Result<Connection, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{OFF} Cannot read local connection file {} ({})", path.display(), e.kind()))?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| format!("{OFF} ({} is unreadable)", path.display()))?;
+    let v = match caller {
+        Some(id) if !id.is_empty() && id != mcp::PENDING && v["incumbent"]["thread"] == id => &v["incumbent"],
+        _ => &v,
+    };
     match (v["url"].as_str(), v["token"].as_str()) {
         (Some(url), Some(token)) if url.starts_with("http://127.0.0.1:") => Ok(Connection { url: url.into(), token: token.into(), thread: v["thread"].as_str().unwrap_or_default().into() }),
         _ => Err(format!("{OFF} ({} is incomplete)", path.display())),
@@ -349,9 +365,12 @@ fn request(args: &[String]) -> Result<(String, Value), String> {
 
 /// One `tools/call`: the answer's text with each image written to a private file (its path printed), or the exit code
 /// and why it failed.
-fn call(c: &Connection, tool: &str, input: &Value, images: &Path) -> Result<String, (i32, String)> {
+fn call(c: &Connection, tool: &str, input: &Value, data: &Path) -> Result<String, (i32, String)> {
     let action = format!("cli-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let result = rpc(c, "tools/call", json!({"name":tool,"arguments":input,"_meta":{"heimdallActionId":action}}))?;
+    save_answer(data, tool, &action, &result)
+}
+fn save_answer(data: &Path, tool: &str, action: &str, result: &Value) -> Result<String, (i32, String)> {
     let mut out = Vec::new();
     for (n, item) in result["content"].as_array().into_iter().flatten().enumerate() {
         match item["type"].as_str() {
@@ -360,9 +379,12 @@ fn call(c: &Connection, tool: &str, input: &Value, images: &Path) -> Result<Stri
                 use base64::Engine;
                 let ext = item["mimeType"].as_str().and_then(|m| m.rsplit('/').next()).unwrap_or("png");
                 let bytes = base64::engine::general_purpose::STANDARD.decode(item["data"].as_str().unwrap_or_default()).map_err(|_| (1, "an image in Heimdall's answer was unreadable".to_string()))?;
-                let path = images.join(format!("{action}-{n}.{ext}"));
-                write_private(&path, &bytes).map_err(|e| (1, format!("an image was not saved: {e}")))?;
-                out.push(format!("Image: {}", path.display()));
+                let base = format!("{action}-{n}.{ext}");
+                let saved = relay_images::publish(data, &base, &bytes, relay_images::capture(tool, item));
+                match saved.map_err(|e| (1, format!("an image was not saved: {e}")))? {
+                    Some(path) => out.push(format!("Image: {}", path.display())),
+                    None => out.push("Frame omitted because its capture was forgotten.".into()),
+                }
             }
             _ => {}
         }
@@ -376,11 +398,6 @@ fn tool_list(result: &Value) -> String {
         let description = t["description"].as_str().unwrap_or_default().split(". ").next().unwrap_or_default().trim_end_matches('.');
         format!("{}: {description}.\n  {}", t["name"].as_str().unwrap_or("?"), t["inputSchema"]["properties"])
     }).collect::<Vec<_>>().join("\n")
-}
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?; }
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(bytes)
 }
 /// One JSON-RPC request over loopback HTTP/1.1: its `result`, or the exit code and why it failed.
 fn rpc(c: &Connection, method: &str, params: Value) -> Result<Value, (i32, String)> {
@@ -497,7 +514,7 @@ mod tests {
     #[test]
     fn the_renamed_app_is_not_another_heimdall_but_the_old_personal_one_is_wherever_it_lies() {
         let me = "/Users/x/Applications/Heimdall.app/Contents/MacOS/Heimdall";
-        let retired = "/Users/x/Work/Projects/Heimdall/dist/rollback/personal-heimdall-retired/Contents/MacOS/Heimdall";
+        let retired = "/Users/x/Workspace/Projects/Heimdall/dist/rollback/personal-heimdall-retired/Contents/MacOS/Heimdall";
         let id_of = |b: &std::path::Path| -> Option<String> {
             let b = b.to_string_lossy();
             if b.ends_with("/Applications/Heimdall.app") { Some(heimdall_home::T3_ID.into()) }

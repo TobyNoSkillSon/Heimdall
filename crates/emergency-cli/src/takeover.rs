@@ -1,4 +1,4 @@
-//! ---- t3native ---- Heimdall T3 as an update of the installed Heimdall ("I want everything to be
+//! ---- t3native ---- Heimdall T3 as an update of the installed Heimdall (Toby, 21 Nov 17:14: "I want everything to be
 //! copied over. I just want to treat it as an update, I don't want anything to change.").
 //!
 //! The switchover (`scripts/switchover_to_t3.sh`) writes `<data>/switchover.json` into Heimdall T3's folder after it has

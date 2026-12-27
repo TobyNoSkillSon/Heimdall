@@ -86,16 +86,16 @@ pub(super) fn validate_message(text: &str) -> Result<()> {
     if text.trim().is_empty() || text.len()>1024*1024 {return Err(WindowActionRejected("Empty or oversized message".into()).into());}
     Ok(())
 }
-/// The user's typed message as the Agent window's bubble, before any database or relay work (bug note 2026-11-01T00-20-27:
+/// Toby's typed message as the Agent window's bubble, before any database or relay work (bug note 2026-11-01T00-20-27:
 /// with the archive held, Enter to bubble took seconds). The same ID throughout, so each state replaces the last; the
 /// session's copy of his words replaces it in turn (`ui::agent_view`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Echo {
-    /// On its way: "the user · queued".
+    /// On its way: "Toby · queued".
     Pending,
-    /// Handed to the agent: "the user".
+    /// Handed to the agent: "Toby".
     Sent,
-    /// Refused: "the user · not sent".
+    /// Refused: "Toby · not sent".
     Failed,
 }
 pub(super) fn typed_echo(id: &str, text: &str, state: Echo) -> ui::UiUpdate {
@@ -114,7 +114,7 @@ pub(super) async fn typed_delivery<T>(tools:&Arc<Tools>,text:&str,his_words:bool
     // His message arrived: speech stops, the ring, a short ack (bridge/typed_arrival.rs).
     tools.typed_arrived(text);
     // His typed words may change who Heimdall listens to (pipeline/listen_to.rs): known before the run can act.
-    if his_words { tools.speech_policy.owner_woke(text,at); }
+    if his_words { tools.speech_policy.toby_woke(text,at); }
     let result=delivery.await?;
     tools.typed_context(text,through,at)?;
     Ok(result)
@@ -134,15 +134,16 @@ pub(super) async fn send_typed_message(
         result => result,
     }
 }
-/// A drop onto the notch alone: typed like the user's own message (the Agent window and the island's conversation show it
-/// as his), with its images.
+/// A drop onto the notch alone: typed like Toby's own message (the Agent window and the island's conversation show it
+/// as his), with its images. `key`: a phone attachment turn's delivery id, else a new one.
 pub(super) async fn send_dropped(
     b: &mut agent::Bridge<RecordedAdapter>,
     text: &str,
     images: &[Attachment],
     permit: Option<agent::delivery::DeliveryPermit>,
+    key: Option<&str>,
 ) -> Result<Option<String>> {
-    match b.send_text_with_images(None, &format!("[Heimdall typed message]\n{text}"), images, false, permit).await {
+    match b.send_text_with_images(key, &format!("[Heimdall typed message]\n{text}"), images, false, permit).await {
         Err(e) if e.downcast_ref::<agent::harness::EngineUnavailable>().is_some() => Ok(None),
         result => result,
     }
@@ -157,7 +158,7 @@ pub(super) async fn drain_ready(b: &mut agent::Bridge<RecordedAdapter>, tools:&T
         // ---- phone endpoint: the phone turn's delivery reached, and its run done (remote.rs) ----
         crate::remote::agent_event(&event,matches!(&event,Event::Complete {query:true,..}) && !b.turn_running());
         if let Event::Complete {query:true,..}=&event {tools.agent_working(false)?;tools.replies.lock().unwrap().settled();}
-        // speech-policy (night 3): only the last completion of a settled run ends the user's address; a turn his name-wake
+        // speech-policy (night 3): only the last completion of a settled run ends Toby's address; a turn his name-wake
         // restarted (night pass H2) is still running when the aborted turn's completions arrive.
         if matches!(&event,Event::Complete {query:true,..}) && !b.turn_running() {tools.speech_policy.run_settled();}
     }

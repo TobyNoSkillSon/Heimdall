@@ -160,6 +160,7 @@ impl Launcher for Native {
         let mut c = std::process::Command::new(&self.exe);
         c.args(helper_args(std::process::id())).stdin(std::process::Stdio::null());
         match &self.dir { Some(d) => { c.env("FLOATING_ISLANDS_DIR", d); } None => { c.env_remove("FLOATING_ISLANDS_DIR"); } }
+        c.env("FLOATING_ISLANDS_PANEL_ROOT",heimdall_home::data_dir().join("panels"));
         c.env(WEB_ROOTS_ENV, web_roots(&heimdall_home::home_dir()));
         c.env(READ_ROOT_ENV, read_root(&heimdall_home::home_dir()));
         let child = c.spawn().with_context(|| format!("launch {}", self.exe.display()))?;
@@ -200,8 +201,8 @@ mod tests {
     #[test]
     fn the_helper_trusts_the_report_folders_for_remote_media() {
         assert_eq!(WEB_ROOTS_ENV, "FLOATING_ISLANDS_WEB_ROOTS");
-        assert_eq!(web_roots(std::path::Path::new("/Users/x/Work")), "/Users/x/Work/Reports:/Users/x/Work/Assistant/Research:/Users/x/Work/Assistant/Plans");
-        assert!(!web_roots(std::path::Path::new("/Users/x/Work")).split(':').any(|p| p == "/Users/x/Work"));
+        assert_eq!(web_roots(std::path::Path::new("/Users/x/Workspace")), "/Users/x/Workspace/Reports:/Users/x/Workspace/Assistant/Research:/Users/x/Workspace/Assistant/Plans");
+        assert!(!web_roots(std::path::Path::new("/Users/x/Workspace")).split(':').any(|p| p == "/Users/x/Workspace"));
         assert_eq!(web_roots(std::path::Path::new("Vault")), "");
         assert_eq!(web_roots(std::path::Path::new("/")), "");
     }
@@ -210,7 +211,7 @@ mod tests {
     #[test]
     fn the_helper_lets_vault_pages_read_the_vault() {
         assert_eq!(READ_ROOT_ENV, "FLOATING_ISLANDS_READ_ROOT");
-        assert_eq!(read_root(std::path::Path::new("/Users/x/Vault")), "/Users/x/Vault");
+        assert_eq!(read_root(std::path::Path::new("/Users/x/Workspace")), "/Users/x/Workspace");
         assert_eq!(read_root(std::path::Path::new("/")), "");
         assert_eq!(read_root(std::path::Path::new("Vault")), "");
     }

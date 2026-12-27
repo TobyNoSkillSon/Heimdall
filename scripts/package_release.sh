@@ -50,10 +50,17 @@ zipinfo -1 "$STAGE/$ZIP" | awk '
 (cd "$STAGE" && shasum -a 256 "$ZIP") > "$STAGE/SHA256SUMS"
 "$SIGNER" sign --key "$KEY" "$STAGE/SHA256SUMS"
 "$SIGNER" verify "$STAGE/SHA256SUMS" "$STAGE/SHA256SUMS.sig"
+if plist SUPublicEDKey >/dev/null 2>&1 || [[ -d "$APP/Contents/Frameworks/Sparkle.framework" ]]; then
+  plist SUPublicEDKey > "$STAGE/sparkle.pub"
+  "$SIGNER" sign --key "$KEY" "$STAGE/$ZIP"
+  "$SIGNER" verify --pub "$STAGE/sparkle.pub" "$STAGE/$ZIP" "$STAGE/$ZIP.sig"
+  python3 scripts/sparkle_package.py feed "$APP" "$STAGE/$ZIP"
+fi
 SHA="$(cut -d' ' -f1 "$STAGE/SHA256SUMS")"
 mkdir -p "$(dirname "$OUT")"
 mkdir "$OUT"
 mv "$STAGE/$ZIP" "$STAGE/SHA256SUMS" "$STAGE/SHA256SUMS.sig" "$OUT/"
+if [[ -f "$STAGE/appcast.xml" ]]; then mv "$STAGE/appcast.xml" "$OUT/"; fi
 echo "Packaged locally (not published or installed): $OUT"
 echo "Release tag: v$VERSION; assets: $ZIP, SHA256SUMS, SHA256SUMS.sig"
 echo "Cask lines: version \"$VERSION\" and sha256 \"$SHA\""

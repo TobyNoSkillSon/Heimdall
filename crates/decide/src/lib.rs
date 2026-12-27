@@ -7,7 +7,7 @@ pub mod send;
 // Personalise (26 Oct): the assistant's and the user's names in the decider's context and the wake spotter.
 pub mod names;
 pub mod send_v3;
-/// "write …": his line put at the caret.
+/// "write …": his line put at the caret (Toby, 16 Nov).
 pub mod write;
 /// Decider V5's suggest yes/no on every line (29 Oct).
 pub mod suggest;
@@ -15,6 +15,8 @@ pub mod suggest;
 pub mod tabs;
 /// Decider V5's precision (16-bit, 8-bit, 4-bit): the setting, folders, sizes and the missing-folder fallback.
 pub mod precision;
+/// Runtime-selected external decider packages and first-party V8/V9 built-in adapters (`heimdall-engines` v1).
+pub mod engine;
 // Shared with speak; its command-buffer helpers serve speak's own Metal encoders.
 #[allow(dead_code)]
 #[path = "../../speak/src/gpu_recovery.rs"]
@@ -65,7 +67,7 @@ pub const MAX_AUDIO: usize = 30 * SAMPLE_RATE as usize;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", content = "speaker", rename_all = "snake_case")]
 pub enum Role {
-    Owner,
+    Toby,
     Other(String),
     Agent,
 }
@@ -126,7 +128,7 @@ pub enum DecisionMedia {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "question", content = "candidates", rename_all = "snake_case")]
 pub enum Question {
-    /// One command-specific question at the trigger: did the user, right now, ask for this command?
+    /// One command-specific question at the trigger: did Toby, right now, ask for this command?
     CommandCheck(crate::CommandSelection),
     /// Archived records only: the question kinds the 600M deciders were asked (send_now, command_intent,
     /// command_selection, fixed_command, pick_candidate, reply_line, barge_in). Decider V5 never learned them and the
@@ -344,7 +346,7 @@ impl DecisionInput {
         let n = names::current();
         let label = |role: &Role| -> String {
             match role {
-                Role::Owner => n.label(names::USER_LABEL).into_owned(),
+                Role::Toby => n.label(names::USER_LABEL).into_owned(),
                 Role::Agent => n.label(names::ASSISTANT_LABEL).into_owned(),
                 Role::Other(speaker) => n.label(speaker).into_owned(),
             }
@@ -445,11 +447,64 @@ pub trait Decider {
     fn decide(&mut self, input: &DecisionInput) -> Result<Decision>;
 }
 pub struct LocalDecider {
-    d1: D1,
-    archive: TrainingArchive,
+    d1: Option<D1>,
+    archive: Option<TrainingArchive>,
+    archive_sink: Option<ArchiveSink>,
+    fallback_loader: Option<std::sync::Arc<dyn Fn() -> Result<LocalDecider> + Send + Sync>>,
+    external: std::sync::Arc<dyn engine::ExternalTransport>,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    last_send_request: Option<send::Fitted>,
+    last_output: Option<serde_json::Value>,
+    last_runtime: Option<String>,
 }
 impl LocalDecider {
-    pub fn set_archive_sink(&mut self, sink: ArchiveSink) { self.archive.set_sink(sink); }
+    pub fn set_archive_sink(&mut self, sink: ArchiveSink) {
+        if let Some(archive) = self.archive.as_mut() {
+            archive.set_sink(sink);
+        } else {
+            self.archive_sink = Some(sink);
+        }
+    }
+    /// Sets a shutdown/cancellation flag checked by external decider requests (including command checks).
+    pub fn set_cancel_flag(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.stop = Some(stop);
+    }
+    /// Whether an in-process native MLX decider instance is currently loaded in memory.
+    pub fn has_native(&self) -> bool {
+        self.d1.is_some()
+    }
+    /// Whether the loaded native decider is running on the GPU (`Some(false)` means CPU fallback).
+    pub fn on_gpu(&self) -> Option<bool> {
+        self.d1.as_ref().map(D1::on_gpu)
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn native(&self) -> Option<&D1> {
+        self.d1.as_ref()
+    }
+    /// Lightweight external-active decider that avoids loading the heavyweight native MLX engine
+    /// unless an external call fails or returns invalid output (never on cancel).
+    pub fn external_with_fallback(
+        fallback: std::sync::Arc<dyn Fn() -> Result<LocalDecider> + Send + Sync>,
+    ) -> Self {
+        Self::external_with_transport(engine::host_transport(), fallback)
+    }
+    /// Same as [`Self::external_with_fallback`] with an explicit external transport (for deterministic tests).
+    pub fn external_with_transport(
+        external: std::sync::Arc<dyn engine::ExternalTransport>,
+        fallback: std::sync::Arc<dyn Fn() -> Result<LocalDecider> + Send + Sync>,
+    ) -> Self {
+        Self {
+            d1: None,
+            archive: None,
+            archive_sink: None,
+            fallback_loader: Some(fallback),
+            external,
+            stop: None,
+            last_send_request: None,
+            last_output: None,
+            last_runtime: None,
+        }
+    }
     /// The 16-bit checkpoint (`d1::DEFAULT_MODEL`, Decider V6): parity tests and the replay tools. The app loads its
     /// chosen version and precision (`load_pick`).
     pub fn load(models: impl AsRef<Path>, archive: impl AsRef<Path>) -> Result<Self> {
@@ -457,41 +512,249 @@ impl LocalDecider {
     }
     /// One decider folder (`precision::Pick`, as given: the caller resolves a missing one, `precision::resolve`).
     pub fn load_pick(models: impl AsRef<Path>, archive: impl AsRef<Path>, pick: precision::Pick) -> Result<Self> {
+        if matches!(pick.model, precision::DeciderModel::V11 | precision::DeciderModel::V13) {
+            anyhow::ensure!(precision::present(models.as_ref(), pick), "{} runtime unavailable", pick.model.label());
+        }
         Self::load_folder(models.as_ref(), Path::new(pick.folder()), archive.as_ref())
     }
     fn load_folder(m: &Path, folder: &Path, archive: &Path) -> Result<Self> {
         let library = std::env::var_os("HEIMDALL_D1_LIBRARY").map(std::path::PathBuf::from).unwrap_or_else(||m.join(d1::DEFAULT_LIBRARY));
-        Ok(Self { d1:D1::load(library, m.join(folder))?, archive:TrainingArchive::open(archive)? })
+        Ok(Self {
+            d1: Some(D1::load(library, m.join(folder))?),
+            archive: Some(TrainingArchive::open(archive)?),
+            archive_sink: None,
+            fallback_loader: None,
+            external: engine::host_transport(),
+            stop: None,
+            last_send_request: None,
+            last_output: None,
+            last_runtime: None,
+        })
     }
-    pub fn last_send_request(&self)->Option<&send::Fitted>{self.d1.last_send_request.as_ref()}
+    fn ensure_native(&mut self) -> Result<&mut D1> {
+        if self.d1.is_none() {
+            let loader = self
+                .fallback_loader
+                .as_ref()
+                .context("native decider is not loaded")?
+                .clone();
+            let mut loaded = loader()?;
+            self.d1 = loaded.d1.take();
+            if self.archive.is_none() {
+                if let Some(mut archive) = loaded.archive.take() {
+                    if let Some(sink) = self.archive_sink.take() {
+                        archive.set_sink(sink);
+                    }
+                    self.archive = Some(archive);
+                }
+            }
+        }
+        self.d1.as_mut().context("native decider is not loaded")
+    }
+    fn record_archive(
+        &mut self,
+        input: &DecisionInput,
+        decision: Option<&Decision>,
+        error: Option<&str>,
+        model_outputs: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        if let Some(archive) = self.archive.as_mut() {
+            archive.append_with_outputs(input, decision, error, model_outputs)
+        } else if let Some(sink) = self.archive_sink.as_mut() {
+            sink(input, decision, error, model_outputs)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn last_send_request(&self) -> Option<&send::Fitted> {
+        self.last_send_request
+            .as_ref()
+            .or_else(|| self.d1.as_ref().and_then(|d| d.last_send_request.as_ref()))
+    }
     // [night1208-ui] Decider V9 warm-up (bug note 2026-12-07T14-58-30).
     /// One throwaway send decision on a long made-up conversation (`warm_up_conversation`), so the GPU's graph and
     /// kernel setup is paid at load rather than by the first real decision (V9 mmBERT: 1,294 ms first, 45-47 ms after,
     /// 7 Dec 2026). Called right after a load, before the archive sink is set: nothing is archived, and the request it
     /// leaves behind is cleared, so the first real decision reads as if it were the first.
     pub fn warm_up(&mut self) -> Result<std::time::Duration> {
+        if self.external.is_active() && self.d1.is_none() {
+            return Ok(std::time::Duration::ZERO);
+        }
         let started = std::time::Instant::now();
-        let out = self.d1.send_decision(&warm_up_conversation().snapshot()).map(|_| ());
-        self.d1.last_send_request = None;
-        self.d1.last_output = None;
+        let out = {
+            let d1 = self.ensure_native()?;
+            let out = d1.send_decision(&warm_up_conversation().snapshot()).map(|_| ());
+            d1.last_send_request = None;
+            d1.last_output = None;
+            out
+        };
+        self.last_send_request = None;
+        self.last_output = None;
         out.map(|_| started.elapsed())
     }
     pub fn send_decision(&mut self, snapshot:&send::Snapshot) -> Result<(send::Fitted,send::Prediction)> {
-        self.d1.send_decision(snapshot)
+        self.send_decision_interruptible(snapshot, &std::sync::atomic::AtomicUsize::new(0))
     }
     pub fn send_decision_interruptible(&mut self,snapshot:&send::Snapshot,urgent:&std::sync::atomic::AtomicUsize)->Result<(send::Fitted,send::Prediction)> {
-        self.d1.send_decision_interruptible(snapshot,urgent)
+        if self.external.is_active() {
+            let fitted = engine::fit_send_request(snapshot, &names::current());
+            self.last_send_request = Some(fitted.clone());
+            let timeout = engine::timeout_for(snapshot.token_bound());
+            let stop = self.stop.clone();
+            let cancelled = || {
+                urgent.load(std::sync::atomic::Ordering::Acquire) > 0
+                    || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+            };
+            match engine::execute_external(
+                self.external.as_ref(),
+                engine::TASK_SEND,
+                fitted.request.clone(),
+                &send_v3::PLAIN,
+                timeout,
+                &cancelled,
+                engine::parse_send_result,
+            ) {
+                engine::ExternalOutcome::Answered { value, engine_id, .. } => {
+                    self.last_runtime = Some(format!("engine:{engine_id}"));
+                    return Ok((fitted, value));
+                }
+                engine::ExternalOutcome::Cancelled => {
+                    anyhow::bail!("send preempted; transcript retained");
+                }
+                engine::ExternalOutcome::Fallback(ext_err) => {
+                    self.last_send_request = None;
+                    let (out, req) = {
+                        let d1 = self.ensure_native().map_err(|legacy_err| {
+                            anyhow::anyhow!(
+                                "external decider failed ({ext_err:#}); legacy fallback unavailable ({legacy_err:#})"
+                            )
+                        })?;
+                        let out = d1.send_decision_interruptible(snapshot, urgent)?;
+                        (out, d1.last_send_request.clone())
+                    };
+                    self.last_send_request = req;
+                    self.last_runtime = None;
+                    return Ok(out);
+                }
+            }
+        }
+        self.last_send_request = None;
+        let (out, req) = {
+            let d1 = self.ensure_native()?;
+            let out = d1.send_decision_interruptible(snapshot, urgent)?;
+            (out, d1.last_send_request.clone())
+        };
+        self.last_send_request = req;
+        self.last_runtime = None;
+        Ok(out)
     }
     /// The `tab_switch` question over these open tabs (`tabs`), asked only of a decider that reads tabs.
     pub fn tab_decision_interruptible(&mut self,snapshot:&send::Snapshot,list:&tabs::TabList,urgent:&std::sync::atomic::AtomicUsize)->Result<(send::Fitted,tabs::TabAnswer)> {
-        self.d1.tab_decision_interruptible(snapshot,list,urgent)
+        if self.external.is_active() {
+            let offered = list.offered().len();
+            let fitted = engine::fit_tab_request(snapshot, list, &names::current())?;
+            let timeout = engine::timeout_for(snapshot.token_bound());
+            let stop = self.stop.clone();
+            let cancelled = || {
+                urgent.load(std::sync::atomic::Ordering::Acquire) > 0
+                    || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+            };
+            let keys: Vec<String> = std::iter::once("none".to_owned())
+                .chain((1..=offered).map(|i| format!("tab_{i}")))
+                .collect();
+            let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            match engine::execute_external(
+                self.external.as_ref(),
+                engine::TASK_TAB_SWITCH,
+                fitted.request.clone(),
+                &key_refs,
+                timeout,
+                &cancelled,
+                |v, _, _| engine::parse_tab_result(v, offered),
+            ) {
+                engine::ExternalOutcome::Answered { value, engine_id, .. } => {
+                    self.last_runtime = Some(format!("engine:{engine_id}"));
+                    return Ok((fitted, value));
+                }
+                engine::ExternalOutcome::Cancelled => {
+                    anyhow::bail!("tab switch preempted");
+                }
+                engine::ExternalOutcome::Fallback(ext_err) => {
+                    let out = {
+                        let d1 = self.ensure_native().map_err(|legacy_err| {
+                            anyhow::anyhow!(
+                                "external decider failed ({ext_err:#}); legacy fallback unavailable ({legacy_err:#})"
+                            )
+                        })?;
+                        d1.tab_decision_interruptible(snapshot, list, urgent)?
+                    };
+                    self.last_runtime = None;
+                    return Ok(out);
+                }
+            }
+        }
+        let out = {
+            let d1 = self.ensure_native()?;
+            d1.tab_decision_interruptible(snapshot, list, urgent)?
+        };
+        self.last_runtime = None;
+        Ok(out)
     }
     /// Decider V5's suggest question (`suggest`).
     pub fn suggest_decision_interruptible(&mut self,snapshot:&send::Snapshot,urgent:&std::sync::atomic::AtomicUsize)->Result<(send::Fitted,suggest::Suggestion)> {
-        self.d1.suggest_decision_interruptible(snapshot,urgent)
+        if self.external.is_active() {
+            let fitted = engine::fit_suggest_request(snapshot, &names::current());
+            let timeout = engine::timeout_for(snapshot.token_bound());
+            let stop = self.stop.clone();
+            let cancelled = || {
+                urgent.load(std::sync::atomic::Ordering::Acquire) > 0
+                    || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+            };
+            match engine::execute_external(
+                self.external.as_ref(),
+                engine::TASK_SUGGEST,
+                fitted.request.clone(),
+                &["no", "yes"],
+                timeout,
+                &cancelled,
+                engine::parse_suggest_result,
+            ) {
+                engine::ExternalOutcome::Answered { value, engine_id, .. } => {
+                    self.last_runtime = Some(format!("engine:{engine_id}"));
+                    return Ok((fitted, value));
+                }
+                engine::ExternalOutcome::Cancelled => {
+                    anyhow::bail!("suggest preempted");
+                }
+                engine::ExternalOutcome::Fallback(ext_err) => {
+                    let out = {
+                        let d1 = self.ensure_native().map_err(|legacy_err| {
+                            anyhow::anyhow!(
+                                "external decider failed ({ext_err:#}); legacy fallback unavailable ({legacy_err:#})"
+                            )
+                        })?;
+                        d1.suggest_decision_interruptible(snapshot, urgent)?
+                    };
+                    self.last_runtime = None;
+                    return Ok(out);
+                }
+            }
+        }
+        let out = {
+            let d1 = self.ensure_native()?;
+            d1.suggest_decision_interruptible(snapshot, urgent)?
+        };
+        self.last_runtime = None;
+        Ok(out)
     }
     pub fn command_runtime(&self) -> &str {
-        self.d1.version()
+        if let Some(r) = self.last_runtime.as_deref() {
+            return r;
+        }
+        if let Some(d1) = self.d1.as_ref() {
+            return d1.version();
+        }
+        "external-decider"
     }
     /// Command-only calls do not alter the rolling send conversation.
     pub fn command_decision(
@@ -510,11 +773,73 @@ impl LocalDecider {
     ) -> CommandDecision {
         command_chain_at(candidate, input, stage, |next| self.command_answer(next))
     }
+    fn answer_internal(&mut self, input: &DecisionInput) -> Result<(Vec<Answer>, u64)> {
+        self.last_output = None;
+        if self.external.is_active() {
+            if let [Question::CommandCheck(command)] = input.questions.as_slice() {
+                let request_data = engine::fit_command_request(input, *command, &names::current())?;
+                let timeout = engine::timeout_for(input.token_bound());
+                let stop = self.stop.clone();
+                let cancelled = || {
+                    stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+                };
+                let keys = CommandIntent::ALL.map(CommandIntent::key);
+                match engine::execute_external(
+                    self.external.as_ref(),
+                    engine::TASK_COMMAND_CHECK,
+                    request_data.clone(),
+                    &keys,
+                    timeout,
+                    &cancelled,
+                    |v, _, _| engine::parse_command_result(v),
+                ) {
+                    engine::ExternalOutcome::Answered { value, raw, chunks, engine_id } => {
+                        self.last_runtime = Some(format!("engine:{engine_id}"));
+                        self.last_output = Some(serde_json::json!({
+                            "backend": "external",
+                            "engine": engine_id,
+                            "task": engine::TASK_COMMAND_CHECK,
+                            "chunks": chunks,
+                            "heimdall_request": request_data,
+                            "result": raw,
+                        }));
+                        return Ok(value);
+                    }
+                    engine::ExternalOutcome::Cancelled => {
+                        anyhow::bail!("command preempted");
+                    }
+                    engine::ExternalOutcome::Fallback(ext_err) => {
+                        let (res, out) = {
+                            let d1 = self.ensure_native().map_err(|legacy_err| {
+                                anyhow::anyhow!(
+                                    "external decider failed ({ext_err:#}); legacy fallback unavailable ({legacy_err:#})"
+                                )
+                            })?;
+                            let res = d1.answer(input);
+                            (res, d1.last_output.clone())
+                        };
+                        self.last_output = out;
+                        self.last_runtime = None;
+                        return res;
+                    }
+                }
+            }
+        }
+        let (res, out) = {
+            let d1 = self.ensure_native()?;
+            let res = d1.answer(input);
+            (res, d1.last_output.clone())
+        };
+        self.last_output = out;
+        self.last_runtime = None;
+        res
+    }
     /// The command check, with raw evidence and no send side effects.
     pub fn command_answer(
         &mut self,
         input: &DecisionInput,
     ) -> (Result<(Vec<Answer>, u64)>, Option<serde_json::Value>) {
+        self.last_output = None;
         let result = (|| {
             ensure!(
                 matches!(input.media, DecisionMedia::Text),
@@ -524,9 +849,9 @@ impl LocalDecider {
                 matches!(input.questions.as_slice(), [Question::CommandCheck(_)]),
                 "not a command check"
             );
-            self.d1.answer(input)
+            self.answer_internal(input)
         })();
-        (result, self.d1.last_output.clone())
+        (result, self.last_output.clone())
     }
 }
 /// [night1208-ui] The warm-up's conversation: about as long as a live V9 request (it reads up to `send::WINDOW_V9`
@@ -534,7 +859,7 @@ impl LocalDecider {
 pub fn warm_up_conversation() -> send::Conversation {
     let mut c = send::Conversation::default();
     for i in 0..400 {
-        c.append(if i % 2 == 0 { "User" } else { "Morgan" }, &format!("line {i} about the weekend plans and the train times"), true);
+        c.append(if i % 2 == 0 { "User" } else { "Foster" }, &format!("line {i} about the weekend plans and the train times"), true);
     }
     c.sent(c.snapshot().through);
     c.append("User", "Okay.", true);
@@ -543,34 +868,47 @@ pub fn warm_up_conversation() -> send::Conversation {
 impl Decider for LocalDecider {
     fn decide(&mut self, input: &DecisionInput) -> Result<Decision> {
         input.validate()?;
-        self.d1.last_output=None;
-        let all=Instant::now();
-        let result=(|| {
-            let start=Instant::now();
-            let (answers,input_tokens)=self.d1.answer(input)?;
-            Ok(Decision {utterance_id:input.current.id.clone(),addressed_probability:0.,answers,input_tokens,
-                addressedness_advisory:true,addressed_error:None,addressed_skip_reason:Some("removed".into()),
-                raw_send_probability:None,runtime:self.d1.version().into(),
-                latency:Latency {addressed_ms:0.,decisions_ms:start.elapsed().as_secs_f64()*1000.,archive_ms:0.,total_ms:0.}})
+        self.last_output = None;
+        let all = Instant::now();
+        let result = (|| {
+            let start = Instant::now();
+            let (answers, input_tokens) = self.answer_internal(input)?;
+            let runtime = self.command_runtime().to_owned();
+            Ok(Decision {
+                utterance_id: input.current.id.clone(),
+                addressed_probability: 0.,
+                answers,
+                input_tokens,
+                addressedness_advisory: true,
+                addressed_error: None,
+                addressed_skip_reason: Some("removed".into()),
+                raw_send_probability: None,
+                runtime,
+                latency: Latency {
+                    addressed_ms: 0.,
+                    decisions_ms: start.elapsed().as_secs_f64() * 1000.,
+                    archive_ms: 0.,
+                    total_ms: 0.,
+                },
+            })
         })();
-        let model_outputs=serde_json::json!({"d1_output":self.d1.last_output});
+        let model_outputs = serde_json::json!({"d1_output": self.last_output});
         match result {
             Ok(mut decision) => {
                 let start = Instant::now();
-                self.archive
-                    .append_with_outputs(
-                        input,
-                        Some(&decision),
-                        None,
-                        Some(&model_outputs),
-                    )
-                    .context("archive decision")?;
+                self.record_archive(
+                    input,
+                    Some(&decision),
+                    None,
+                    Some(&model_outputs),
+                )
+                .context("archive decision")?;
                 decision.latency.archive_ms = start.elapsed().as_secs_f64() * 1000.;
                 decision.latency.total_ms = all.elapsed().as_secs_f64() * 1000.;
                 Ok(decision)
             }
             Err(e) => {
-                self.archive.append_with_outputs(
+                self.record_archive(
                     input,
                     None,
                     Some(&format!("{e:#}")),
@@ -581,13 +919,13 @@ impl Decider for LocalDecider {
         }
     }
 }
-/// A command check on `text`, the user's microphone line, with the agent state `agent` (tests).
+/// A command check on `text`, Toby's microphone line, with the agent state `agent` (tests).
 #[cfg(test)]
 pub(crate) fn check_input(id: &str, text: &str, agent: &str) -> DecisionInput {
     DecisionInput {
         source: DecisionSource::Microphone,
         is_final: true,
-        current: Turn { id: id.into(), role: Role::Owner, transcript: text.into(), audio: AudioClip::default() },
+        current: Turn { id: id.into(), role: Role::Toby, transcript: text.into(), audio: AudioClip::default() },
         context: vec![],
         pending_transcript: String::new(),
         agent_state: agent.into(),
@@ -651,7 +989,7 @@ mod input_bound_tests {
         let yes: Answer = serde_json::from_str(r#"{"question":"command_intent","intent":"yes","probabilities":{"yes":0.9,"false_alarm":0.05,"unsure":0.05}}"#).unwrap();
         assert!(matches!(yes, Answer::CommandIntent { intent: CommandIntent::Yes, .. }));
         // A whole archived input from before (25 Oct shape: barge-in question, legacy audio tag) parses, and is refused.
-        let old = r#"{"source":"microphone","is_final":false,"current":{"id":"u1","role":{"role":"owner"},"transcript":"wait stop","audio":{"samples":[],"sample_rate":0}},"context":[],"pending_transcript":"","agent_state":"Heimdall is saying: The build","media":{"kind":"audio"},"questions":[{"question":"barge_in"}]}"#;
+        let old = r#"{"source":"microphone","is_final":false,"current":{"id":"u1","role":{"role":"toby"},"transcript":"wait stop","audio":{"samples":[],"sample_rate":0}},"context":[],"pending_transcript":"","agent_state":"Heimdall is saying: The build","media":{"kind":"audio"},"questions":[{"question":"barge_in"}]}"#;
         let input: DecisionInput = serde_json::from_str(old).unwrap();
         assert!(matches!(input.questions[..], [Question::Legacy]));
         assert!(input.validate().unwrap_err().to_string().contains("legacy question"));

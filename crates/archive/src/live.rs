@@ -67,8 +67,9 @@ pub const RESTART_AT: u64 = WAL_CAP / 2;
 pub const CHECKPOINT_PAGES: i32 = (RESTART_AT / 4096) as i32;
 /// Below `CHECKPOINT_PAGES`, the checkpointer still copies committed pages back once this long after its last
 /// checkpoint. A checkpoint's timing never touches durability (commits are already in the WAL); it decides how often a
-/// page that keeps changing is copied back, and how long the WAL grows.
-pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
+/// page that keeps changing is copied back, and how long the WAL grows. Raised from 30 s to 300 s (audit 25 Dec 2026:
+/// 30 s checkpoints with F_FULLFSYNC into 19–159 GB DBs drove 376 GB/day median SSD write amplification).
+pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 /// A writer step (a job, its preparation, a commit, a background job) that takes this long is logged with the code
 /// that handed it over: 2 Nov 15:51 the writer stood still 110 s and nothing in the log named what held it.
 pub const SLOW_STEP: Duration = Duration::from_secs(2);
@@ -78,7 +79,7 @@ pub const HELD_REPORT: Duration = Duration::from_secs(10);
 pub const WAL_CAP: u64 = 64 << 20;
 /// The least time between two WAL restarts the writer makes room for (`restart_wal`): each costs it one small
 /// checkpoint and a full sync.
-pub const RESTART_EVERY: Duration = Duration::from_secs(5);
+pub const RESTART_EVERY: Duration = Duration::from_secs(30);
 /// The most WAL frames the writer's restart checkpoint (`restart_wal`) copies: more, and it leaves them to the
 /// checkpointer's own thread and asks again after that one's next full copy. 9 Nov 16:39-16:45 the WAL stood at 169-553
 /// MB and the writer's restart checkpoints held every live write 2.0-7.3 s copying what had piled up (log sweep F2).
@@ -86,14 +87,13 @@ pub const RESTART_COPY: u64 = 2048;
 /// Restarts skipped in a row for a larger tail before the writer copies it anyway: under a long burst each full copy
 /// can leave more than `RESTART_COPY` frames behind it, and the WAL must not grow without bound (3-4 Nov: 4.2 GB).
 pub const RESTART_SKIPS: u32 = 3;
-/// How often a gathering writer looks for a waiting background job or `settle` caller.
-const GATHER_STEP: Duration = Duration::from_millis(25);
 /// Notes alone (no caller waits on any queued job) gather this long after the previous commit before they commit. 9 Nov:
 /// listening's VAD notes (about 62 a second) went out one or two per transaction, about 62 commits a second, each
 /// rewriting about 12 index pages into the WAL and again into the database at its checkpoint: 6.3 MB a second of
 /// logical writes, 1,058 GB in 30 hours (macOS's disk-write reports, log sweep F1). Replaying that WAL's commits
-/// grouped by 16 (about 250 ms) wrote 2.0 times fewer pages. A waiting caller (`write`, `call`) still commits at once.
-pub const NOTE_GROUP: Duration = Duration::from_millis(250);
+/// grouped by 16 (about 250 ms) wrote 2.0 times fewer pages; 1,000 ms (audit 25 Dec 2026) cuts note-only WAL commits
+/// another 4x. A waiting caller (`write`, `call`) still commits at once.
+pub const NOTE_GROUP: Duration = Duration::from_millis(1000);
 
 /// Where in the code a write was handed over (`#[track_caller]`), so a slow one is named in the log.
 pub type Site = &'static std::panic::Location<'static>;
@@ -163,7 +163,16 @@ pub enum Written {
     Queued,
 }
 
+// One bounded FIFO per archive, started only for log writes. Dropping
+// the last Queue closes its sender. A job retains its Queue through commit.
+type LogJob = Box<dyn FnOnce() + Send>;
+struct LogLane {
+    send: crossbeam_channel::Sender<LogJob>,
+    tail: crossbeam_channel::Receiver<()>,
+}
+
 struct Shared {
+    logs: Mutex<Option<LogLane>>,
     root: PathBuf,
     pending: Mutex<usize>,
     /// Jobs counted in so far, and jobs done (both only change under `pending`): `settle` waits for the jobs counted
@@ -185,6 +194,9 @@ struct Shared {
     /// Set by the checkpointer: the WAL is past its cap and its checkpoint copied every frame it saw, so the writer
     /// copies the few frames committed meanwhile, between two groups, and its next write restarts the WAL (`restart_wal`).
     restart: AtomicBool,
+    /// Set by `nudge_checkpointer` when the writer skipped a restart because the tail exceeded `RESTART_COPY`: wakes
+    /// `pace_checkpointer` early instead of waiting a full second while continuous writes grow the WAL.
+    restart_nudge: AtomicBool,
     /// WAL frames past which the checkpointer asks for a restart (`RESTART_AT` in pages), and the least time between two
     /// restarts in milliseconds (`RESTART_EVERY`); tests lower both.
     restart_frames: AtomicU64,
@@ -203,6 +215,12 @@ struct Shared {
     checkpoint_base: AtomicU64,
     /// Callers waiting in `settle`: notes stop gathering for them.
     settling: AtomicUsize,
+    /// Wakes `gather` immediately when a caller enters `settle` (capacity 1; non-blocking `try_send`).
+    settle_wake: crossbeam_channel::Sender<()>,
+    /// Blocking `select!` waits entered by `gather` (tests verify one wait per window, not 25 ms polling).
+    gather_waits: AtomicU64,
+    /// Single-job groups committed directly in the outer transaction without a redundant `SAVEPOINT`.
+    single_job_groups: AtomicU64,
     /// `NOTE_GROUP` in milliseconds (tests set 0 to measure the writer as before).
     note_group_ms: AtomicU64,
     /// The writer's current step, and the longest since it fell behind.
@@ -268,6 +286,8 @@ fn canonical(root: &Path) -> PathBuf {
 }
 
 thread_local! {
+    /// Only this worker can wait for a queue slot. Its caller already has a deadline.
+    static LOG_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set on the writer threads (a write handed over from inside a job would wait for itself).
     static WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set while this thread holds the store's writer aside (`Queue::turn`).
@@ -353,40 +373,15 @@ impl Queue {
         STARTING.with(|s| s.set(false));
         let checkpoints = checkpoints?;
         checkpoints.progress_handler(0, None::<fn() -> bool>)?;
-        let shared = Arc::new(Shared {
-            root: key,
-            pending: Mutex::new(0),
-            submitted: AtomicU64::new(0),
-            finished: AtomicU64::new(0),
-            settled: Condvar::new(),
-            notes: AtomicUsize::new(0),
-            behind: AtomicBool::new(false),
-            stamps: Mutex::new(Default::default()),
-            dropped: AtomicUsize::new(0),
-            commits: (Mutex::new(0), Condvar::new()),
-            groups: AtomicU64::new(0),
-            restart: AtomicBool::new(false),
-            restart_frames: AtomicU64::new(RESTART_AT / page_size(&db)),
-            restart_every_ms: AtomicU64::new(RESTART_EVERY.as_millis() as u64),
-            note_group_ms: AtomicU64::new(NOTE_GROUP.as_millis() as u64),
-            copied_frames: AtomicU64::new(0),
-            wal_frames: AtomicU64::new(0),
-            commit_count: AtomicU64::new(0),
-            checkpoint_every_ms: AtomicU64::new(CHECKPOINT_EVERY.as_millis() as u64),
-            checkpoints: AtomicU64::new(0),
-            checkpoint_base: AtomicU64::new(0),
-            settling: AtomicUsize::new(0),
-            doing: Mutex::new(None),
-            longest: Mutex::new(None),
-            written: Mutex::new(Default::default()),
-        });
+        let (settle_wake, settle_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = new_shared(key, settle_wake, page_size(&db));
         let (live, live_rx) = crossbeam_channel::unbounded::<Queued>();
         let (background, background_rx) = crossbeam_channel::unbounded::<Background>();
         let state = shared.clone();
         let thread = std::thread::Builder::new().name("heimdall-archive-live".into()).spawn(move || {
             set_user_initiated();
             WRITER.with(|w| w.set(true));
-            drain(&db, &live_rx, &background_rx, &state);
+            drain(&db, &live_rx, &background_rx, &settle_rx, &state);
             // The last handle is gone: the checkpointer ends (no checkpoint after its owner is done with the files).
             *state.commits.0.lock().unwrap() = u64::MAX;
             state.commits.1.notify_all();
@@ -397,6 +392,57 @@ impl Queue {
         let inner = Arc::new(Inner { live: Some(live), background: Some(background), shared, checkpointer: Some(checkpointer) });
         queues.push(Arc::downgrade(&inner));
         Ok(Self { inner })
+    }
+
+    /// Pack I/O must not block capture or hold the catalogue transaction.
+    /// After a timeout the caller keeps its source. Retrying is idempotent.
+    pub(crate) fn retire_log<T: Send + 'static>(&self, wait: Duration, prepare: impl Fn() -> Result<T> + Send + 'static,
+                             commit: impl Fn(&Connection, &T) -> Result<bool> + Sync + Send + 'static) -> Result<()> {
+        anyhow::ensure!(!on_writer() && !in_turn(), "cannot retire a log inside an archive write");
+        let (reply, result) = crossbeam_channel::bounded(1);
+        let (finished, tail) = crossbeam_channel::bounded::<()>(0);
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = ran.clone();
+        let queue = self.clone();
+        let job = move || {
+            let commit = Arc::new(commit);
+            // Accepted work survives the SQLite busy timeout. A pack lock
+            // taken after preparation returns false before any index change.
+            let outcome = guarded(|| loop {
+                match prepare() {
+                    Err(e) if waits(&e) => (),
+                    Err(e) => return Err(e),
+                    Ok(prepared) => {
+                        let apply = commit.clone();
+                        if queue.call(move |db| apply(db, &prepared))? { return Ok(()); }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            reached.store(true, Ordering::Release);
+            if let Err(late) = reply.send(outcome) {
+                if let Err(e) = late.0 { eprintln!("Delayed log retirement failed: {e:#}"); }
+            }
+            drop(finished);
+        };
+        let mut lane = self.inner.shared.logs.lock().unwrap();
+        if lane.is_none() {
+            let (send, jobs) = crossbeam_channel::bounded::<LogJob>(16);
+            std::thread::Builder::new().name("heimdall-log-pack".into()).spawn(move || {
+                LOG_WORKER.with(|f| f.set(true));
+                for job in jobs { job(); }
+            })?;
+            *lane = Some(LogLane { send, tail: tail.clone() });
+        }
+        let active = lane.as_mut().unwrap();
+        active.send.try_send(Box::new(job)).map_err(|_| anyhow!("log preparation queue unavailable, keep source and retry"))?;
+        active.tail = tail;
+        drop(lane);
+        match result.recv_timeout(wait) {
+            Ok(outcome) => outcome,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(anyhow::Error::new(Busy { ran })),
+            Err(_) => Err(anyhow!("log preparation worker stopped")),
+        }
     }
 
     /// Hands `job` to the writer (durable: F_FULLFSYNC) and waits for its commit at most `COMMIT_WAIT`, only while the
@@ -471,7 +517,7 @@ impl Queue {
     }
     /// Runs `f` as a live job and waits for its result: an id, or a write its caller must see committed before it
     /// deletes or rewrites the source. Waits as long as the writer needs (another process may hold the lock), so
-    /// never call it from a callback the user waits on. Its own error comes back.
+    /// never call it from a callback Toby waits on. Its own error comes back.
     #[track_caller]
     pub fn call<T: Send + 'static>(&self, f: impl FnMut(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
         self.call_until(None, true, f)
@@ -662,8 +708,9 @@ impl Shared {
     /// Counts a new job; false (not counted) past `MAX_PENDING`.
     fn queued(&self) -> bool {
         let mut pending = self.pending.lock().unwrap();
-        if *pending >= MAX_PENDING {
-            return false;
+        while *pending >= MAX_PENDING {
+            if !LOG_WORKER.with(|f| f.get()) { return false; }
+            pending = self.settled.wait(pending).unwrap();
         }
         self.stamps.lock().unwrap().push_back(Instant::now());
         *pending += 1;
@@ -730,6 +777,7 @@ impl Shared {
     }
     /// Wakes the checkpointer now (the writer left a restart's tail to it).
     fn nudge_checkpointer(&self) {
+        self.restart_nudge.store(true, Ordering::Release);
         let mut commits = self.commits.0.lock().unwrap();
         *commits = commits.wrapping_add(1).min(u64::MAX - 1);
         self.commits.1.notify_all();
@@ -761,7 +809,7 @@ impl Shared {
 }
 
 /// Whether a commit that left the WAL at `pages` frames wakes the checkpointer: `threshold` frames since the last wake
-/// (`base`), or an eighth of that once the WAL is past `threshold` (it is then waiting to restart, and a checkpoint that
+/// (`base`), or half of that once the WAL is past `threshold` (it is then waiting to restart, and a checkpoint that
 /// copies every frame is what lets it). A restarted WAL (fewer frames than the base) counts from its start again.
 fn size_wake(base: &AtomicU64, pages: u64, threshold: u64) -> bool {
     let mut from = base.load(Ordering::Relaxed);
@@ -769,7 +817,7 @@ fn size_wake(base: &AtomicU64, pages: u64, threshold: u64) -> bool {
         from = 0;
         base.store(0, Ordering::Relaxed);
     }
-    let step = if from >= threshold { (threshold / 8).max(1) } else { threshold };
+    let step = if from >= threshold { (threshold / 2).max(1) } else { threshold };
     if pages - from >= step {
         base.store(pages, Ordering::Relaxed);
         return true;
@@ -809,8 +857,15 @@ fn nested_begin(e: &anyhow::Error) -> bool {
 }
 
 /// The writer: live groups first, a background job only while no live job waits.
-fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background: &crossbeam_channel::Receiver<Background>, state: &Shared) {
+fn drain(
+    db: &Connection,
+    live: &crossbeam_channel::Receiver<Queued>,
+    background: &crossbeam_channel::Receiver<Background>,
+    settle_rx: &crossbeam_channel::Receiver<()>,
+    state: &Shared,
+) {
     let mut jobs: VecDeque<Queued> = VecDeque::new();
+    let mut pending_bg: Option<Background> = None;
     let mut behind: Option<(Instant, usize)> = None;
     let mut waiting: Option<&'static str> = None;
     let mut backoff = Duration::from_millis(50);
@@ -822,20 +877,7 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
     let mut last_group = Instant::now();
     let mut skipped = 0u32;
     loop {
-        let every = Duration::from_millis(state.restart_every_ms.load(Ordering::Relaxed));
-        if db.is_autocommit() && last_restart.is_none_or(|t| t.elapsed() >= every) && state.restart.swap(false, Ordering::AcqRel) {
-            if restart_now(state.wal_frames.load(Ordering::Acquire), state.copied_frames.load(Ordering::Acquire), skipped) {
-                skipped = 0;
-                if !state.step("a WAL restart checkpoint", None, || restart_wal(db)) {
-                    state.restart.store(true, Ordering::Release);
-                }
-                last_restart = Some(Instant::now());
-            } else {
-                // The checkpointer copies the tail on its own thread now; its next full copy asks again.
-                skipped += 1;
-                state.nudge_checkpointer();
-            }
-        }
+        maybe_restart_wal(db, state, &mut last_restart, &mut skipped);
         while jobs.len() < BATCH_BEHIND {
             match live.try_recv() {
                 Ok(job) => jobs.push_back(job),
@@ -843,7 +885,7 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
             }
         }
         if !jobs.is_empty() && last_background.elapsed() >= BACKGROUND_EVERY {
-            if let Ok(job) = background.try_recv() {
+            if let Some(job) = pending_bg.take().or_else(|| background.try_recv().ok()) {
                 let site = job.site;
                 state.step("a background job", Some(site), || (job.job)(db));
                 end_open(db);
@@ -854,7 +896,7 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
         }
         if jobs.is_empty() {
             // Nothing live: one background job, else wait for either lane.
-            if let Ok(job) = background.try_recv() {
+            if let Some(job) = pending_bg.take().or_else(|| background.try_recv().ok()) {
                 let site = job.site;
                 state.step("a background job", Some(site), || (job.job)(db));
                 end_open(db);
@@ -867,6 +909,7 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
                     Ok(job) => jobs.push_back(job),
                     Err(_) => {
                         // Every handle is gone; background jobs never outlive their caller.
+                        if let Some(job) = pending_bg.take() { (job.job)(db); }
                         while let Ok(job) = background.try_recv() { (job.job)(db); }
                         return;
                     }
@@ -885,7 +928,16 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
             continue;
         }
         if !isolate {
-            gather(live, background, &state.settling, &mut jobs, last_group + Duration::from_millis(state.note_group_ms.load(Ordering::Relaxed)));
+            gather(
+                live,
+                background,
+                settle_rx,
+                &state.settling,
+                &state.gather_waits,
+                &mut pending_bg,
+                &mut jobs,
+                last_group + Duration::from_millis(state.note_group_ms.load(Ordering::Relaxed)),
+            );
         }
         // Behind, a group takes up to `BATCH_BEHIND` jobs; past the first `BATCH_JOBS` only those prepared within
         // `BATCH_TIME` (a group stops at the first job still unprepared).
@@ -904,6 +956,9 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
                 });
             }
         }
+        // A checkpoint that finished while `gather` or `prepare` ran can restart the WAL now so this group's commit
+        // starts at frame 1 instead of appending another 250 ms batch to an already-copied WAL.
+        maybe_restart_wal(db, state, &mut last_restart, &mut skipped);
         behind.get_or_insert((Instant::now(), 0));
         let group_started = Instant::now();
         let ran = if isolate { alone(db, &mut jobs, state) } else { group(db, &mut jobs, cap, state) };
@@ -978,14 +1033,45 @@ fn drain(db: &Connection, live: &crossbeam_channel::Receiver<Queued>, background
 
 /// While every queued job is a note (nobody waits on it), takes the notes that arrive until `until` (`NOTE_GROUP` after
 /// the previous commit), `BATCH_JOBS` of them, a job a caller waits on, a background job or a `settle` caller: one
-/// transaction then carries them all.
-fn gather(live: &crossbeam_channel::Receiver<Queued>, background: &crossbeam_channel::Receiver<Background>, settling: &AtomicUsize, jobs: &mut VecDeque<Queued>, until: Instant) {
-    while jobs.len() < BATCH_JOBS && jobs.iter().all(|q| q.done.is_none()) && background.is_empty() && settling.load(Ordering::Acquire) == 0 {
+/// transaction then carries them all. Event-driven `select!` sleeps once until `until` instead of polling every 25 ms.
+#[allow(clippy::too_many_arguments)]
+fn gather(
+    live: &crossbeam_channel::Receiver<Queued>,
+    background: &crossbeam_channel::Receiver<Background>,
+    settle_rx: &crossbeam_channel::Receiver<()>,
+    settling: &AtomicUsize,
+    gather_waits: &AtomicU64,
+    pending_bg: &mut Option<Background>,
+    jobs: &mut VecDeque<Queued>,
+    until: Instant,
+) {
+    let mut has_waiter = jobs.iter().any(|q| q.done.is_some());
+    while jobs.len() < BATCH_JOBS && !has_waiter && pending_bg.is_none() && background.is_empty() {
+        // Drain any stale token before the SeqCst check of `settling` (`settle_shared` increments `settling` before
+        // `try_send(())`), preventing both stale wakeups and missed wakes.
+        while settle_rx.try_recv().is_ok() {}
+        if settling.load(Ordering::SeqCst) != 0 {
+            return;
+        }
         let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return };
-        match live.recv_timeout(left.min(GATHER_STEP)) {
-            Ok(job) => jobs.push_back(job),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+        gather_waits.fetch_add(1, Ordering::Relaxed);
+        crossbeam_channel::select! {
+            recv(live) -> msg => match msg {
+                Ok(job) => {
+                    has_waiter = job.done.is_some();
+                    jobs.push_back(job);
+                }
+                Err(_) => return,
+            },
+            recv(background) -> msg => match msg {
+                Ok(job) => {
+                    *pending_bg = Some(job);
+                    return;
+                }
+                Err(_) => return,
+            },
+            recv(settle_rx) -> _ => {},
+            default(left) => return,
         }
     }
 }
@@ -1004,6 +1090,82 @@ fn page_size(db: &Connection) -> u64 {
 /// False when the checkpoint could not run (the checkpointer's was running): asked again.
 fn restart_wal(db: &Connection) -> bool {
     db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(0)).is_ok_and(|busy| busy == 0)
+}
+
+/// Runs the writer's short PASSIVE restart checkpoint between groups when the checkpointer has finished copying the
+/// WAL. Checked both at loop top and right after `gather`/`prepare` so a completed checkpoint restarts the WAL before
+/// the gathered group appends more frames.
+fn maybe_restart_wal(db: &Connection, state: &Shared, last_restart: &mut Option<Instant>, skipped: &mut u32) {
+    let every = Duration::from_millis(state.restart_every_ms.load(Ordering::Relaxed));
+    if db.is_autocommit() && last_restart.is_none_or(|t| t.elapsed() >= every) && state.restart.swap(false, Ordering::AcqRel) {
+        if restart_now(state.wal_frames.load(Ordering::Acquire), state.copied_frames.load(Ordering::Acquire), *skipped) {
+            *skipped = 0;
+            if !state.step("a WAL restart checkpoint", None, || restart_wal(db)) {
+                state.restart.store(true, Ordering::Release);
+            }
+            *last_restart = Some(Instant::now());
+        } else {
+            // The checkpointer copies the tail on its own thread now; its next full copy asks again.
+            *skipped += 1;
+            state.nudge_checkpointer();
+        }
+    }
+}
+
+fn new_shared(key: PathBuf, settle_wake: crossbeam_channel::Sender<()>, page_size_bytes: u64) -> Arc<Shared> {
+        Arc::new(Shared {
+            root: key,
+            logs: Mutex::new(None),
+            pending: Mutex::new(0),
+            submitted: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            settled: Condvar::new(),
+            notes: AtomicUsize::new(0),
+            behind: AtomicBool::new(false),
+            stamps: Mutex::new(Default::default()),
+            dropped: AtomicUsize::new(0),
+            commits: (Mutex::new(0), Condvar::new()),
+            groups: AtomicU64::new(0),
+            restart: AtomicBool::new(false),
+            restart_nudge: AtomicBool::new(false),
+            restart_frames: AtomicU64::new(RESTART_AT / page_size_bytes),
+            restart_every_ms: AtomicU64::new(RESTART_EVERY.as_millis() as u64),
+            note_group_ms: AtomicU64::new(NOTE_GROUP.as_millis() as u64),
+            copied_frames: AtomicU64::new(0),
+            wal_frames: AtomicU64::new(0),
+            commit_count: AtomicU64::new(0),
+            checkpoint_every_ms: AtomicU64::new(CHECKPOINT_EVERY.as_millis() as u64),
+            checkpoints: AtomicU64::new(0),
+            checkpoint_base: AtomicU64::new(0),
+            settling: AtomicUsize::new(0),
+            settle_wake,
+            gather_waits: AtomicU64::new(0),
+            single_job_groups: AtomicU64::new(0),
+            doing: Mutex::new(None),
+            longest: Mutex::new(None),
+            written: Mutex::new(Default::default()),
+        })
+}
+
+/// Paces consecutive checkpoints without blocking shutdown (`u64::MAX`) or a writer `restart_nudge` when continuous
+/// writes pushed the WAL tail past `RESTART_COPY`. Returns `false` on shutdown.
+fn pace_checkpointer(state: &Weak<Shared>, min_gap: Duration) -> bool {
+    let pace_until = Instant::now() + min_gap;
+    let Some(shared) = state.upgrade() else { return false };
+    let mut commits = shared.commits.0.lock().unwrap();
+    loop {
+        if *commits == u64::MAX {
+            return false;
+        }
+        if shared.restart_nudge.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        let Some(left) = pace_until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return true;
+        };
+        let (guard, _) = shared.commits.1.wait_timeout(commits, left).unwrap();
+        commits = guard;
+    }
 }
 
 /// The writer's restart checkpoint copies only the frames committed since the checkpointer's full copy: at most
@@ -1061,6 +1223,7 @@ fn checkpointer(db: &Connection, state: &Weak<Shared>) {
             last_checkpoint = Instant::now();
             checked = count;
             if let Some(shared) = state.upgrade() {
+                shared.restart_nudge.store(false, Ordering::Release);
                 shared.checkpoints.fetch_add(1, Ordering::Relaxed);
             }
             let started = Instant::now();
@@ -1095,7 +1258,9 @@ fn checkpointer(db: &Connection, state: &Weak<Shared>) {
                 }
             }
             seen = now;
-            std::thread::sleep(Duration::from_secs(1));
+            if !pace_checkpointer(state, Duration::from_secs(1)) {
+                return;
+            }
         }
     }
 }
@@ -1221,6 +1386,39 @@ fn group_at(db: &Connection, jobs: &mut VecDeque<Queued>, cap: usize, state: &Sh
     if let Err(e) = state.step("taking the write lock", None, || db.execute_batch("BEGIN IMMEDIATE")) {
         return Ran { finished: vec![], retry: Some(e.into()) };
     }
+    // When this group can run at most one job, the outer transaction already isolates it: skipping `SAVEPOINT live_job`
+    // avoids SQLite's memory subjournal page copies (`subjournalPageIfRequired`) on every single-job commit.
+    if !jobs.is_empty() && (jobs.len() == 1 || cap == 1 || jobs.get(1).is_some_and(|q| q.prepare.is_some())) {
+        let site = jobs[0].site;
+        let outcome = state.step("a live write", Some(site), || guarded(|| (jobs[0].job)(db)));
+        match outcome {
+            Ok(()) => {
+                if let Err(e) = state.step("a commit", None, || db.execute_batch("COMMIT")) {
+                    if !db.is_autocommit() {
+                        let _ = db.execute_batch("ROLLBACK");
+                    }
+                    return Ran { finished: vec![], retry: Some(e.into()) };
+                }
+                state.single_job_groups.fetch_add(1, Ordering::Relaxed);
+                let q = jobs.pop_front().unwrap();
+                return Ran { finished: vec![(q, Ok(()))], retry: None };
+            }
+            Err(e) => {
+                let aborted = db.is_autocommit();
+                if !aborted {
+                    let _ = db.execute_batch("ROLLBACK");
+                }
+                if transient(&e) || aborted {
+                    return Ran { finished: vec![], retry: Some(e) };
+                }
+                if nested_begin(&e) {
+                    return alone(db, jobs, state);
+                }
+                let q = jobs.pop_front().unwrap();
+                return Ran { finished: vec![(q, Err(format!("{e:#}")))], retry: None };
+            }
+        }
+    }
     let started = Instant::now();
     let (mut ran, mut failed, mut solo) = (0usize, vec![], false);
     while ran < jobs.len() && ran < cap && (ran == 0 || (started.elapsed() < BATCH_TIME && jobs[ran].prepare.is_none())) {
@@ -1340,18 +1538,24 @@ pub fn dropped_writes() -> usize {
 
 /// Waits until every job counted in before the call is done (later ones are not waited for).
 fn settle_shared(shared: &Shared, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    // The last accepted log covers every earlier log. Snapshot both barriers
+    // before waiting, so later traffic cannot keep extending the wait.
+    let log = shared.logs.lock().unwrap().as_ref().map(|lane| lane.tail.clone());
     let pending = shared.pending.lock().unwrap();
     let target = shared.submitted.load(Ordering::Relaxed);
     let reached = || shared.finished.load(Ordering::Relaxed) >= target;
     // On the writer, or holding it aside in a turn, nothing queued can finish while this waits.
     if on_writer() || in_turn() {
-        return reached();
+        return reached() && log.is_none_or(|tail| matches!(tail.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
     }
     // Notes gathering for `NOTE_GROUP` commit at once for a caller waiting here.
-    shared.settling.fetch_add(1, Ordering::AcqRel);
+    shared.settling.fetch_add(1, Ordering::SeqCst);
+    let _ = shared.settle_wake.try_send(());
     let (_pending, _) = shared.settled.wait_timeout_while(pending, timeout, |_| !reached()).unwrap();
-    shared.settling.fetch_sub(1, Ordering::AcqRel);
-    reached()
+    shared.settling.fetch_sub(1, Ordering::SeqCst);
+    drop(_pending);
+    reached() && log.is_none_or(|tail| matches!(tail.recv_timeout(until.saturating_duration_since(Instant::now())), Err(crossbeam_channel::RecvTimeoutError::Disconnected)))
 }
 
 /// For readers on other threads that need the latest rows (the decider's archive sink reads the utterance it decided
@@ -1409,6 +1613,27 @@ fn set_user_initiated() {}
 #[cfg(test)]
 mod wal_tests {
     use super::*;
+    #[test]
+    fn accepted_log_waits_for_capacity_without_dropping_the_write() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let queue = Queue::shared(t.path())?;
+        let shared = &queue.inner.shared;
+        for _ in 0..MAX_PENDING { assert!(shared.queued()); }
+        assert!(!shared.queued(), "normal submissions remain bounded");
+        let applied = Arc::new(AtomicUsize::new(0));
+        let count = applied.clone();
+        let err = queue.retire_log(Duration::from_millis(100), || Ok(()), move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }).unwrap_err();
+        shared.done(MAX_PENDING);
+        assert!(busy(&err).is_some());
+        assert!(queue.settle(Duration::from_secs(5)));
+        assert_eq!(applied.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.dropped.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
     /// 13 Nov: the WAL crossed its cap 41 times in 10 min and the log did not say which writes filled it. The pages
     /// each writer site commits are counted (a group's shared among its jobs) and the WAL line names the largest.
     #[test]
@@ -1541,7 +1766,8 @@ mod wal_tests {
         let root = t.path().join("archive");
         let queue = Queue::shared(&root).unwrap();
         let shared = &queue.inner.shared;
-        assert_eq!(shared.checkpoint_every_ms.load(Ordering::Relaxed), 30_000);
+        assert_eq!(shared.checkpoint_every_ms.load(Ordering::Relaxed), CHECKPOINT_EVERY.as_millis() as u64);
+        assert_eq!(CHECKPOINT_EVERY, Duration::from_secs(300));
         assert_eq!(CHECKPOINT_PAGES as u64, RESTART_AT / 4096, "the size trigger is half the WAL cap");
         queue.call(|db| Ok(db.execute_batch("CREATE TABLE IF NOT EXISTS clock_test(id INTEGER PRIMARY KEY, data BLOB)")?)).unwrap();
         let write = |from: i64| {
@@ -1567,6 +1793,21 @@ mod wal_tests {
         assert_eq!(shared.checkpoints.load(Ordering::Relaxed), idle, "nothing committed: no more checkpoints");
         let rows: i64 = queue.call(|db| Ok(db.query_row("SELECT count(*) FROM clock_test", [], |r| r.get(0))?)).unwrap();
         assert_eq!(rows, 80);
+    }
+    #[test]
+    fn size_wake_and_write_amp_cadence_defer_repeated_checkpoints() {
+        let base = AtomicU64::new(0);
+        let threshold = CHECKPOINT_PAGES as u64; // 8192 pages (32 MB)
+        assert!(!size_wake(&base, threshold - 1, threshold), "below 32 MB threshold does not wake");
+        assert!(size_wake(&base, threshold, threshold), "at 32 MB threshold wakes once");
+        assert!(!size_wake(&base, threshold + threshold / 4, threshold), "post-threshold waits for half-threshold (16 MB), not 4 MB");
+        assert!(size_wake(&base, threshold + threshold / 2, threshold), "wakes after +16 MB while awaiting WAL restart");
+        // After WAL restarts to 0 frames, counting resets cleanly.
+        assert!(!size_wake(&base, 100, threshold));
+        assert_eq!(base.load(Ordering::Relaxed), 0);
+        assert!(CHECKPOINT_EVERY >= Duration::from_secs(300));
+        assert!(NOTE_GROUP >= Duration::from_secs(1));
+        assert!(RESTART_EVERY >= Duration::from_secs(30));
     }
     /// Write-byte estimate for the checkpoint cadence (lab, on demand): 40 s of listening-like writes (94 random-key
     /// note rows a second plus one full-sync write a second, as capture), checkpointing at 1,000 pages as before 8 Dec
@@ -1619,8 +1860,8 @@ mod wal_tests {
         let base = AtomicU64::new(0);
         assert!(!size_wake(&base, 100, 1000));
         assert!(size_wake(&base, 1000, 1000));
-        assert!(!size_wake(&base, 1100, 1000), "a long WAL does not wake on every commit");
-        assert!(size_wake(&base, 1125, 1000), "past the threshold, every eighth of it, until the WAL restarts");
+        assert!(!size_wake(&base, 1499, 1000), "a long WAL does not wake before half-threshold");
+        assert!(size_wake(&base, 1500, 1000), "past the threshold, every half of it, until the WAL restarts");
         // Restarted: counting starts again at zero.
         assert!(!size_wake(&base, 10, 1000));
         assert!(size_wake(&base, 1000, 1000));
@@ -1774,5 +2015,168 @@ mod wal_tests {
         let end = t + Duration::from_secs(12 * 60);
         assert_eq!(w.look(64 << 20, 0, 0, end), None);
         assert_eq!(w.look(64 << 20, 0, 0, end + WAL_SETTLE).as_deref(), Some("Archive WAL back under its cap: 64 MB (it crossed the cap 9 more times after the last line)"));
+    }
+    #[test]
+    fn checkpointer_pace_wakes_immediately_on_restart_nudge_and_shutdown_while_honoring_normal_gap() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("archive");
+        // A live queue also spawns a second consumer of the same one-shot nudge.
+        // Exercise the real pacing state with just the waiter under test.
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let shared = new_shared(root, wake, 4096);
+        let weak = Arc::downgrade(&shared);
+        // 1. Normal pace with no nudge honors the requested gap even if a regular size-wake arrives.
+        let s1 = shared.clone();
+        let w1 = weak.clone();
+        let h = std::thread::spawn(move || {
+            let started = Instant::now();
+            let keep = pace_checkpointer(&w1, Duration::from_millis(80));
+            (keep, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        {
+            let mut c = s1.commits.0.lock().unwrap();
+            *c = c.wrapping_add(1).min(u64::MAX - 1);
+            s1.commits.1.notify_all();
+        }
+        let (keep, normal_elapsed) = h.join().unwrap();
+        assert!(keep);
+        assert!(normal_elapsed >= Duration::from_millis(65), "normal wake must not bypass pace: {normal_elapsed:?}");
+
+        // 2. Explicit restart_nudge wakes pace_checkpointer immediately instead of sleeping a full second.
+        let w2 = weak.clone();
+        let h = std::thread::spawn(move || {
+            let started = Instant::now();
+            let keep = pace_checkpointer(&w2, Duration::from_secs(2));
+            (keep, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        shared.nudge_checkpointer();
+        let (keep, nudged_elapsed) = h.join().unwrap();
+        assert!(keep);
+        assert!(nudged_elapsed < Duration::from_millis(400), "restart_nudge must wake immediately: {nudged_elapsed:?}");
+        assert!(!shared.restart_nudge.load(Ordering::Acquire), "nudge consumed");
+
+        // 3. Shutdown sentinel exits pace_checkpointer immediately with false.
+        let t2 = tempfile::tempdir().unwrap();
+        let queue2 = Queue::shared(&t2.path().join("archive")).unwrap();
+        let s2 = queue2.inner.shared.clone();
+        let w3 = Arc::downgrade(&s2);
+        let h = std::thread::spawn(move || {
+            let started = Instant::now();
+            let keep = pace_checkpointer(&w3, Duration::from_secs(2));
+            (keep, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        *s2.commits.0.lock().unwrap() = u64::MAX;
+        s2.commits.1.notify_all();
+        let (keep, shutdown_elapsed) = h.join().unwrap();
+        assert!(!keep, "shutdown sentinel ends checkpointer");
+        assert!(shutdown_elapsed < Duration::from_millis(400), "shutdown must not wait out 1 s sleep: {shutdown_elapsed:?}");
+    }
+    #[test]
+    fn post_gather_wal_restart_runs_before_committing_gathered_group() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("archive");
+        let queue = Queue::shared(&root).unwrap();
+        let shared = queue.inner.shared.clone();
+        queue.call(|db| Ok(db.execute_batch("CREATE TABLE IF NOT EXISTS post_gather_wal(id INTEGER PRIMARY KEY, body BLOB)")?)).unwrap();
+        // Put frames into the WAL and simulate the checkpointer finishing a full copy during a 250 ms gather window.
+        let payload = vec![0x3cu8; 65_536];
+        for i in 0..8i64 {
+            let b = payload.clone();
+            queue.call_relaxed(move |db| Ok(db.execute("INSERT INTO post_gather_wal VALUES(?1,?2)", rusqlite::params![i, b]).map(|_| ())?)).unwrap();
+        }
+        let wal = root.join(format!("{}-wal", crate::store::INDEX));
+        let before_wal = std::fs::metadata(&wal).map_or(0, |m| m.len());
+        assert!(before_wal > 256 * 1024, "fixture WAL populated: {before_wal}");
+        // Run a PASSIVE checkpoint via a second handle, then set restart=true while the writer gathers notes.
+        let ckpt_db = crate::store::open(&root).unwrap();
+        let (_, log, copied): (i64, i64, i64) = ckpt_db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert!(log > 0 && copied >= log, "checkpoint copied full WAL: log={log} copied={copied}");
+        shared.restart_every_ms.store(0, Ordering::Relaxed);
+        shared.copied_frames.store(log as u64, Ordering::Release);
+        shared.wal_frames.store(log as u64, Ordering::Release);
+        // Set the flag after gathering and observe it inside the same group,
+        // before any later checkpoint can request another restart.
+        let request = shared.clone();
+        let observed = shared.clone();
+        let b = vec![0x4du8; 4096];
+        queue.enqueue_prepared(Some(Box::new(move |_| {
+            request.restart.store(true, Ordering::Release);
+        })), move |db| {
+            anyhow::ensure!(!observed.restart.load(Ordering::Acquire), "restart must run before this write");
+            db.execute("INSERT INTO post_gather_wal VALUES(99,?1)", [&b])?;
+            Ok(())
+        }).unwrap();
+        assert!(queue.settle(Duration::from_secs(10)));
+        let count: i64 = queue.call(|db| Ok(db.query_row("SELECT count(*) FROM post_gather_wal", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(count, 9, "all rows preserved across WAL restart");
+    }
+    #[test]
+    fn gather_sleeps_once_per_window_and_wakes_immediately_for_background_and_settle() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("archive");
+        let queue = Queue::shared(&root).unwrap();
+        let shared = &queue.inner.shared;
+        queue.call(|db| Ok(db.execute_batch("CREATE TABLE IF NOT EXISTS gather_wake_test(id INTEGER PRIMARY KEY)")?)).unwrap();
+        queue.set_note_group(Duration::from_millis(200));
+        // Anchor `last_group` right before enqueueing one sparse note.
+        queue.call(|db| Ok(db.execute("INSERT INTO gather_wake_test VALUES(0)", []).map(|_| ())?)).unwrap();
+        let waits_before = shared.gather_waits.load(Ordering::Relaxed);
+        queue.enqueue(|db| Ok(db.execute("INSERT INTO gather_wake_test VALUES(1)", []).map(|_| ())?)).unwrap();
+        std::thread::sleep(Duration::from_millis(260));
+        assert!(queue.settle(Duration::from_secs(5)));
+        let waits = shared.gather_waits.load(Ordering::Relaxed) - waits_before;
+        assert!(waits <= 2, "a single 200 ms gather window must not poll every 25 ms (saw {waits} waits)");
+
+        // Long gather window: both background and settle wake immediately instead of waiting out the window.
+        queue.set_note_group(Duration::from_secs(5));
+        queue.call(|db| Ok(db.execute("INSERT INTO gather_wake_test VALUES(2)", []).map(|_| ())?)).unwrap();
+        queue.enqueue(|db| Ok(db.execute("INSERT INTO gather_wake_test VALUES(3)", []).map(|_| ())?)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let asked = Instant::now();
+        let count_bg: i64 = queue.background(|db| Ok(db.query_row("SELECT count(*) FROM gather_wake_test", [], |r| r.get(0))?)).unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(500), "background waited {:?}", asked.elapsed());
+        assert_eq!(count_bg, 4);
+
+        queue.call(|db| Ok(db.execute("INSERT INTO gather_wake_test VALUES(4)", []).map(|_| ())?)).unwrap();
+        queue.enqueue(|db| Ok(db.execute("INSERT INTO gather_wake_test VALUES(5)", []).map(|_| ())?)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let asked = Instant::now();
+        assert!(queue.settle(Duration::from_secs(5)));
+        assert!(asked.elapsed() < Duration::from_millis(500), "settle waited {:?}", asked.elapsed());
+        let total: i64 = queue.call(|db| Ok(db.query_row("SELECT count(*) FROM gather_wake_test", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(total, 6);
+    }
+    #[test]
+    fn single_job_groups_skip_savepoint_while_preserving_errors_and_nested_begin() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("archive");
+        let queue = Queue::shared(&root).unwrap();
+        let shared = &queue.inner.shared;
+        queue.call(|db| Ok(db.execute_batch("CREATE TABLE IF NOT EXISTS single_job_test(id INTEGER PRIMARY KEY)")?)).unwrap();
+        let before = shared.single_job_groups.load(Ordering::Relaxed);
+        queue.call(|db| Ok(db.execute("INSERT INTO single_job_test VALUES(1)", []).map(|_| ())?)).unwrap();
+        assert!(shared.single_job_groups.load(Ordering::Relaxed) > before, "single-job call committed via fast path");
+
+        // A failing single-job write rolls back its partial work and returns its error without dropping the writer.
+        let err = queue.call(|db| -> Result<()> {
+            db.execute("INSERT INTO single_job_test VALUES(2)", [])?;
+            anyhow::bail!("deliberate single-job failure")
+        }).unwrap_err();
+        assert!(format!("{err:#}").contains("deliberate single-job failure"));
+
+        // A single job opening its own transaction falls back cleanly to `alone`.
+        queue.call(|db| {
+            db.execute_batch("BEGIN IMMEDIATE; INSERT INTO single_job_test VALUES(3); COMMIT;")?;
+            Ok(())
+        }).unwrap();
+        let ids: Vec<i64> = queue.call(|db| {
+            let mut stmt = db.prepare("SELECT id FROM single_job_test ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(ids, vec![1, 3]);
     }
 }

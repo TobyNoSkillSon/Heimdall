@@ -1,6 +1,6 @@
-//! The work screen (docs/workscreen.md; "a second virtual screen where you could pull the Discord into
+//! The work screen (docs/workscreen.md; Toby, 14 Nov: "a second virtual screen where you could pull the Discord into
 //! that screen and then you could physically click … and then type"). `open` moves one app's window onto a private
-//! virtual display the user never sees; `see` returns it as a picture with numbered targets; `click`, `type`, `key` and
+//! virtual display Toby never sees; `see` returns it as a picture with numbered targets; `click`, `type`, `key` and
 //! `scroll` are real pointer and keyboard events posted to that app's process only, so his pointer never moves and
 //! his front app keeps his keyboard; `done` puts the window back (a full-screen app after he pauses typing).
 //!
@@ -9,15 +9,15 @@
 //! several apps run at once, one app's calls run in order. Every gate of the Accessibility route applies, checked here
 //! on what the helper last saw (the window's title, its numbered targets, the focused control) before anything is
 //! sent: refused apps, windows with a password field, a payment form or a title about passwords or payment, controls
-//! that buy or pay, and outward controls (send, delete, approve …) only on the user's own words; Return or Space on a
+//! that buy or pay, and outward controls (send, delete, approve …) only on Toby's own words; Return or Space on a
 //! message box or an outward control counts as pressing it ("send").
 //!
 //! Safety after the 14 Nov freeze (48 virtual displays removed at once froze the window server until a forced
-//! restart): at most five work screens (the user, 11:00; a sixth `open` waits its turn, up to ten minutes), made and
-//! removed one at a time by a display holder of their own with a window-server health check between, and the user's main
+//! restart): at most five work screens (Toby, 11:00; a sixth `open` waits its turn, up to ten minutes), made and
+//! removed one at a time by a display holder of their own with a window-server health check between, and Toby's main
 //! display checked before and after every step. The session's watcher (`heimdall-workscreen-watch`, started here with
 //! the helper, gone when the session is) tears down and puts windows back if the helper dies or stops answering, the
-//! window server stalls, or the main display changes. Nothing runs at login or in the background (the user, 11:02).
+//! window server stalls, or the main display changes. Nothing runs at login or in the background (Toby, 11:02).
 //!
 //! Failure is slower, never stranded: a call that gets no answer in time is reported busy (nothing is sent twice); a
 //! helper that stops answering is stopped, the watcher puts its windows back, and the next call starts a new helper,
@@ -35,6 +35,7 @@ use std::time::Duration;
 /// What the helper last saw of one app's window: what the gates check.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Look {
+    pub observation: String,
     pub app: String,
     pub title: String,
     pub targets: Vec<Target>,
@@ -63,6 +64,7 @@ impl Look {
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
         let f = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or_default();
         Some(Look {
+            observation: v["observation"].as_str().filter(|id| !id.is_empty())?.to_owned(),
             app: app.to_owned(),
             title: s(v, "title"),
             targets: targets
@@ -117,7 +119,7 @@ pub fn check_click(l: &Look, t: Option<&Target>, r: &Request, owner_lines: &[Str
 }
 
 /// Pressing a control by click, or by Return or Space while it has focus.
-fn check_press(kind: &str, label: &str, r: &Request, owner_lines: &[String]) -> Result<()> {
+pub(crate) fn check_press(kind: &str, label: &str, r: &Request, owner_lines: &[String]) -> Result<()> {
     if kind == "password" {
         bail!("REFUSED: {kind} “{label}” is a password field; Heimdall never fills or presses one. {{user}} does it themself.");
     }
@@ -151,7 +153,7 @@ const SAFE_SHORTCUTS: &[&str] = &["cmd+a", "cmd+c", "cmd+f", "cmd+g", "cmd+shift
     "cmd+up", "cmd+down", "cmd+left", "cmd+right"];
 
 /// A key. Plain navigation and typing keys pass; Return or Enter in a text field sends what it holds (a message box):
-/// "send", which needs the user's own words asking to send in any form (`asks::asks_to_send`: "send it", "wyślij",
+/// "send", which needs Toby's own words asking to send in any form (`asks::asks_to_send`: "send it", "wyślij",
 /// "post that", "press enter"; never anything that buys or pays; review 20 Nov S2); Return or Space on a focused control presses it (its own rules);
 /// Delete outside a text field deletes what is selected ("delete", his words); cmd or ctrl shortcuts other than
 /// `SAFE_SHORTCUTS` are refused.
@@ -197,13 +199,14 @@ pub fn check_key(l: &Look, combo: &str, r: &Request, owner_lines: &[String]) -> 
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
 static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
-static LOOKS: Mutex<Option<HashMap<String, Look>>> = Mutex::new(None);
+static SESSIONS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
 
 type Waiters = Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>;
 struct Helper {
     child: Child,
     stdin: ChildStdin,
     waiters: Waiters,
+    looks: Looks,
     n: u64,
 }
 
@@ -268,6 +271,8 @@ fn spawn() -> Result<Helper> {
     let stdout = child.stdout.take().unwrap();
     let waiters: Waiters = Arc::default();
     let w = waiters.clone();
+    let looks = Looks::new();
+    let reader_looks = looks.clone();
     std::thread::Builder::new().name("workscreen-reader".into()).spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
@@ -277,57 +282,96 @@ fn spawn() -> Result<Helper> {
                 let _ = tx.send(v);
             }
         }
-        // The helper is gone: wake every caller, forget what it held, and if it left windows out (state files),
-        // start a new one at once: it puts them back first thing.
+        // A replacement may already have published its own observations.
+        reader_looks.retire();
         for (_, tx) in w.lock().unwrap().drain() {
             let _ = tx.send(json!({"ok": false, "dead": true, "text": "the work-screen helper stopped"}));
         }
-        // The watcher puts back any window it left; the next call starts a new helper, which repairs first too.
-        if let Ok(mut looks) = LOOKS.lock() {
-            *looks = None;
-        }
     })?;
-    Ok(Helper { child, stdin, waiters, n: 0 })
+    Ok(Helper { child, stdin, waiters, looks, n: 0 })
+}
+
+/// Capture the switch before queueing work. Shutdown invalidates outstanding grants
+/// even if both switches are back on by the time the AX walk finishes.
+pub struct Consent {
+    epoch: u64,
+    allowed: bool,
+    screen_off: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Consent {
+    pub fn live(screen_off: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let epoch = releases();
+        let allowed = !screen_off.load(std::sync::atomic::Ordering::Acquire);
+        Self { epoch, allowed, screen_off: Some(screen_off) }
+    }
+
+    pub(crate) fn snapshot(allowed: bool) -> Self {
+        Self { epoch: releases(), allowed, screen_off: None }
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.allowed && !self.seeing()
+    }
+
+    pub(crate) fn seeing(&self) -> bool {
+        self.allowed && self.epoch == releases()
+            && !self.screen_off.as_ref().is_some_and(|off| off.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn check(&self) -> Result<()> {
+        seeing_allows(crate::Action::Open, self.seeing())?;
+        if !crate::gate::enabled() {
+            bail!("{}", crate::COMPUTER_OFF);
+        }
+        Ok(())
+    }
 }
 
 /// One request to `session`, answered within `timeout`. Busy is an answer, not a failure: nothing is sent twice.
-fn call(session: &str, words: Vec<String>, timeout: Duration) -> Result<Value> {
-    let (rx, id) = {
+fn call(session: &str, words: Vec<String>, timeout: Duration, consent: Option<&Consent>, observation: Option<&str>) -> Result<(Value, Looks)> {
+    let (rx, id, looks) = {
         let mut guard = HELPER.lock().unwrap();
+        // Serialize the last permission check with shutdown's helper removal.
+        if let Some(grant) = consent { grant.check()?; }
         if guard.as_mut().is_none_or(|h| h.child.try_wait().ok().flatten().is_some()) {
+            if consent.is_none() {
+                return Ok((json!({"ok": true, "text": "nothing open"}), Looks::default()));
+            }
             *guard = Some(spawn()?);
+            if let Some(grant) = consent { grant.check()?; }
         }
         let h = guard.as_mut().unwrap();
         h.n += 1;
         let id = format!("h{}", h.n);
         let (tx, rx) = mpsc::channel();
         h.waiters.lock().unwrap().insert(id.clone(), tx);
-        let line = json!({"id": id, "session": session, "args": words}).to_string() + "\n";
+        let line = json!({"id": id, "session": session, "args": words, "observation": observation}).to_string() + "\n";
         if h.stdin.write_all(line.as_bytes()).and_then(|_| h.stdin.flush()).is_err() {
             *guard = None;
             bail!("WORKSCREEN_FAILED: the work-screen helper stopped; call again (a new one starts and puts any window back first)");
         }
-        (rx, id)
+        (rx, id, h.looks.clone())
     };
     match rx.recv_timeout(timeout) {
         Ok(v) if v["dead"].as_bool() == Some(true) => bail!("WORKSCREEN_FAILED: the work-screen helper stopped during this call; a new one puts the window back. Call open again to continue."),
-        Ok(v) => Ok(v),
+        Ok(v) => Ok((v, looks)),
         Err(_) => {
             // Is the helper alive and only this app busy, or stuck? Its status answers on its own queue.
-            if alive() {
+            if alive(&looks) {
                 bail!("WORKSCREEN_BUSY: {session} is still working on an earlier call ({id}); nothing was sent twice. Call see in a few seconds.");
             }
-            stop_stuck();
+            stop_stuck(&looks);
             bail!("WORKSCREEN_STOPPED: the work-screen helper stopped answering, so it was stopped; its watcher puts every window back. Call open again to continue (a new helper starts).")
         }
     }
 }
 
 /// The helper answers a status request within 5 s.
-fn alive() -> bool {
+fn alive(owner: &Looks) -> bool {
     let (rx, ok) = {
         let mut guard = HELPER.lock().unwrap();
-        let Some(h) = guard.as_mut() else { return false };
+        let Some(h) = guard.as_mut().filter(|h| h.looks.same_owner(owner)) else { return false };
         h.n += 1;
         let id = format!("s{}", h.n);
         let (tx, rx) = mpsc::channel();
@@ -340,8 +384,13 @@ fn alive() -> bool {
 
 /// Stops a stuck helper: TERM (it puts windows back), KILL after 5 s. Its pid only, never its group: the display
 /// holder sees its input close and removes the screens one at a time; the watcher puts back what is left.
-fn stop_stuck() {
-    let old = HELPER.lock().unwrap().take();
+fn stop_stuck(owner: &Looks) {
+    // Shutdown may have replaced the helper while the status request was pending.
+    let old = {
+        let mut guard = HELPER.lock().unwrap();
+        if !guard.as_ref().is_some_and(|h| h.looks.same_owner(owner)) { return; }
+        guard.take()
+    };
     if let Some(mut h) = old {
         let pid = h.child.id() as i32;
         unsafe { libc_kill(pid, 15) };
@@ -376,32 +425,61 @@ pub fn shutdown() {
             let _ = child.wait();
         });
     }
-    if let Ok(mut looks) = LOOKS.lock() {
-        *looks = None;
-    }
 }
 
 fn session_of(app: &str) -> String {
     app.trim().to_lowercase()
 }
-/// The work screen holds this app now (`click` and `type` then act there).
-pub fn holds(app: &str) -> bool {
-    LOOKS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&session_of(app)))
-}
-fn look(app: &str) -> Option<Look> {
-    LOOKS.lock().unwrap().as_ref().and_then(|m| m.get(&session_of(app)).cloned())
-}
-fn remember(app: &str, l: Option<Look>) {
-    let mut g = LOOKS.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    match l {
-        Some(l) => {
-            m.insert(session_of(app), l);
+// A helper owns its cache for its whole lifetime. Outer None means retired,
+// inner None means the helper still holds the window but its picture expired.
+#[derive(Clone, Default)]
+struct Looks(Arc<Mutex<Option<HashMap<String, Option<Look>>>>>);
+
+impl Looks {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Some(HashMap::new()))))
+    }
+
+    fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn retire(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn holds(&self, app: &str) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&session_of(app)))
+    }
+
+    fn look(&self, app: &str) -> Option<Look> {
+        self.0.lock().unwrap().as_ref().and_then(|m| m.get(&session_of(app))?.clone())
+    }
+
+    fn invalidate(&self, app: &str) {
+        if let Some(slot) = self.0.lock().unwrap().as_mut().and_then(|m| m.get_mut(&session_of(app))) {
+            *slot = None;
         }
-        None => {
+    }
+
+    fn remember(&self, app: &str, look: Option<Look>) {
+        let mut guard = self.0.lock().unwrap();
+        let Some(m) = guard.as_mut() else { return };
+        if let Some(l) = look {
+            m.insert(session_of(app), Some(l));
+        } else {
             m.remove(&session_of(app));
         }
     }
+}
+
+fn current_looks() -> Looks {
+    HELPER.lock().unwrap().as_ref().map(|h| h.looks.clone()).unwrap_or_default()
+}
+
+/// The work screen holds this app now (`click` and `type` then act there).
+pub fn holds(app: &str) -> bool {
+    current_looks().holds(app)
 }
 
 /// The answer: the helper's text, and for `open` and `see` the picture (JPEG).
@@ -411,7 +489,7 @@ pub struct Answer {
 }
 
 /// Seeing off refuses the work screen, which reads the app's window as a picture, except `done`: putting a window
-/// back always works (review 20 Nov S3), so nothing is stranded on a display the user cannot see.
+/// back always works (review 20 Nov S3), so nothing is stranded on a display Toby cannot see.
 pub fn seeing_allows(action: crate::Action, seeing: bool) -> Result<()> {
     if !seeing && action != crate::Action::Done {
         bail!("SEEING_OFF: Seeing is off ({{user}}'s privacy switch), so the work screen, which reads the app's window as a picture, is off too (done still puts a window back). Use find and press by the names {{user}} gave, or tell them Seeing is off.");
@@ -426,32 +504,79 @@ pub fn check_type_send(l: &Look, r: &Request, owner_lines: &[String]) -> Result<
     check_key(l, "return", r, owner_lines).map_err(|e| anyhow::anyhow!("REFUSED: not typed: {e}; type without send."))
 }
 
+// The recorder owns stream selection. Seeing alone says nothing about display exclusion.
+static EXCLUDED: OnceLock<()> = OnceLock::new();
+
+/// Called once at startup by a host whose recorder excludes vendor 0x4844,
+/// model 0x5653 from every recording stream, including display changes.
+pub fn register_recorder_exclusion() {
+    let _ = EXCLUDED.set(());
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect(r: &Request, app: &AppInfo, owner_lines: &[String], consent: &Consent) -> Result<Answer> {
+    if EXCLUDED.get().is_none() {
+        bail!("REFUSED: work-screen recording exclusion is unavailable. Do not retry with open.");
+    }
+    if !crate::gate::enabled() {
+        bail!("{}", crate::COMPUTER_OFF);
+    }
+    let mut open = r.clone();
+    open.action = crate::Action::Open;
+    dispatch(&open, app, owner_lines, consent, true)
+}
+
 /// One work-screen call. `app` is the app as resolved from the running apps (bundle id for the refusals), or as named
 /// when it is not running yet (`open` starts it in the background).
 pub fn run(r: &Request, app: &AppInfo, owner_lines: &[String], seeing: bool) -> Result<Answer> {
+    run_with_consent(r, app, owner_lines, &Consent::snapshot(seeing))
+}
+
+pub(crate) fn run_with_consent(r: &Request, app: &AppInfo, owner_lines: &[String], consent: &Consent) -> Result<Answer> {
+    dispatch(r, app, owner_lines, consent, false)
+}
+
+fn dispatch(r: &Request, app: &AppInfo, owner_lines: &[String], consent: &Consent, inspecting: bool) -> Result<Answer> {
     use crate::Action::*;
-    seeing_allows(r.action, seeing)?;
+    seeing_allows(r.action, consent.seeing())?;
     if let Some(why) = crate::refused_app(app) {
         bail!("REFUSED: {} is {why}; Heimdall never controls it. Ask {{user}} to do it themself.", app.name);
     }
     let session = session_of(&app.name);
+    // Keep validation, the native reply and any conditional rollback in order per app.
+    // Never queue input behind another look: its numbers could have changed by then.
+    let serial = SESSIONS.lock().unwrap().get_or_insert_with(HashMap::new).entry(session.clone()).or_default().clone();
+    let _guard = if matches!(r.action, Click | Type | Key | Scroll) {
+        serial.try_lock().map_err(|_| anyhow::anyhow!("WORKSCREEN_BUSY: call see for current targets."))?
+    } else {
+        serial.lock().unwrap()
+    };
+    let prior = current_looks();
+    let mut observation = None;
     let need = |verb: &str| -> Result<Look> {
-        look(&app.name).ok_or_else(|| anyhow::anyhow!("NOT_OPEN: {} is not on the work screen; call open with app “{}” first, then {verb}.", app.name, app.name))
+        if let Some(l) = prior.look(&app.name) { return Ok(l); }
+        if prior.holds(&app.name) { bail!("WORKSCREEN: picture expired; call see before {verb}."); }
+        bail!("NOT_OPEN: {} is not on the work screen; call open with app “{}” first, then {verb}.", app.name, app.name)
     };
     let words: Vec<String>;
     let mut timeout = Duration::from_secs(30);
     match r.action {
         Open => {
-            words = vec!["open".into(), app.name.clone()];
-            // Five screens at most: a sixth open waits in the helper, in order, up to ten minutes.
+            words = if inspecting {
+                vec!["inspect".into(), app.pid.to_string(), app.name.clone()]
+            } else {
+                vec!["open".into(), app.name.clone()]
+            };
+            // Five screens at most: a sixth open waits in the helper, in order, up to ten minutes (Toby, 14 Nov 11:00).
             timeout = Duration::from_secs(11 * 60);
         }
         See => {
-            need("see")?;
+            if !prior.holds(&app.name) { need("see")?; }
             words = vec!["see".into()];
         }
         Click => {
             let l = need("click")?;
+            observation = Some(l.observation.clone());
             let (target, w) = match (r.target, r.point) {
                 (Some(n), _) => {
                     let Some(t) = l.targets.iter().find(|t| t.id == n) else {
@@ -471,6 +596,7 @@ pub fn run(r: &Request, app: &AppInfo, owner_lines: &[String], seeing: bool) -> 
         }
         Type => {
             let l = need("type")?;
+            observation = Some(l.observation.clone());
             check_type(&l)?;
             if r.send {
                 check_type_send(&l, r, owner_lines)?;
@@ -480,12 +606,14 @@ pub fn run(r: &Request, app: &AppInfo, owner_lines: &[String], seeing: bool) -> 
         }
         Key => {
             let l = need("key")?;
+            observation = Some(l.observation.clone());
             let combo = r.key.clone().unwrap_or_default();
             check_key(&l, &combo, r, owner_lines)?;
             words = vec!["key".into(), combo];
         }
         Scroll => {
             let l = need("scroll")?;
+            observation = Some(l.observation.clone());
             check_window(&l)?;
             let mut w = vec!["scroll".into()];
             match (r.target, r.point) {
@@ -505,43 +633,81 @@ pub fn run(r: &Request, app: &AppInfo, owner_lines: &[String], seeing: bool) -> 
         }
         _ => bail!("INVALID_ARGUMENT: that action is not a work-screen action"),
     }
-    let v = call(&session, words, timeout)?;
+    let grant = (r.action != Done).then_some(consent);
+    // On refusal, timeout, unreadable picture or revoked consent no old target survives.
+    prior.invalidate(&app.name);
+    let (v, looks) = call(&session, words, timeout, grant, observation.as_deref())?;
     let ok = v["ok"].as_bool().unwrap_or(false);
     let mut text = v["text"].as_str().unwrap_or_default().to_owned();
-    // The picture: read once and deleted (it shows the user's app; nothing keeps it).
+    // The picture: read once and deleted (it shows Toby's app; nothing keeps it).
     let image = v["picture"].as_str().and_then(|p| {
         let bytes = std::fs::read(p).ok();
         let _ = std::fs::remove_file(p);
         bytes
     });
+    if let Some(grant) = grant { grant.check()?; }
     if !ok {
-        if r.action == Open {
-            remember(&app.name, None);
-        }
+        if inspecting { rollback_inspection(&session, &v); }
         bail!("WORKSCREEN: {text}");
     }
+    let mut before_return = None;
     match r.action {
-        Done if v["pending"].as_bool() != Some(true) => remember(&app.name, None),
+        Done if v["pending"].as_bool() != Some(true) => looks.remember(&app.name, None),
         Done => {}
         _ => {
             // The helper names the app it opened (a running app can differ in case); refused by bundle id too.
             if let Some(bundle) = v["bundle"].as_str() {
                 let real = AppInfo { name: v["app"].as_str().unwrap_or(&app.name).to_owned(), bundle_id: bundle.to_owned(), pid: -1, active: false };
                 if let Some(why) = crate::refused_app(&real) {
-                    let _ = call(&session, vec!["done".into()], Duration::from_secs(60));
-                    remember(&app.name, None);
-                    bail!("REFUSED: {} is {why}; Heimdall never controls it, so its window went straight back.", real.name);
+                    if inspecting {
+                        rollback_inspection(&session, &v);
+                    } else {
+                        let _ = call(&session, vec!["done".into()], Duration::from_secs(60), None, None);
+                        looks.remember(&app.name, None);
+                    }
+                    bail!("REFUSED: {} is {why}; Heimdall never controls it.", real.name);
                 }
             }
-            if let Some(l) = Look::from_reply(&app.name, &v) {
-                remember(&app.name, Some(l));
+            let observed = Look::from_reply(&app.name, &v);
+            if inspecting {
+                let checked = observed.as_ref().filter(|_| image.as_ref().is_some_and(|bytes| !bytes.is_empty()))
+                    .ok_or_else(|| anyhow::anyhow!("WORKSCREEN: incomplete inspection"))
+                    .and_then(check_window);
+                if let Err(error) = checked {
+                    rollback_inspection(&session, &v);
+                    return Err(error);
+                }
+            }
+            let l = observed.ok_or_else(|| anyhow::anyhow!("WORKSCREEN: missing observation; call open again."))?;
+            if matches!(r.action, Open | See) && image.as_ref().is_none_or(Vec::is_empty) {
+                bail!("WORKSCREEN: missing picture; call open again.");
+            }
+            if r.action == Type && r.send {
+                before_return = Some(l);
+            } else {
+                looks.remember(&app.name, Some(l));
             }
         }
     }
     // Review 20 Nov (S1): `type` with `send` presses Return after the text, through the key rule checked above;
     // the answer says plainly when it did not.
-    if r.action == Type && r.send {
-        text = sent_after_typing(text, call(&session, vec!["key".into(), "return".into()], timeout));
+    if let Some(typed) = before_return {
+        // Typing can move focus. Recheck Return against the exact post-typing picture.
+        if let Err(why) = check_key(&typed, "return", r, owner_lines) {
+            text.push_str(&format!("\nNOT_SENT: {why}"));
+            looks.remember(&app.name, Some(typed));
+        } else {
+            let key = call(&session, vec!["key".into(), "return".into()], timeout, grant, Some(&typed.observation));
+            consent.check()?;
+            if let Ok((reply, looks)) = &key {
+                if reply["ok"] == true {
+                    if let Some(next) = Look::from_reply(&app.name, reply) {
+                        looks.remember(&app.name, Some(next));
+                    }
+                }
+            }
+            text = sent_after_typing(text, key.map(|(reply, _)| reply));
+        }
     }
     if matches!(r.action, Open | See) && image.is_some() {
         text.push_str("\nThe picture is attached; its yellow numbers are the targets.");
@@ -549,12 +715,25 @@ pub fn run(r: &Request, app: &AppInfo, owner_lines: &[String], seeing: bool) -> 
     Ok(Answer { text, image })
 }
 
+// Only a newly admitted window has a rollback token. A subsequent command
+// with a successful new observation consumes it in the helper, so delayed cleanup cannot close a reused session.
+fn inspection_cleanup(reply: &Value) -> Option<Vec<String>> {
+    let token = reply["inspection"].as_str().filter(|s| !s.is_empty())?;
+    Some(vec!["rollback-inspection".into(), token.into()])
+}
+
+fn rollback_inspection(session: &str, reply: &Value) {
+    if let Some(words) = inspection_cleanup(reply) {
+        let _ = call(session, words, Duration::from_secs(60), None, None);
+    }
+}
+
 /// The answer to `type` with `send`: sent only when the helper pressed Return; otherwise NOT_SENT, plainly.
 fn sent_after_typing(typed: String, key: Result<Value>) -> String {
     match key {
         Ok(v) if v["ok"].as_bool() == Some(true) => format!("{typed}\nSent: Return pressed."),
         Ok(v) => format!("{typed}\nNOT_SENT: Return was not pressed ({}); the text is typed but nothing was sent.", v["text"].as_str().unwrap_or("no answer")),
-        Err(e) => format!("{typed}\nNOT_SENT: Return was not pressed ({e}); the text is typed but nothing was sent."),
+        Err(e) => format!("{typed}\nOUTCOME_UNKNOWN: no receipt for Return ({e}). Check the destination before doing anything else. Do not retry."),
     }
 }
 
@@ -562,8 +741,66 @@ fn sent_after_typing(typed: String, key: Result<Value>) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn control14_consent_revocation_during_ax_is_final() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let off = Arc::new(AtomicBool::new(false));
+        let mut grant = Consent::live(off.clone());
+        assert!(grant.seeing());
+        off.store(true, Ordering::Release);
+        assert!(!grant.seeing());
+        let denied = Consent::live(off.clone());
+        off.store(false, Ordering::Release);
+        assert!(!denied.seeing());
+        grant.epoch = releases().wrapping_sub(1);
+        assert!(!grant.seeing());
+    }
+
+    #[test]
+    fn control14_failed_look_keeps_routing_but_drops_targets() {
+        let looks = Looks::new();
+        let app = "control14 isolated editor";
+        looks.remember(app, Some(look("Editor", &[(1, "button", "Save")], None)));
+        assert!(looks.look(app).is_some());
+        looks.invalidate(app);
+        assert!(looks.holds(app));
+        assert!(looks.look(app).is_none());
+        assert!(Look::from_reply(app, &json!({"targets":[]})).is_none());
+        assert!(Look::from_reply(app, &json!({"targets":[], "observation":""})).is_none());
+        let next = Look::from_reply(app, &json!({"targets":[], "observation":"new"})).unwrap();
+        assert_eq!(next.observation, "new");
+        looks.remember(app, None);
+    }
+
+    #[test]
+    fn control14_old_reader_exit_cannot_clear_replacement_after_reenable() {
+        let app = "Editor";
+        let old = Looks::new();
+        let reader = old.clone();
+        old.remember(app, Some(look("old", &[], None)));
+        let replacement = Looks::new();
+        let fresh = Look { observation: "new".into(), ..Look::default() };
+        replacement.remember(app, Some(fresh.clone()));
+        assert!(reader.same_owner(&old));
+        assert!(!reader.same_owner(&replacement));
+        reader.retire();
+        old.remember(app, Some(look("late reply", &[], None)));
+        assert!(!old.holds(app));
+        assert_eq!(replacement.look(app), Some(fresh));
+        replacement.clone().retire();
+        assert!(!replacement.holds(app));
+    }
+
+    #[test]
+    fn control14_failed_reinspection_does_not_close_a_held_window() {
+        assert_eq!(inspection_cleanup(&json!({"ok":true,"app":"Editor"})), None);
+        assert_eq!(inspection_cleanup(&json!({"inspection":""})), None);
+        assert_eq!(inspection_cleanup(&json!({"inspection":"abc"})).unwrap(), ["rollback-inspection", "abc"]);
+    }
+
     fn look(title: &str, targets: &[(u64, &str, &str)], focus: Option<(&str, &str)>) -> Look {
         Look {
+            observation: "picture".into(),
             app: "Discord".into(),
             title: title.into(),
             targets: targets.iter().enumerate().map(|(i, (id, k, l))| Target { id: *id, kind: (*k).into(), label: (*l).into(), x: 10.0, y: 40.0 * i as f64, w: 100.0, h: 30.0 }).collect(),
@@ -701,7 +938,7 @@ mod tests {
         let refused = sent_after_typing("typed".into(), Ok(json!({"ok":false,"text":"the window went away"})));
         assert!(refused.contains("NOT_SENT") && refused.contains("window went away"), "{refused}");
         let dead = sent_after_typing("typed".into(), Err(anyhow::anyhow!("BUSY: no answer")));
-        assert!(dead.contains("NOT_SENT") && dead.contains("BUSY"), "{dead}");
+        assert!(dead.contains("OUTCOME_UNKNOWN") && dead.contains("BUSY") && dead.contains("Do not retry"), "{dead}");
     }
 
     /// Review 20 Nov (S3): with Seeing off, only putting a window back passes.
@@ -717,7 +954,7 @@ mod tests {
 
     #[test]
     fn reads_the_helpers_reply() {
-        let v = json!({"ok":true,"title":"#chat | LockedIn - Discord","focus":{"kind":"field","label":"Message #chat","value":""},
+        let v = json!({"ok":true,"observation":"picture","title":"#chat | LockedIn - Discord","focus":{"kind":"field","label":"Message #chat","value":""},
             "targets":[{"id":41,"kind":"field","label":"Message #chat","x":440,"y":700,"w":300,"h":40}]});
         let l = Look::from_reply("Discord", &v).unwrap();
         assert_eq!(l.focus.unwrap().label, "Message #chat");

@@ -77,6 +77,17 @@ pub fn reduce_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+fn job_stop_timeout_secs() -> f64 {
+    if offscreen() {
+        if let Ok(ms) = std::env::var("FI_JOB_STOP_TIMEOUT_MS") {
+            if let Ok(v) = ms.parse::<f64>() {
+                return (v / 1000.0).max(0.05);
+            }
+        }
+    }
+    crate::model::job_control::STOP_TIMEOUT_SECS
+}
+
 fn mtm() -> MainThreadMarker {
     MainThreadMarker::new().expect("main thread")
 }
@@ -88,6 +99,13 @@ pub struct St {
     file_watch: Option<Rc<super::filewatch::FileWatch>>,
     outside_monitor: Option<Retained<AnyObject>>,
     close_layer: Option<Retained<CALayer>>,
+    job_controls: Option<super::job_controls::JobControls>,
+    job_control: crate::model::job_control::Tracker,
+    jc_down: Option<crate::model::job_control::ControlKind>,
+    jc_pressed: Option<crate::model::job_control::ControlKind>,
+    jc_hovered: Option<crate::model::job_control::ControlKind>,
+    jc_focused: Option<crate::model::job_control::ControlKind>,
+    jc_timeout: Option<Work1>,
     /// An open viewer's drag handle (`share.rs`): its file's icon left of the close button.
     share: Option<Rc<super::share::Handle>>,
     icon: Option<Retained<CALayer>>,
@@ -95,7 +113,7 @@ pub struct St {
     spinner: Option<Retained<CAShapeLayer>>,
     pulse: Option<(Retained<CALayer>, Retained<CAAnimation>)>,
     title_layer: Option<Retained<CATextLayer>>,
-    /// A job card's line under the title: what it is doing, in its state's colour.
+    /// A job card's line under the title: what it is doing, in its state's colour (Toby, 22 Nov 18:52).
     subtitle_layer: Option<Retained<CATextLayer>>,
     trailing_layer: Option<Retained<CATextLayer>>,
     trailing_in_pill: bool,
@@ -147,7 +165,7 @@ pub struct St {
     indicator_work: Option<Work1>,
     momentum_spent: bool,
     // ---- viewer resize (night 1107, bug note 2026-11-07T01-40-23) ----
-    /// The open viewer's size the user gave it (this file's, remembered in `viewer-size.json`); `None`: its content's.
+    /// The open viewer's size Toby gave it (this file's, remembered in `viewer-size.json`); `None`: its content's.
     viewer_size: Option<Size>,
     /// A drag on the viewer's edges: the edges, the island's rect and the pointer (screen) when it began.
     resizing: Option<(crate::model::viewer_size::Edges, Rect, Point)>,
@@ -173,7 +191,7 @@ pub struct St {
     /// An open viewer shown as its picture for a hide or show (`freeze_viewer`): the live view comes back without a
     /// fade, the picture being the same.
     frozen: bool,
-    /// The provider mark opens the job's thread in T3: the link pressed on, the hover disc under
+    /// The provider mark opens the job's thread in T3 (Toby, 23 Nov 22:21): the link pressed on, the hover disc under
     /// the mark, whether the pointer is over it, and the pointer tracking that finds out.
     logo_down: Option<String>,
     logo_hover: Option<Retained<CALayer>>,
@@ -248,6 +266,13 @@ impl Ctl {
             file_watch: None,
             outside_monitor: None,
             close_layer: None,
+            job_controls: None,
+            job_control: crate::model::job_control::Tracker::new(job_stop_timeout_secs()),
+            jc_down: None,
+            jc_pressed: None,
+            jc_hovered: None,
+            jc_focused: None,
+            jc_timeout: None,
             share: None,
             icon: None,
             ring: None,
@@ -426,7 +451,7 @@ impl Ctl {
     }
 
     fn set_top(&self, i: &Island) {
-        // Bug note 2026-11-30T09-46-45 (the user, 09:48: "the jobs islands feel very fat"): a job card's header is one
+        // Bug note 2026-11-30T09-46-45 (Toby, 09:48: "the jobs islands feel very fat"): a job card's header is one
         // line like every other pill; what it is doing now opens with the card (`steps::build`).
         self.job.set(job_card(i));
         self.top.set(BODY_TOP);
@@ -452,7 +477,7 @@ impl Ctl {
         self.st.borrow().trailing_layer.as_ref().map(|t| t.bounds().size.width).unwrap_or(0.0)
     }
 
-    /// A pill hugs its icon, title and word (over a column of one forced width: "there is like
+    /// A pill hugs its icon, title and word (Toby, 30 Nov 18:15, over a column of one forced width: "there is like
     /// empty space on the right. That's ugly as fuck").
     pub fn pill_size(&self) -> Size {
         let in_pill = self.st.borrow().trailing_in_pill;
@@ -462,8 +487,11 @@ impl Ctl {
     }
 
     pub fn expanded_width(&self) -> f64 {
-        let header_need = self.header_width() + 2.0 * PAD + CLOSE_ROOM;
         let i = self.island();
+        let header_need = self.header_width()
+            + 2.0 * PAD
+            + CLOSE_ROOM
+            + if crate::model::job_control::controls_visible(&i, true) { 60.0 } else { 0.0 };
         let mut want = i.width().unwrap_or(EXPANDED_WIDTH);
         let parts = i.parts();
         if i.width().is_none()
@@ -630,7 +658,8 @@ impl Ctl {
             }
         }
 
-        let title = island.title();
+        // Scheduled reads "Scheduled" open and closed, whatever its rows hold (Toby 14 Dec 22:41).
+        let title = super::scheduled::title(&island).map_or_else(|| island.title(), str::to_owned);
         let old_title = self.st.borrow().title_layer.clone();
         if old_title.as_ref().map(|t| text_of(t).as_deref() != Some(title.as_str())).unwrap_or(true) {
             let t = text1(&title, &title_font(), &white(1.0), MAX_PILL_TITLE, s);
@@ -660,9 +689,10 @@ impl Ctl {
                 trailing = island.progress().map(|p| format!("{}%", (p * 100.0).round() as i64)).or_else(|| island.stage());
                 in_pill = trailing.is_some();
             }
+            "todo" if island.list().as_deref() == Some("scheduled") => {}
             "todo" => {
                 // Settled counts the last seven days' finished items (its big number); the other lists what is still
-                // open. Goals counts nothing: no count of what is left (motivation, not obligation).
+                // open. Goals counts nothing: no count of what is left (Toby 31 Oct: motivation, not obligation).
                 let open = if island.list().as_deref() == Some("settled") {
                     let now = crate::model::time::now();
                     let raw = &island.raw;
@@ -720,7 +750,7 @@ impl Ctl {
         }
     }
 
-    /// The title, centred in the one-line header. A job card's line under its title became the
+    /// The title, centred in the one-line header. A job card's line under its title (Toby, 22 Nov 18:52) became the
     /// first row of its open card (bug note 2026-11-30T09-46-45: "the jobs islands feel very fat"), so the pill stays
     /// one line and a failure's reason is one click away, never raw red text in the column.
     fn build_subtitle(&self, _island: &Island, _s: f64) {
@@ -959,13 +989,12 @@ impl Ctl {
             return 0.0;
         }
         let (born, written) = file_dates(&Paths::file(&self.id));
-        let island = self.island();
+        let island = self.display_island();
         let (open_items, series, ring) = {
             let s = self.st.borrow();
             (s.open_items.clone(), s.series.clone(), s.ring.is_some())
         };
         let mut b = build_body(&island, self.expanded_width() - 2.0 * PAD, self.scale(), born, written, &open_items, &self.cal, &series, ring);
-        self.tell_seen(&island);
         // HTML not drawn yet: its fallback shows now, the bitmap replaces it when it lands.
         for f in std::mem::take(&mut b.pending_html) {
             let me = self.me();
@@ -1445,10 +1474,24 @@ impl Ctl {
 
     /// The one motion: the window becomes the union of where the shape is and where it goes, the shape springs inside
     /// it (render server), and the window shrinks to the shape when the spring settles.
+    /// Reduce Motion (Mac crew VM, 15 Dec): a resize or move lands at once; an arrival (`explicit`) and a throw
+    /// (`velocity`) keep their motion (`model::resize::resize_motion`).
     fn morph(self: &Rc<Self>, target: Rect, s: Spring, explicit: Option<Rect>, velocity: Option<Vector>) {
-        let from = explicit.unwrap_or_else(|| self.visible_shape_rect());
+        let motion = crate::model::resize::resize_motion(reduce_motion(), explicit.is_some(), velocity.is_some());
+        self.morph_as(target, s, explicit, velocity, motion);
+    }
+
+    fn morph_as(self: &Rc<Self>, target: Rect, s: Spring, explicit: Option<Rect>, velocity: Option<Vector>, motion: crate::model::resize::Motion) {
+        let instant = motion == crate::model::resize::Motion::Instant;
+        // At once: from where it goes, so nothing springs and the window is the shape; a spring in flight stops there.
+        let from = if instant { target } else { explicit.unwrap_or_else(|| self.visible_shape_rect()) };
         for k in ["position", "position.x", "position.y"] {
             self.shape.remove_anim(k);
+        }
+        if instant {
+            for k in ["bounds", "cornerRadius"] {
+                self.shape.remove_anim(k);
+            }
         }
         let g = {
             let mut st = self.st.borrow_mut();
@@ -1628,6 +1671,18 @@ impl Ctl {
             self.cancel_confirm();
             self.reset_scroll();
             quiet(|| self.layout_viewport());
+            let mut s = self.st.borrow_mut();
+            s.jc_down = None;
+            s.jc_pressed = None;
+            s.jc_hovered = None;
+            s.jc_focused = None;
+        }
+        if !self.is_viewer() {
+            let allow_key = e && self.has_job_controls();
+            self.panel.ivars().accepts_key.set(allow_key);
+            if !allow_key && self.panel.isKeyWindow() {
+                self.panel.resignKeyWindow();
+            }
         }
         if !self.st.borrow().placed {
             return;
@@ -1693,6 +1748,13 @@ impl Ctl {
             st.series.record(&new);
         }
         self.set_top(&new);
+        if let Some(receipt)=new.raw.get("actionReceipt") {
+            if let Some(viewer)=self.file_viewer() {
+                if let (Some(key),Some(status))=(receipt["action"].as_str(),receipt["status"].as_str()) {
+                    viewer.set_action_receipt(key,status,receipt["request"].as_str());
+                }
+            }
+        }
         if old.path() != new.path() || !j::opt_eq(old.raw.get("actions"), new.raw.get("actions")) {
             self.reset_viewer();
             if self.is_viewer() && self.expanded() && self.st.borrow().placed {
@@ -1709,22 +1771,35 @@ impl Ctl {
         if self.is_viewer() && !j::opt_eq(old.raw.get("updated"), new.raw.get("updated")) {
             self.write_viewer_loaded();
         }
+        let jc_reconciled = self.st.borrow_mut().job_control.reconcile(&new, sys::uptime());
+        self.arm_job_control_timeout();
+        if !self.is_viewer() {
+            let allow_key = self.expanded() && self.has_job_controls();
+            self.panel.ivars().accepts_key.set(allow_key);
+            if !allow_key && self.panel.isKeyWindow() {
+                self.panel.resignKeyWindow();
+            }
+        }
         CATransaction::begin();
         self.build_header(if self.is_viewer() && old.path() != new.path() { None } else { Some(&old) });
-        let shown_keys = [
+        let shown_keys = [ "jobHold", "jobThread", "jobControl",
             "parts", "chosen", "progress", "width", "stage", "value", "summary", "steps", "items", "goals", "kv", "image", "open", "state", "preset",
             "updated", "started", "ended", "title", "details",
         ];
         let moved = old.look() != new.look() || shown_keys.iter().any(|k| !j::opt_eq(old.raw.get(*k), new.raw.get(*k)));
         // A new estimate of the end (bug note 2026-12-07T14-32-33) redraws the card but never nudges the island: it
         // can move a minute at a time.
-        let body_changed = moved || !j::opt_eq(old.raw.get("eta"), new.raw.get("eta"));
+        let body_changed = moved || jc_reconciled || !j::opt_eq(old.raw.get("eta"), new.raw.get("eta"))
+            || (self.id == "scheduled" && ["guarantee", "assistant_work"].iter().any(|key| !j::opt_eq(old.raw.get(*key), new.raw.get(*key))));
         if ["task", "waiting"].contains(&new.look()) && old.look() == new.look() && moved {
             self.nudge();
         }
         if new.look() == "todo" && !self.expanded() && (!j::opt_eq(old.raw.get("items"), new.raw.get("items")) || !j::opt_eq(old.raw.get("goals"), new.raw.get("goals"))) {
             self.nudge();
         }
+        // Rows moved by `transition_rows`: the shape starts its growth in this same turn, so the footer riding it never
+        // leads the edge by a turn (Mac crew VM, 15 Dec).
+        let mut rows_moved = false;
         if body_changed {
             self.cancel_confirm();
             let was_shown = self.st.borrow().body.is_some() && self.expanded();
@@ -1737,11 +1812,13 @@ impl Ctl {
                 if let (Some(before), true, true) = (&plan_before, is_plan(&new), old.look() == new.look()) {
                     let after = Plan::display_order(&new.raw, &new.list().unwrap_or_else(|| "todo".into()));
                     self.transition_rows(captured, ItemDiff::new(before, &after));
+                    rows_moved = true;
                 } else if old.look() == new.look() && super::parts::has_band(&old) && super::parts::has_band(&new) && captured.contains_key("row:meta") {
                     // A job's steps card (islands redesign, 22 Nov): kept steps slide up, a new step rises in from below,
                     // a step whose words changed (Reading becomes Read) cross-fades in place.
                     let added: Vec<String> = self.st.borrow().body.as_ref().map(|b| b.rows.keys().filter(|k| !captured.contains_key(*k)).filter_map(|k| k.strip_prefix("row:")).map(str::to_owned).collect()).unwrap_or_default();
                     self.transition_rows(captured, ItemDiff { added, ..Default::default() });
+                    rows_moved = true;
                 } else {
                     let t = CATransition::new();
                     // SAFETY: a framework constant.
@@ -1776,6 +1853,15 @@ impl Ctl {
             CATransaction::begin();
             self.layout_content(true, Spring::GROW);
             CATransaction::commit();
+            // Only this island, to its own new size (as a viewer's resize does): the stack follows on the coalesced
+            // relayout below, so a batch of rewrites never moves the others twice.
+            let (placed, busy) = { let st = self.st.borrow(); (st.placed, st.dragging || st.removing) };
+            if rows_moved && placed && !busy {
+                let r = self.rect_for(self.size());
+                if r != self.shape_rect() {
+                    self.morph(r, Spring::GROW, None, None);
+                }
+            }
         }
         // Night1201 viewer (bug note 2026-11-30T18-23-55): a viewer shown again while it is already open comes to the
         // front; the relayout below puts it on the display in use.
@@ -1909,12 +1995,12 @@ impl Ctl {
 
     /// The next moment this open island reads differently by the clock (one-system labels), if any.
     pub fn next_label_change(&self, now: f64) -> Option<f64> {
+        // A closed Scheduled reads "Scheduled" at every hour: no timer for it.
         if !self.expanded() {
             return None;
         }
         let i = self.island();
         match i.list().as_deref() {
-            Some("goals") => super::goals::next_change(&i.raw, now, &self.cal),
             Some("scheduled") => super::scheduled::next_change(&i.raw, now, &self.cal),
             Some(_) => None,
             None => crate::model::onesys::job_next(&i, now),
@@ -1962,6 +2048,8 @@ impl Ctl {
     /// changed cross-fades while it slides; a new row slides in under a highlight; a removed row fades where it was.
     fn transition_rows(&self, old: HashMap<String, (Retained<CALayer>, CGPoint, String)>, diff: ItemDiff) {
         let s = Spring::GROW;
+        // Reduce Motion: every row is at its place at once, as the shape is (`morph`); fades stay.
+        let slides = crate::model::resize::rows_slide(reduce_motion());
         let Some((rows, blayer)) = self.st.borrow().body.as_ref().map(|b| (b.rows.clone(), b.layer.clone())) else { return };
         let added: HashSet<String> = diff.added.iter().map(|k| format!("row:{k}")).collect();
         let moved: HashSet<String> = diff.moved.iter().map(|k| format!("row:{k}")).collect();
@@ -1980,7 +2068,7 @@ impl Ctl {
             transaction(false, Some(Box::new(move || l2.removeFromSuperlayer())), || fade(l, 0.0, d, 0.0));
         };
         let slide = |l: &CALayer, from: CGPoint, to: CGPoint| {
-            if from.x == to.x && from.y == to.y {
+            if !slides || (from.x == to.x && from.y == to.y) {
                 return;
             }
             let a = s.animation("position", any(&*point_val(from)), any(&*point_val(to)), 0.0);
@@ -1993,7 +2081,7 @@ impl Ctl {
             layer.setZPosition(if crossing.contains(key) { 1.0 } else { 0.0 });
             if let Some((o, from, osig)) = old.get(key) {
                 slide(layer, *from, target);
-                if key == "tray" {
+                if key == "tray" && slides {
                     // Goals' asks tray grows or shrinks with its asks on the same spring (it is never cross-faded).
                     let a = s.animation("bounds", any(&*rect_val(o.bounds())), any(&*rect_val(layer.bounds())), 0.0);
                     timed(&a, layer);
@@ -2032,19 +2120,6 @@ impl Ctl {
             }
         }
         CATransaction::commit();
-    }
-
-    /// A proposal drawn to the user, its list open and on screen: one `seen` response per proposal per run, so Heimdall
-    /// starts its two days then (`docs/one-system.md`; never offscreen renders, never while every island is hidden).
-    pub fn tell_seen(&self, island: &Island) {
-        if offscreen() || !self.expanded() || !app().on_screen(&self.id) { return }
-        // Scheduled only: Goals take no proposals (15 Nov), so a leftover one is never "seen".
-        let Some(list) = island.list().filter(|l| l == "scheduled") else { return };
-        let Some((p, _)) = crate::model::onesys::front(&island.raw, crate::model::time::now()) else { return };
-        thread_local! { static TOLD: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default()); }
-        if TOLD.with(|t| t.borrow_mut().insert(p.id.clone())) && p.shown.is_none() {
-            IslandFile::respond_object(&crate::jobj! {"island": list, "kind": "seen", "value": p.id.clone()});
-        }
     }
 
     fn rebuild_plan(self: &Rc<Self>) {
@@ -2548,7 +2623,8 @@ impl Ctl {
         }
         // The pointing hand never outlives the mark under it (review 23 Nov).
         self.set_logo_hover(false);
-        self.morph(dot, spring, None, None);
+        // Leaving keeps its motion under Reduce Motion too: the shape goes with its fading content, never pops.
+        self.morph_as(dot, spring, None, None, crate::model::resize::Motion::Spring);
         self.st.borrow_mut().removing = true;
         self.reset_viewer();
         // An open viewer's outside-click monitor goes with it (dropping it does not unregister it).
@@ -2561,6 +2637,10 @@ impl Ctl {
             s.clock_timer = None;
             s.attention_timer = None;
             s.work_timer = None;
+            s.jc_timeout = None;
+            if let Some(jc) = s.job_controls.take() {
+                jc.detach();
+            }
         }
         let panel = self.panel.clone();
         transaction(
@@ -2627,6 +2707,17 @@ impl Ctl {
         let p = self.view_point(e);
         let sf = self.shape.frame();
         if self.expanded() {
+            if let Some(kind) = self.job_control_at(p) {
+                {
+                    let mut s = self.st.borrow_mut();
+                    s.down_screen = None;
+                    s.jc_down = Some(kind);
+                    s.jc_pressed = Some(kind);
+                    s.jc_hovered = Some(kind);
+                }
+                self.sync_job_controls(true);
+                return;
+            }
             let close = self.st.borrow().close_layer.clone();
             if let Some(c) = close {
                 let cf = rect_of(c.frame()).inset(-6.0, -6.0).offset(sf.origin.x, sf.origin.y);
@@ -2691,6 +2782,16 @@ impl Ctl {
             let r = crate::model::viewer_size::resize(start, edges, p.x - from.x, p.y - from.y, self.viewer_min(&v), self.viewer_bounds());
             if r != self.st.borrow().shape_rect {
                 self.apply_resize(r);
+            }
+            return;
+        }
+        let down = self.st.borrow().jc_down;
+        if let Some(kind) = down {
+            let inside = self.job_control_at(self.view_point(e)) == Some(kind);
+            let want = inside.then_some(kind);
+            if self.st.borrow().jc_pressed != want {
+                self.st.borrow_mut().jc_pressed = want;
+                self.sync_job_controls(true);
             }
             return;
         }
@@ -2770,6 +2871,17 @@ impl Ctl {
             // A press on an edge that never moved it keeps nothing (the viewer still follows its content).
             if self.st.borrow().shape_rect != start {
                 self.finish_resize();
+            }
+            return;
+        }
+        let down = self.st.borrow_mut().jc_down.take();
+        if let Some(kind) = down {
+            self.st.borrow_mut().jc_pressed = None;
+            let inside = self.job_control_at(self.view_point(e)) == Some(kind);
+            if inside {
+                self.activate_job_control(kind, false);
+            } else {
+                self.sync_job_controls(true);
             }
             return;
         }
@@ -3177,6 +3289,19 @@ impl Ctl {
                 let frame = from.map(|r| self.body_rect_on_screen(r));
                 self.open_target_from(&target, frame, image.as_deref())
             }
+            // Scheduled: only the one unchanged, eligible original row of the user's, found by its stable id; anything
+            // stale, rebound, duplicated, linked or Heimdall's writes nothing (`scheduled::tick`).
+            Control::Tick { key, title } if self.island().list().as_deref() == Some("scheduled") => {
+                let drawn = self.island().raw.clone();
+                let now = crate::model::time::now();
+                let mut ticked = false;
+                if super::scheduled::tick_target(&drawn, &key, &title, now).is_some() {
+                    new = IslandFile::patch(&id, |o| ticked = super::scheduled::tick(&drawn, o, &key, &title, now));
+                }
+                if ticked {
+                    IslandFile::respond_object(&Responses::tick(&id, &key, true));
+                }
+            }
             Control::Tick { key, .. } => {
                 let mut result: Option<(String, bool)> = None;
                 new = IslandFile::patch(&id, |o| {
@@ -3232,7 +3357,7 @@ impl Ctl {
                     }
                     IslandFile::respond_object(&r);
                 }
-                // Goals: the answered ask stays to show the choice for as long, then leaves (it no longer needs the user).
+                // Goals: the answered ask stays to show the choice for as long, then leaves (it no longer needs Toby).
                 let answered = format!("answered:{key}");
                 self.st.borrow_mut().open_items.insert(answered.clone());
                 let me = self.me();
@@ -3251,12 +3376,7 @@ impl Ctl {
                     o.insert("details".into(), Value::Bool(!open));
                 });
             }
-            Control::GoalToggle { key } => {
-                // Written as the app writes the island's own `expanded`: under the folder lock, temp file + rename.
-                new = IslandFile::patch(&id, |o| {
-                    crate::model::Goals::toggle_expanded(o, &key);
-                });
-            }
+            Control::GoalToggle { .. } => {}
             Control::Yes { list, id: pid } => {
                 // One word or one click (`docs/one-system.md`): no "Sure?"; Heimdall fills the ghost in where it sits.
                 IslandFile::respond_object(&crate::jobj! {"island": list, "kind": "approval", "action": "yes", "value": pid.clone()});
@@ -3509,8 +3629,21 @@ impl Ctl {
         let island = self.island();
         let v = FileViewer::new(&island.path().unwrap_or_default(), island.viewer_actions());
         let id = self.id.clone();
+        if let Some(receipt)=island.raw.get("actionReceipt") {
+            if let (Some(key),Some(status))=(receipt["action"].as_str(),receipt["status"].as_str()) {
+                v.set_action_receipt(key,status,receipt["request"].as_str());
+            }
+        }
+        let bindings = island.raw.get("actions").cloned().unwrap_or_default();
+        let file = island.path().unwrap_or_default();
         v.set_on_action(Box::new(move |a| {
-            IslandFile::respond(&id, "button", Some(&a.action), None);
+            let binding=bindings.as_array().and_then(|bs|bs.iter().find(|b|b["action"]==a.action));
+            if let Some(b)=binding.filter(|b|b.get("target").is_some()) {
+                let token=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_string();
+                IslandFile::respond_object(&crate::jobj!{"island":id.clone(),"kind":"boundAction","action":a.action,"binding":b.clone(),"path":file.clone(),"request":token}).is_some()
+            } else {
+                IslandFile::respond(&id, "button", Some(&a.action), None).is_some()
+            }
         }));
         let rid = self.id.clone();
         v.set_on_report(Rc::new(move |action, value, label| {
@@ -3521,7 +3654,7 @@ impl Ctl {
             }
             let mut o = crate::jobj! {"island": rid.clone(), "kind": "report", "action": action};
             o.extend(extra);
-            IslandFile::respond_object(&o);
+            IslandFile::respond_object(&o).is_some()
         }));
         // Load report (night 1120): written on the next turn, never inside the viewer's own call.
         let me = self.me();
@@ -3542,7 +3675,7 @@ impl Ctl {
             let r = c.rect_for(c.size());
             c.morph(r, Spring::GROW, None, None);
         }));
-        // The size the user last gave this file's viewer (night 1107), unless its page now asks for another (13 Nov).
+        // The size Toby last gave this file's viewer (night 1107), unless its page now asks for another (13 Nov).
         let kept = crate::model::viewer_size::remembered_kept(&crate::model::viewer_size::Memory::default_path(), v.path());
         let kept = crate::model::viewer_size::hand_size_stands(kept.as_ref(), v.page_ask());
         {
@@ -3614,7 +3747,7 @@ impl Ctl {
         self.st.borrow().file_viewer.clone()
     }
 
-    /// The open viewer's size: the one the user gave this file by its edges (fitted to this display), else its content's
+    /// The open viewer's size: the one Toby gave this file by its edges (fitted to this display), else its content's
     /// (a page that asks for a size: that, fitted under the menu bar).
     pub fn viewer_size(&self) -> Size {
         let me = self.me().upgrade().expect("live controller");
@@ -3728,8 +3861,23 @@ impl Ctl {
     /// The pointer moved over an open viewer: a resize cursor over its edges, the arrow again once it leaves them.
     pub fn mouse_moved(&self, e: &NSEvent) {
         if !self.is_viewer() {
-            let over = self.st.borrow().down_screen.is_none() && self.logo_link_at(self.view_point(e)).is_some();
-            self.set_logo_hover(over);
+            let vp = self.view_point(e);
+            let jc = if self.st.borrow().down_screen.is_none() { self.job_control_at(vp) } else { None };
+            let jc_changed = self.st.borrow().jc_hovered != jc;
+            if jc_changed {
+                self.st.borrow_mut().jc_hovered = jc;
+                self.sync_job_controls(true);
+            }
+            let logo = self.st.borrow().down_screen.is_none() && jc.is_none() && self.logo_link_at(vp).is_some();
+            self.set_logo_hover(logo);
+            if !offscreen() {
+                let interactive = logo || jc.is_some_and(|k| self.job_control_interactive(k));
+                if interactive {
+                    objc2_app_kit::NSCursor::pointingHandCursor().set();
+                } else if jc_changed {
+                    objc2_app_kit::NSCursor::arrowCursor().set();
+                }
+            }
             return;
         }
         if self.st.borrow().resizing.is_some() {
@@ -3828,6 +3976,14 @@ impl Ctl {
                     // Back on screen for news, it is a viewer on screen like any other.
                     let Some(c) = me.upgrade() else { return };
                     if !app().on_screen(&c.id) {
+                        return;
+                    }
+                    // Bug 2026-12-25T09-30-43: the viewer panel is non-activating and WKWebView runs out-of-process,
+                    // so the global mouse-down monitor can fire for clicks inside the viewer itself. Ignore clicks
+                    // inside the panel frame so report buttons trigger instead of collapsing the viewer.
+                    let loc = NSEvent::mouseLocation();
+                    let pf = c.panel.frame();
+                    if point_in_viewer_frame(loc.x, loc.y, Rect::new(pf.origin.x, pf.origin.y, pf.size.width, pf.size.height)) {
                         return;
                     }
                     // Heimdall's drawing mode: a press on its overlay is ink over the viewer, not a click outside.
@@ -3949,7 +4105,7 @@ impl Ctl {
     }
 
     /// Close for good: the island goes and the agent hears about it. A plan list (Goals, Scheduled, Settled, a
-    /// left-over To do) is hidden instead, its file kept (bug 2026-10-31T15-57-16: the user closed To do by accident and the
+    /// left-over To do) is hidden instead, its file kept (bug 2026-10-31T15-57-16: Toby closed To do by accident and the
     /// whole list was deleted); it comes back when `hidden` is cleared (the menu's Show, `islands show`).
     pub fn close_island(self: &Rc<Self>) {
         self.set_logo_hover(false);
@@ -3977,11 +4133,242 @@ impl Ctl {
         } else {
             c.setOpacity(if expanded { 1.0 } else { 0.0 });
         }
+        self.sync_job_controls(animated);
         self.layout_share(animated, target);
     }
 
+    pub fn has_job_controls(&self) -> bool {
+        let card = self.island();
+        crate::model::job_control::controls_visible(&card, self.expanded())
+    }
+
+    fn job_control_interactive(&self, kind: crate::model::job_control::ControlKind) -> bool {
+        let card = self.island();
+        let phase = self.st.borrow().job_control.stop_phase(&card, sys::uptime());
+        match kind {
+            crate::model::job_control::ControlKind::Stop => !matches!(phase, crate::model::job_control::StopPhase::Stopped { .. }),
+            crate::model::job_control::ControlKind::Toggle => !matches!(phase, crate::model::job_control::StopPhase::Stopping { .. }),
+        }
+    }
+
+    /// Overlay local pending/timeout Stop status onto a clone of the island so `steps::subtitle` reflects it on frame 1.
+    fn display_island(&self) -> Island {
+        let mut card = self.island();
+        let phase = self.st.borrow().job_control.stop_phase(&card, sys::uptime());
+        match phase {
+            crate::model::job_control::StopPhase::Stopping { request } => {
+                let mut rec = serde_json::Map::new();
+                rec.insert("action".into(), Value::from("stop"));
+                if let Some(r) = request {
+                    rec.insert("request".into(), Value::from(r));
+                }
+                rec.insert("status".into(), Value::from("pending"));
+                card.raw.insert("jobControl".into(), Value::Object(rec));
+            }
+            crate::model::job_control::StopPhase::Failed { error } => {
+                let mut rec = serde_json::Map::new();
+                rec.insert("action".into(), Value::from("stop"));
+                rec.insert("status".into(), Value::from("failed"));
+                if let Some(e) = error {
+                    rec.insert("error".into(), Value::from(e));
+                }
+                card.raw.insert("jobControl".into(), Value::Object(rec));
+            }
+            _ => {}
+        }
+        card
+    }
+
+    fn sync_job_controls(&self, animated: bool) {
+        let expanded = self.expanded();
+        let card = self.island();
+        let show = crate::model::job_control::controls_visible(&card, expanded);
+        let target = pt(self.size().w - PAD - 4.0, self.title_mid.get());
+        if !show {
+            let mut s = self.st.borrow_mut();
+            s.jc_down = None;
+            s.jc_pressed = None;
+            s.jc_hovered = None;
+            s.jc_focused = None;
+            if let Some(jc) = s.job_controls.take() {
+                jc.detach();
+            }
+            return;
+        }
+        let scale = self.scale();
+        let reduce = reduce_motion();
+        let now = sys::uptime();
+        let held = card.raw.contains_key("jobHold");
+        let mut s = self.st.borrow_mut();
+        let stop_phase = s.job_control.stop_phase(&card, now);
+        let state = super::job_controls::VisualState {
+            expanded,
+            stop_phase,
+            held,
+            hovered: s.jc_hovered,
+            pressed: s.jc_pressed,
+            focused: s.jc_focused,
+            reduce_motion: reduce,
+        };
+        let jc = s.job_controls.get_or_insert_with(|| super::job_controls::JobControls::new(&self.shape, scale));
+        jc.sync(&self.shape, target, state, animated);
+    }
+
+    fn job_control_at(&self, p: CGPoint) -> Option<crate::model::job_control::ControlKind> {
+        if !self.has_job_controls() {
+            return None;
+        }
+        let sf = self.shape.frame();
+        self.st.borrow().job_controls.as_ref().and_then(|jc| jc.hit(sf.origin, p))
+    }
+
+    /// Lab & tests: center of a header job control in window coordinates (y up) for synthetic NSEvents.
+    #[cfg(feature = "lab")]
+    pub fn job_control_window_point(&self, kind: crate::model::job_control::ControlKind) -> Option<CGPoint> {
+        let sf = self.shape.frame();
+        let vp = self.st.borrow().job_controls.as_ref()?.center_in_view(sf.origin, kind);
+        Some(self.view.convertPoint_toView(vp, None))
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn job_control_debug(&self) -> String {
+        let card = self.island();
+        let phase = self.st.borrow().job_control.stop_phase(&card, sys::uptime());
+        let ui = self.st.borrow().job_controls.as_ref().map(|jc| jc.debug_summary()).unwrap_or_else(|| "none".into());
+        format!("model={phase:?} {ui}")
+    }
+
+    pub fn clear_job_control_focus(&self) -> bool {
+        if self.st.borrow_mut().jc_focused.take().is_some() {
+            self.sync_job_controls(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Keyboard navigation and activation for expanded job islands (Tab / Arrows to focus, Space / Return to activate,
+    /// Command+. to Stop, Escape to clear focus).
+    pub fn key_down(self: &Rc<Self>, e: &NSEvent) -> bool {
+        use crate::model::job_control::ControlKind;
+        let code = e.keyCode();
+        let flags = e.modifierFlags();
+        let cmd = flags.contains(objc2_app_kit::NSEventModifierFlags::Command);
+        let shift = flags.contains(objc2_app_kit::NSEventModifierFlags::Shift);
+
+        if code == 53 && self.clear_job_control_focus() {
+            return true;
+        }
+        if !self.has_job_controls() {
+            return false;
+        }
+        // Standard macOS Cancel/Stop shortcut: Command + Period.
+        if cmd && (code == 47 || e.charactersIgnoringModifiers().is_some_and(|s| s.to_string() == ".")) {
+            self.st.borrow_mut().jc_focused = Some(ControlKind::Stop);
+            self.activate_job_control(ControlKind::Stop, true);
+            return true;
+        }
+        match code {
+            48 | 123 | 124 => {
+                let reverse = code == 123 || (code == 48 && shift);
+                let cur = self.st.borrow().jc_focused;
+                self.st.borrow_mut().jc_focused = Some(ControlKind::next(cur, reverse));
+                self.sync_job_controls(true);
+                true
+            }
+            36 | 49 | 76 => {
+                let focused = self.st.borrow().jc_focused;
+                if let Some(kind) = focused {
+                    self.activate_job_control(kind, true);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn rebuild_body_for_job_control(self: &Rc<Self>) {
+        if !self.expanded() {
+            return;
+        }
+        let was_shown = self.st.borrow().body.is_some();
+        if !was_shown {
+            return;
+        }
+        CATransaction::begin();
+        self.st.borrow_mut().body = None;
+        self.ensure_body();
+        self.pin_body_open();
+        self.layout_content(true, Spring::GROW);
+        CATransaction::commit();
+        app().relayout();
+    }
+
+    /// One shot at the next moment the Stop's truth changes with time alone: a click Heimdall never acknowledged times
+    /// out, or a pending receipt nothing answers any more is abandoned (Heimdall not running). Nothing redraws otherwise.
+    fn arm_job_control_timeout(&self) {
+        let local = self.st.borrow().job_control.remaining_timeout(sys::uptime());
+        let card = self.island();
+        let receipt = crate::model::job_control::Tracker::receipt_abandons_in(&card);
+        let wait = match (local, receipt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(secs) = wait else {
+            self.st.borrow_mut().jc_timeout = None;
+            return;
+        };
+        let me = self.me();
+        let w = sys::after_cancellable(secs + 0.05, move || {
+            let Some(c) = me.upgrade() else { return };
+            let card = c.island();
+            c.st.borrow_mut().job_control.reconcile(&card, sys::uptime());
+            c.sync_job_controls(true);
+            c.rebuild_body_for_job_control();
+            c.arm_job_control_timeout();
+        });
+        self.st.borrow_mut().jc_timeout = Some(w);
+    }
+
+    fn activate_job_control(self: &Rc<Self>, kind: crate::model::job_control::ControlKind, from_keyboard: bool) {
+        use crate::model::job_control::TriggerResult;
+        let card = self.island();
+        let result = self.st.borrow_mut().job_control.trigger(&card, kind, sys::uptime());
+        let reduce = reduce_motion();
+        match result {
+            TriggerResult::Send { action, thread, request } => {
+                if from_keyboard {
+                    if let Some(jc) = self.st.borrow().job_controls.as_ref() {
+                        jc.flash_keyboard_press(kind, reduce);
+                    }
+                }
+                let payload = crate::jobj! {
+                    "island": self.id.clone(),
+                    "kind": "jobControl",
+                    "action": action,
+                    "value": thread,
+                    "request": request,
+                };
+                IslandFile::respond_object(&payload);
+                self.sync_job_controls(true);
+                self.rebuild_body_for_job_control();
+                self.arm_job_control_timeout();
+            }
+            TriggerResult::AlreadyStopping => {
+                self.sync_job_controls(true);
+                if let Some(jc) = self.st.borrow().job_controls.as_ref() {
+                    jc.pulse_pending(reduce);
+                }
+            }
+            TriggerResult::AlreadyStopped | TriggerResult::Ignored => {
+                self.sync_job_controls(true);
+            }
+        }
+    }
+
     // ---- viewer reloads itself (bug note 2026-12-01T12-45-20) ----
-    // "I want the islands to be by default automatically reloaded. I don't want to click a button to
+    // Toby, 1 Dec 12:45: "I want the islands to be by default automatically reloaded. I don't want to click a button to
     // reload an island." This replaces night 1116's "updated" mark: an open viewer reads its changed file at once.
 
     /// The viewer's file changed (its watch), or the same path was shown again with the file changed: open, it reads
@@ -4058,7 +4445,7 @@ impl Ctl {
     }
 
     /// The pointer came over the drag handle or left it (its tracking area).
-    // MARK: The provider mark opens the thread
+    // MARK: The provider mark opens the thread (Toby, 23 Nov 22:21)
 
     /// The thread link under a view point, when it is on a job card's provider mark (`model::header::logo_hit`).
     pub fn logo_link_at(&self, p: CGPoint) -> Option<String> {
@@ -4128,6 +4515,12 @@ impl Ctl {
     pub fn pointer_exited(&self) {
         self.share_hover(false);
         self.set_logo_hover(false);
+        if self.st.borrow_mut().jc_hovered.take().is_some() {
+            self.sync_job_controls(true);
+            if !offscreen() {
+                objc2_app_kit::NSCursor::arrowCursor().set();
+            }
+        }
     }
 
     /// Lab and tests: a press and release at a view point, as the pointer would make them, on the mark only. Returns
@@ -4176,10 +4569,7 @@ fn due_sig(i: &Island, cal: &Cal) -> String {
     let list = i.list().unwrap_or_default();
     let ctx = super::world::Ctx::current().sig(i);
     match list.as_str() {
-        "settled" => return format!("{}|{ctx}", super::settled::label_sig(&i.raw, now, cal)),
         "scheduled" => return format!("{}|{ctx}", super::scheduled::label_sig(&i.raw, now, cal)),
-        // The trails move on at midnight; a here node turns quiet a day after the goal moved.
-        "goals" => return format!("{}|{ctx}", super::goals::label_sig(&i.raw, now, cal)),
         "" if crate::model::onesys::sent(i).is_some() => {
             let quiet = crate::model::onesys::silent_since(i, now).map(|u| crate::model::onesys::minutes(now - u));
             return format!("{quiet:?}|{ctx}");
@@ -4336,7 +4726,7 @@ fn resize_cursor(e: crate::model::viewer_size::Edges) -> Retained<objc2_app_kit:
 // ---- end viewer resize ----
 
 /// A job island bound to a thread (its run's `band` part): the two-line header with the provider's badge and the
-/// steps card (18:52-18:54).
+/// steps card (Toby, 22 Nov 18:52-18:54).
 pub fn job_card(i: &Island) -> bool {
     super::parts::is_job(i) && super::parts::has_band(i)
 }
@@ -4358,3 +4748,30 @@ pub const TRAILING_GAP: f64 = 9.0;
 
 /// A job card's provider badge on its one-line pill (night1130 islands-viewer; it was 30 pt on a 62 pt two-line header).
 pub const JOB_BADGE: f64 = 26.0;
+
+/// True when screen point `(x, y)` lies inside the viewer panel's screen `frame` (inclusive of borders).
+/// Used by `outside_monitor` so clicks on report buttons inside the non-activating `WKWebView` do not collapse
+/// the viewer (bug 2026-12-25T09-30-43).
+pub(crate) fn point_in_viewer_frame(x: f64, y: f64, frame: Rect) -> bool {
+    x >= frame.x && x <= frame.x + frame.w && y >= frame.y && y <= frame.y + frame.h
+}
+
+#[cfg(test)]
+mod viewer_outside_click_tests {
+    use super::{point_in_viewer_frame, Rect};
+
+    #[test]
+    fn clicks_inside_viewer_frame_do_not_collapse_while_outside_clicks_do() {
+        let frame = Rect::new(100.0, 200.0, 640.0, 480.0);
+        // Inside report body / button area.
+        assert!(point_in_viewer_frame(420.0, 350.0, frame));
+        // On borders.
+        assert!(point_in_viewer_frame(100.0, 200.0, frame));
+        assert!(point_in_viewer_frame(740.0, 680.0, frame));
+        // Outside left, right, below, above.
+        assert!(!point_in_viewer_frame(99.5, 350.0, frame));
+        assert!(!point_in_viewer_frame(740.5, 350.0, frame));
+        assert!(!point_in_viewer_frame(420.0, 199.5, frame));
+        assert!(!point_in_viewer_frame(420.0, 680.5, frame));
+    }
+}

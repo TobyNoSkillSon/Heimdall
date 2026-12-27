@@ -80,10 +80,6 @@ What the script does for you:
 
 No spoken unlocks or ceremony gates on features; an on switch means on. Confirmation only for destructive or outward-facing actions.
 
-"whenever you implement a feature like the gestures, oh you need to say that use gestures now …
-there is no purpose … you cannot archive my threads in T3 Code like I need to click on the screen so that you can
-archive them … you don't need this kind of like a check … It's ridiculous."
-
 - A new feature ships with a switch (a setting, a menu item). Turned on, it works: no phrase to say first, no quoted
   words of the user's (`owner_asked`), no card to click, no live check before it acts.
 - A request the agent relays from the user (spoken or typed) is enough for anything reversible and local: archiving,

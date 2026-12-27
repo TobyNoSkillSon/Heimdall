@@ -29,6 +29,18 @@ pub trait ArchiveSink: Send {
     fn remove_source(&mut self, id: &SourceId, ns: u64) -> Result<()>;
     fn gap(&mut self, id: Option<&SourceId>, ns: u64, detail: &str) -> Result<()>;
     fn append(&mut self, id: &SourceId, ns: u64, format: NativeFormat, samples: &[f32], discontinuity: bool) -> Result<()>;
+    /// Owned variant of `append`: avoids cloning the caller's sample buffer when queuing across threads.
+    fn append_owned(&mut self, id: &SourceId, ns: u64, format: NativeFormat, samples: Vec<f32>, discontinuity: bool) -> Result<()> {
+        self.append(id, ns, format, &samples, discontinuity)
+    }
+    /// Buffers one callback without checking the periodic commit clock yet; caller invokes `maybe_flush` after a batch.
+    fn append_buffered(&mut self, id: &SourceId, ns: u64, format: NativeFormat, samples: &[f32], discontinuity: bool) -> Result<()> {
+        self.append(id, ns, format, samples, discontinuity)
+    }
+    /// Commits buffered appends if the sink's periodic commit interval has elapsed.
+    fn maybe_flush(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn flush(&mut self) -> Result<()>;
     fn commit_wait(&self) -> Option<std::time::Duration>;
     /// The capture stopped: commit everything accepted so far. Blocking; `Pipeline::close` bounds the wait.
@@ -41,6 +53,8 @@ impl ArchiveSink for Archive {
     fn remove_source(&mut self, id: &SourceId, ns: u64) -> Result<()> { self.remove_source(id, ns) }
     fn gap(&mut self, id: Option<&SourceId>, ns: u64, detail: &str) -> Result<()> { self.gap(id, ns, detail) }
     fn append(&mut self, id: &SourceId, ns: u64, format: NativeFormat, samples: &[f32], discontinuity: bool) -> Result<()> { self.append(id, ns, format, samples, discontinuity) }
+    fn append_buffered(&mut self, id: &SourceId, ns: u64, format: NativeFormat, samples: &[f32], discontinuity: bool) -> Result<()> { self.append_buffered(id, ns, format, samples, discontinuity) }
+    fn maybe_flush(&mut self) -> Result<()> { self.maybe_flush() }
     fn flush(&mut self) -> Result<()> { self.flush() }
     fn commit_wait(&self) -> Option<std::time::Duration> { self.commit_wait() }
 }
@@ -69,7 +83,7 @@ pub struct CaptureConsent {
     system_audio: bool,
 }
 impl CaptureConsent {
-    /// The caller guarantees the user granted capture consent. Starting a tap without
+    /// The caller guarantees Toby granted capture consent. Starting a tap without
     /// it may trigger an OS prompt; there is no public AudioCapture preflight API.
     pub fn after_user_grant() -> Self {
         Self { microphone: true, system_audio: true }
@@ -81,24 +95,24 @@ impl CaptureConsent {
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
     pub archive_dir: PathBuf,
-    /// UID of the user's chosen primary microphone. `None` means the built-in microphone.
+    /// UID of Toby's chosen primary microphone. `None` means the built-in microphone.
     pub microphone: Option<String>,
-    /// UIDs of extra microphones the user switched on. Off (empty) by default.
+    /// UIDs of extra microphones Toby switched on. Off (empty) by default.
     pub extra_microphones: Vec<String>,
     /// Receives the input-device list and the selection whenever either changes.
     pub microphones: Option<crossbeam_channel::Sender<MicrophoneState>>,
-    /// App Audio: `AppIdentity::key`s the user chose to record. Empty by default: no app's process gets a tap.
+    /// App Audio: `AppIdentity::key`s Toby chose to record. Empty by default: no app's process gets a tap.
     /// Heimdall's own process is always tapped (its speech stays in the archive), independent of this list.
     pub recorded_apps: Vec<String>,
     /// Receives the apps whose processes are producing output now (Heimdall excluded), whenever that set
     /// changes. Learned from the process-output listeners alone; an unrecorded app is listed, never tapped.
     pub playing_apps: Option<crossbeam_channel::Sender<Vec<AppIdentity>>>,
-    /// With no microphone chosen, use macOS's default input rather than the built-in one (the public edition,
-    /// 5 Nov; the personal edition keeps the built-in fallback).
+    /// With no microphone chosen, use macOS's default input rather than the built-in one (the public edition, Toby
+    /// 5 Nov 04:11; the personal edition keeps the built-in fallback).
     pub system_default_input: bool,
 }
 
-/// An input device Heimdall could use as the user's microphone. Listing one never opens it.
+/// An input device Heimdall could use as Toby's microphone. Listing one never opens it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputDevice {
     pub uid: String,
@@ -117,7 +131,7 @@ pub struct MicrophoneState {
     pub chosen: Option<String>,
     /// The primary microphone actually used: the chosen one, else built-in.
     pub in_use: Option<String>,
-    /// Extra microphones the user switched on, connected or not.
+    /// Extra microphones Toby switched on, connected or not.
     pub extras: Vec<String>,
     /// Every microphone Heimdall opens (with microphone consent): the primary first, then
     /// switched-on extras that are connected. Nothing else.
@@ -145,7 +159,7 @@ pub fn select_microphone_from<'a>(
 
 impl MicrophoneState {
     /// The published state for `devices`; `in_use` is `select_microphone_from`'s answer (macOS's default input while
-    /// nothing is chosen when `system_default`) and `open` adds only extras the user switched on that are connected and
+    /// nothing is chosen when `system_default`) and `open` adds only extras Toby switched on that are connected and
     /// usable.
     pub fn with_default(
         devices: Vec<InputDevice>,
@@ -239,7 +253,7 @@ impl Capture {
         self.echo.clone()
     }
     /// Choose the primary microphone by UID (`None`: built-in) and the extra microphones
-    /// the user switched on. Takes effect on the HAL owner thread: a mic that is no longer wanted
+    /// Toby switched on. Takes effect on the HAL owner thread: a mic that is no longer wanted
     /// ends (an archived removal) and a newly wanted one starts as a new source.
     pub fn set_microphones(&self, primary: Option<String>, extras: Vec<String>) {
         if let Ok(mut m) = self.microphone.lock() {
@@ -314,7 +328,7 @@ mod microphone_tests {
         InputDevice { uid: uid.into(), name: name.into(), built_in, default: false }
     }
 
-    /// 5 Nov: the public edition starts on macOS's default input; a choice still wins, and the personal
+    /// Toby, 5 Nov 04:11: the public edition starts on macOS's default input; a choice still wins, and the personal
     /// edition keeps the built-in fallback.
     #[test]
     fn with_nothing_chosen_the_public_edition_uses_the_system_default_input() {
@@ -340,7 +354,7 @@ mod microphone_tests {
         select_microphone_from(devices, chosen, false, |_| true).map(|d| d.uid.clone())
     }
 
-    /// voice (night 1022): the user's setup, the Shure chosen and AirPods connecting while he watches his iPhone. The
+    /// voice (night 1022): Toby's setup, the Shure chosen and AirPods connecting while he watches his iPhone. The
     /// AirPods mic is opened only when chosen in the mic picker: never when they connect, never as the Shure's
     /// fallback, never as an extra by default.
     #[test]

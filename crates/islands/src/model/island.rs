@@ -21,7 +21,7 @@ impl Dock {
     pub const SIDES: [&'static str; 3] = ["left", "right", "top"];
 }
 
-/// A To do item's group, in display order, with the header the user reads.
+/// A To do item's group, in display order, with the header Toby reads.
 pub struct TodoGroup;
 impl TodoGroup {
     pub const ALL: [&'static str; 3] = ["running", "waiting", "discussed"];
@@ -129,7 +129,7 @@ pub fn frame_on_update(new: &Island, placed: bool) -> Option<FrameOrigin> {
     new.born_from_frame().filter(|_| placed)
 }
 
-/// What a click on an `image` part opens: its `open` target, else the picture itself (a picture
+/// What a click on an `image` part opens: its `open` target, else the picture itself (Toby 30 Oct 07:48: a picture
 /// without `open` was not clickable; clicking the picture opens it full size).
 pub fn image_part_target(part: &Json) -> Option<String> {
     let s = |k: &str| j::str(part.get(k)).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
@@ -245,7 +245,7 @@ impl OpenTarget {
     }
 
     /// Where a click sends `t`: every file Heimdall's viewer island can show opens there (bug 24 Oct: a `.md` opened in
-    /// Xcode; a picture opened in Preview; "every image, and every file a job island opens on click,
+    /// Xcode; Toby 30 Oct 07:48: a picture opened in Preview; "every image, and every file a job island opens on click,
     /// must open in Heimdall's own floating viewer"): Markdown, text and code, pictures, PDFs, audio, video, HTML
     /// reports and any declared type QuickLook draws (`ViewerKind::shows`). Web pages (`http`) stay in the browser;
     /// folders, apps and files of no known type go to the system.
@@ -300,7 +300,7 @@ pub fn t3_thread_link(t: &str) -> bool {
 }
 
 /// Whether opening `target` from an island records an "open" response. A job's T3 thread (its provider mark) does not:
-/// Heimdall reads "open" as the user opening the island's report, which would drop a finished job's kept report.
+/// Heimdall reads "open" as Toby opening the island's report, which would drop a finished job's kept report.
 pub fn records_open(target: &str) -> bool {
     !t3_thread_link(target)
 }
@@ -432,7 +432,13 @@ impl Island {
     }
 
     pub fn progress(&self) -> Option<f64> {
-        j::num(self.get("progress")).map(|p| p.clamp(0.0, 1.0))
+        j::num(self.get("progress")).map(|p| p.clamp(0.0, 1.0)).or_else(|| {
+            let band = self.parts().into_iter().find(|p| j::str(p.get("type")) == Some("band"))?;
+            let pl = j::obj(band.get("plan"))?;
+            let step = j::num(pl.get("step"))?;
+            let total = j::num(pl.get("total"))?;
+            (step >= 1.0 && total >= step).then(|| (step / total).clamp(0.0, 1.0))
+        })
     }
 
     /// When a running job should end (`eta`, epoch seconds, written by Heimdall only with a basis) and the basis
@@ -547,12 +553,9 @@ impl Island {
         Some(out)
     }
 
-    /// A To do item still open and waiting on the user: the island's symbol turns orange. On Goals, an ask that waits on
+    /// A To do item still open and waiting on Toby: the island's symbol turns orange. On Goals, an ask that waits on
     /// him (not done, not answered, nobody else next); a goal never does.
     pub fn waits_on_user(&self) -> bool {
-        if self.list().as_deref() == Some("goals") {
-            return !super::goals::Goals::waiting(&self.plan_items()).is_empty();
-        }
         self.todo_items().iter().any(|t| t.group.as_deref() == Some("waiting") && !t.done)
     }
 
@@ -611,7 +614,7 @@ impl Island {
         Some((j::num(p.get("x"))?, j::num(p.get("y"))?))
     }
 
-    /// The height the user pinned it at on its edge (its top from the display's top); `None`: it takes its turn.
+    /// The height Toby pinned it at on its edge (its top from the display's top); `None`: it takes its turn.
     pub fn edge_y(&self) -> Option<f64> {
         if self.position().is_some() || self.side().as_deref() == Some("top") {
             return None;

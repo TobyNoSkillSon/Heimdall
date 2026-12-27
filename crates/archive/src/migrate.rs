@@ -341,6 +341,7 @@ fn purge_session(db: &Connection, name: &str) -> Result<()> {
             db.execute(&format!("DELETE FROM {table} WHERE session=?1"), [session])?;
         }
         db.execute("DELETE FROM segments WHERE session=?1", [session])?;
+        db.execute("DELETE FROM chat_legacy_sessions WHERE session=?1", [session])?;
         db.execute("DELETE FROM sessions WHERE id=?1", [session])?;
         // Objects the failed attempt catalogued that nothing references any more go to collection.
         // Migration holds the compactor's ownership lock; capture catalogues and references in one transaction.
@@ -470,6 +471,26 @@ impl<'a> Blobs<'a> {
     }
 }
 
+/// Per-launch transcript.sqlite has no role column. This format's historical label
+/// lives in versioned migration data under the docs tree copied by bundle.sh.
+/// If the metadata is missing, preserve the source folder for a retry.
+fn transcript_v1_owner() -> Result<String> {
+    let exe = std::env::current_exe()?;
+    let docs = if let Some(contents) = exe.parent().and_then(Path::parent).filter(|p| p.ends_with("Contents")) {
+        contents.join("Resources/docs")
+    } else {
+        // Cargo tests may run with a target directory outside the checkout.
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+        manifest.as_deref().into_iter().chain(std::iter::once(exe.as_path()))
+            .flat_map(Path::ancestors)
+            .find(|root| root.join("crates/archive/Cargo.toml").is_file())
+            .context("cannot locate legacy transcript migration resources")?.join("docs")
+    };
+    let path = docs.join("migrations/legacy-transcript-v1.json");
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| path.display().to_string())?)?;
+    Ok(metadata["owner_speaker"].as_str().filter(|s| !s.is_empty()).context("missing v1 transcript owner label")?.to_owned())
+}
+
 fn migrate_session(root: &Path, db: &Connection, dir: &Path, report: &mut Report) -> Result<()> {
     let name = dir.file_name().unwrap().to_string_lossy().to_string();
     purge_session(db, &name)?;
@@ -536,7 +557,11 @@ fn migrate_session(root: &Path, db: &Connection, dir: &Path, report: &mut Report
         let c = Container::open(&dir.join("transcript.sqlite")).context("legacy transcript")?;
         let utterances = rows(&c, "utterances", "ORDER BY rowid")?;
         let events = rows(&c, "events", "ORDER BY id")?;
+        let owner = transcript_v1_owner()?;
         tx(db, || {
+            // Imported transcript databases predate the neutral owner role. Keep the
+            // original speaker bytes for the migration digest and snapshot round trip.
+            db.execute("INSERT INTO chat_legacy_sessions(session,speaker) VALUES (?1,?2)", params![session, owner])?;
             for u in &utterances {
                 let row = utterance_row(u);
                 db.prepare_cached("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?

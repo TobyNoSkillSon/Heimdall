@@ -28,9 +28,10 @@ pub mod memory;
 pub mod shortcuts;
 // Speaking ▸ the voice: Local or API (night 1022 menu).
 pub mod speech_voice;
+pub mod voice_packs;
 // Personalise (26 Oct): the assistant's name (its wake word too), the user's name and the mark.
 pub mod identity;
-// Move to Applications: the launch offer of a public copy run from outside Applications (Morgan item 9).
+// Move to Applications: the launch offer of a public copy run from outside Applications (Foster item 9).
 pub mod move_offer;
 // ---- islands display (night 1107, bug note 2026-11-07T02-02-35) ----
 // Settings `islands_display`: the islands follow the pointer, or stay on one named display.
@@ -38,6 +39,31 @@ pub mod islands_display;
 // ---- end islands display ----
 pub use island::{Activity, CommandCue, CommandKind, HealthControl, HealthCue, IslandReport, Part, ISLAND_WINDOW_TITLE};
 pub use model::*;
+
+/// Inventory only. Run outside AppKit's menu callbacks, without opening a capture session.
+#[cfg(all(feature = "public", target_os = "macos"))]
+pub fn camera_preferences() -> Cameras {
+    use objc2_av_foundation::*;
+    use objc2_foundation::NSArray;
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let Some(media) = AVMediaTypeVideo else { return Cameras::default() };
+        let types = NSArray::from_slice(&[
+            AVCaptureDeviceTypeBuiltInWideAngleCamera,
+            AVCaptureDeviceTypeContinuityCamera,
+            AVCaptureDeviceTypeExternal,
+        ]);
+        let session = AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
+            &types, Some(media), AVCaptureDevicePosition::Unspecified);
+        let devices = session.devices().iter().map(|d| CameraChoice {
+            id: d.uniqueID().to_string(),
+            name: d.localizedName().to_string(),
+            built_in: d.deviceType().isEqualToString(AVCaptureDeviceTypeBuiltInWideAngleCamera)
+                && !d.isContinuityCamera() && d.position() != AVCaptureDevicePosition::Back
+                && d.transportType() == i32::from_be_bytes(*b"bltn"),
+        }).collect();
+        Cameras { devices, ..Default::default() }
+    })
+}
 /// Camera ▸ Show Gaze's marker window (personal edition): Heimdall's screen capture leaves it out
 /// (`screen::EXCLUDED_WINDOW_TITLES`, kept equal by a test in crates/app).
 pub const GAZE_WINDOW_TITLE: &str = "Heimdall Gaze";
@@ -88,6 +114,8 @@ mod updates;
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::permissions;
+#[cfg(target_os = "macos")]
+pub use mac::phone_pairing::{configure_pairing, request_phone_pairing};
 
 /// Whether this Mac has an SF Symbol of that name (Personalise: the agent's icon choice is checked before it is saved).
 #[cfg(target_os = "macos")]
@@ -168,12 +196,9 @@ pub struct Options {
     /// launch, read afterwards. `None` (the demo, renders): measured in memory, never written.
     pub system_profile: Option<PathBuf>,
     /// A lab instance (`heimdall --lab-scenario`: the post-install check on a lab profile, lab/postinstall/): no
-    /// menu-bar item and no ⌃⌘M, so the user's own Heimdall keeps both, and the island's windows shareable so the lab's
+    /// menu-bar item and no ⌃⌘M, so Toby's own Heimdall keeps both, and the island's windows shareable so the lab's
     /// recorder can capture them. Never set by a normal launch.
     pub lab: bool,
-    /// The Friends submenu and its cards: on in the personal edition only (the app sets it; the public build never
-    /// starts friends, so nothing would arrive for them).
-    pub friends: bool,
 }
 
 /// A cheap, `Send + Clone` handle for pushing updates from any thread.
@@ -301,6 +326,13 @@ pub fn render_engine_section(dir: &std::path::Path) -> Vec<String> {
     mac::engine_section_render::render(dir)
 }
 
+/// Engine Packages ▸ with the VM mock fixture: every row's check, badge and click resolution, then a rescan applied in
+/// place that must strand rows and approval alerts drawn for the old content; checked offscreen into `dir`.
+#[cfg(feature = "lab")]
+pub fn render_engine_packages(dir: &std::path::Path) -> Vec<String> {
+    mac::engine_packages::render(dir)
+}
+
 /// The whole menu in every state the UX climb judges (lab/climb/menu-ux).
 #[cfg(feature = "lab")]
 pub fn render_menu_climb(dir: &std::path::Path) -> Vec<String> {
@@ -372,25 +404,23 @@ pub fn render_menu_rows(dir: &std::path::Path) -> Vec<String> {
     mac::menu_rows::render(dir)
 }
 
+/// Bug note 2026-12-14T17-41-33 alone: the menu's open, close and warm-open work through the real delegate selectors
+/// and row buttons, offscreen (`mac::offscreen::menu_open_work_checks`), without the rest of `--offscreen`, whose API
+/// Providers checks expect provider controls a relay-only (T3) build leaves out by design. Returns what failed.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+pub fn check_menu_open_work() -> Vec<String> {
+    let Some(mtm) = objc2_foundation::MainThreadMarker::new() else { return vec!["check_menu_open_work runs on the main thread".into()] };
+    objc2_app_kit::NSApplication::sharedApplication(mtm).setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+    mac::offscreen::menu_open_work_checks(mtm)
+}
+
 /// [menu lane, night 1027] Times the open menu's sync with 30 apps, before and after the title cache, and a closed
 /// menu's state change, offscreen; prints the numbers.
 #[cfg(target_os = "macos")]
 #[cfg(feature = "lab")]
 pub fn bench_menu_sync() -> Vec<String> {
     mac::menu_rows::bench()
-}
-
-/// Friends (personal edition) for the renders: `friends-submenu.png` (two friends, one revoked) and `friend-invite.png`
-/// (the invite panel with `qr_png`, a QR code's PNG). Returns the files that failed.
-#[cfg(target_os = "macos")]
-#[cfg(feature = "lab")]
-pub fn render_friends(dir: &std::path::Path, qr_png: &std::path::Path) -> Vec<String> {
-    let mtm = objc2_foundation::MainThreadMarker::new().expect("render_friends runs on the main thread");
-    objc2_app_kit::NSApplication::sharedApplication(mtm).setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
-    match std::fs::read(qr_png) {
-        Ok(bytes) => mac::offscreen::friends(dir, &bytes, mtm),
-        Err(e) => vec![format!("{}: {e}", qr_png.display())],
-    }
 }
 
 /// The Bug Notes window offscreen with synthesized notes (open, fixed, closed, unknown class, evidence open; narrow,
@@ -432,6 +462,23 @@ pub fn render_secret_card(dir: &std::path::Path) -> Vec<String> {
 #[cfg(feature = "lab")]
 pub fn render_composer(dir: &std::path::Path) -> Vec<String> {
     mac::island::checks::render_composer(dir)
+}
+
+/// Lab, notch typing (bug note 2026-12-15T00-00-49-2): the composer typed into a key a frame through every state the
+/// pull-down passes while Toby types, measured and rendered at real size into `dir` (`lab/notch-typing-1215`).
+/// Returns the failed checks.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+pub fn render_typing(dir: &std::path::Path) -> Vec<String> {
+    mac::island::typing::render(dir)
+}
+
+/// Lab only, synthetic: Reduce Motion on for the rest of this process, whatever the system says (the demo binary's
+/// `HEIMDALL_LAB_REDUCE_MOTION=1` before `--typing` or `--gallery`). Never called by Heimdall.app.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+pub fn force_lab_reduce_motion() {
+    mac::island::paint::force_lab_reduce_motion()
 }
 
 /// The island's looping content (thinking dots, the loading spinner) offscreen: stills at eight points of its cycle
@@ -574,7 +621,7 @@ pub fn check_drop_links(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// The real drop target over the notch for `seconds`, watching real drags from other apps; each drop printed, never
-/// sent. Live checks only (a second drop target over the user's notch).
+/// sent. Live checks only (a second drop target over Toby's notch).
 #[cfg(target_os = "macos")]
 #[cfg(feature = "lab")]
 pub fn drop_live(seconds: f64) -> ! {
@@ -605,7 +652,7 @@ pub fn render_motion(dir: &std::path::Path) -> (String, usize) {
 }
 
 /// A contact sheet of a simulated island sequence (`--seed N`, `--grid a,b,phase` or `--card name`): its key frames
-/// on the user's desktop crop, labelled, offscreen. Returns the sheet's path or why not.
+/// on Toby's desktop crop, labelled, offscreen. Returns the sheet's path or why not.
 #[cfg(target_os = "macos")]
 #[cfg(feature = "lab")]
 pub fn render_sheet(dir: &std::path::Path, what: &str, arg: &str) -> Result<std::path::PathBuf, String> {

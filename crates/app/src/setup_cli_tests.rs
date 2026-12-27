@@ -76,13 +76,20 @@ fn the_status_is_getting_readys_rows_and_its_exit_codes() {
     let green = ui::SetupReadiness { rows: vec![row("agent", ui::ReadyState::Ready)] };
     let s = Status::of(&models, &green, true);
     assert_eq!((s.ready(), s.exit_code()), (true, 0));
-    // All green, Setup not done: the last step is the user's phrase, which the command can't say.
+    // Toby, 5 Nov 09:44: all green, Setup not done: the last step is the user's phrase, which the command can't say.
     let waiting = Status::of(&models, &green, false);
     let last = waiting.rows.last().unwrap();
     assert_eq!((last.key.as_str(), last.state.as_str()), (PHRASE, "needs_user"));
     assert!(last.why.as_deref().unwrap().contains("show me what you can do"), "{last:?}");
     assert_eq!(waiting.exit_code(), 2, "needs the user");
     assert!(waiting.ready_for_phrase() && !waiting.ready());
+    let connected = ui::SetupReadiness { rows: vec![row("agent", ui::ReadyState::Working {
+        words: ui::SetupReadiness::FIRST_REPLY.into(), progress: None,
+    })] };
+    let prompt = Status::of(&models, &connected, false);
+    assert!(prompt.ready_for_phrase() && !prompt.ready());
+    assert_eq!(prompt.exit_code(), 2);
+    assert!(!Status::of(&models, &connected, true).ready());
     let choose = ui::SetupReadiness { rows: vec![row("agent", ui::ReadyState::Problem { why: "No agent chosen yet".into(), fix: Some(ui::ReadyFix::Step { title: "Choose…".into(), step: ui::SetupStep::Providers }) })] };
     assert_eq!(Status::of(&models, &choose, false).exit_code(), 2);
     let failed = ui::SetupReadiness { rows: vec![row("agent", ui::ReadyState::Problem { why: "HTTP 500".into(), fix: Some(ui::ReadyFix::Action { title: "Retry".into(), action: Box::new(ui::UiAction::CheckAgent) }) })] };
@@ -97,7 +104,7 @@ fn the_status_is_getting_readys_rows_and_its_exit_codes() {
     assert!(back.fresh(back.at_ms + 1000) && !back.fresh(back.at_ms + STALE.as_millis() as u64 + 1));
 }
 
-/// 5 Nov: `--check` has the Microphone row (no input needs the user) and one Decider row, its download
+/// Toby, 5 Nov 04:11: `--check` has the Microphone row (no input needs the user) and one Decider row, its download
 /// folded into it rather than listed twice.
 #[test]
 fn the_check_has_the_microphone_row_and_one_decider_row() {
@@ -132,7 +139,9 @@ fn without_a_running_heimdall_the_command_says_so() {
     if T3_ONLY { return; }
     let p = plan(&args(&["--provider", "local"]), Some("local"));
     assert!(p.iter().any(|(s, d)| s == "download:engine" && d.contains("17.4 GB")));
-    assert!(p.iter().any(|(s, d)| s == "download:total" && d == "22.4 GB"), "{p:?}");
+    // Optional embeddings and retired public deciders are excluded.
+    assert!(!p.iter().any(|(s,_)| matches!(s.as_str(),"download:embeddinggemma2" | "download:decide")));
+    assert!(p.iter().any(|(s, d)| s == "download:total" && d == "18.3 GB"), "{p:?}");
 }
 
 // ---- public-t3 (t3pub/edition, 28 Nov) ----
@@ -160,7 +169,7 @@ fn public_t3_setup_command_offers_only_t3_code() {
     assert_eq!(help(false), HELP);
 }
 
-// ---- agent install ("the agent should also have instructions to run all of the checks") ----
+// ---- agent install (Toby, 4 Dec 22:16: "the agent should also have instructions to run all of the checks") ----
 
 fn green_status(done: bool) -> Status {
     let models = ui::ModelDownloads { rows: ["Parakeet", "Speakers"].iter().map(|t| ui::ModelDownload { title: (*t).into(), state: ui::DownloadState::Done, total: 1, done: 1, ..Default::default() }).collect() };
@@ -174,7 +183,7 @@ fn green_status(done: bool) -> Status {
 }
 
 /// `--verify`'s checklist: twelve numbered items in the guide's order; a working install passes (optional ones skip),
-/// and each failure names its fix.
+/// except that editions without attributed playback cannot pass the test turn.
 #[test]
 fn the_verify_checklist_passes_a_working_install_and_names_each_fix() {
     let probes = Probes { ask: Some(Ok("answered".into())), custom: Some(Ok("stub-1 answered".into())), background: Some(Ok("goals ran on it".into())) };
@@ -183,8 +192,14 @@ fn the_verify_checklist_passes_a_working_install_and_names_each_fix() {
     assert_eq!(keys, ["running", "microphone", "screen-recording", "accessibility", "t3", "agent", "turn", "custom", "decider", "voice", "background", "models"]);
     assert!(items.iter().enumerate().all(|(i, it)| it.n == i + 1));
     let states: Vec<&str> = items.iter().map(|i| i.state).collect();
-    assert_eq!(states, ["PASS", "PASS", "SKIP", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS"], "{items:#?}");
-    assert!(items[8].detail.contains("Decider V8 4-bit") && items[9].detail.contains("8 words"), "{items:#?}");
+    let turn = if crate::edition::RELAY_ONLY { "PASS" } else { "FAIL" };
+    assert_eq!(states, ["PASS", "PASS", "SKIP", "PASS", "PASS", "PASS", turn, "PASS", "PASS", "PASS", "PASS", "PASS"], "{items:#?}");
+    assert!(items[8].detail.contains("Decider V8 4-bit"), "{items:#?}");
+    if crate::edition::RELAY_ONLY {
+        assert!(items[9].detail.contains("8 words"), "{items:#?}");
+    } else {
+        assert_eq!(items[9].detail, "the voice is loaded");
+    }
     // Not running: one item, and its fix.
     let none = verify(None, &Probes::default());
     assert_eq!((none.len(), none[0].state, none[0].fix.is_some()), (1, "FAIL", true));
@@ -295,4 +310,28 @@ fn t3_connect_waits_until_t3_is_connected_and_has_run() {
     s.at_ms = agent::now_ms() - STALE.as_millis() as u64 - 1000;
     s.save(dir.path()).unwrap();
     assert_eq!(wait_for_t3(&a("1"), dir.path(), home.path(), &|| ()), Some(1));
+}
+
+#[test]
+fn setup_1213_verify_rejects_newer_unrelated_and_legacy_receipts() {
+    let mut facts: Facts = serde_json::from_str(r#"{"last_reply_ms":101,"last_reply_words":3}"#).unwrap();
+    assert!(!answered_probe(&facts, "setup-a", 100));
+    facts.last_verify_id = Some("setup-b".into());
+    assert!(!answered_probe(&facts, "setup-b", 100));
+    facts.last_verify_ms = 101;
+    facts.last_verify_words = 3;
+    assert!(!answered_probe(&facts, "setup-a", 100));
+    assert!(answered_probe(&facts, "setup-b", 100));
+    assert!(!answered_probe(&facts, "setup-b", 102));
+    facts.last_verify_words = 0;
+    assert!(!answered_probe(&facts, "setup-b", 100));
+}
+
+#[test]
+fn setup_1213_verification_preserves_delivery_id_without_a_second_window_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = Command::VerifyTurn { id: format!("setup-{}", uuid::Uuid::new_v4()) };
+    write_request(dir.path(), std::slice::from_ref(&command)).unwrap();
+    assert!(actions_for(&command, &Context::default()).is_empty());
+    assert_eq!(take_requests(dir.path()), vec![command]);
 }

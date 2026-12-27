@@ -86,7 +86,7 @@ pub(crate) fn command_c(window: &NSWindow, event: &NSEvent) -> bool {
     }
     if let Some(editor) = window.firstResponder().and_then(|r| r.downcast::<NSTextView>().ok()) {
         if editor.selectedRange().length > 0 {
-            // Checks copy to their lab pasteboard (`set_check_pasteboard`), never the user's clipboard.
+            // Checks copy to their lab pasteboard (`set_check_pasteboard`), never Toby's clipboard.
             if CHECK_BOARD.with(|b| b.borrow().is_some()) {
                 return edit_command(window, event);
             }
@@ -166,7 +166,7 @@ pub(crate) fn edit_key(command: bool, shift: bool, option: bool, control: bool, 
 }
 
 thread_local! {
-    /// Checks only: the pasteboard ⌘V, ⌘X and ⌘C use instead of the general one, so a check never touches the user's
+    /// Checks only: the pasteboard ⌘V, ⌘X and ⌘C use instead of the general one, so a check never touches Toby's
     /// clipboard (`set_check_pasteboard`).
     static CHECK_BOARD: RefCell<Option<Retained<objc2_app_kit::NSPasteboard>>> = const { RefCell::new(None) };
 }
@@ -191,6 +191,14 @@ pub(crate) fn edit_command(window: &NSWindow, event: &NSEvent) -> bool {
         return false;
     };
     let Some(editor) = window.firstResponder().and_then(|r| r.downcast::<NSTextView>().ok()) else { return false };
+    if edit == EditKey::Paste && super::field::is_composer_editor(&editor) {
+        let board = CHECK_BOARD
+            .with(|b| b.borrow().clone())
+            .unwrap_or_else(objc2_app_kit::NSPasteboard::generalPasteboard);
+        if crate::mac::drop_target::paste_image(&board) {
+            return true;
+        }
+    }
     if let Some(board) = CHECK_BOARD.with(|b| b.borrow().clone()) {
         let secure = objc2::runtime::AnyClass::get(c"NSSecureTextView").is_some_and(|c| unsafe { objc2::msg_send![&*editor, isKindOfClass: c] });
         let string = unsafe { objc2_app_kit::NSPasteboardTypeString };

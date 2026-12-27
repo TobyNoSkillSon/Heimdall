@@ -1,6 +1,6 @@
 //! Drawing on the screen, both ways.
 //!
-//! The user's drawing mode: ⌃⌘M (or the agent's `drawing_mode` tool) puts a click-catching overlay on the display he is
+//! Toby's drawing mode: ⌃⌘M (or the agent's `drawing_mode` tool) puts a click-catching overlay on the display he is
 //! on; he drags to draw, ⌘Z/⌫ undoes, ⌘⌫ clears, Esc or ⌃⌘M closes and discards, Return or the island's Send
 //! capsule captures that display without Heimdall's windows, draws the strokes on it and hands the image to the app
 //! (`UiAction::DrawingSent`), which attaches it to his pending utterance without waking the agent. While the overlay
@@ -26,7 +26,7 @@ pub const OVERLAY_WINDOW_TITLE: &str = "Heimdall Draw Overlay";
 /// The pointing window's title, excluded from captures the same way.
 pub const POINTER_WINDOW_TITLE: &str = "Heimdall Pointer";
 
-/// The user's strokes on the open overlay: the display they are on, the overlay's size in points (the strokes'
+/// Toby's strokes on the open overlay: the display they are on, the overlay's size in points (the strokes'
 /// coordinate space, y up) and the strokes themselves.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Marks {

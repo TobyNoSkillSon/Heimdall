@@ -1,9 +1,9 @@
 //! Agent ▸ Model ▸ Add Provider's rows, the same in both editions, in this order: Local Splash Engine, Custom API (a
 //! submenu: OpenAI-Compatible API…, Anthropic-Compatible API…), OpenCode Go subscription…, Claude Code subscription,
 //! Anthropic API…, Codex subscription…. Each row is the provider's title as Providers lists it, how it is reached
-//! included. Nothing added is offered again: a connected provider leaves the list (it is under
+//! included (Toby, 30 Oct 01:15). Nothing added is offered again: a connected provider leaves the list (it is under
 //! Providers), the built-in engine leaves it while it is added, the agent's or running, and the Claude relay once it is
-//! added (`Settings::relay_added`; it was in Cloud and in Add Provider at once). Adding either never
+//! added (`Settings::relay_added`; Toby, 30 Oct 01:15: it was in Cloud and in Add Provider at once). Adding either never
 //! makes it the agent. Also the licence lines of the built-in engine's models (`add_licence_rows`).
 
 use objc2::runtime::AnyObject;
@@ -23,7 +23,7 @@ pub(crate) const CHATGPT_SUBSCRIPTION: &str = "Codex subscription";
 /// The custom provider's two kinds, in the choice's order: (provider id, row title).
 pub(crate) const CUSTOM_KINDS: [(&str, &str); 2] = [("openai-compatible", "OpenAI-Compatible API"), ("anthropic-compatible", "Anthropic-Compatible API")];
 
-/// Add Provider's rows in their order, as titles without the trailing ellipsis (the order the user set for both editions).
+/// Add Provider's rows in their order, as titles without the trailing ellipsis (the order Toby set for both editions).
 pub(crate) fn add_order() -> [&'static str; 6] {
     [super::menu::BUILT_IN_ENGINE, CUSTOM_PROVIDER, OPENCODE_GO, CLAUDE_VIA_T3, ANTHROPIC_KEY, CHATGPT_SUBSCRIPTION]
 }
@@ -144,7 +144,7 @@ mod tests {
     fn wizard_provider_rows_do_what_the_add_provider_rows_do() {
         use crate::{ProviderAction, ProviderChoice};
         // Setup's five rows are Add Provider's rows without Anthropic's key, by title and in order (Custom joined them,
-        // 5 Nov).
+        // Toby 5 Nov 02:36).
         let titles: Vec<_> = ProviderChoice::ALL.iter().map(|c| c.title()).collect();
         let setup: Vec<_> = add_order().into_iter().filter(|t| *t != ANTHROPIC_KEY).collect();
         assert_eq!(titles, setup);
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(add_order(), ["Local Splash Engine", "Custom API", "OpenCode Go subscription", "Claude Code subscription", "Anthropic API", "Codex subscription"]);
     }
 
-    /// a provider is named the same in Add Provider and under Providers, and says how it is
+    /// Toby, 30 Oct 01:15: a provider is named the same in Add Provider and under Providers, and says how it is
     /// reached (API or subscription).
     #[test]
     fn add_provider_rows_carry_the_providers_own_titles() {

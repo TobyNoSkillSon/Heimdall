@@ -1,5 +1,5 @@
 //! Apple voice processing (AUVoiceIO, `kAudioUnitSubType_VoiceProcessingIO`) for the echo guard, 23 Oct night.
-//! The user: echo cancellation only when output goes to speakers, never on AirPods or headphones. The unit runs only
+//! Toby: echo cancellation only when output goes to speakers, never on AirPods or headphones. The unit runs only
 //! while the app asks (Heimdall speaking on speakers plus a short tail), so its ducking (about −8 dB at Min) and its
 //! call-like state are limited to Heimdall's own replies, which already look call-like. Input-only: the echo
 //! reference is the device's whole output mix (lab/aec/REPORT.md), so playback never goes through the unit.
@@ -19,7 +19,7 @@
 //!   nothing) is put back, and so is a changed nominal sample rate (`restore`, run twice as the HAL settles).
 //! - Two failures in one run (a failed start, or a unit that started and stalled), or any teardown that had to put
 //!   something back, switch echo cancellation off until Heimdall restarts: no unit is created again. A default device
-//!   moved by the user or macOS to a real device is left alone and only logged. Known tradeoff: a nominal rate another
+//!   moved by Toby or macOS to a real device is left alone and only logged. Known tradeoff: a nominal rate another
 //!   app set during a reply is also put back.
 //!
 //! Everything that touches the system goes through `Platform`, so the gates and the failure-restore sequence are
@@ -389,7 +389,7 @@ fn snapshot<P: Platform>(p: &P, target: &EchoTarget) -> Snapshot {
     Snapshot { defaults, rates }
 }
 /// What a teardown found: what it had to put back (the unit's own changes: these switch echo cancellation off), and
-/// differences it left alone (a device the user or macOS chose).
+/// differences it left alone (a device Toby or macOS chose).
 #[derive(Debug, Default, PartialEq)]
 struct Notes {
     put_back: Vec<String>,
@@ -402,7 +402,7 @@ impl Notes {
 }
 /// After a unit is gone: puts back what it changed and says every difference from `before`. A default device moved
 /// to the unit's aggregate, to nothing or to a device that no longer exists goes back to the one before (if it is
-/// still there); one moved to another real device (AirPods connecting, the user's choice) is left and reported. A
+/// still there); one moved to another real device (AirPods connecting, Toby's choice) is left and reported. A
 /// changed nominal rate on a device still present goes back.
 fn restore<P: Platform>(p: &P, before: &Snapshot) -> Notes {
     let present = p.devices();
@@ -826,6 +826,7 @@ fn open<P: Platform>(p: &P, shared: &Shared, owned: Owned<P>, target: EchoTarget
     if let Some(reason) = bluetooth_in_unit(p, s.unit.unit.as_ref().unwrap()).or_else(|| refusal(&routes(p, &s.target))) {
         bail!(End::Refused(format!("{reason}; torn down before start")));
     }
+    s.ctx.ring.begin_session();
     let st = p.start(s.unit.unit.as_ref().unwrap());
     if st != 0 {
         bail!(End::Failed(status("AudioOutputUnitStart", st)));
@@ -1369,7 +1370,7 @@ mod tests {
         assert_eq!(f.end, End::Cancelled);
         assert_eq!(fake.calls(), ["Create", "Dispose"]);
     }
-    /// A default device moved by macOS or the user to a real device while the unit ran (AirPods connecting) is left
+    /// A default device moved by macOS or Toby to a real device while the unit ran (AirPods connecting) is left
     /// where it is, and said; a device that vanished is not touched.
     #[test]
     fn restore_moves_back_only_what_the_unit_made() {

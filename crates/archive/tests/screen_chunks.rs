@@ -522,3 +522,120 @@ fn recorded_representatives_prepare_screen_and_moment_hot_and_cold() -> Result<(
     }
     Ok(())
 }
+/// Campaign-3 (screen `idle_coverage_is_durable_without_duplicate_blobs_and_segments_rotate`): coalesced idle
+/// callbacks project the 59 s observation with the 59.8 s callback's jitter tail (60.1 s); the rotation then clips that
+/// epoch at the next epoch's first frame (60 s). The state ends there and continues into the next epoch when nothing
+/// changed, never overlapping it; a change or a recorded gap at the rotation still splits it there.
+#[test]
+fn a_jitter_tail_published_before_rotation_never_overlaps_or_splits_the_next_epoch() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    let page = || context("browser", "page");
+    let cases: [(&str, Context, ScreenChange, bool, Vec<(u64, u64)>); 3] = [
+        ("unchanged", page(), ScreenChange::Unchanged, false, vec![(0, 45 * S), (45 * S, 80 * S + 100 * MS)]),
+        ("app switch", context("editor", "file"), ScreenChange::AppSwitch, false, vec![(0, 45 * S), (45 * S, 60 * S), (60 * S, 80 * S + 100 * MS)]),
+        ("recorded gap", page(), ScreenChange::Unchanged, true, vec![(0, 45 * S), (45 * S, 60 * S), (60 * S, 80 * S + 100 * MS)]),
+    ];
+    for (label, next_context, next_change, gap, expected) in cases {
+        let t = tempfile::tempdir()?;
+        let w = writer(t.path())?;
+        let id = w.begin(&geometry(), &format(), 0, 10 * S, 5)?;
+        let frame = |host_ns: u64| -> Result<video::Sample> {
+            Ok(video::Sample { host_ns, end_ns: host_ns + S / 5, key: true, data: png(&rgb(40))? })
+        };
+        w.append_screen(id, &frame(0)?, Some(&Observation { context: page(), change: ScreenChange::VisualChange }))?;
+        w.extend_screen_at(id, 60 * S + 100 * MS, Some(&Observation { context: page(), change: ScreenChange::Unchanged }), Some(59 * S))?;
+        video::visible(t.path());
+        let db = store::open(t.path())?;
+        // The precondition the failure needs: the tail past the rotation is already published.
+        assert_eq!(chunks(&db)?.iter().map(|c| (c.start_ns, c.end_ns)).collect::<Vec<_>>(), vec![(0, 45 * S), (45 * S, 60 * S + 100 * MS)], "{label}: setup");
+        w.close_at(id, 60 * S)?;
+        if gap {
+            w.gap(1, 60 * S, "screen locked")?;
+        }
+        let next = w.begin(&geometry(), &format(), 60 * S, 70 * S, 5)?;
+        w.append_screen(next, &frame(60 * S)?, Some(&Observation { context: next_context, change: next_change }))?;
+        w.extend_screen_at(next, 80 * S + 100 * MS, None, Some(79 * S + 800 * MS))?;
+        w.close(next)?;
+        let cs = chunks(&db)?;
+        assert_eq!(cs.iter().map(|c| (c.start_ns, c.end_ns)).collect::<Vec<_>>(), expected, "{label}");
+        assert!(cs.windows(2).all(|p| p[0].end_ns <= p[1].start_ns), "{label}: states overlap");
+        assert!(cs.iter().all(|c| c.links.iter().any(|l| l.relation == "video_frame")), "{label}: links");
+        assert!(cs[..cs.len() - 1].iter().all(|c| c.details["closed"] == true), "{label}: earlier states closed");
+    }
+    Ok(())
+}
+/// A recorded gap (pause, lock) ends display 1's state at the gap even when a projection already published an idle
+/// jitter tail past it (60.1 s) and no frame follows at the boundary: with no resume, or a resume two seconds later.
+/// Its moment windows follow the shorter state; display 2, recording on, keeps its own tail.
+#[test]
+fn a_recorded_gap_caps_a_published_tail_with_no_or_a_late_resume() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    let page = || context("browser", "page");
+    let on = |display: u32| video::Geometry { display, ..geometry() };
+    let frame = |host_ns: u64| -> Result<video::Sample> {
+        Ok(video::Sample { host_ns, end_ns: host_ns + S / 5, key: true, data: png(&rgb(40))? })
+    };
+    let spans = |cs: &[timeline::Chunk], source: &str| -> Vec<(u64, u64)> {
+        cs.iter().filter(|c| c.source == source).map(|c| (c.start_ns, c.end_ns)).collect()
+    };
+    let windows = |db: &Connection, id: &str| -> Result<Vec<String>> {
+        let mut w: Vec<String> = db
+            .prepare("SELECT chunk_id FROM chunk_links WHERE relation='member' AND target=?1")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        w.sort();
+        Ok(w)
+    };
+    for resume in [None, Some(62 * S)] {
+        let label = if resume.is_some() { "resumed at 62 s" } else { "no resume" };
+        let t = tempfile::tempdir()?;
+        let w = writer(t.path())?;
+        // Host 0 is wall 30 s, so host 60 s is wall 90 s, a moment-window boundary (`timeline::MOMENT_NS`, 45 s): the
+        // tail to 60.1 s reaches the third window, the state cut at the gap does not.
+        let mut ids = vec![];
+        for display in [1, 2] {
+            let id = w.begin(&on(display), &format(), 0, 30 * S, 5)?;
+            w.append_screen(id, &frame(0)?, Some(&Observation { context: page(), change: ScreenChange::VisualChange }))?;
+            w.extend_screen_at(id, 60 * S + 100 * MS, Some(&Observation { context: page(), change: ScreenChange::Unchanged }), Some(59 * S))?;
+            ids.push(id);
+        }
+        video::visible(t.path());
+        let db = store::open(t.path())?;
+        let cs = chunks(&db)?;
+        let session = cs[0].session;
+        let third = format!("{session}:moment:window:2");
+        for source in ["display:1", "display:2"] {
+            assert_eq!(spans(&cs, source), vec![(0, 45 * S), (45 * S, 60 * S + 100 * MS)], "{label}: {source} setup");
+        }
+        let held = cs.iter().find(|c| c.source == "display:1" && c.start_ns == 45 * S).unwrap().id.clone();
+        assert!(windows(&db, &held)?.contains(&third), "{label}: setup reaches the third window");
+        // The pause: the gap, then its epoch closes (`ScreenBuffer::finish`).
+        w.gap(1, 60 * S, "screen locked")?;
+        w.close(ids[0])?;
+        if let Some(at) = resume {
+            let next = w.begin(&on(1), &format(), at, 30 * S + at, 5)?;
+            w.append_screen(next, &frame(at)?, Some(&Observation { context: page(), change: ScreenChange::Unchanged }))?;
+            w.extend_screen_at(next, 70 * S + 100 * MS, None, Some(69 * S + 800 * MS))?;
+            w.close(next)?;
+        }
+        video::visible(t.path());
+        let cs = chunks(&db)?;
+        let mut expected = vec![(0, 45 * S), (45 * S, 60 * S)];
+        if resume.is_some() {
+            expected.push((62 * S, 70 * S + 100 * MS));
+        }
+        assert_eq!(spans(&cs, "display:1"), expected, "{label}: display 1 ends at the gap");
+        assert!(cs.iter().filter(|c| c.source == "display:1").all(|c| c.end_ns <= 60 * S || c.start_ns >= 62 * S), "{label}: nothing covers the gap");
+        let capped = cs.iter().find(|c| c.id == held).unwrap();
+        assert_eq!((capped.end_wall_ns, capped.details["closed"].as_bool()), (90 * S, Some(true)), "{label}: capped state");
+        assert!(capped.links.iter().any(|l| l.relation == "video_frame"), "{label}: links kept");
+        assert_eq!(windows(&db, &held)?, vec![format!("{session}:moment:window:1")], "{label}: moment windows follow the cap");
+        assert_eq!(spans(&cs, "display:2"), vec![(0, 45 * S), (45 * S, 60 * S + 100 * MS)], "{label}: display 2 untouched");
+        let ends: Vec<(u32, i64)> = db
+            .prepare("SELECT display,end_ns FROM video_segments WHERE start_ns=0 ORDER BY display")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(ends, vec![(1, (60 * S) as i64), (2, (60 * S + 100 * MS) as i64)], "{label}: segment coverage");
+    }
+    Ok(())
+}

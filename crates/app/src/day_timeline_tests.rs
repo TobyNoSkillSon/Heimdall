@@ -16,9 +16,9 @@ fn sample() -> (Evidence, i64) {
     let (t, _) = morning();
     let mut ev = Evidence::default();
     ev.screens.push(screen("com.t3tools.t3code", t, t + 45 * 60));
-    for k in 0..6 { ev.lines.push(line(if k % 2 == 0 { "User" } else { "Heimdall" }, t + k * 400, "the islands branch")) }
+    for k in 0..6 { ev.lines.push(line(if k % 2 == 0 { "Toby" } else { "Heimdall" }, t + k * 400, "the islands branch")) }
     ev.screens.push(screen("com.hnc.Discord", t + 90 * 60, t + 120 * 60));
-    for k in 0..8 { ev.lines.push(line("Morgan", t + 90 * 60 + k * 120, "mac mini")) }
+    for k in 0..8 { ev.lines.push(line("Foster", t + 90 * 60 + k * 120, "mac mini")) }
     (ev, t + 120 * 60)
 }
 
@@ -70,7 +70,7 @@ fn without_a_model_blocks_follow_the_tags_and_split_at_gaps() {
     let b = fallback_blocks(&active);
     assert_eq!(b.len(), 2, "{b:?}");
     assert_eq!((b[0].title.as_str(), b[0].kind.as_str()), ("T3 Code", "build"));
-    assert_eq!((b[1].title.as_str(), b[1].kind.as_str()), ("Call with Morgan", "people"));
+    assert_eq!((b[1].title.as_str(), b[1].kind.as_str()), ("Call with Foster", "people"));
     assert!(!b[0].named && b[0].segments.len() == 3);
     let (t, _) = morning();
     assert_eq!((b[0].start, b[0].end), (t, t + 45 * 60));
@@ -87,7 +87,7 @@ fn answers_must_cover_every_segment_once_in_order_without_bridging_a_gap() {
     let ids: Vec<String> = open.iter().map(|s| s.id()).collect();
     let good = answer(json!([
         {"segments": ids[..3], "title": "Heimdall islands", "line": "Planned the island", "kind": "build"},
-        {"segments": ids[3..], "title": "Call with Morgan", "line": "", "kind": "people"}]));
+        {"segments": ids[3..], "title": "Call with Foster", "line": "", "kind": "people"}]));
     let b = validate(&good, &open).unwrap();
     assert_eq!(b.len(), 2);
     assert!(b[0].named && b[0].title == "Heimdall islands");
@@ -195,7 +195,7 @@ fn a_bad_answer_keeps_the_last_names_and_is_paid_for_once() {
     let n = bad_calls.clone();
     let bad: Ask = Arc::new(move |_| { n.fetch_add(1, Ordering::SeqCst); Ok(answered("{\"blocks\": []}".into(), 10, 1)) });
     let mut ev2 = ev.clone();
-    ev2.lines.push(line("User", now - 30, "one more thing"));
+    ev2.lines.push(line("Toby", now - 30, "one more thing"));
     let (day2, p) = update(Some(day.clone()), &ev2, now, Some(&bad), "m");
     assert!(p.failed.is_some() && day2.usage.failed == 1);
     assert_eq!(day2.blocks.iter().map(|b| &b.title).collect::<Vec<_>>(), day.blocks.iter().map(|b| &b.title).collect::<Vec<_>>());
@@ -204,20 +204,20 @@ fn a_bad_answer_keeps_the_last_names_and_is_paid_for_once() {
     assert_ne!(day2.tail_digest, 0, "settled: the same input is not paid for again");
     let (day2b, p) = update(Some(day2), &ev2, now + 15 * 60, Some(&bad), "m");
     assert!(!p.called && bad_calls.load(Ordering::SeqCst) == 1, "the same segments are not sent again");
-    ev2.lines.push(line("User", now + 20 * 60, "and another"));
+    ev2.lines.push(line("Toby", now + 20 * 60, "and another"));
     let (_, p) = update(Some(day2b), &ev2, now + 30 * 60, Some(&bad), "m");
     assert!(p.called && bad_calls.load(Ordering::SeqCst) == 2, "something new: asked again");
     // No model at all: named by app.
     let (day3, p) = update(None, &ev, now, None, "");
-    assert!(!p.called && day3.blocks[1].title == "Call with Morgan");
+    assert!(!p.called && day3.blocks[1].title == "Call with Foster");
 }
 
 #[test]
-fn the_island_docks_left_after_settled_only_when_new_and_keeps_owners_place() {
+fn the_island_docks_left_after_settled_only_when_new_and_keeps_tobys_place() {
     let (ev, now) = sample();
     let (day, _) = update(None, &ev, now, None, "");
     let fresh = island(&day, now, None);
-    assert_eq!((fresh["side"].clone(), fresh["order"].clone(), fresh["expanded"].clone()), (json!("left"), json!(3), json!(false)));
+    assert_eq!((fresh["side"].clone(), fresh["order"].clone(), fresh["expanded"].clone()), (json!("left"), json!(2), json!(false)));
     assert_eq!(fresh["title"], TITLE);
     assert_eq!(fresh["parts"][0]["type"], "timeline");
     assert_eq!(fresh["parts"][0]["blocks"].as_array().unwrap().len(), 2);
@@ -231,7 +231,7 @@ fn the_island_docks_left_after_settled_only_when_new_and_keeps_owners_place() {
     show(&root, &day, now + 60).unwrap();
     let o = root.read(ISLAND).unwrap();
     assert_eq!((o["edgeY"].clone(), o["expanded"].clone(), o["updated"].clone()), (json!(500), json!(true), json!(now + 60)));
-    // The next day before anything happened: yesterday's island hides, keeping the user's place; it is back with the
+    // The next day before anything happened: yesterday's island hides, keeping Toby's place; it is back with the
     // first block.
     let next = Day { date: "2026-10-24".into(), ..Default::default() };
     show(&root, &next, now).unwrap();
@@ -267,7 +267,7 @@ fn the_archive_is_read_by_its_tags() -> Result<()> {
     db.execute("INSERT INTO timeline_chunks VALUES('s1',1,'screen','state','display:1',0,1,?1,?2,'','{}','h')", rusqlite::params![ns(t), ns(t + 40)])?;
     db.execute("INSERT INTO chunk_tags VALUES('s1','app','com.t3tools.t3code'),('s1','window_title','Heimdall')", [])?;
     db.execute("INSERT INTO timeline_chunks VALUES('u1',1,'text','utterance','mic',0,1,?1,?1,'  merge   it ','{}','h')", [ns(t + 5)])?;
-    db.execute("INSERT INTO chunk_tags VALUES('u1','speaker','User')", [])?;
+    db.execute("INSERT INTO chunk_tags VALUES('u1','speaker','Toby')", [])?;
     db.execute("INSERT INTO timeline_chunks VALUES('u2',1,'text','turn','mic',0,1,?1,?1,'turns are not lines','{}','h')", [ns(t + 6)])?;
     db.execute("INSERT INTO timeline_chunks VALUES('s0',1,'screen','state','display:1',0,1,?1,?1,'','{}','h')", [ns(t - 100_000)])?;
     // A game that began before the span and runs into it counts.
@@ -278,7 +278,7 @@ fn the_archive_is_read_by_its_tags() -> Result<()> {
     assert_eq!(ev.screens, vec![
         Screen { start: t - 3600, end: t + 60, app: "com.valvesoftware.steam".into(), title: None },
         Screen { start: t, end: t + 40, app: "com.t3tools.t3code".into(), title: Some("Heimdall".into()) }]);
-    assert_eq!(ev.lines, vec![line("User", t + 5, "merge it")]);
+    assert_eq!(ev.lines, vec![line("Toby", t + 5, "merge it")]);
     Ok(())
 }
 
@@ -360,7 +360,7 @@ fn the_fixed_blocks_are_cached_and_the_clock_is_last() {
     assert!(ca[0]["text"].as_str().unwrap().starts_with("<earlier_today") && ca[0]["cache_control"]["ttl"] == "1h");
     assert_eq!((ca[0].clone(), a["system"].clone()), (cb[0].clone(), b["system"].clone()), "the same prefix a quarter later");
     assert!(ca[1].get("cache_control").is_none() && ca[1]["text"].as_str().unwrap().contains("Now: ") && ca[1]["text"].as_str().unwrap().ends_with("Group and name these segments now."));
-    assert_eq!((a["max_tokens"].as_u64(), a["output_config"]["effort"].as_str()), (Some(128_000), Some("medium")));
+    assert_eq!((a["max_tokens"].as_u64(), a["output_config"]["effort"].as_str()), (Some(128_000), Some(EFFORT)));
 }
 
 /// Review finding (item 28): a paid run without an answer is counted in the day and not asked again until the open
@@ -377,11 +377,11 @@ fn a_stopped_run_is_counted_and_not_asked_again_on_the_same_segments() {
     });
     let (day, p) = update(None, &ev, now, Some(&cut), "claude-haiku-5-5");
     assert!(p.failed.is_some() && day.usage.failed == 1 && (day.usage.dollars - 0.0641).abs() < 1e-12 && day.usage.output_tokens == 128_000);
-    assert_eq!(day.blocks[1].title, "Call with Morgan", "named by app meanwhile");
+    assert_eq!(day.blocks[1].title, "Call with Foster", "named by app meanwhile");
     let (day2, p) = update(Some(day), &ev, now + 15 * 60, Some(&cut), "claude-haiku-5-5");
     assert!(!p.called && calls.load(Ordering::SeqCst) == 1, "the same segments are not sent again");
     let mut ev2 = ev.clone();
-    ev2.lines.push(line("User", now + 20 * 60, "one more thing"));
+    ev2.lines.push(line("Toby", now + 20 * 60, "one more thing"));
     let (_, p) = update(Some(day2), &ev2, now + 30 * 60, Some(&cut), "claude-haiku-5-5");
     assert!(p.called && calls.load(Ordering::SeqCst) == 2, "something new: asked again");
 }
@@ -389,7 +389,7 @@ fn a_stopped_run_is_counted_and_not_asked_again_on_the_same_segments() {
 /// A day file as version 1 wrote it (the installed build of 24 Oct): no `version`, no `meta`.
 const V1_DAY: &str = r#"{"date":"2026-10-23","start":1761188400,"updated":1761210000,"blocks":[
   {"start":1761206400,"end":1761209100,"kind":"build","title":"Heimdall islands","line":"Menu merged","segments":["s20","s21","s22"],"named":true},
-  {"start":1761211800,"end":1761213600,"kind":"people","title":"Call with Morgan","segments":["s26","s27"]}],
+  {"start":1761211800,"end":1761213600,"kind":"people","title":"Call with Foster","segments":["s26","s27"]}],
   "frozen":1,"tail_digest":42,"usage":{"calls":3,"input_tokens":10,"output_tokens":2}}"#;
 
 #[test]
@@ -406,9 +406,9 @@ fn a_version_one_day_reads_as_before_and_gets_its_activity() {
     let raw: Value = serde_json::from_slice(&std::fs::read(day_path(dir.path(), "2026-10-23")).unwrap()).unwrap();
     assert_eq!(raw["version"], json!(2));
     assert_eq!(load_day(dir.path(), "2026-10-23").unwrap(), day);
-    // On the island a block without details has nothing to open.
+    // The origin of an inferred label remains visible even without a narrative.
     let o = island(&day, day.updated, None);
-    assert!(o["parts"][0]["blocks"][0].get("meta").is_none());
+    assert_eq!(o["parts"][0]["blocks"][0]["meta"]["about"], "Inferred from activity");
 }
 
 #[test]
@@ -421,7 +421,7 @@ fn todays_version_one_file_gets_the_tags_facts_on_the_next_pass() {
     for b in &mut old.blocks { b.meta = Meta::default() }
     let v1 = serde_json::to_string(&old).unwrap().replace("\"version\":1,", "");
     let (again, _) = update(parse_day(v1.as_bytes()), &ev, now + 60, None, "");
-    assert_eq!(again.blocks[1].meta.people, vec!["Morgan".to_string()]);
+    assert_eq!(again.blocks[1].meta.people, vec!["Foster".to_string()]);
     assert_eq!(again.blocks[0].meta.apps, vec![("T3 Code".to_string(), 45)]);
     assert_eq!(again.blocks[0].meta.activity, "agent work");
 }
@@ -433,14 +433,14 @@ fn the_tags_give_people_apps_threads_and_files() {
     ev.screens.push(Screen { start: t, end: t + 20 * 60, app: "com.t3tools.t3code".into(), title: Some("Day timeline metadata".into()) });
     ev.screens.push(Screen { start: t + 20 * 60, end: t + 30 * 60, app: "com.microsoft.VSCode".into(), title: Some("parts.rs — Heimdall".into()) });
     ev.screens.push(Screen { start: t + 30 * 60, end: t + 31 * 60, app: "com.t3tools.t3code".into(), title: Some("T3 Code".into()) });
-    ev.lines.push(line("Morgan", t + 60, "hi"));
+    ev.lines.push(line("Foster", t + 60, "hi"));
     ev.lines.push(line("unknown speaker 2", t + 70, "a video"));
     let segs = segments(&ev, start, t + 40 * 60);
     let active: Vec<&Segment> = segs.iter().filter(|s| s.active()).collect();
     let b = block_of(&active, "build", "x".into(), String::new(), false);
     assert_eq!(b.meta.threads, vec!["Day timeline metadata".to_string()], "T3's own name is not a thread");
     assert_eq!(b.meta.files, vec!["parts.rs".to_string()]);
-    assert_eq!(b.meta.people, vec!["Morgan".to_string()], "unknown speakers are not people");
+    assert_eq!(b.meta.people, vec!["Foster".to_string()], "unknown speakers are not people");
     assert_eq!(b.meta.apps, vec![("T3 Code".to_string(), 21), ("VS Code".to_string(), 10)]);
     assert_eq!(file_names("~/Notes/README.md, Cargo.toml (edited) — v1.2 build"), vec!["README.md", "Cargo.toml"]);
 }
@@ -456,8 +456,8 @@ fn the_models_details_are_kept_and_shown() {
         {"segments": ids[..3], "title": "Heimdall islands", "line": "Branch merged", "kind": "build", "project": "Heimdall",
          "activity": "agent work", "about": "Merged the islands branch.  Picked the ack voices.", "people": [], "threads": ["islands polish"],
          "tasks": ["Render the menu", "render the menu"], "files": ["parts.rs"], "decisions": ["Keep the left dock"]},
-        {"segments": ids[3..], "title": "Call with Morgan", "line": "", "kind": "people", "project": "", "activity": "dancing",
-         "about": "", "people": ["Morgan", "User's brother", "Heimdall", "User"], "threads": [], "tasks": [], "files": [], "decisions": []}]));
+        {"segments": ids[3..], "title": "Call with Foster", "line": "", "kind": "people", "project": "", "activity": "dancing",
+         "about": "", "people": ["Foster", "Toby's brother", "Heimdall", "Toby"], "threads": [], "tasks": [], "files": [], "decisions": []}]));
     let blocks = validate(&text, &open).unwrap();
     let m = &blocks[0].meta;
     assert_eq!((m.project.as_str(), m.activity.as_str(), m.about.as_str()), ("Heimdall", "agent work", "Merged the islands branch. Picked the ack voices."));
@@ -465,7 +465,7 @@ fn the_models_details_are_kept_and_shown() {
     assert_eq!((m.threads.clone(), m.files.clone(), m.decisions.clone()), (vec!["islands polish".to_string()], vec!["parts.rs".to_string()], vec!["Keep the left dock".to_string()]));
     assert_eq!(m.apps, vec![("T3 Code".to_string(), 45)], "the tags' apps stay");
     assert_eq!(blocks[1].meta.activity, "call", "an activity off the list gives way to the guess");
-    assert_eq!(blocks[1].meta.people, vec!["Morgan".to_string(), "User's brother".to_string()]);
+    assert_eq!(blocks[1].meta.people, vec!["Foster".to_string(), "Toby's brother".to_string()]);
     // An answer without the details (an older prompt) still names the blocks.
     assert!(validate(&answer(json!([{"segments": ids[..3], "title": "A", "line": "", "kind": "build"}, {"segments": ids[3..], "title": "B", "line": "", "kind": "people"}])), &open).is_ok_and(|b| b[0].meta.activity == "agent work"));
 
@@ -480,7 +480,7 @@ fn the_models_details_are_kept_and_shown() {
     assert_eq!((meta["threads"].clone(), meta["tasks"].clone()), (json!(["islands polish"]), json!(["Render the menu"])));
     assert_eq!(meta["decisions"], json!(["Keep the left dock"]));
     assert!(meta.get("people").is_none(), "empty lists are left out");
-    assert_eq!(o["parts"][0]["blocks"][1]["meta"]["people"], json!(["User's brother"]), "Morgan is in the title; User and Heimdall are not people");
+    assert_eq!(o["parts"][0]["blocks"][1]["meta"]["people"], json!(["Toby's brother"]), "Foster is in the title; Toby and Heimdall are not people");
 }
 
 #[test]
@@ -493,11 +493,37 @@ fn a_fixed_blocks_details_never_change_once_it_has_them() {
     let fixed = day.blocks.clone();
     // The archive learns a speaker's name after the fact: the fixed call keeps its people.
     let mut later = ev.clone();
-    for l in later.lines.iter_mut().filter(|l| l.speaker == "Morgan").take(3) { l.speaker = "Erin".into() }
+    for l in later.lines.iter_mut().filter(|l| l.speaker == "Foster").take(3) { l.speaker = "Ola".into() }
     let (again, _) = update(Some(day.clone()), &later, now + 60, Some(&ask), "m");
     assert_eq!(again.blocks[..2], fixed[..], "fixed blocks never change");
     // A fixed block without details (a version 1 day) gets them once.
     day.blocks[1].meta = Meta::default();
     let (again, _) = update(Some(day), &ev, now + 60, Some(&ask), "m");
-    assert_eq!((again.blocks[1].meta.people.clone(), again.blocks[1].meta.activity.as_str()), (vec!["Morgan".to_string()], "agent work"), "the fake model calls everything build");
+    assert_eq!((again.blocks[1].meta.people.clone(), again.blocks[1].meta.activity.as_str()), (vec!["Foster".to_string()], "agent work"), "the fake model calls everything build");
+}
+
+#[test]
+fn lazy_freshness_guard_and_zero_token_shipped_today() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root(dir.path().join("islands"));
+    root.ensure().unwrap();
+    let now = 1_798_051_400i64;
+    let item = ShippedItem {
+        id: "mcp:worker-1".into(),
+        title: "Worker Islands Redesign".into(),
+        outcome: "8.74/10 OLED 3-layer staged".into(),
+        at: now - 120,
+        open: Some("/tmp/report.html".into()),
+    };
+    record_shipped(dir.path(), &root, item.clone(), now).unwrap();
+    let island_json = root.read(ISLAND).expect("day island written with zero-token shipped item");
+    assert_eq!(island_json["parts"][0]["shipped"][0]["title"], "Worker Islands Redesign");
+    assert_eq!(island_json["parts"][0]["shipped"][0]["outcome"], "8.74/10 OLED 3-layer staged");
+
+    let (date, start) = day_of(now);
+    let mut fresh_day = Day { date, start, updated: now - 60, ..Default::default() };
+    assert!(!is_fresh(&fresh_day, now), "empty blocks are never considered fresh");
+    fresh_day.blocks.push(Block { start: now - 600, end: now - 60, kind: "build".into(), title: "Work".into(), line: "Built".into(), segments: vec!["s00".into()], named: true, meta: Default::default() });
+    assert!(is_fresh(&fresh_day, now), "updated 60s ago with blocks is fresh");
+    assert!(!is_fresh(&fresh_day, now + FRESHNESS_S + 1), "past 15m freshness guard is stale");
 }

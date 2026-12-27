@@ -187,7 +187,7 @@ impl Drop for JournalWriter {
 }
 
 // ---- t3native ---- forget a range (parity gap 8, 21 Nov): the archive's forget_range erases the journal's records too,
-// of the kinds it forgets (the user's history, 21 Nov: the archive forgets `screen` only, so the journal forgets only its
+// of the kinds it forgets (Toby's history, 21 Nov: the archive forgets `screen` only, so the journal forgets only its
 // screen-derived records, `crate::screen`; his heard words, messages and replies stay).
 //
 // Round 3 review (21 Nov): a forgotten range stays forgotten. Every forget is kept in `<journal>/forgotten.jsonl`
@@ -210,6 +210,8 @@ pub struct Forgot {
 /// One line of `forgotten.jsonl`.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ForgetLine {
+    #[serde(default)]
+    continuous: bool,
     from: u64,
     to: u64,
     /// `pending` (the range is forgotten; its records may still be on disk), `collect` (records gone; these images
@@ -244,6 +246,7 @@ impl Forgets {
     fn note(&mut self, l: ForgetLine) {
         match self.ranges.iter_mut().find(|r| r.from == l.from && r.to == l.to) {
             Some(r) => {
+                r.continuous |= l.continuous;
                 r.state = l.state;
                 for id in l.images { if !r.images.contains(&id) { r.images.push(id); } }
                 for id in l.archive { if !r.archive.contains(&id) { r.archive.push(id); } }
@@ -318,6 +321,12 @@ impl JournalWriter {
     /// back in `archive_images` for the caller. A day file that cannot be read stops the forget (nothing is reported
     /// forgotten that was not, and no image another record may name is deleted). `dry_run` counts without writing.
     pub fn forget(&self, from_ms: u64, to_ms: u64, dry_run: bool) -> Result<Forgot> {
+        self.forget_inputs(from_ms,to_ms,dry_run,false)
+    }
+    pub fn inputs_forgotten(&self,a:u64,b:u64) -> bool {
+        self.state.lock().unwrap().forgets.ranges.iter().any(|r| r.continuous && r.from==a && r.to==b && r.state=="done")
+    }
+    pub fn forget_inputs(&self,from_ms:u64,to_ms:u64,dry_run:bool,continuous:bool) -> Result<Forgot> {
         let mut out = Forgot::default();
         if to_ms <= from_ms { return Ok(out); }
         if !dry_run { self.changes.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
@@ -327,7 +336,7 @@ impl JournalWriter {
         {
             let mut s = self.state.lock().unwrap();
             if !dry_run {
-                self.note_forget(&mut s, ForgetLine { from: from_ms, to: to_ms, state: "pending".into(), ..Default::default() })?;
+                self.note_forget(&mut s, ForgetLine { from: from_ms, to: to_ms, continuous, state: "pending".into(), ..Default::default() })?;
             }
             let first = reader::local_date(from_ms).pred_opt().unwrap_or(chrono::NaiveDate::MIN);
             let mut days: Vec<(PathBuf, Vec<u8>)> = vec![];
@@ -347,7 +356,9 @@ impl JournalWriter {
                 let mut kept: Vec<u8> = Vec::with_capacity(bytes.len());
                 let mut removed = 0;
                 for (line, v) in lines {
-                    if let Some(v) = v.as_ref().filter(|v| v["key"].as_str().is_some_and(|k| gone.contains(item_of(k)))) {
+                    if let Some(v) = v.as_ref().filter(|v| v["key"].as_str().is_some_and(|k| gone.contains(item_of(k))) ||
+                        (continuous && matches!(v["kind"].as_str(),Some("heard"|"verdict"|"spoken")) &&
+                        v["t"].as_u64().is_some_and(|t| captured_in(v["kind"] == "verdict", &v["data"], t, from_ms, to_ms)))) {
                         removed += 1;
                         image_refs(v, &mut |id, in_journal| {
                             if in_journal || local_image(&folder, id) { local.insert(id.to_owned()); } else { archive.insert(id.to_owned()); }
@@ -380,7 +391,7 @@ impl JournalWriter {
                     archive.extend(r.archive.iter().cloned());
                 }
                 let (images, archive) = (sorted(&local), sorted(&archive));
-                self.note_forget(&mut s, ForgetLine { from: from_ms, to: to_ms, state: "collect".into(), images, archive })?;
+                self.note_forget(&mut s, ForgetLine { from: from_ms, to: to_ms, continuous, state: "collect".into(), images, archive })?;
             }
         }
         if local.is_empty() && archive.is_empty() { return Ok(out); }
@@ -449,8 +460,20 @@ fn forgotten_items<'a>(records: impl Iterator<Item = &'a serde_json::Value>, fro
     gone
 }
 
+fn captured_in(verdict: bool, data: &serde_json::Value, t: u64, from: u64, to: u64) -> bool {
+    if verdict {
+        let span = &data["capture_ms"];
+        if let Some((a,b)) = span[0].as_u64().zip(span[1].as_u64()).filter(|(a,b)| b > a) {
+            return a < to && b > from;
+        }
+    }
+    (from..to).contains(&t)
+}
+
 /// The write side's check against the forgotten ranges (see [`JournalWriter::forgotten`]).
 fn forgotten_in(s: &mut State, record: &Record) -> bool {
+    if matches!(record.kind,crate::Kind::Heard|crate::Kind::Verdict|crate::Kind::Spoken)
+        && s.forgets.ranges.iter().any(|r| r.continuous && captured_in(record.kind == crate::Kind::Verdict, &record.data, record.t, r.from, r.to)) { return true }
     if s.forgets.ranges.is_empty() || !matches!(record.kind, crate::Kind::ToolCall | crate::Kind::ToolResult) { return false; }
     let item = item_of(&record.key);
     if s.dropped.contains(item) { return true; }
@@ -711,7 +734,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before, "dry run writes nothing");
         assert!(w.forgotten_ranges().is_empty(), "a dry run keeps no range");
         assert_eq!(w.forget(t + 1_000, t + 60_000, false).unwrap().records, 4);
-        assert!(w.append(Record::at("hd:after", t + 70_000, Kind::Heard, "owner")).unwrap(), "appends go on into the new file");
+        assert!(w.append(Record::at("hd:after", t + 70_000, Kind::Heard, "toby")).unwrap(), "appends go on into the new file");
         assert!(!w.append(look("in1", t + 1_000, &[])[0].clone()).unwrap(), "a forgotten key is not written back");
         let day = reader::read_day(&path, reader::local_date(t)).unwrap();
         assert_eq!(day.records.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["t3:relay:before:call", "t3:relay:before:result", "t3:relay:end:call", "t3:relay:end:result", "hd:after"]);
@@ -720,9 +743,51 @@ mod tests {
         assert_eq!(w.forget(t, t, false).unwrap().records, 0, "an empty range");
     }
 
-    /// ---- t3native ---- the user's history (21 Nov): a `screen` forget takes only the screen-derived records in its range,
+    /// ---- t3native ---- Toby's history (21 Nov): a `screen` forget takes only the screen-derived records in its range,
     /// a call with its result (a shell call through the CLI too), and the journal-folder images only they named; his
     /// heard words, his messages, the agent's replies, a pasted image he sent and records outside the range stay.
+    #[test]
+    fn delayed_verdict_uses_capture_interval_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = 1_795_003_200_000u64;
+        let open = || JournalWriter::open(dir.path(), SyncPolicy::EveryAppend).unwrap();
+        let row = |id, time, a, b| Record::at(id, time, Kind::Verdict, "heimdall")
+            .data(serde_json::json!({"capture_ms":[a,b]})).text(id);
+        let w = open();
+        w.append(row("hd:cut", t+500, t-10, t+10)).unwrap();
+        w.append(row("hd:keep", t, t-100, t)).unwrap();
+        assert_eq!(w.forget(t,t+1,false).unwrap().records,0);
+        w.forget_done(t,t+1).unwrap();
+        assert_eq!(w.forget_inputs(t,t+1,true,true).unwrap().records,1);
+        assert_eq!(w.forget_inputs(t,t+1,false,true).unwrap().records,1);
+        w.forget_done(t,t+1).unwrap();
+        drop(w);
+        let w = open();
+        assert!(!w.append(row("hd:late",t+900,t,t+1)).unwrap());
+        assert!(w.append(row("hd:after",t,t+1,t+2)).unwrap());
+        w.sync().unwrap();
+        let contents = day_files(w.root()).into_iter().map(|p| std::fs::read_to_string(p).unwrap()).collect::<String>();
+        assert!(contents.contains("hd:keep") && contents.contains("hd:after"));
+        assert!(!contents.contains("hd:cut") && !contents.contains("hd:late"));
+    }
+
+    #[test]
+    fn continuous_forget_keeps_unrelated_messages_and_blocks_late_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = 1_795_003_200_000;
+        let w = JournalWriter::open(dir.path(), SyncPolicy::EveryAppend).unwrap();
+        for (k,kind) in [("hd:a",Kind::Heard),("hd:b",Kind::Spoken),("hd:c",Kind::UserMessage)] {
+            w.append(Record::at(k,t,kind,"fixture").text("marker")).unwrap();
+        }
+        assert_eq!(w.forget_inputs(t,t+1,true,true).unwrap().records,2);
+        assert_eq!(w.forget_inputs(t,t+1,false,true).unwrap().records,2);
+        w.forget_done(t,t+1).unwrap();
+        drop(w);
+        let w = JournalWriter::open(dir.path(), SyncPolicy::EveryAppend).unwrap();
+        assert!(w.inputs_forgotten(t,t+1));
+        assert!(!w.append(Record::at("hd:d",t,Kind::Heard,"fixture")).unwrap());
+        assert!(w.append(Record::at("hd:e",t+1,Kind::Heard,"fixture")).unwrap());
+    }
     #[test]
     fn a_screen_forget_takes_screenshots_and_gaze_and_keeps_his_words() {
         let dir = tempfile::tempdir().unwrap();
@@ -735,13 +800,13 @@ mod tests {
         let r = |id: &str| img(id, true);
         let tool = |k: &str, dt: u64, kind: Kind, name: &str| Record::at(k, t + dt, kind, "agent").data(serde_json::json!({"tool": name}));
         let recs = vec![
-            Record::at("hd:heard:1", t + 1_000, Kind::Heard, "owner").text("what's on my screen?"),
+            Record::at("hd:heard:1", t + 1_000, Kind::Heard, "toby").text("what's on my screen?"),
             tool("t3:relay:look1:call", t_off(2), Kind::ToolCall, "mcp__heimdall_t3__look"),
             Record { refs: vec![r(&shot), r(&shared)], ..tool("t3:relay:look1:result", t_off(3), Kind::ToolResult, "mcp__heimdall_t3__look") },
             Record::at("t3:relay:sh1:call", t + 4_000, Kind::ToolCall, "agent").data(serde_json::json!({"tool": "shell", "input": "heimdall-emergency call gaze '{}'"})),
             Record::at("t3:relay:sh1:result", t + 4_100, Kind::ToolResult, "tool").data(serde_json::json!({"tool": "shell", "output": "looking at Safari"})),
             Record::at("t3:relay:msg", t + 5_000, Kind::AgentMessage, "agent").text("You have Safari open."),
-            Record { refs: vec![r(&pasted)], ..Record::at("t3:relay:pasted", t + 6_000, Kind::UserMessage, "owner").text("this one") },
+            Record { refs: vec![r(&pasted)], ..Record::at("t3:relay:pasted", t + 6_000, Kind::UserMessage, "toby").text("this one") },
             tool("t3:relay:ts:call", t_off(7), Kind::ToolCall, "mcp__heimdall_t3__timeline_search"),
             tool("t3:relay:late:call", t_off(120), Kind::ToolCall, "mcp__heimdall_t3__look"),
             Record { refs: vec![r(&shared)], ..tool("t3:relay:late:result", t_off(121), Kind::ToolResult, "mcp__heimdall_t3__look") },
@@ -797,7 +862,7 @@ mod tests {
         let shell = |k: &str, kind: Kind, data: serde_json::Value| Record::at(k, t + 3_000, kind, "agent").data(data);
         assert!(!w.append(shell("t3:relay:sh:call", Kind::ToolCall, serde_json::json!({"tool": "shell", "input": "heimdall-emergency call look '{}'"}))).unwrap());
         assert!(!w.append(shell("t3:relay:sh:result", Kind::ToolResult, serde_json::json!({"tool": "shell", "output": "a window"}))).unwrap(), "its shell result goes with the call");
-        assert!(w.append(Record::at("hd:heard:in", t + 4_000, Kind::Heard, "owner").text("words")).unwrap(), "his words in the range land");
+        assert!(w.append(Record::at("hd:heard:in", t + 4_000, Kind::Heard, "toby").text("words")).unwrap(), "his words in the range land");
         assert!(w.append(look("out", t + 61_000, &[])[0].clone()).unwrap(), "a look after the range lands");
         drop(w);
         let w = JournalWriter::open(dir.path(), SyncPolicy::EveryAppend).unwrap();

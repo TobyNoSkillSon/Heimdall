@@ -367,6 +367,7 @@ fn the_models_folder_links_the_bundle_and_keeps_downloads_beside_it() {
 fn the_download_lock_pins_the_bundled_files_from_their_official_repos() {
     let lock = Lock::embedded();
     for p in decide::precision::Precision::ALL {
+        assert!(!first_run_groups(p).iter().any(|id| id == EMBEDDING));
         for id in first_run_groups(p) {
             assert!(lock.group(&id).is_some(), "{id}");
         }
@@ -391,40 +392,17 @@ fn the_download_lock_pins_the_bundled_files_from_their_official_repos() {
     let extra = include_str!("../../../scripts/extra-models.lock.json");
     let night = &lock.group(NIGHT).unwrap().files[0];
     assert!(extra.contains(&night.sha256) && night.url.starts_with("https://huggingface.co/ipsilondev/MossFormer2-SS-16K-ONNX/resolve/abd8b1268dfded6b0e972ddae4c2dd6a3faf4f8a/"));
-    // The reranker: Qwen's published files at rev e61197ed, the SHA-256s the personal bundle ships, the weights last.
-    let reranker = lock.group(RERANKER).unwrap();
-    assert_eq!(reranker.files.len(), 4);
-    assert!(reranker.files.last().unwrap().path.ends_with("model.safetensors"), "the weights land last: the reranker starts on them");
-    for f in &reranker.files {
-        assert!(extra.contains(&f.sha256), "{}", f.path);
-        assert!(f.path.starts_with(&format!("{}/", heimdall_archive::rerank::MODEL_DIR)), "{}", f.path);
-        assert!(f.url.starts_with("https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/"));
-    }
-    assert!(!extra.contains("personal_only"), "the reranker is a first-run download in the public edition");
     let bundle = include_str!("../../../scripts/bundle_models.py");
     for f in &lock.group(SPEAKERS).unwrap().files {
         assert!(bundle.contains(&f.sha256), "{} is the bundled speaker model", f.path);
     }
-    // The decider: the published weights, tokenizer and calibration are the bundled bytes; the published config.json
-    // drops `auto_map` and the 16-bit weights are the text model alone (scripts/downloads_lock.py, DECIDER_DIFFERS).
-    // 4-bit is Decider V8, published in 4-bit only (4 Dec 2026); 8-bit and 16-bit stay V6.
-    let decide: serde_json::Value = serde_json::from_str(include_str!("../../decide/scripts/models.lock.json")).unwrap();
+    let decider = lock.group(PUBLIC_DECIDER).unwrap();
+    assert_eq!(decider.files.len(), 7);
+    assert!(decider.files.iter().all(|f| f.path.starts_with("decide/d1/mmbert-heimdall-v13/")
+        && f.url.starts_with("https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13/resolve/7f2d62a0d975c5d48d776f38f16c08ef6f7a9f0e/w8a8/")));
+    assert!(lock.groups.iter().all(|g| g.files.iter().all(|f| !f.url.contains("heimdall-d1-"))));
     for p in decide::precision::Precision::ALL {
-        let group = lock.group(&decider_group(p)).unwrap();
-        let (model, base) = match p {
-            decide::precision::Precision::Int4 => (decide::precision::DeciderModel::V8, "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/"),
-            _ => (decide::precision::DeciderModel::V6, "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/"),
-        };
-        let folder = decide::precision::Pick::new(model, p).folder();
-        assert_eq!(group.files.len(), 5);
-        for f in &group.files {
-            assert!(f.path.starts_with(&format!("decide/{folder}/")), "{}", f.path);
-            assert!(f.url.starts_with(base), "{}", f.url);
-            let local = decide["files"].as_array().unwrap().iter().find(|r| format!("decide/{}", r["path"].as_str().unwrap()) == f.path).unwrap();
-            // This tree pins the published 8-bit config itself (scripts/fetch_decider.sh checks the download against it).
-            let differs = (f.path.ends_with("/config.json") && !f.path.contains("-v6-8bit/")) || (p == decide::precision::Precision::Bf16 && f.path.ends_with("model.safetensors"));
-            assert_eq!(local["sha256"].as_str() != Some(&f.sha256), differs, "{}", f.path);
-        }
+        assert_eq!(decider_group(p), "decider-v13");
     }
 }
 
@@ -480,7 +458,7 @@ fn the_rerankers_row_says_memory_ranking_not_the_model_name() {
     assert_eq!(p.title, "Parakeet");
 }
 
-/// Morgan item 8 (3 Dec): a file whose URL is plain HTTP is refused at once, nothing is fetched and nothing written;
+/// Foster item 8 (3 Dec): a file whose URL is plain HTTP is refused at once, nothing is fetched and nothing written;
 /// only a test mirror may be HTTP.
 #[test]
 fn a_plain_http_download_is_refused_unless_it_is_the_test_mirror() {
@@ -539,15 +517,15 @@ impl Fake {
 
 fn first_run_lock() -> Lock {
     let f = |p: &str| row(p, b"x");
-    lock_of(vec![("night", vec![f("night/n")]), ("embedding", vec![f("embedding/e")]), ("parakeet", vec![f("parakeet/p")]),
+    lock_of(vec![(PUBLIC_DECIDER, vec![f("decider-v13/d")]), ("night", vec![f("night/n")]), ("embedding", vec![f("embedding/e")]), ("parakeet", vec![f("parakeet/p")]),
         ("speakers", vec![f("speakers/s")]), ("decider-4bit", vec![f("decider-4bit/d")]), ("reranker", vec![f("reranker/r")])])
 }
 
 fn fake_options() -> Options {
-    Options { attempts: 1, backoff: Duration::from_millis(1), request_timeout: Duration::from_secs(10), retry_after: Duration::from_secs(600), origin: None, parallel: PARALLEL }
+    Options { attempts: 1, backoff: Duration::from_millis(1), request_timeout: Duration::from_secs(10), retry_after: Duration::from_secs(600), origin: None, parallel: 3 }
 }
 
-/// Morgen, 6 Dec: "you should do parallel downloading". Three groups download at once, never more, and a group
+/// Fosta, 6 Dec: "you should do parallel downloading". Three groups download at once, never more, and a group
 /// listening waits for that is asked for later (the decider at the precision Setup's listening page picks) takes the
 /// next free slot before the models listening does not need.
 #[test]
@@ -569,22 +547,21 @@ fn three_groups_download_at_once_and_a_later_listening_group_goes_next() {
     assert_eq!(started[3..], ["decider-4bit", "embedding", "reranker"], "the decider takes the first free slot");
 }
 
-/// The same with every group asked for at once (Setup's `first_run_groups`): the listening three start first, together.
+/// The actual Setup request starts the four required groups together. Optional search stays idle.
 #[test]
-fn asked_together_the_listening_groups_take_the_first_three_slots() {
+fn voice_continue_starts_all_required_groups_and_no_optional_models() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(vec![], 80);
-    let downloads = Downloads::with_fetch(dir.path().into(), first_run_lock(), fake_options(), fake.fetch());
-    downloads.want(&["parakeet".into(), "speakers".into(), "decider-4bit".into(), "night".into(), "embedding".into(), "reranker".into()]);
-    // Right after `want`: the three listening rows are downloading, the rest wait.
-    let states: Vec<(String, State)> = downloads.rows().into_iter().map(|r| (r.id, r.state)).collect();
-    assert_eq!(states[..3].iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), [State::Downloading, State::Downloading, State::Downloading], "{states:?}");
-    assert!(states[3..].iter().all(|(_, s)| *s == State::Waiting), "{states:?}");
+    let options = Options { parallel: PARALLEL, ..fake_options() };
+    let downloads = Downloads::with_fetch(dir.path().into(), first_run_lock(), options, fake.fetch());
+    let groups = first_run_groups(decide::precision::Precision::Int4);
+    assert_eq!(groups, ["parakeet", "speakers", PUBLIC_DECIDER, "night"]);
+    downloads.want(&groups);
+    let rows = downloads.rows();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r.state == State::Downloading), "{rows:?}");
     wait_for(&downloads, |r| r.iter().all(|r| r.state == State::Done));
-    let mut first = fake.started.lock().unwrap()[..3].to_vec();
-    first.sort();
-    assert_eq!(first, ["decider-4bit", "parakeet", "speakers"]);
-    assert!(fake.most.load(Ordering::SeqCst) <= 3);
+    assert_eq!(fake.most.load(Ordering::SeqCst), 4);
 }
 
 /// A group that fails shows its reason and frees its slot: every other group still lands, and the folder's lock is

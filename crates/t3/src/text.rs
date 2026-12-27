@@ -1,4 +1,4 @@
-//! What the T3 tools say to the agent: short plain lines (agent::plain has the rule and the user's words). Worker replies
+//! What the T3 tools say to the agent: short plain lines (agent::plain has the rule and Toby's words). Worker replies
 //! and questions pass in full; ids the agent must pass back are written out whole.
 use serde_json::Value;
 
@@ -32,6 +32,51 @@ pub fn option_choices(o: &Value) -> Vec<(Value, bool)> {
 /// A choice as the agent writes it: `medium`, `true`.
 pub fn choice_text(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+}
+
+/// The option ids a model uses for reasoning effort / thinking depth, in preference order.
+pub const EFFORT_OPTIONS: [&str; 4] = ["effort", "thought_level", "reasoningEffort", "variant"];
+
+/// Finds the model option entry in `options` that controls reasoning effort / thinking level.
+pub fn effort_option(options: &[Value]) -> Option<&Value> {
+    EFFORT_OPTIONS.iter().find_map(|id| options.iter().find(|o| o["id"] == *id))
+}
+
+/// Validates that `value` is allowed for option `id` given its catalog definition `opt`.
+pub fn check_option_value(opt: &Value, id: &str, value: &Value) -> anyhow::Result<()> {
+    let choices = option_choices(opt);
+    if !choices.is_empty() && choices.iter().all(|(v, _)| v.is_boolean()) {
+        anyhow::ensure!(value.is_boolean(), "OPTION_INVALID: {id} takes true or false");
+    } else {
+        anyhow::ensure!(
+            choices.iter().any(|(v, _)| v == value),
+            "OPTION_INVALID: {id} takes one of {}",
+            choices.iter().map(|(v, _)| choice_text(v)).collect::<Vec<_>>().join("|")
+        );
+    }
+    Ok(())
+}
+
+/// Maps a crewmate's `effort` string to the model's supported option (`effort`, `thought_level`,
+/// `reasoningEffort`, or `variant`). Returns `Ok(None)` when the catalog lists options without any effort-like
+/// option, and falls back to `("effort", effort)` when `options` is `None` (not listed).
+pub fn map_effort_option(options: Option<&[Value]>, effort: &str) -> anyhow::Result<Option<(String, Value)>> {
+    let Some(list) = options else {
+        return Ok(Some(("effort".to_owned(), Value::String(effort.to_owned()))));
+    };
+    let Some(opt) = effort_option(list) else {
+        return Ok(None);
+    };
+    let id = opt["id"].as_str().unwrap_or("effort");
+    let value = Value::String(effort.to_owned());
+    check_option_value(opt, id, &value)?;
+    Ok(Some((id.to_owned(), value)))
+}
+
+/// Extracts the reasoning effort / thinking level string from a `modelSelection.options` object, if any.
+pub fn effort_value(options: Option<&Value>) -> Option<&str> {
+    let map = options?.as_object()?;
+    EFFORT_OPTIONS.iter().find_map(|id| map.get(*id).and_then(Value::as_str).filter(|v| !v.is_empty()))
 }
 
 /// The model catalog in one line per usable model: provider, model id and each option's choices, `*` marking the
@@ -142,6 +187,31 @@ pub fn finished_with(task: &str, title: Option<&str>, state: &str, reply: Option
     };
     ended(&who, &format!("task_status {{taskId: \"{task}\"}}"), state, reply, budget, still)
 }
+/// Review of fa3ed5fb3: the end of the relay's notice of an approval. Only the user can give it, in T3, and the island
+/// no longer has a button that opens the thread, so the relay is told to open it for them (`app_link`, else the id).
+pub fn approval_in_t3(thread: &str, link: Option<&str>) -> String {
+    let user = agent::identity::user();
+    match link {
+        Some(l) => format!("Only {user} can approve it, in T3 itself, and no island button opens it: tell them and open the thread for them with `open \"{l}\"`."),
+        None => format!("Only {user} can approve it, in T3 itself, and no island button opens it: tell them and open thread {thread} in T3 Code for them."),
+    }
+}
+/// Review of fa3ed5fb3: a task's state while Heimdall's message waits for its background work (`held_sends`).
+pub const HELD_STATE: &str = "waiting for its background work to end, Heimdall's message held";
+/// Bug note 2026-12-12T19-53-52: the answer to a send that waits behind messages T3 refused while the task's session
+/// still runs background agents or commands.
+pub fn held_send(task: &str) -> String {
+    format!("Held for {task}: T3 refuses new turns there while its session still runs background agents or commands, so this message waits with the earlier one and Heimdall sends it when that work ends. The task has not failed; end your turn.")
+}
+/// The notice when held messages waited `hours` and the task's background work still runs (`holds`: what it waits on).
+pub fn held_send_expired(task: &str, title: Option<&str>, hours: u64, holds: Option<&str>) -> String {
+    let who = match title.map(self::title).filter(|t| !t.is_empty()) {
+        Some(t) => format!("Task '{t}' ({task})"),
+        None => format!("Task {task}"),
+    };
+    let what = holds.map(|h| format!(" ({h})")).unwrap_or_default();
+    format!("{who} did not get Heimdall's message: T3 refuses new turns while its session still runs background agents or commands{what}, and after {hours} h they still run. The task has not failed. Send the message again later, or stop that work (task_cancel) first.")
+}
 /// The notice for a run of someone else's thread that Heimdall sent a message into (day review T1, 
 /// "if I have to wake you up and then tell you to read it and then tell you to answer it like that's just stupid").
 pub fn watched(thread: &str, title: Option<&str>, state: &str, reply: Option<&str>, budget: usize, still: Option<&str>) -> String {
@@ -151,9 +221,13 @@ pub fn watched(thread: &str, title: Option<&str>, state: &str, reply: Option<&st
     };
     ended(&who, &format!("t3_thread_read {{threadId: \"{thread}\", last: 1}}"), state, reply, budget, still)
 }
+/// Opus review 15 Dec, finding 2: how a completed run that reported nothing (no reply text, or only `NO_REPLY`) ends
+/// in its notice: never "completed" as if it had succeeded, never the silence token itself.
+pub const NO_OUTCOME: &str = "ended without reporting an outcome";
 fn ended(who: &str, read: &str, state: &str, reply: Option<&str>, budget: usize, still: Option<&str>) -> String {
     let still = still.map(|s| format!(" {s}")).unwrap_or_default();
-    match reply.map(str::trim).filter(|r| !r.is_empty()) {
+    match reply.map(str::trim).filter(|r| !r.is_empty() && !silent_crew_reply(r)) {
+        None if state == "completed" => format!("{who} {NO_OUTCOME}.{still}"),
         None => format!("{who} {state} with no reply text.{still}"),
         Some(r) if r.len() > notice_reply_budget(budget) => format!(
             "{who} {state}.{still} Its reply is {} KB, too long for a notice; read it with {read}.",
@@ -172,6 +246,19 @@ pub fn waits_on_delegated(titles: &[String]) -> String {
     let names: Vec<String> = titles.iter().map(|t| format!("'{}'", t.replace(['\'', '\n'], " ").trim())).collect();
     let (what, rest) = if names.len() == 1 { ("task", "runs, and it closes itself once that is done: T3 wakes it with the result") } else { ("tasks", "run, and it closes itself once they are done: T3 wakes it with their results") };
     format!("It stays open while its delegated {what} {} still {rest}, so no task_cancel.", names.join(", "))
+}
+/// Bug note 2026-12-09T22-56-58: a finished task kept open for the watcher processes it left running.
+pub fn waits_on_watchers(names: &str) -> String {
+    format!("It stays open while the watcher it left running still runs ({names}): closing it would stop that. It closes itself once the watcher exits, or after 24 hours, so no task_cancel.")
+}
+/// Bug note 2026-12-15T00-24-48: a finished task kept open only because an app it opened still runs (closing the task
+/// would quit the app). Nothing of the task still works.
+pub fn open_for_apps(names: &str) -> String {
+    format!("It is done; it only stays open in T3 while {names}, which it opened, is still running, since closing it would quit that app. It closes itself once the app quits, so no task_cancel.")
+}
+/// Bug note 2026-12-09T22-56-58: a task closed although a watcher it left running still runs, past its 24 hours.
+pub fn watcher_outlived(title: &str, names: &str) -> String {
+    format!("Task '{title}' closed: the watcher it left running ({names}) outlived its 24 hours, so the task no longer waits for it. Closing the task may have stopped it.")
 }
 /// Review 22 Nov S5: a finished turn whose thread T3 still holds for its own work (`threads::holds_work`).
 pub fn waits_on_held(work: &str) -> String {
@@ -248,7 +335,7 @@ pub fn auth_failure(reply: &str) -> Option<String> {
 pub enum Down { Quota, SignIn, Ended, CannotStart, Failing,
     // ---- night1130 relay-switch ---- bug note 2026-11-30T07-24-00 item 1: a payment past due ("Claude Code can't use
     // your Claude subscription, usually because a payment is past due"), read as `Failing` on 30 Nov 06:44, so the dead
-    // account was tried again for 24 s and the user heard only "did not answer". Last, so older saved states still read.
+    // account was tried again for 24 s and Toby heard only "did not answer". Last, so older saved states still read.
     Billing,
     // ---- night1201 network ---- bug note 2026-11-30T16-06-00: the network dropped ("Can't reach the API server
     // (ENOTFOUND)"), not the account. Never gone, never a reason to check accounts, switch, or retry into a dead network:
@@ -258,7 +345,7 @@ pub enum Down { Quota, SignIn, Ended, CannotStart, Failing,
 // ---- night1130 relay-switch ----
 impl Down {
     /// The account cannot serve at all (`agent::accounts::GoneReason`): no retry there, no check of it to resume on; the
-    /// switch card comes at once with the real reason. "quotas get to zero or the authentication
+    /// switch card comes at once with the real reason. Toby, 29 Nov 07:16: "quotas get to zero or the authentication
     /// disappears, then you detect it and Heimdall as a program proposes me: okay, what do you want me to switch to?"
     pub fn gone(self) -> bool { matches!(self, Down::Quota | Down::SignIn | Down::Ended | Down::Billing) }
 }
@@ -277,7 +364,8 @@ pub fn down(text: &str) -> Down {
     if auth_failure(text).is_some()
         || any(&["oauth token has been revoked", "not logged in", "not signed in", "sign in again", "log in again", "please log in", "please sign in",
                  "refresh token was revoked", "refresh token was already used", "refresh token has expired", "token_expired", "login expired", "login has expired"]) { return Down::SignIn; }
-    if any(&["before it started", "exited with code 127", "executable not found"]) { return Down::CannotStart; }
+    if any(&["before it started", "exited with code 127", "executable not found", "provider session failed to open"])
+        || (low.contains("failed to open") && low.contains("provider session")) { return Down::CannotStart; }
     // ---- night1130 relay-switch ---- what the shared classifier knows beyond the lists above.
     match agent::accounts::gone_reason(text) {
         Some(agent::accounts::GoneReason::Quota) => return Down::Quota,
@@ -286,7 +374,7 @@ pub fn down(text: &str) -> Down {
     }
     Down::Failing
 }
-// Bug note 2026-11-21T20-25-31: notices no longer end with "Tell the user only what they need to know; if nothing here
+// Bug note 2026-11-21T20-25-31: notices no longer end with "Tell Toby only what they need to know; if nothing here
 // needs them, your whole reply is NO_REPLY." (65 of 230 relay messages on 21 Nov carried it). Heimdall's prompt says it
 // once (prompt/heimdall.md, "## Each message").
 /// The line of a finished task that does not close itself because its reply waits on the user (closing is the rule and
@@ -489,18 +577,18 @@ pub fn approval_text(text: &str) -> String {
     crate::client::bounded_text(&text.split_whitespace().collect::<Vec<_>>().join(" "), 500)
 }
 
-// ---- Review 1111 S1: a finished task that still waits on the user stays open. ----
-/// Whether a task's final reply leaves something for the user: its last paragraph asks a question ("install it?") or puts a
+// ---- Review 1111 S1: a finished task that still waits on Toby stays open. ----
+/// Whether a task's final reply leaves something for Toby: its last paragraph asks a question ("install it?") or puts a
 /// decision to him ("Should I …", "needs your yes"), or the reply reports a staged build waiting for its install. Vault
 /// workers ask in their final reply, not as a T3 question (CLAUDE.md), so T3 shows nothing open; closing such a task
 /// would archive it (and its worktree's build output) before he answers. Lines that say nothing needs him do not count.
 pub fn waits_on_user(reply: &str) -> bool {
     const ASKS: [&str; 22] = [
         "should i ", "shall i ", "should we ", "shall we ", "do you want", "want me to", "would you like", "your yes",
-        "owner's yes", "his yes", "needs your", "your call", "your decision", "for owner to", "owner to decide", "decide whether",
-        "go install", "waiting on owner", "waiting for owner", "waits on owner", "waits for owner", "awaiting",
+        "toby's yes", "his yes", "needs your", "your call", "your decision", "for toby to", "toby to decide", "decide whether",
+        "go install", "waiting on toby", "waiting for toby", "waits on toby", "waits for toby", "awaiting",
     ];
-    const NONE: [&str; 6] = ["nothing needs", "nothing waits", "no decision", "doesn't need", "does not need", "nothing for owner"];
+    const NONE: [&str; 6] = ["nothing needs", "nothing waits", "no decision", "doesn't need", "does not need", "nothing for toby"];
     let low = reply.to_lowercase().replace('\u{2019}', "'");
     let sentences = |t: &str| t.split(['.', '!', '\n']).map(|s| format!(" {} ", s.trim())).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>();
     let last = low.rsplit("\n\n").map(str::trim).find(|p| !p.is_empty()).unwrap_or("");
@@ -548,9 +636,93 @@ fn news(low: &str) -> bool {
     NEWS.iter().any(|stem| low.match_indices(stem).any(|(i, _)| !low[..i].chars().next_back().is_some_and(char::is_alphanumeric)))
 }
 // ---- end bug note 2026-11-15T22-53-59 ----
+// ---- bug note 2026-12-15T00-44-34 ----
+/// Whether a finished turn's reply reports a finished part of the job: it leads with the worker contract's
+/// `Done:`, `Problem:` or `Question:` (Vault CLAUDE.md: "end your turn with a short message that starts `Question:`,
+/// `Problem:` or `Done:` … when a part is done that could change what comes next"), after any Markdown emphasis or
+/// heading marks. Such a turn is news for the relay even while unrelated sub-jobs of the same worker still run (the
+/// Jarvis report at 00:39 on 15 Dec waited behind V10's data preparation until Toby asked at 00:44).
+pub fn finished_part(reply: &str) -> bool {
+    let Some(first) = reply.lines().map(str::trim).find(|l| !l.is_empty()) else { return false };
+    let lead = first.trim_start_matches(['#', '*', '_', '>', '-', ' ']);
+    ["Done:", "Problem:", "Question:"].iter().any(|m| lead.get(..m.len()).is_some_and(|h| h.eq_ignore_ascii_case(m)))
+}
+/// Whether a completed crewmate reply leads with an explicit blocker or question marker (`Problem:`, `Blocked:`,
+/// `Question:`), after any Markdown emphasis or heading marks (same framing as `finished_part`).
+pub fn escalates(reply: &str) -> bool {
+    let Some(first) = reply.lines().map(str::trim).find(|l| !l.is_empty()) else { return false };
+    let lead = first.trim_start_matches(['#', '*', '_', '>', '-', ' ']);
+    ["Problem:", "Blocked:", "Question:"].iter().any(|m| lead.get(..m.len()).is_some_and(|h| h.eq_ignore_ascii_case(m)))
+}
+/// Whether a completed crewmate reply is empty or the explicit `NO_REPLY` silence token (with optional Markdown or
+/// punctuation framing, or a trailing note after a leading `NO_REPLY`). Ordinary prose that merely mentions `NO_REPLY`
+/// is not silent.
+pub fn silent_crew_reply(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let cleaned = t.trim_matches(|c: char| matches!(c, '`' | '*' | '_' | '"' | '\'' | '(' | ')' | '[' | ']' | '.' | '!' | ',' | ';'));
+    if cleaned.is_empty() || cleaned.replace(agent::reply::SILENT, "").trim().is_empty() {
+        return true;
+    }
+    let head = t.trim_start_matches(|c: char| matches!(c, '`' | '*' | '_'));
+    head.strip_prefix(agent::reply::SILENT).is_some_and(|rest| {
+        let rest = rest.trim_start_matches(|c: char| matches!(c, '`' | '*'));
+        rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r', '.', ',', ':', ';', '-', '\u{2014}', '\u{2013}', '!'])
+    })
+}
+/// The absolute paths of HTML pages a reply names (a Markdown link's target, a code span or a bare path), in order,
+/// each once. Whether each exists is the caller's to check.
+pub fn report_paths(reply: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for token in reply.split(|c: char| c.is_whitespace() || "()[]<>`\"'".contains(c)) {
+        let path = token.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+        let lower = path.to_ascii_lowercase();
+        if path.starts_with('/') && (lower.ends_with(".html") || lower.ends_with(".htm")) && !out.iter().any(|p| p == path) {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+// ---- end bug note 2026-12-15T00-44-34 ----
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Bug note 2026-12-15T00-44-34: the contract's markers lead a finished part; progress and mentions do not.
+    #[test]
+    fn a_finished_part_leads_with_the_contract_marker() {
+        for yes in ["Done: the replacement Jarvis report is ready for island delivery.", "**Done:** report built.", "\n\n  Problem: G4 preflight found unsafe checkpoint recovery.",
+                    "Question: which GPU?", "done: lower case still counts", "## Done: heading"] {
+            assert!(finished_part(yes), "{yes}");
+        }
+        for no in ["Progress: the G4 report is underway. Done: soon.", "I'll send the checked G4 HTML directly when ready.", "Doneness check passed",
+                   "", "   ", "The work is done:"] {
+            assert!(!finished_part(no), "{no}");
+        }
+    }
+    #[test]
+    fn explicit_escalation_and_silent_crew_replies_are_classified_without_content_guessing() {
+        for yes in ["Problem: G4 preflight failed on checkpoint mismatch.", "**Blocked:** disk below 60 GB floor.", "## Question: switch to L4?", "problem: lowercase still counts"] {
+            assert!(escalates(yes), "{yes}");
+        }
+        for no in ["Done: finished the report.", "Step 4200 loss 0.41; no problem seen.", "Webhook wake handled; no action needed.", "", "   "] {
+            assert!(!escalates(no), "{no}");
+        }
+        for silent in ["", "   \n\t", "NO_REPLY", "`NO_REPLY`", "**NO_REPLY**", "__NO_REPLY__", "NO_REPLY.", "NO_REPLYNO_REPLY", "NO_REPLY — nothing new.", "**NO_REPLY**: quiet"] {
+            assert!(silent_crew_reply(silent), "{silent:?}");
+        }
+        for loud in ["Done: all checks passed.", "Fixed the relay to emit NO_REPLY.", "NO_REPLY_X", "**NO_REPLY_X**", "NO_REPLY*foo", "Step 4200 healthy."] {
+            assert!(!silent_crew_reply(loud), "{loud:?}");
+        }
+    }
+    #[test]
+    fn report_paths_are_the_html_pages_a_reply_names() {
+        let reply = "Done: ready.\n\n[Static HTML](/Users/t/Workspace/Assistant/Research/x/jarvis-progress-20261215.html)  \n[Shot](/Users/t/x/shot.png)\n\
+                     Also `/tmp/r/index.HTM`, again /Users/t/Workspace/Assistant/Research/x/jarvis-progress-20261215.html. Not relative/page.html or https://e.com/p.html";
+        assert_eq!(report_paths(reply), vec!["/Users/t/Workspace/Assistant/Research/x/jarvis-progress-20261215.html".to_owned(), "/tmp/r/index.HTM".to_owned()]);
+        assert!(report_paths("No page here, only /Users/t/plan.md").is_empty());
+    }
     use serde_json::json;
     /// Bug note 2026-11-15T22-53-59: the crewmate's logged interim replies are interim; reports, questions and a
     /// staged build are not.
@@ -589,9 +761,9 @@ mod tests {
         assert!(!interim(&format!("Still waiting on the render. {}", "Merged the arrival delay and the Goals rework. ".repeat(6))));
         assert!(!interim("Merged three branches.\nResolved two conflicts.\nStill waiting on the crew island."));
     }
-    /// Review 1111 S1: the three shapes that wait on the user, and plain done replies that do not.
+    /// Review 1111 S1: the three shapes that wait on Toby, and plain done replies that do not.
     #[test]
-    fn a_reply_that_waits_on_owner_is_seen() {
+    fn a_reply_that_waits_on_toby_is_seen() {
         assert!(waits_on_user("Built and tested the menu.\n\nThe build is ready. Install it?"));
         assert!(waits_on_user("Fixed the parser.\n\nShould I also rewrite the old importer. Default: no."));
         assert!(waits_on_user("Staged the build at ~/Applications/.Heimdall.app.stage; the full check passed.\n\nNothing else."));
@@ -600,7 +772,7 @@ mod tests {
         // Night 1111 second review S1: the question before the disk line.
         assert!(waits_on_user("Pushed nothing.\n\nShould I push it? Default: no.\n\nDeleted my target, 12 GB freed."));
         assert!(waits_on_user("Built it.\n\nInstall it now?\n\nDeleted my target, 12 GB freed."));
-        assert!(!waits_on_user("Report written to Assistant/Research/x.md. Checked every link.\n\nNothing needs User."));
+        assert!(!waits_on_user("Report written to Assistant/Research/x.md. Checked every link.\n\nNothing needs Toby."));
         assert!(!waits_on_user("Fixed the bug and added a test; all tests pass."));
         assert!(!waits_on_user("Why did it fail? A stale lock.\n\nRemoved the lock, reran: green."));
         assert!(!waits_on_user("I staged the commit and committed it on the branch."));
@@ -620,6 +792,24 @@ mod tests {
             {"id":"effort","values":["low","medium","high","xhigh","max","ultracode","ultrathink"],"default":"medium"},
             {"id":"fastMode","values":[false,true]}]}});
         assert_eq!(catalog_line(&live), "claudeAgent claude-opus-5-5 — effort low|medium*|high|xhigh|max|ultracode|ultrathink, fastMode false|true");
+    }
+    #[test]
+    fn effort_option_maps_to_model_option() {
+        let neon = [json!({"id":"thought_level","type":"select","options":[{"id":"low"},{"id":"medium"},{"id":"high","isDefault":true},{"id":"xhigh"}]})];
+        assert_eq!(map_effort_option(Some(&neon), "high").unwrap(), Some(("thought_level".to_owned(), json!("high"))));
+        let err = map_effort_option(Some(&neon), "ultrathink").unwrap_err().to_string();
+        assert_eq!(err, "OPTION_INVALID: thought_level takes one of low|medium|high|xhigh");
+        let codex = [json!({"id":"reasoningEffort","values":["low","medium","high"],"default":"medium"})];
+        assert_eq!(map_effort_option(Some(&codex), "low").unwrap(), Some(("reasoningEffort".to_owned(), json!("low"))));
+        let claude = [json!({"id":"effort","values":["low","medium","high"],"default":"medium"})];
+        assert_eq!(map_effort_option(Some(&claude), "medium").unwrap(), Some(("effort".to_owned(), json!("medium"))));
+        assert_eq!(map_effort_option(Some(&[]), "high").unwrap(), None);
+        assert_eq!(map_effort_option(None, "high").unwrap(), Some(("effort".to_owned(), json!("high"))));
+        assert_eq!(effort_value(Some(&json!({"thought_level":"high"}))), Some("high"));
+        assert_eq!(effort_value(Some(&json!({"reasoningEffort":"low"}))), Some("low"));
+        assert_eq!(effort_value(Some(&json!({"effort":"medium"}))), Some("medium"));
+        assert_eq!(effort_value(Some(&json!({"fastMode":true}))), None);
+        assert_eq!(effort_value(None), None);
     }
     #[test]
     fn task_lines_and_states_golden() {
@@ -648,6 +838,13 @@ mod tests {
         assert!(n.starts_with("Task 'Haiku reply test' (mcp:w) completed. Final reply:\n\n"), "{}", &n[..80]);
         assert!(n.ends_with(reply.trim()), "nothing after the reply (bug note 2026-11-21T20-25-31)");
         assert_eq!(finished("w", None, "failed", None, 64 * 1024), "Task w failed with no reply text.");
+        // Opus review 15 Dec, finding 2: a completed run that reported nothing never reads as a success or passes on
+        // the silence token; prose that only mentions it is a reply.
+        for reply in [None, Some(""), Some("NO_REPLY"), Some("**NO_REPLY**")] {
+            assert_eq!(finished("w", Some("Trainer"), "completed", reply, 64 * 1024), "Task 'Trainer' (w) ended without reporting an outcome.");
+        }
+        assert_eq!(finished("w", None, "failed", Some("NO_REPLY"), 64 * 1024), "Task w failed with no reply text.");
+        assert!(finished("w", None, "completed", Some("Fixed the relay to emit NO_REPLY."), 64 * 1024).ends_with("Final reply:\n\nFixed the relay to emit NO_REPLY."));
         assert_eq!(finished("w", None, "interrupted", Some("half"), 64 * 1024), "Task w interrupted. Last reply:\n\nhalf");
         assert_eq!(
             finished_with("w", None, "completed", Some("Serving at :4321."), 64 * 1024, still(&[], &["npm run dev".into()]).as_deref()),
@@ -745,5 +942,33 @@ mod tests {
         asked.push(serde_json::json!({"type":"approval_request","status":"waiting","itemId":"turn-item:runtime-request:runtime-request%3Anative-request%3Atoolu_X%3Ae1"}));
         assert_eq!(approval_wait(&asked, 1).0, true);
         assert_eq!(approval_wait(&asked, 1).1.as_deref().and_then(approval_call).as_deref(), Some("toolu_X"));
+    }
+
+    #[test]
+    fn effort_options_parses_opencode_variant() {
+        let options = vec![serde_json::json!({
+            "id": "variant",
+            "values": ["low", "medium", "high"],
+            "default": "medium"
+        })];
+        let opt = effort_option(&options).expect("variant option should be recognized");
+        assert_eq!(opt["id"], "variant");
+        assert_eq!(
+            option_choices(opt),
+            vec![
+                (serde_json::json!("low"), false),
+                (serde_json::json!("medium"), true),
+                (serde_json::json!("high"), false),
+            ]
+        );
+        assert_eq!(
+            map_effort_option(Some(&options), "high").unwrap(),
+            Some(("variant".into(), serde_json::json!("high")))
+        );
+        assert!(map_effort_option(Some(&options), "ultrathink").is_err());
+        assert_eq!(
+            effort_value(Some(&serde_json::json!({"variant": "high"}))),
+            Some("high")
+        );
     }
 }

@@ -226,7 +226,7 @@ pub(crate) fn windows() -> Vec<(String, [f64; 4])> {
         .collect()
 }
 
-/// Drawing mode with its overlay parked off every display at alpha 0 (the user's clicks never reach it); the island
+/// Drawing mode with its overlay parked off every display at alpha 0 (Toby's clicks never reach it); the island
 /// shows the keys at the real notch on its own clock.
 pub(crate) fn draw_open() -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("main thread")?;

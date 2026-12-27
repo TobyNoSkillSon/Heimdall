@@ -37,14 +37,23 @@ pub struct Encoded {
 }
 /// Content identity of native PCM: rate + channels + float bits. Source/time are references.
 pub fn native_id(rate: u32, channels: u16, pcm: &[f32]) -> String {
-    let mut identity = rate.to_le_bytes().to_vec();
-    identity.extend(channels.to_le_bytes());
-    identity.extend(pcm_bytes(pcm));
-    hash(&identity)
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(rate.to_le_bytes());
+    hasher.update(channels.to_le_bytes());
+    let mut chunk = [0u8; 1024];
+    for samples in pcm.chunks(256) {
+        let mut len = 0;
+        for x in samples {
+            chunk[len..len + 4].copy_from_slice(&x.to_bits().to_le_bytes());
+            len += 4;
+        }
+        hasher.update(&chunk[..len]);
+    }
+    format!("{:x}", hasher.finalize())
 }
-/// Lossless native encoding: planar channels and byte planes expose float exponent and
-/// repeated-channel structure to zstd. A bit permutation, never PCM quantization.
-pub fn encode_lossless(rate: u32, channels: u16, pcm: &[f32]) -> Result<Encoded> {
+/// Lossless native planar byte-shuffled zstd bytes at `level`. A bit permutation, never PCM quantization.
+pub fn encode_lossless_planar_bytes(rate: u32, channels: u16, pcm: &[f32], level: i32) -> Result<Vec<u8>> {
     ensure!(
         rate > 0 && channels > 0 && pcm.len().is_multiple_of(channels as usize),
         "invalid native PCM"
@@ -58,7 +67,13 @@ pub fn encode_lossless(rate: u32, channels: u16, pcm: &[f32]) -> Result<Encoded>
             shuffled[(channel * 4 + plane) * frames + frame] = byte;
         }
     }
-    let bytes = zstd::bulk::compress(&shuffled, 1)?;
+    Ok(zstd::bulk::compress(&shuffled, level)?)
+}
+/// Lossless native encoding: planar channels and byte planes expose float exponent and
+/// repeated-channel structure to zstd. A bit permutation, never PCM quantization.
+pub fn encode_lossless(rate: u32, channels: u16, pcm: &[f32]) -> Result<Encoded> {
+    let bytes = encode_lossless_planar_bytes(rate, channels, pcm, 1)?;
+    let frames = pcm.len() / channels as usize;
     Ok(Encoded {
         id: native_id(rate, channels, pcm),
         rate,
@@ -69,41 +84,21 @@ pub fn encode_lossless(rate: u32, channels: u16, pcm: &[f32]) -> Result<Encoded>
         bytes,
     })
 }
-/// One sample at the precision the archive keeps audio at (`compact::COLD_CODEC`, 16-bit): what FLAC stores and decodes.
+/// Legacy 16-bit FLAC quantization helper kept for decoding/compatibility checks on pre-policy archives.
 pub fn kept16(x: f32) -> f32 {
     // Through an integer, as FLAC stores it: a value that rounds to zero is +0.0, never -0.0.
     ((x.clamp(-1., 1.) * 32768.).round().clamp(-32768., 32767.) as i32) as f32 / 32768.
 }
-/// Whether `pcm` is stored as 16-bit FLAC at capture (`encode_hot`): every value finite and inside [-1, 1], one or two
-/// channels, a rate FLAC takes. Anything else stays float, as compaction keeps it (`compact::encode_cold`).
-pub fn hot_flac(rate: u32, channels: u16, pcm: &[f32]) -> bool {
-    !pcm.is_empty() && (1..=2).contains(&channels) && (8000..=192_000).contains(&rate) && pcm.iter().all(|x| (-1.0..=1.0).contains(x))
+/// Under Toby's 15 Dec 22:18 lossless archive policy, hot capture never quantizes audio to 16-bit FLAC.
+pub fn hot_flac(_rate: u32, _channels: u16, _pcm: &[f32]) -> bool {
+    false
 }
-/// Capture's hot object for one sealed batch (about a second of one source), written once in the form the archive keeps
-/// (bug note 2026-12-08T00-06-09 item 3): 16-bit FLAC at the native rate and channels, the precision compaction keeps
-/// a voice source's speech at after a day (`compact::COLD_CODEC`, 13 Nov policy), never less. Until 8 Dec it was float32
-/// zstd level 1 for a day (`encode_lossless`, about 22 GB a day into the hot pack plus its WAL and checkpoint) and was
-/// quantized to the same 16 bits at compaction anyway. Audio FLAC cannot hold at that precision (a value outside
-/// [-1, 1], more than two channels) stays lossless float, as compaction keeps it. Identity is the stored form's, as a
-/// cold object's: rate, channels and the encoded bytes. Rows written before 8 Dec keep their float objects.
+/// Capture's hot object for one sealed batch (about a second of one source).
+/// Always preserves native sample rate, channel count, and bit-exact float32 samples using lossless
+/// planar byte-shuffled zstd (`f32-zstd-planar-v1`), including quiet samples, `-0.0`, 24-bit values,
+/// stereo/multichannel geometry, and values above full scale. Legacy `flac16` objects remain decodable.
 pub fn encode_hot(rate: u32, channels: u16, pcm: &[f32]) -> Result<Encoded> {
-    ensure!(rate > 0 && channels > 0 && pcm.len().is_multiple_of(channels as usize), "invalid native PCM");
-    if !hot_flac(rate, channels, pcm) {
-        return encode_lossless(rate, channels, pcm);
-    }
-    let bytes = encode_flac_as(pcm, rate, channels)?;
-    let mut identity = rate.to_le_bytes().to_vec();
-    identity.extend(channels.to_le_bytes());
-    identity.extend(&bytes);
-    Ok(Encoded {
-        id: hash(&identity),
-        rate,
-        channels,
-        frames: (pcm.len() / channels as usize) as i64,
-        codec: "flac16",
-        stored_sha256: hash(&bytes),
-        bytes,
-    })
+    encode_lossless(rate, channels, pcm)
 }
 pub fn catalogued(db: &Connection, id: &str) -> Result<bool> {
     Ok(db
@@ -428,16 +423,23 @@ pub fn encode_flac(pcm: &[f32]) -> Result<Vec<u8>> {
 }
 /// FLAC, 16-bit, at `rate` with 1 or 2 interleaved channels (stereo decorrelated by the encoder).
 pub fn encode_flac_as(pcm: &[f32], rate: u32, channels: u16) -> Result<Vec<u8>> {
-    use flacenc::{component::BitRepr, error::Verify};
     ensure!(
         !pcm.is_empty() && pcm.iter().all(|x| x.is_finite()) && (1..=2).contains(&channels) && pcm.len().is_multiple_of(channels as usize) && (8000..=192_000).contains(&rate),
         "invalid FLAC speech"
     );
-    let mut samples: Vec<i32> = pcm
-        .iter()
-        .map(|x| (x.clamp(-1., 1.) * 32768.).round().clamp(-32768., 32767.) as i32)
-        .collect();
-    samples.resize(samples.len().max(16 * channels as usize), 0);
+    encode_flac_validated(pcm, rate, channels)
+}
+fn encode_flac_validated(pcm: &[f32], rate: u32, channels: u16) -> Result<Vec<u8>> {
+    use flacenc::{component::BitRepr, error::Verify};
+    let min_len = 16 * channels as usize;
+    let mut samples = Vec::with_capacity(pcm.len().max(min_len));
+    samples.extend(
+        pcm.iter()
+            .map(|x| (x.clamp(-1., 1.) * 32768.).round().clamp(-32768., 32767.) as i32),
+    );
+    if samples.len() < min_len {
+        samples.resize(min_len, 0);
+    }
     let config = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|(_, e)| anyhow::anyhow!("FLAC config: {e}"))?;
@@ -605,32 +607,69 @@ mod publish_tests {
         assert!(store::has(&root, store::HOT, &key).unwrap(), "rewritten");
         assert_eq!(store::collections(&store::open(&root).unwrap()).unwrap(), collections + 1);
     }
-    /// Bug note 2026-12-08T00-06-09 item 3: the hot form decodes to exactly the kept 16-bit values, -0 and quiet values
-    /// included; anything FLAC cannot keep at that precision stays float, bit-exact; float objects written before stay
-    /// readable bit for bit.
+    /// 15 Dec 22:18 lossless archive policy: hot objects always keep bit-exact native float32 samples
+    /// (quiet values, `-0.0`, subnormals, 24-bit values, stereo/multichannel, above full scale, NaN),
+    /// while legacy `flac16`, `opus-har1`, `opus-har2`, and flat `f32-zstd` objects remain decodable.
     #[test]
-    fn hot_objects_keep_the_16_bit_values_and_old_float_objects_stay_exact() {
-        let pcm: Vec<f32> = (0..9600).map(|i| ((i as f32 * 0.031).sin() * 0.7) * if i % 5 == 0 { 3e-5 } else { 1. }).chain([1e-9, -0., f32::from_bits(1), -1., 1.]).collect();
+    fn hot_objects_keep_native_bits_and_legacy_codecs_stay_readable() {
+        let mut pcm: Vec<f32> = (0..9600).map(|i| ((i as f32 * 0.031).sin() * 0.7) * if i % 5 == 0 { 3e-5 } else { 1. }).collect();
+        pcm.extend([
+            1e-9,
+            -0.,
+            f32::from_bits(1),
+            1.0 / 16_777_216.0,
+            ((1u32 << 23) - 1) as f32 / (1u32 << 23) as f32,
+            -1.,
+            1.,
+            1.25,
+        ]);
         let pcm = pcm[..pcm.len() / 2 * 2].to_vec();
         let hot = encode_hot(48000, 2, &pcm).unwrap();
-        assert_eq!(hot.codec, "flac16");
-        let back = decode_object(48000, 2, hot.frames as usize, hot.codec, &hot.bytes).unwrap().samples;
-        assert_eq!(pcm_bytes(&back), pcm_bytes(&pcm.iter().map(|x| kept16(*x)).collect::<Vec<_>>()));
-        // Encoding the decoded values again gives the same bytes: compaction's re-encode cannot drift.
-        assert_eq!(encode_hot(48000, 2, &back).unwrap().bytes, hot.bytes);
-        for odd in [vec![0.5, 1.0001], vec![f32::NAN, 0.], vec![0.1; 3]] {
+        assert_eq!(hot.codec, "f32-zstd-planar-v1");
+        assert!(!hot_flac(48000, 2, &pcm));
+        let back = decode_object(48000, 2, hot.frames as usize, hot.codec, &hot.bytes).unwrap();
+        assert_eq!((back.rate, back.channels), (48000, 2));
+        assert_eq!(pcm_bytes(&back.samples), pcm_bytes(&pcm), "hot lossless round-trip is bit-exact");
+        assert_eq!(encode_hot(48000, 2, &back.samples).unwrap().bytes, hot.bytes);
+        for odd in [vec![0.5, 1.0001], vec![f32::NAN, -0.], vec![0.1, 1.0 / 16_777_216.0, -2.5]] {
             let channels = if odd.len() == 3 { 3 } else { 2 };
             let o = encode_hot(48000, channels, &odd).unwrap();
             assert_eq!(o.codec, "f32-zstd-planar-v1");
             let back = decode_object(48000, channels, o.frames as usize, o.codec, &o.bytes).unwrap().samples;
             assert_eq!(pcm_bytes(&back), pcm_bytes(&odd), "kept float, bit-exact");
         }
-        let old = encode_lossless(48000, 2, &pcm).unwrap();
-        assert_eq!(pcm_bytes(&decode_object(48000, 2, old.frames as usize, old.codec, &old.bytes).unwrap().samples), pcm_bytes(&pcm));
+        // Legacy codecs remain decodable without rewriting old archives.
+        let legacy_in_range: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
+        let legacy_flac = encode_flac_as(&legacy_in_range, 48000, 2).unwrap();
+        let flac_back = decode_object(48000, 2, 800, "flac16", &legacy_flac).unwrap();
+        assert_eq!(pcm_bytes(&flac_back.samples), pcm_bytes(&legacy_in_range.iter().map(|x| kept16(*x)).collect::<Vec<_>>()));
+        let legacy_flat = zstd::bulk::compress(&pcm_bytes(&pcm), 1).unwrap();
+        let flat_back = decode_object(48000, 2, pcm.len() / 2, "f32-zstd", &legacy_flat).unwrap();
+        assert_eq!(pcm_bytes(&flat_back.samples), pcm_bytes(&pcm));
+        let legacy_opus1 = encode_opus(&legacy_in_range, 12_000).unwrap();
+        assert_eq!(decode_object(16000, 1, legacy_in_range.len(), "opus-har1", &legacy_opus1).unwrap().samples.len(), legacy_in_range.len());
+        let legacy_opus2 = encode_opus_native(&legacy_in_range, 48000, 32_000).unwrap();
+        assert_eq!(decode_object(48000, 1, legacy_in_range.len(), OPUS_NATIVE, &legacy_opus2).unwrap().samples.len(), legacy_in_range.len());
     }
-    /// Write-byte estimate for capture's hot audio (lab, on demand, with a real recording): bytes per second of the hot
-    /// objects before (float32 zstd-1) and since 8 Dec (16-bit FLAC), one-second objects as capture seals them.
-    /// `HEIMDALL_AUDIO_LAB_WAV=<wav> cargo test -p heimdall-archive --lib audio::tests::hot_audio_bytes -- --ignored --nocapture`
+    #[test]
+    fn streaming_audio_identities_match_concatenated_sha256_exactly() {
+        for len in [0usize, 2, 256, 258, 1026] {
+            let pcm: Vec<f32> = (0..len).map(|i| (i as f32 * 0.017).sin() * 0.5).collect();
+            let mut raw = 48_000u32.to_le_bytes().to_vec();
+            raw.extend(2u16.to_le_bytes());
+            raw.extend(pcm_bytes(&pcm));
+            assert_eq!(native_id(48_000, 2, &pcm), hash(&raw), "native_id len={len}");
+            if len > 0 {
+                let hot = encode_hot(48_000, 2, &pcm).unwrap();
+                assert_eq!(hot.codec, "f32-zstd-planar-v1");
+                assert_eq!(hot.id, native_id(48_000, 2, &pcm), "encode_hot id len={len}");
+                assert_eq!(hot.stored_sha256, hash(&hot.bytes));
+                let back = decode_object(48_000, 2, hot.frames as usize, hot.codec, &hot.bytes).unwrap();
+                assert_eq!(pcm_bytes(&back.samples), pcm_bytes(&pcm));
+            }
+        }
+    }
+    /// Optional lab comparison of lossless hot and cold storage using a caller-supplied fixture.
     #[test]
     #[ignore = "lab measurement with a real recording"]
     fn hot_audio_bytes_float_vs_kept_form() {
@@ -643,15 +682,14 @@ mod publish_tests {
         };
         let (rate, channels) = (spec.sample_rate, spec.channels);
         let second = rate as usize * channels as usize;
-        let (mut float, mut kept, mut flac_seconds) = (0usize, 0usize, 0usize);
+        let mut hot_bytes = 0;
+        let mut cold_bytes = 0;
         for chunk in pcm.chunks(second) {
-            float += encode_lossless(rate, channels, chunk).unwrap().bytes.len();
-            let hot = encode_hot(rate, channels, chunk).unwrap();
-            flac_seconds += usize::from(hot.codec == "flac16");
-            kept += hot.bytes.len();
+            hot_bytes += encode_hot(rate, channels, chunk).unwrap().bytes.len();
         }
-        let seconds = pcm.len() as f64 / second as f64;
-        eprintln!("{seconds:.1} s at {rate} Hz x{channels}: float32 zstd-1 {:.1} KB/s, kept flac16 {:.1} KB/s ({flac_seconds} of {} seconds as FLAC), {:.2}x smaller",
-            float as f64 / seconds / 1e3, kept as f64 / seconds / 1e3, pcm.chunks(second).count(), float as f64 / kept as f64);
+        for chunk in pcm.chunks(10 * second) {
+            cold_bytes += crate::compact::encode_cold(chunk, rate, channels, &[], false, false).unwrap().bytes.len();
+        }
+        eprintln!("Lossless PCM at {rate} Hz x{channels}, one-second hot objects {hot_bytes} B, ten-second cold groups {cold_bytes} B");
     }
 }

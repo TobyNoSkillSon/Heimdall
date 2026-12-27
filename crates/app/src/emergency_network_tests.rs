@@ -18,7 +18,7 @@ fn hold(since_ms: u64, back_ms: Option<u64>) -> NetHold { NetHold { run: "r1".in
 fn said(l: &Lab) -> Vec<String> { l.side.said.lock().unwrap().clone() }
 fn sent(l: &Lab) -> Vec<(String, String)> { l.t3.sent.lock().unwrap().clone() }
 
-/// 30 Nov 15:50-16:02: the relay's runs failed on ENOTFOUND and the user heard "did not answer", saw switch cards, and
+/// 30 Nov 15:50-16:02: the relay's runs failed on ENOTFOUND and Toby heard "did not answer", saw switch cards, and
 /// switched models by hand. Now: one line, every input kept in order (his words and a wake), no card, no account check,
 /// no move, nothing sent; once the host answers, one message into the same thread with the drop's times and every kept
 /// input with its time, oldest first, and it goes in once however often the engine repeats its word.

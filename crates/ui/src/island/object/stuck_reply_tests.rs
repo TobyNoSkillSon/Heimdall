@@ -1,5 +1,5 @@
 //! Bug note 2026-10-31T23-37-26 ("the notch reply text doesn't disappear"): at 23:34 a spoken reply about two job ads
-//! stayed under the notch over the user's page, its waveform flat (five dots), until he quit Heimdall at 23:40. The audio
+//! stayed under the notch over Toby's page, its waveform flat (five dots), until he quit Heimdall at 23:40. The audio
 //! stream had stopped calling back while still reporting silence about 33 times a second, and each report counted as
 //! the voice being alive. Only sound is a sign of life now, and a click puts the words away.
 

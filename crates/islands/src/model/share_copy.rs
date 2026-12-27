@@ -1,12 +1,13 @@
 //! What a click on the viewer's drag handle puts on the clipboard (`mac/share.rs`), with the clipboard behind a trait so
 //! a test hands it a fake one.
 //!
-//! Bug note 2026-12-02T11-09-23 (the island's copy button did nothing): a click whose build answered nothing, or whose build was lost, left the clipboard as it was, with no line in
-//! the log. The rule (21 Nov): the button puts the whole report on the clipboard, ready to paste into a chat. Now the
+//! Bug note 2026-12-02T11-09-23 (Toby, 2 Dec 11:09: "copy the report to my clipboard, the button on the island doesn't
+//! work"): a click whose build answered nothing, or whose build was lost, left the clipboard as it was, with no line in
+//! the log. His 21 Nov rule: the button puts the whole report on the clipboard, ready to paste into a chat. Now the
 //! self-contained copy goes when it was made, the file itself when the copy could not be made, and nothing only when
 //! the file may not be shared, or when he copied something else while the copy was made; every click says which.
 //!
-//! Bug note 2026-12-07T15-36-29 ("Napraw to, żeby to rzeczywiście skopiowało cały dokument do
+//! Bug note 2026-12-07T15-36-29 (Toby, 7 Dec 15:36: "Napraw to, żeby to rzeczywiście skopiowało cały dokument do
 //! clipboarda."): a file URL pastes as nothing usable into a chat or a text field. A click now copies the document as
 //! it is drawn: rich text (HTML, and RTF made from it) with headings, lists, links and the words a script drew, plus a
 //! plain-text fallback, read from the viewer's rendered page (`EXTRACT_JS`) or its text view. The file goes only
@@ -342,9 +343,9 @@ mod tests {
         let cb = Fake::default();
 
         // The page's answer, as the viewer's web view hands it back.
-        let reply = r#"{"html":"<!doctype html><html><body><h1>Lista lektur na zimę</h1><ul><li><a href=\"https://www.olx.pl/x\">Sprzedawca</a></li></ul></body></html>","text":"Lista lektur na zimę\n\n• Sprzedawca (https://www.olx.pl/x)","title":""}"#;
+        let reply = r#"{"html":"<!doctype html><html><body><h1>Proste prace w Koninie</h1><ul><li><a href=\"https://www.olx.pl/x\">Sprzedawca</a></li></ul></body></html>","text":"Proste prace w Koninie\n\n• Sprzedawca (https://www.olx.pl/x)","title":""}"#;
         let doc = document_from_reply(reply).expect("a document");
-        assert!(doc.html.contains("<h1>Lista lektur na zimę</h1>") && doc.html.contains("href=\"https://www.olx.pl/x\""));
+        assert!(doc.html.contains("<h1>Proste prace w Koninie</h1>") && doc.html.contains("href=\"https://www.olx.pl/x\""));
         assert!(doc.text.contains("• Sprzedawca (https://www.olx.pl/x)"));
         let before = cb.change_count();
         assert_eq!(deliver(&cb, Answer::Document(doc.clone()), &original, Some(before)), Copied::Document { chars: doc.text.chars().count() });

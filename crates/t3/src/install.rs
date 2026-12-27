@@ -193,7 +193,7 @@ impl Fetch for Https {
             return Err("Only HTTPS downloads are allowed.".into());
         }
         let status = Command::new("/usr/bin/curl")
-            .args(["--fail", "--silent", "--show-error", "--location", "--max-redirs", "5"])
+            .args(["-q", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5"])
             .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "15"])
             .arg("--output").arg(to).arg(url)
             .status()
@@ -312,3 +312,16 @@ pub fn verify_signature(app: &Path, requirement: &str) -> Result<(), String> {
 #[cfg(test)]
 #[path = "install_tests.rs"]
 mod tests;
+
+/// Compare with the same stable feed that supplies the verified installer.
+/// An existing app updates itself. Never replace it from Setup.
+pub fn available_update(installed: &str) -> Result<Option<String>, String> {
+    let output = Command::new("/usr/bin/curl")
+        .args(["-q", "--fail", "--silent", "--location", "--max-redirs", "5",
+               "--proto", "=https", "--proto-redir", "=https", "--max-time", "15",
+               "--max-filesize", "1048576", FEED])
+        .output().map_err(|_| "Cannot check T3 Code updates.")?;
+    if !output.status.success() { return Err("Update check unavailable.".into()); }
+    let release = parse_feed(std::str::from_utf8(&output.stdout).map_err(|_| "Unreadable feed.")?, arch())?;
+    Ok((version_key(&release.version) > version_key(installed)).then_some(release.version))
+}

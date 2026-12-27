@@ -430,6 +430,41 @@ fn completed(db: &Connection, key: &str, output: &Path) -> Result<bool> {
     }
     Ok(true)
 }
+enum RegionCheck {
+    Ready(String),
+    AlreadyRecorded,
+    NewFailure,
+}
+
+// A metadata-only failure is history. Always try to hash the current input
+// first so a repaired file can reach its own byte-keyed checkpoint.
+fn check_region(
+    db: &Connection,
+    output: &Path,
+    dataset: &Path,
+    configuration: &str,
+    region: &Region,
+) -> Result<RegionCheck> {
+    let checked = key(region, dataset, configuration).and_then(|key| {
+        Ok(if completed(db, &key, output)? {
+            RegionCheck::AlreadyRecorded
+        } else {
+            RegionCheck::Ready(key)
+        })
+    });
+    match checked {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            let failed_key = hash(&serde_json::to_vec(&json!([configuration, region]))?);
+            if completed(db, &failed_key, output)? {
+                return Ok(RegionCheck::AlreadyRecorded);
+            }
+            persist_region(db, output, &failed_key, configuration, region, Err(error))?;
+            Ok(RegionCheck::NewFailure)
+        }
+    }
+}
+
 fn rebuild_evidence(db: &Connection, output: &Path) -> Result<()> {
     let temp = output.join("evidence.jsonl.part");
     let mut file = File::create(&temp)?;
@@ -538,43 +573,14 @@ pub fn run(
             gate::state()?.eligible(),
             "night paused: user active or on battery"
         );
-        // Failed PCM reads have a durable metadata key; successful jobs retain
-        // their original byte-hashed identity and immutable phase validation.
-        let failed_key = hash(&serde_json::to_vec(&json!([configuration, region]))?);
-        if completed(&db, &failed_key, &output)? {
-            continue;
-        }
-        let key = match self::key(&region, &dataset, &configuration) {
-            Ok(key) => key,
-            Err(error) => {
-                persist_region(
-                    &db,
-                    &output,
-                    &failed_key,
-                    &configuration,
-                    &region,
-                    Err(error),
-                )?;
+        let key = match check_region(&db, &output, &dataset, &configuration, &region)? {
+            RegionCheck::Ready(key) => key,
+            RegionCheck::AlreadyRecorded => continue,
+            RegionCheck::NewFailure => {
                 done += 1;
                 continue;
             }
         };
-        match completed(&db, &key, &output) {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(error) => {
-                persist_region(
-                    &db,
-                    &output,
-                    &failed_key,
-                    &configuration,
-                    &region,
-                    Err(error),
-                )?;
-                done += 1;
-                continue;
-            }
-        }
         let result = (|| -> Result<Record> {
             Ok(if region.speakers != 2 {
                 Record {
@@ -702,6 +708,55 @@ mod tests {
         db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY,session TEXT,record TEXT)").unwrap();
         db
     }
+    #[test]
+    fn restored_input_reaches_byte_checkpoint_without_losing_failure_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let dataset = temp.path().join("dataset");
+        std::fs::create_dir(&dataset).unwrap();
+        let region = Region {
+            session: "s".into(),
+            source: "call".into(),
+            start_ns: 0,
+            end_ns: 1,
+            speakers: 2,
+            utterance_ids: vec![],
+            audio: vec![json!({"audio":"input.pcm"})],
+        };
+        let check = || {
+            check_region(&db(temp.path()), temp.path(), &dataset, "config", &region).unwrap()
+        };
+        assert!(matches!(check(), RegionCheck::NewFailure));
+        let evidence = temp.path().join("evidence.jsonl");
+        let failure = std::fs::read_to_string(&evidence).unwrap();
+        assert!(failure.contains("night_region_failed"));
+        assert!(matches!(check(), RegionCheck::AlreadyRecorded));
+        assert_eq!(std::fs::read_to_string(&evidence).unwrap(), failure);
+
+        std::fs::write(dataset.join("input.pcm"), [0u8; 8]).unwrap();
+        let RegionCheck::Ready(restored) = check() else {
+            panic!("restored input skipped");
+        };
+        assert_eq!(restored, key(&region, &dataset, "config").unwrap());
+        persist_region(
+            &db(temp.path()), temp.path(), &restored, "config", &region,
+            Ok(Record {
+                kind: "night_model_output".into(),
+                source: region.source.clone(),
+                utterance_ids: vec![],
+                host_ns: 0,
+                wall_ns: 2,
+                payload: json!({"tracks":[]}),
+            }),
+        ).unwrap();
+        assert!(matches!(check(), RegionCheck::AlreadyRecorded));
+        let records = std::fs::read_to_string(evidence).unwrap();
+        assert_eq!(records.lines().count(), 2);
+        assert!(records.contains(failure.trim()));
+        assert!(records.contains("night_model_output"));
+        std::fs::write(dataset.join("input.pcm"), [1u8; 8]).unwrap();
+        assert!(matches!(check(), RegionCheck::Ready(k) if k != restored));
+    }
+
     #[test]
     fn durable_failed_region_is_skipped_without_blocking_the_next_region() {
         let temp = tempfile::tempdir().unwrap();

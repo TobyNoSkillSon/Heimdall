@@ -38,7 +38,7 @@
             let mut b = agent::Bridge::open(RecordedAdapter {
                 inner:Adapter::Pi(pi), journal, gate:None,ids:Default::default(),queries:HashMap::new(),
             },dir.path().join("spool"))?;
-            b.observe(agent::protocol::Observation { id:"speech".into(),timestamp_ms:1,source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:"remember the blue folder".into() }).await?;
+            b.observe(agent::protocol::Observation { id:"speech".into(),timestamp_ms:1,source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:"remember the blue folder".into() }).await?;
             b.wake("[fixture:503]", &[], false).await?;
             loop {
                 if matches!(tokio::time::timeout(std::time::Duration::from_secs(3),b.next()).await??, Some(Event::Deferred {..})) { break; }

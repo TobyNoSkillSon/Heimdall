@@ -1,4 +1,4 @@
-//! A page in the viewer may take the trackpad pinch itself (on his CV in the applications
+//! A page in the viewer may take the trackpad pinch itself (Toby, 13 Nov 16:55, on his CV in the applications
 //! review page: "when I am hovering over the CV, I should be able to use my fingers on the touchpad and zoom in and
 //! zoom out"; 17:03: "it should be the same as the browser if its the same its perfect").
 //!

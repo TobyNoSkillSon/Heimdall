@@ -93,7 +93,7 @@ mod tests {
             assert_eq!(timers(false, false, task, attn, clock), none, "hidden {task} {attn} {clock}");
             assert_eq!(timers(true, true, task, attn, clock), none, "leaving {task} {attn} {clock}");
         }
-        // On screen, what the user sees keeps moving: the breath, the pulse (which takes over from the breath), the clock.
+        // On screen, what Toby sees keeps moving: the breath, the pulse (which takes over from the breath), the clock.
         assert_eq!(timers(true, false, true, false, true), Timers { work: true, clock: true, attention: false });
         assert_eq!(timers(true, false, true, true, false), Timers { work: false, clock: false, attention: true });
         assert_eq!(timers(true, false, false, false, false), none);

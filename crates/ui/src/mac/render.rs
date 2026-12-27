@@ -274,7 +274,7 @@ pub fn step() {
         }
         24 => with_state(move |s| {
             s.apply(crate::UiUpdate::Listen(crate::ListenState::Listening));
-            let alert = super::speakers::forget_alert("Dave", s.mtm);
+            let alert = super::speakers::forget_alert("Kuba", s.mtm);
             alert.layout();
             capture_window(&alert.window(), &dir.join("speakers-forget.png"));
             let empty = super::transcript::TranscriptWindow::new(s.mtm);
@@ -541,7 +541,7 @@ fn all_tiles(s: &mut State, on: bool) {
     s.refresh_menu();
 }
 
-/// Dark is what the user sees: the app is darkAqua (Vella) and this Mac's menus follow its Dark system appearance.
+/// Dark is what Toby sees: the app is darkAqua (Vella) and this Mac's menus follow its Dark system appearance.
 /// Light renders put Aqua on the menu and its submenus themselves, as a light-mode Mac would draw them.
 fn set_appearance(dark: bool) {
     super::with_state_now(|s| s.render_light = !dark);

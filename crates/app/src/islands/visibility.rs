@@ -2,7 +2,7 @@
 //! Control-comma to toggle the floating islands"): ⌃⌘, and Show Islands set `Settings::islands_hidden`,
 //! and this writes the helper's `visibility.json` (`{"hidden": true}`). The helper orders its windows out or back in;
 //! no island file changes, so showing puts every island back where it was, open or closed. Heimdall's own notch
-//! island is not a floating island and stays. While hidden, what needs the user still reaches him through the notch
+//! island is not a floating island and stays. While hidden, what needs Toby still reaches him through the notch
 //! nudge (`nudge.rs`), and a result that arrives meanwhile nudges too.
 
 use super::files::{write_atomic, Root};

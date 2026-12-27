@@ -174,7 +174,7 @@ pub fn offer(tools: &Arc<crate::bridge::Tools>, reset_ms: Option<u64>) {
     });
 }
 
-/// What the user's answer does.
+/// What Toby's answer does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// Yes: the local model.
@@ -183,7 +183,7 @@ pub enum Answer {
     Wait(Option<u64>),
 }
 
-/// The user's answer to the open card `request_id` (`None`: not the open card, or already answered).
+/// Toby's answer to the open card `request_id` (`None`: not the open card, or already answered).
 pub fn take_answer(request_id: &str, choice: &str) -> Option<Answer> {
     let mut open = OPEN.lock().unwrap();
     if open.as_ref().is_none_or(|o| o.request_id != request_id) { return None }
@@ -236,7 +236,7 @@ pub fn open_back(request_id: &str) -> bool {
     BACK.lock().unwrap().as_ref().is_some_and(|o| o.request_id == request_id)
 }
 
-/// The user's answer to the open "Back to …?" card: Yes names the model to pick; No (or another card) nothing.
+/// Toby's answer to the open "Back to …?" card: Yes names the model to pick; No (or another card) nothing.
 pub fn take_back(request_id: &str, choice: &str) -> Option<Back> {
     let mut open = BACK.lock().unwrap();
     if open.as_ref().is_none_or(|o| o.request_id != request_id) { return None }

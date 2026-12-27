@@ -1,11 +1,11 @@
-//! A typed message arriving (the Agent window's Send, the island's composer, a drop on the notch): the user, 30-31 Oct,
+//! A typed message arriving (the Agent window's Send, the island's composer, a drop on the notch): Toby, 30-31 Oct,
 //! bug notes 2026-10-30T18-54-31 ("the same small ring as a voice wake, so he knows it arrived"),
 //! 2026-10-30T18-57-22 ("a short spoken acknowledgement, the same way voice wakes do") and 2026-10-31T02-16-40 ("a
 //! typed message should interrupt Heimdall's speech, the same way talking over it does").
 //!
 //! In order: Heimdall's speech stops (as `Stop` does), the wake sound plays (Wake Sound and its Bluetooth rule as for
 //! a spoken wake), and once it has sounded an acknowledgement may say the message arrived. That ack is no separate
-//! system (bug note 2026-11-30T10-26-47; "one place in code that decides when and what is played"): the
+//! system (bug note 2026-11-30T10-26-47; Toby, 30 Nov: "one place in code that decides when and what is played"): the
 //! speech gate chooses and plays it exactly as a spoken wake's (bridge/speech_gate.rs `ack`), journalled in the same
 //! shape with `via: "typed"`. A typed message has no decider verdict; the rule's line for its words' language and pool
 //! stands in, and must fit his words like the decider's would (`voicebank::ack_gate`: a remark, a greeting or "be
@@ -19,11 +19,11 @@ static TYPED_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 impl Tools {
     pub(crate) fn typed_arrived(self: &Arc<Self>, text: &str) {
-        // Cut by the user, as talking over it is (`talked_over` without claiming the turn): a line that never played is
+        // Cut by Toby, as talking over it is (`talked_over` without claiming the turn): a line that never played is
         // told to the agent as unheard, never taken as said (review 1 Nov).
         self.speech_status();
         let jobs: Vec<u64> = self.speech_text.lock().unwrap().keys().copied().collect();
-        self.cut_by_owner.lock().unwrap().extend(jobs);
+        self.cut_by_toby.lock().unwrap().extend(jobs);
         // Held lines stay: his message releases the newest (`Tools::stop_speech`).
         self.stop_speech();
         let cued = self.speech_policy.wake_sent(capture::host_now_ns());
@@ -102,9 +102,8 @@ mod tests {
 
     /// Bug note 2026-11-30T10-26-47: a typed message's ack is no separate system. It goes through the speech gate's one
     /// chooser and one gate: the rule's line stands in for the decider's, fitted to his words by the same check
-    /// ("be quiet" gets nothing), and the user talking skips it exactly as it skips a spoken wake's ack and a reply line.
+    /// ("be quiet" gets nothing), and Toby talking skips it exactly as it skips a spoken wake's ack and a reply line.
     /// Until 30 Nov every typed message got a line by rule, with no fit and no reply-soon check (23 of 23 that morning).
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_typed_messages_ack_goes_through_the_one_gate() {
         let _route = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -114,7 +113,7 @@ mod tests {
         jarvis(&tools, "en_got_it", "Got it.");
         let log = probe(&tools, Duration::from_millis(1));
         let cue = cues(&tools);
-        tools.owner.set_quiet(Duration::from_millis(100));
+        tools.toby.set_quiet(Duration::from_millis(100));
         // He is talking as the message lands: the gate's turn skips the ack, as for every line.
         tools.voice("mic", true);
         tools.typed_arrived("Rename the island file please.");
@@ -128,7 +127,7 @@ mod tests {
         // "Be quiet": the same fit as the decider's line gets nothing.
         tools.typed_arrived("Be quiet.");
         let all = lines(&tools);
-        assert_eq!(of(&all, "ack"), [("skipped".to_owned(), "owner_talking".to_owned()), ("played".into(), String::new()),
+        assert_eq!(of(&all, "ack"), [("skipped".to_owned(), "toby_talking".to_owned()), ("played".into(), String::new()),
             ("skipped".into(), "asked_for_quiet".into())], "{all:#?}");
         let acks: Vec<_> = all.iter().filter(|r| r["line"] == "ack").collect();
         assert!(acks.iter().all(|r| r["via"] == "typed"), "{acks:#?}");
@@ -141,7 +140,6 @@ mod tests {
 
     /// Bug note 2026-11-30T10-26-47, item 4: every play or skip is journalled once with its reason, in one shape, for
     /// the main voice, the wake sound and acks alike, so one query on `speech_line` recounts them all.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn every_play_or_skip_is_one_record_in_one_shape() {
         let _route = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,7 +152,7 @@ mod tests {
         let job = tools.test_speak("The build passed.").unwrap();
         tools.speech_gate.queued(job, gate::Line::Final, "final-reply:r1", "The build passed.");
         tools.test_finish_speech().unwrap();
-        // The user talks: the next reply line and a typed message's ack are both skipped, for the same reason.
+        // Toby talks: the next reply line and a typed message's ack are both skipped, for the same reason.
         tools.voice("mic", true);
         tools.test_speak("And it is pushed.").unwrap();
         tools.test_finish_speech().unwrap();
@@ -162,8 +160,8 @@ mod tests {
         tools.voice("mic", false);
         let all = lines(&tools);
         assert_eq!(of(&all, "final"), [("played".to_owned(), String::new())], "{all:#?}");
-        assert_eq!(of(&all, "reply"), [("skipped".to_owned(), "owner_talking".to_owned())], "{all:#?}");
-        assert_eq!(of(&all, "ack"), [("skipped".to_owned(), "owner_talking".to_owned())], "{all:#?}");
+        assert_eq!(of(&all, "reply"), [("skipped".to_owned(), "toby_talking".to_owned())], "{all:#?}");
+        assert_eq!(of(&all, "ack"), [("skipped".to_owned(), "toby_talking".to_owned())], "{all:#?}");
         assert_eq!(of(&all, "wake"), [("played".to_owned(), String::new())], "{all:#?}");
         assert_eq!(all.len(), 4, "once each: {all:#?}");
         for r in &all {

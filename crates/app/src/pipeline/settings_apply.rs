@@ -5,7 +5,15 @@ use super::*;
 /// Heimdall T3 has no engine (review 20 Nov, F21).
 pub(crate) const fn starts_engine() -> bool { !crate::edition::RELAY_ONLY }
 
+#[cfg(all(feature = "public", target_os = "macos"))]
+static CAMERA_CHOICES: std::sync::Mutex<Option<ui::Cameras>> = std::sync::Mutex::new(None);
+
 impl Pipeline {
+    #[cfg(all(feature = "public", target_os = "macos"))]
+    pub(crate) fn update_camera_choices(&self, choices: &ui::Cameras) {
+        *CAMERA_CHOICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(choices.clone());
+    }
+
     /// Only the live application starts ownership; replay/idle diagnostics and tests do not.
     pub fn start_inference_engine(&mut self) {
         // ---- t3native ---- Heimdall T3 has no local engine: no manager starts (review 20 Nov, F21).
@@ -109,15 +117,14 @@ impl Pipeline {
             background_off: crate::background_model::off_tasks(&self.settings.background_off),
             islands_shown: !self.settings.islands_hidden,
             islands_on_streams: self.settings.islands_on_streams, computer_control: self.settings.computer_control, islands_display: self.settings.islands_display_lock(), agent_relay: self.settings.agent_relay,
-            agent_relay_model: self.settings.agent_relay_model.clone(), agent_relay_account: self.settings.agent_relay_account.clone(), engine_added: self.settings.engine_added,
+            agent_relay_model: self.settings.agent_relay_model.clone(), agent_relay_account: self.settings.agent_relay_account.clone(),
+            agent_relay_efforts: self.settings.agent_relay_efforts.iter().map(|e| e.ui()).collect(), engine_added: self.settings.engine_added,
             relay_added: self.settings.relay_added || self.settings.agent_relay, collapsed: self.settings.collapsed_sections(), camera: self.settings.camera,
             camera_device: self.settings.camera_device.clone(), show_gaze: self.settings.show_gaze, eye_tracking: self.settings.eye_tracking, hand_bar: self.settings.hand_bar,
-            private_agent_model: self.settings.private_agent_model.clone(),
             #[cfg(not(feature = "public"))]
             loki_on_air: self.loki().is_some_and(|l| l.private()),
             #[cfg(feature = "public")]
             loki_on_air: false,
-            loki_enabled: self.settings.private_agent,
             // ---- night1130 accounts-routing ----
             background_all_off: self.settings.background_all_off, allowed_accounts: self.settings.allowed_accounts.clone() }
     }
@@ -224,7 +231,7 @@ impl Pipeline {
         self.runtime_settings_ui();
     }
     /// Settings read from settings.json. A stop field that differs from the value the
-    /// app last persisted or accepted is fresh: the user's explicit Off/On, ordered at the
+    /// app last persisted or accepted is fresh: Toby's explicit Off/On, ordered at the
     /// latch (closing synchronously) before anything else applies. A pending menu intent
     /// for that reason is newer and wins. The app's own writes are never fresh.
     pub fn apply_settings(&mut self, mut next: Settings) -> Result<()> {
@@ -241,7 +248,7 @@ impl Pipeline {
         self.applying_file = false;
         applied?;
         if !kept_off.is_empty() {
-            eprintln!("settings: settings.json turned on {}; kept off: only User's Control Apps click or the settings tool turns it on", kept_off.join(" and "));
+            eprintln!("settings: settings.json turned on {}; kept off: only the user's Control Apps click or the settings tool turns it on", kept_off.join(" and "));
             crate::diagnostics::record(&self.evidence, "settings_file", "heimdall:settings", serde_json::json!({"event":"computer_kept_off","keys":kept_off}));
             // The file is rewritten with the value in force, so a relaunch does not take the edit either.
             self.save_or_note();
@@ -367,7 +374,11 @@ impl Pipeline {
         if old.speech_voice != self.settings.speech_voice { self.tools.speech_voices.set_choice(self.settings.speech_voice.clone()); } // night 1022 menu
         // Speaking follows its own switch only: with Listening off the agent still talks.
         self.tools.enabled.store(self.settings.speak_replies, Ordering::Release);
-        if !self.settings.speak_replies { self.tools.interrupt(); self.tools.clear_speech_failures(); }
+        if !self.settings.speak_replies {
+            self.tools.interrupt();
+            self.tools.clear_speech_failures();
+            if old.speak_replies { crate::remote::speaking_off_stop(); }
+        }
         self.tools.speech_policy.set_cue_enabled(self.settings.wake_sound); // speech-policy (night 3)
         self.tools.speech_policy.set_speaking(self.settings.speak_replies);
         if old.islands_hidden != self.settings.islands_hidden { crate::islands::visibility::set(self.settings.islands_hidden) }
@@ -380,7 +391,7 @@ impl Pipeline {
         // Off puts every window on the work screen back (the helper does it as its input closes).
         if !self.settings.computer_control && old.computer_control { heimdall_computer::workscreen::shutdown(); }
         // Review 20 Nov (S3): Seeing off mid-task puts every work-screen window back too (the work screen reads
-        // windows as pictures, so it stops with Seeing; nothing stays on a display the user cannot see).
+        // windows as pictures, so it stops with Seeing; nothing stays on a display Toby cannot see).
         if self.settings.screen_off && !old.screen_off { heimdall_computer::workscreen::shutdown(); }
         if self.settings.computer_control && !old.computer_control && !heimdall_computer::trusted() && !cfg!(test) {
             heimdall_computer::request_access();
@@ -410,6 +421,10 @@ impl Pipeline {
         crate::background_model::publish(&self.settings.background_model, &self.settings.background_off_now()); // night1130 accounts-routing
         self.settings.publish_accounts(); // night1130 accounts-routing
         crate::background_model::publish_efforts(&self.settings.background_efforts);
+        crate::relay_catalog::publish_efforts(&self.settings.agent_relay_efforts);
+        if self.settings.agent_relay && old.agent_relay_efforts != self.settings.agent_relay_efforts {
+            self.tools.emergency.reconfigure_effort();
+        }
         crate::background_model::publish_tasks(&self.settings.task_models);
         crate::background_model::publish_engine(self.settings.engine_on);
         crate::background_model::publish_fallback_paid(self.settings.background_fallback_paid);
@@ -420,19 +435,19 @@ impl Pipeline {
         if old.dry_run != self.settings.dry_run || old.agent_model != self.settings.agent_model || model_changed || old.agent_relay != self.settings.agent_relay
             || (self.settings.agent_relay && (old.agent_relay_model != self.settings.agent_relay_model || old.agent_relay_account != self.settings.agent_relay_account)) {
             self.tools.interrupt();
-            // A switch the user asked for is confirmed once by the agent that completes it (bug note 2026-11-10T06-19-44):
+            // A switch Toby asked for is confirmed once by the agent that completes it (bug note 2026-11-10T06-19-44):
             // the relay's first message says so (set before the restart, whose start builds it); the built-in agent
             // gets a wake right after its start.
             let switched = switch_label(&old, &self.settings);
-            // Review 1111: the user's own change is a menu click; the agent's settings tool and a settings.json edit are not.
-            let by_owner = switched.is_some() && !self.applying_file && !crate::settings_tool::take_agent_set();
-            if let Some((true, what)) = &switched { self.tools.emergency.switch_requested(what.clone(), by_owner); }
+            // Review 1111: Toby's own change is a menu click; the agent's settings tool and a settings.json edit are not.
+            let by_toby = switched.is_some() && !self.applying_file && !crate::settings_tool::take_agent_set();
+            if let Some((true, what)) = &switched { self.tools.emergency.switch_requested(what.clone(), by_toby); }
             let result = self.restart_agent();
             if let (Ok(()), Some((false, what))) = (&result, switched) {
                 let tools = self.tools.clone();
                 // Off this thread: the notice waits for the supervisor, which is starting the new agent.
                 std::thread::spawn(move || {
-                    let sent = tools.agent_enabled.permit().and_then(|permit| tools.notice(format!("{}{}", agent::notice::SWITCH_DONE, agent::now_ms()), agent::notice::switch_done_message(&what, by_owner), &permit));
+                    let sent = tools.agent_enabled.permit().and_then(|permit| tools.notice(format!("{}{}", agent::notice::SWITCH_DONE, agent::now_ms()), agent::notice::switch_done_message(&what, by_toby), &permit));
                     if let Err(e) = sent { eprintln!("agent: the switch confirmation was not queued: {e:#}"); }
                 });
             }
@@ -444,7 +459,7 @@ impl Pipeline {
             self.settings_result("Agent Session", result.err().map(|e| format!("{e:#}")));
         }
         // Personalise: every reader of the names at once; the agent's prompt after its turn (a Pi reload with the
-        // conversation kept, as `reload_me`), the recognizer's name bias with a speech-model reload.
+        // conversation kept, as `reload_me`), the recognizer's name bias on the next decode.
         if old.identity != self.settings.identity {
             crate::identity::publish(&self.settings.identity);
             self.ui(ui::UiUpdate::Identity(self.settings.identity.clone()));
@@ -459,15 +474,12 @@ impl Pipeline {
             }
             if change.asr {
                 *self.listen_settings.lock().unwrap() = self.settings.clone();
-                if let Some(worker) = &self.live_worker {
-                    if let Err(e) = worker.reload_models() { self.settings_result("Transcription Backend", Some(format!("{e:#}"))); }
-                }
             }
         }
         self.ui(ui::UiUpdate::Settings(self.ui_settings_value()));
         self.runtime_settings_ui();
         // Applied is applied: a journal error (writer down, below the disk floor) must not skip the caller's save.
-        if let Err(e) = self.index.event("settings_applied", "heimdall", capture::host_now_ns(), &serde_json::json!({"settings":self.settings,"pending":self.pending_reload.keys().collect::<Vec<_>>(),
+        if let Err(e) = self.index.event("settings_applied", "heimdall", capture::host_now_ns(), &serde_json::json!({"settings":self.settings,"live_relay":self.tools.emergency.live_relay(),"pending":self.pending_reload.keys().collect::<Vec<_>>(),
             "from":if self.applying_file { "settings.json" } else { "Heimdall" }})) {
             eprintln!("settings: applied, journal entry failed: {e:#}");
         }
@@ -485,11 +497,13 @@ impl Pipeline {
         self.menu_lists.1 = a.clone();
         a
     }
-    /// Camera ▸ the cameras connected now, as the menu last got them (personal edition; none in the public one).
+    /// Camera ▸ the cameras connected now, as the menu last got them.
     pub fn menu_cameras(&self) -> ui::Cameras {
         #[cfg(all(feature = "camera", not(feature = "public")))]
         return crate::camera::listed();
-        #[cfg(not(all(feature = "camera", not(feature = "public"))))]
+        #[cfg(all(feature = "public", target_os = "macos"))]
+        return CAMERA_CHOICES.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        #[cfg(not(any(all(feature = "camera", not(feature = "public")), all(feature = "public", target_os = "macos"))))]
         ui::Cameras::default()
     }
     /// What the agent's `settings` tool reads (`crate::settings_tool`): the settings and the menu's lists.
@@ -526,9 +540,9 @@ impl Pipeline {
             || self.tools.voice_now(),
         );
     }
-    /// The agent turned itself off (or the engine under it) with the user's words: kept in the evidence and the log.
+    /// The agent turned itself off (or the engine under it) with Toby's words: kept in the evidence and the log.
     pub fn record_agent_off(&self, key: &str, words: &str) {
-        eprintln!("settings: the agent set {key} off; User asked: {words:?}");
+        eprintln!("settings: the agent set {key} off; the user asked: {words:?}");
         crate::diagnostics::record(&self.evidence, "settings_tool", "heimdall:agent", serde_json::json!({"event":"agent_off","key":key,"owner_asked":words}));
     }
     pub fn retry_settings(&mut self) -> Result<()> {
@@ -572,7 +586,7 @@ impl Pipeline {
 }
 
 /// A settings.json edit never turns Control Apps (`computer_control`) or its pointer clicks (`computer_clicks`) on: any
-/// shell can write that file, and the deny list does not judge writes to it. Only the user's click on Control Apps or the
+/// shell can write that file, and the deny list does not judge writes to it. Only Toby's click on Control Apps or the
 /// `settings` tool turns Control Apps on (no words needed since bug note 2026-11-12T14-04-13); the file may turn them
 /// off. Returns the keys kept off (`next` then holds the value in force).
 pub(crate) fn computer_from_file(now: &Settings, next: &mut Settings) -> Vec<&'static str> {
@@ -623,8 +637,8 @@ mod switch_label_tests {
     /// Bug note 2026-11-10T06-19-44: which settings changes are a switch the agent confirms, and who confirms it.
     #[test]
     fn a_requested_switch_is_named_and_a_plain_restart_is_not() {
-        let base = Settings { dry_run: false, agent_relay: true, agent_relay_account: Some("claudeAgent_2".into()), ..Default::default() };
-        // 10 Nov 06:18: the relay moved to the user's main account.
+        let base = Settings { dry_run: false, agent_relay: true, agent_relay_account: Some("claudeAgent_claude_code_2".into()), ..Default::default() };
+        // 10 Nov 06:18: the relay moved to Toby's main account.
         let moved = Settings { agent_relay_account: Some("claudeAgent".into()), ..base.clone() };
         assert_eq!(switch_label(&base, &moved), Some((true, "its default model on the claudeAgent account (Claude Code via T3)".into())));
         let model = Settings { agent_relay_model: Some("claude-opus-5-5".into()), ..moved.clone() };
@@ -651,10 +665,10 @@ mod switch_label_tests {
         assert_eq!(switch_label(&pi, &Settings { dry_run: true, ..other.clone() }), None);
         assert_eq!(switch_label(&Settings { dry_run: true, ..pi.clone() }, &other), None);
         assert!(agent::notice::switch_done_message("claude-opus-5-5", true).contains("Confirm it to them once"));
-        // Review 1111: the agent's own change is confirmed without saying the user asked.
+        // Review 1111: the agent's own change is confirmed without saying Toby asked.
         let own = agent::notice::switch_done_message("claude-opus-5-5", false);
-        assert!(own.contains("Confirm it to them once") && !own.contains("The user asked"), "{own}");
-        assert!(agent::notice::restart_message(0).contains("Don't do anything unless the user talks to you"), "a plain restart stays quiet");
+        assert!(own.contains("Confirm it to them once") && !own.contains("Toby asked"), "{own}");
+        assert!(agent::notice::restart_message(0).contains("Don't do anything unless Toby talks to you"), "a plain restart stays quiet");
     }
 }
 

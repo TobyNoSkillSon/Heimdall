@@ -1,4 +1,4 @@
-//! A page's own pinch in the viewer (`model::page_pinch`): who gets each magnify event.
+//! A page's own pinch in the viewer (`model::page_pinch`; Toby, 13 Nov 16:55): who gets each magnify event.
 
 use islands::model::page_pinch::{factor, page_pinch, Call, Phase, Router, Step, MAX_HELD, MIN_FACTOR};
 use islands::model::viewer_size::page_ask;

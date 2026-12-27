@@ -35,7 +35,7 @@ static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 fn key(data: &Path) -> PathBuf { data.canonicalize().unwrap_or_else(|_| data.to_path_buf()) }
 
-/// While Loki is on air for the data folder `data`: its journal's records of the user's words (`follows_loki`) go to
+/// While Loki is on air for the data folder `data`: its journal's records of Toby's words (`follows_loki`) go to
 /// `private` instead. `None`: back to the main one.
 pub fn divert(data: &Path, private: Option<(Arc<dyn JournalWrite>, Arc<dyn ImageSink>)>) {
     let k = key(data);
@@ -50,13 +50,13 @@ pub fn diverting(data: &Path) -> bool {
     DIVERSION.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(d, _)| *d == k)
 }
 
-/// Which records follow Loki while he is on air: the words heard and what the user typed. Heimdall's own records (his
+/// Which records follow Loki while he is on air: the words heard and what Toby typed. Heimdall's own records (his
 /// thread's capture, task results and notices, wakes, what he sent, said or showed) stay in his journal. Loki's own
 /// replies and tool calls go to his journal whatever is on air (`record_private`).
 pub fn follows_loki(r: &Record) -> bool {
     match r.kind {
         Kind::Heard => true,
-        Kind::UserMessage => r.actor == "owner",
+        Kind::UserMessage => r.actor == "toby",
         _ => false,
     }
 }
@@ -169,7 +169,7 @@ pub fn heard(id: &str, at_ms: u64, source: &str, speaker: &str, text: &str, is_u
     if !installed() {
         return;
     }
-    let actor = if is_user { "owner".to_owned() } else { format!("speaker:{speaker}") };
+    let actor = if is_user { "toby".to_owned() } else { format!("speaker:{speaker}") };
     let mut r = keyed(format!("hd:heard:{id}"), Kind::Heard, &actor, text);
     if at_ms > 1_500_000_000_000 {
         r.t = at_ms;
@@ -181,17 +181,25 @@ pub fn heard(id: &str, at_ms: u64, source: &str, speaker: &str, text: &str, is_u
 
 /// The decider's verdict on an utterance (the `send_decision` record, without its prompt: see [`verdict_data`]).
 pub fn verdict(utterance: &str, decision: &Value) {
+    verdict_at(utterance, decision, 0, 0);
+}
+
+/// Keep the decision's delivery time for ordering and its source interval for Forget.
+pub fn verdict_at(utterance: &str, decision: &Value, end_ms: u64, duration_ns: u64) {
     if !installed() {
         return;
     }
     let outcome = decision["outcome"].as_str().unwrap_or("").to_owned();
     let mut r = keyed(format!("hd:verdict:{utterance}"), Kind::Verdict, "heimdall", &outcome);
     r.data = verdict_data(utterance, decision);
+    if end_ms > 1_500_000_000_000 && duration_ns > 0 && duration_ns <= 7_200_000_000_000 && r.data.is_object() {
+        r.data["capture_ms"] = json!([end_ms.saturating_sub(duration_ns.div_ceil(1_000_000)), end_ms]);
+    }
     r.refs = vec![json!({"utt": utterance})];
     record(r);
 }
 
-/// Bug note 2026-12-07T22-28-34 ("yes"): the decider's full prompt (about 6.6 KB of each 9 KB verdict,
+/// Bug note 2026-12-07T22-28-34 (Toby, 7 Dec: "yes"): the decider's full prompt (about 6.6 KB of each 9 KB verdict,
 /// half the day file) is no longer copied into the journal. The archive keeps it with the same decision, under the same
 /// utterance id (`utterances.decision` and the `send_decision` evidence row), and `data.prompt_ref` says where. Every
 /// other field stays. Day files written before keep their prompts and read as they always did.
@@ -215,12 +223,12 @@ pub fn wake(id: &str, instruction: &str, text: &str) {
     record(r);
 }
 
-/// The user typed to Heimdall (the Mac panel or the phone).
+/// Toby typed to Heimdall (the Mac panel or the phone).
 pub fn typed(id: &str, text: &str) {
     if !installed() {
         return;
     }
-    let mut r = keyed(format!("hd:typed:{id}"), Kind::UserMessage, "owner", text);
+    let mut r = keyed(format!("hd:typed:{id}"), Kind::UserMessage, "toby", text);
     r.data = json!({"via": "typed", "delivery": id});
     record(r);
 }
@@ -278,7 +286,49 @@ pub fn spoken_voiced(id: &str, text: &str, voiced: &str, language: &str, to: &st
     if voiced.trim() != text.trim() {
         r.data["voiced"] = json!(voiced);
     }
+    let origin = SPOKEN_ORIGIN.with(|o| o.borrow().clone());
+    if !origin.is_empty() {
+        r.data["origin"] = json!(origin);
+    }
+    if let Some(call) = SPOKEN_CALL.with(|c| c.borrow().clone()) {
+        r.data["call"] = json!(call);
+    }
     record(r);
+}
+
+// ---- dup1214 ---- bug note 2026-12-14T17-34-11: a relay's final answer reached the chat twice, as the relay's
+// message (its mirror) and as the spoken copy of it (`hd:spoken`, a fresh id, plain text). The copy now names the
+// message it voices: `data.origin`, the ids of the messages it says (for the relay, `emergency-cover:mirror:<safe
+// thread>:<position>`, a mirror notice's id without its part). A line said on its own (a `speak` call, a system
+// line) has none and stays a message of its own, whatever its words.
+thread_local! { static SPOKEN_ORIGIN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// Runs `f` with every `spoken` record written on this thread during it naming `origin` (empty: none). Restores what
+/// was set before, so nesting is safe.
+pub fn with_spoken_origin<R>(origin: &[String], f: impl FnOnce() -> R) -> R {
+    let before = SPOKEN_ORIGIN.with(|o| std::mem::replace(&mut *o.borrow_mut(), origin.to_vec()));
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { if let Some(b) = self.0.take() { SPOKEN_ORIGIN.with(|o| *o.borrow_mut() = b); } }
+    }
+    let _restore = Restore(Some(before));
+    f()
+}
+
+// ---- dup1214 ---- an explicit `speak` call's line names its call (`data.call`, the call's action id as the chat keys it,
+// `chat_history::speak_call`): the call shown live and its spoken record are one row, and two calls with the same words
+// are two rows. A line with no call (a final reply, a system line) names none.
+thread_local! { static SPOKEN_CALL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+/// Runs `f` with every `spoken` record written on this thread during it naming `call` (empty: none). Restores what was
+/// set before, so nesting is safe.
+pub fn with_spoken_call<R>(call: &str, f: impl FnOnce() -> R) -> R {
+    let call = (!call.is_empty()).then(|| call.to_owned());
+    let before = SPOKEN_CALL.with(|c| std::mem::replace(&mut *c.borrow_mut(), call));
+    struct Restore(Option<Option<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { if let Some(b) = self.0.take() { SPOKEN_CALL.with(|c| *c.borrow_mut() = b); } }
+    }
+    let _restore = Restore(Some(before));
+    f()
 }
 
 /// An island or page Heimdall showed.

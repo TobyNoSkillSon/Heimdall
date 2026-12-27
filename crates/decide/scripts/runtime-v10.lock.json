@@ -1,0 +1,58 @@
+{
+  "files": [
+    {
+      "path": "runtime-v10/libd1v10_engine.dylib",
+      "bytes": 4860144,
+      "sha256": "6c4e0d6d50573e75cedc6d46f57fff89b19d0f4339b6b20fe219f294342331f3",
+      "bundle": true
+    },
+    {
+      "path": "runtime-v10/libmmbert_nax.dylib",
+      "bytes": 71920,
+      "sha256": "5cec0326fdd755563164ee785b36bcbbf120698e980317556cda00128d8f252a",
+      "bundle": true
+    },
+    {
+      "path": "runtime-v10/mmbert_nax.metallib",
+      "bytes": 169769,
+      "sha256": "4a728f5914b652615df8f964424fb32c9aa21e817ecbbafd0c2a6b3aa307f876",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v10/calibration.json",
+      "bytes": 166,
+      "sha256": "50da096506faa0d9ab06c04a021184add126de1a4b7632c062a509bae3404e7f",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v10/config.json",
+      "bytes": 2428,
+      "sha256": "dafc0fe9f11dd56db6a36b5211a30191563e974a0efd3a3a24c8094d7cdb5387",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v10/mmbert_v10_emb_i8.bin",
+      "bytes": 197120016,
+      "sha256": "552c65459c53044e29ff432a4566a0f0adc05ed074b8a9112a4c0813d3378a55",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v10/mmbert_v10_nax_i8.json",
+      "bytes": 40447,
+      "sha256": "229dbc761c4b020d35eec2d5bdf4140ee91777778e79c0378bf13a1b032705dd",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v10/mmbert_v10_trunk_i8.bin",
+      "bytes": 120536332,
+      "sha256": "b8aef884d3bf55f3044a72e1ae1f1147dd879e77312940de429ef8700f185873",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v10/tokenizer.json",
+      "bytes": 17525329,
+      "sha256": "197d4cc5406ee12cc50c8b5511f2393cc32d9db321545979ce041c1199178356",
+      "bundle": true
+    }
+  ]
+}

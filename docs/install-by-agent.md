@@ -11,7 +11,7 @@ their own model server. Audio, speech to text and memory stay on the Mac.
 ## How to run this page
 
 **Each step**: say its number and, in one sentence, what it does. Ask its question, if it has one. Run it. Check it.
-Say the result in one line ("Step 3 done: Heimdall Alpha 0.2.2 is installed and its signature checks out."). Then go
+Say the result in one line ("Step 3 done: Heimdall Alpha 0.2.1 is installed and its signature checks out."). Then go
 on. Never ask something you can find out yourself.
 
 **Questions** are yes/no or pick-one, one per message, with the default marked. A capital letter is the default:

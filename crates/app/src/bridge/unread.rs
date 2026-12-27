@@ -1,4 +1,4 @@
-//! Replies the user has probably not read yet (bug note 22 Oct 15:13: "you've responded twice and I cannot see your last
+//! Replies Toby has probably not read yet (bug note 22 Oct 15:13: "you've responded twice and I cannot see your last
 //! response"). With Speaking off a final reply shows as text: an island line for its read time, and the notch's
 //! pull-down. A second reply 7 s later took both places, and the first, about Mistral, was gone before he read it.
 //!
@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 /// The reading speed the estimate assumes, in words a minute: ordinary on-screen reading while doing something else
-/// (an assumption, not measured on the user).
+/// (an assumption, not measured on Toby).
 const WPM: f64 = 200.0;
 /// Time to notice the island and start reading.
 const NOTICE_SECONDS: f64 = 2.0;
@@ -19,7 +19,7 @@ const QUOTE_CHARS: usize = 160;
 /// The note's id prefix: a context notice, never a turn (`agent::notice::NoticeKind::classify`, `unheard-speech`).
 pub(super) const UNREAD_NOTE: &str = "unheard-speech:unread";
 
-/// How long the user needs to read `text` shown as text.
+/// How long Toby needs to read `text` shown as text.
 pub(super) fn reading_time(text: &str) -> Duration {
     let words = text.split_whitespace().count() as f64;
     Duration::from_secs_f64(NOTICE_SECONDS + words * 60.0 / WPM)
@@ -72,13 +72,13 @@ impl Unread {
         Arrival { pull_down, earlier, missed }
     }
 
-    /// The reply went out as text (Speaking off, speech held or failed): the user has to read it.
+    /// The reply went out as text (Speaking off, speech held or failed): Toby has to read it.
     pub fn shown_as_text(&mut self, text: &str, now: Instant) {
         self.shown.push(Shown { text: text.trim().to_string(), at: now, told: false });
     }
 }
 
-/// The agent's note for replies the user probably did not read (context only: it decides whether to say them again).
+/// The agent's note for replies Toby probably did not read (context only: it decides whether to say them again).
 pub(super) fn note(missed: &[(String, Duration)]) -> Option<String> {
     let quote = |text: &str| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(second.earlier.as_deref(), Some(MISTRAL));
         assert_eq!(second.missed, vec![(MISTRAL.to_string(), Duration::from_millis(7_500))]);
         let note = note(&second.missed).unwrap();
-        assert!(note.starts_with("The user has probably not read your earlier reply") && note.contains("followed 7 s later"), "{note}");
+        assert!(note.starts_with("Toby has probably not read your earlier reply") && note.contains("followed 7 s later"), "{note}");
         assert!(note.contains("It began: \"I found it: it's the Mistral voice agent demo"), "{note}");
         assert!(note.chars().count() < 520, "a short note: {note}");
         // Told once: a third reply soon after keeps both unread replies but tells only the new one.
@@ -190,7 +190,7 @@ mod tests {
         // Two not yet told (shown without a reply between them, e.g. a skipped final): one note for both.
         let two = vec![("First one.".to_string(), Duration::from_secs(4)), ("Second one.".to_string(), Duration::from_secs(1))];
         let note = note(&two).unwrap();
-        assert!(note.starts_with("The user has probably not read 2 of your earlier replies") && note.ends_with("\"First one.\"; \"Second one.\""), "{note}");
+        assert!(note.starts_with("Toby has probably not read 2 of your earlier replies") && note.ends_with("\"First one.\"; \"Second one.\""), "{note}");
     }
 
     /// A long reply is quoted by its start, cut at a word.
@@ -226,7 +226,7 @@ mod tools_tests {
     }
 
     /// Two final replies seconds apart, both shown as text: the pull-down gets the first, then both (newest last),
-    /// and the agent is told once, as context (no turn), that the user probably missed the first.
+    /// and the agent is told once, as context (no turn), that Toby probably missed the first.
     #[test]
     fn two_replies_seconds_apart_keep_the_first_and_tell_the_agent() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

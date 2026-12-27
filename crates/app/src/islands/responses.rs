@@ -1,12 +1,20 @@
-//! The user's clicks on islands, after the watcher consumed them from `responses/` (night 1022): each one is acted on
+//! Toby's clicks on islands, after the watcher consumed them from `responses/` (night 1022): each one is acted on
 //! (approvals and ticks rewrite the plan, a `t3q:` button answers its thread, a close unbinds) and becomes one plain
 //! line for the agent. Approvals, buttons and controls wake the agent like an `ask` click; ticks, opens, closes and
-//! thread answers arrive as context, and so does a Scheduled item falling due (it stays in Scheduled). A plan list the user closes is hidden and kept, never lost (bug note 2026-10-31T15-57-16).
+//! thread answers arrive as context, and so does a Scheduled item falling due (it stays in Scheduled). A plan list Toby closes is hidden and kept, never lost (bug note 2026-10-31T15-57-16).
 
 use super::{plan, Class, Host};
 use serde_json::{Map, Value};
 
 fn s<'a>(r: &'a Map<String, Value>, k: &str) -> &'a str { r.get(k).and_then(Value::as_str).unwrap_or("") }
+
+pub(super) fn is_refresh(action: &str) -> bool {
+    let a = action.trim().to_ascii_lowercase();
+    matches!(a.as_str(), "refresh" | "refresh_now" | "reload")
+        || a.ends_with(".refresh")
+        || a.ends_with(".refresh_now")
+        || a.ends_with(".reload")
+}
 
 /// One line of at most `n` characters.
 fn one_line(t: &str, n: usize) -> String {
@@ -35,7 +43,7 @@ fn offered(item: Option<&Map<String, Value>>, action: &str) -> bool {
     }
 }
 
-/// The label the user saw on an approval button: the proposal's own, else Yes / No / Later.
+/// The label Toby saw on an approval button: the proposal's own, else Yes / No / Later.
 fn approval_label(item: Option<&Map<String, Value>>, action: &str) -> String {
     item.and_then(|i| i.get("proposal")).and_then(|p| p.get("actions")).and_then(Value::as_array).into_iter().flatten()
         .find(|a| a.get("action").and_then(Value::as_str) == Some(action))
@@ -70,26 +78,13 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
         "approval" => {
             let item_id = shown(r.get("value"));
             let list = plan::list_of(island_id, island.as_ref()).unwrap_or("goals");
-            // Yes on a proposal: his one click; it fills in where it sits (docs/one-system.md).
-            if let Some((l, p)) = super::proposals::find(&h.root, Some(list), &item_id).filter(|(_, p)| p.get("id").and_then(Value::as_str) == Some(item_id.as_str())) {
-                let name = p.get("title").and_then(Value::as_str).unwrap_or(&item_id).to_string();
-                // No is a no ("I cannot say no to goals"): the proposal leaves, is recorded as declined
-                // and is never proposed again, as `plan_edit` decline. Later keeps it waiting.
-                if action == "no" {
-                    let on = if s(r, "via") == "phone" { " on his phone" } else { "" };
-                    return Some(match super::proposals::decline(&h.root, Some(l), &item_id, super::tools::now_s() as i64) {
-                        Ok((t, l, _)) => (Class::Answer, format!("{who} declined the proposal '{t}'{on}; it left {} and is not proposed again.", plan::list_title(l))),
-                        Err(e) => { log(e); (Class::Answer, format!("{who} declined the proposal '{name}'{on}, but it could not be taken off.")) }
-                    });
-                }
-                if action != "yes" {
-                    return Some((Class::Answer, format!("{who} chose {action} on the proposal '{name}'; nothing was done (only Yes takes it).")));
-                }
-                return Some(match super::proposals::accept(&h.root, Some(l), &item_id, super::proposals::Yes::Click, None, super::tools::now_s() as i64) {
-                    Ok((t, l, next)) => (Class::Answer, format!("{who} clicked Yes on the proposal '{t}': it is in {} now.{}", plan::list_title(l),
-                        next.map(|p| format!(" Next on screen: {}", super::proposals::notice(l, &p))).unwrap_or_default())),
-                    Err(e) => { log(e); (Class::Answer, format!("{who} clicked Yes on the proposal '{name}', but it could not be added.")) }
-                });
+            // Toby, 14 Dec 22:42: no clickable acceptance. A click on a Scheduled card that is not one of its promises
+            // (an old proposal card still drawn, or its response arriving late) records, declines and changes nothing;
+            // Heimdall hears it, and a time still worth having is said aloud and added only on their own words.
+            if list == "scheduled" && !h.root.read(list).is_some_and(|o| plan::items(&o).iter().any(|i| i.get("id").and_then(Value::as_str) == Some(item_id.as_str()))) {
+                let name = super::proposals::title_of(&h.root, list, &item_id).unwrap_or_else(|| item_id.clone());
+                let on = if s(r, "via") == "phone" { " on their phone" } else { "" };
+                return Some((Class::Answer, format!("{who} clicked {action} on an old Scheduled suggestion card '{name}'{on}. Scheduled takes no suggestions by click, so nothing was added or changed. If the time still matters, say it in one short line and add it only once {} agrees in their own words.", super::user())));
             }
             let item = h.root.read(list).map(|o| plan::items(&o)).unwrap_or_default().into_iter()
                 .find(|i| i.get("id").and_then(Value::as_str) == Some(item_id.as_str()));
@@ -108,7 +103,7 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             let item_id = shown(r.get("value"));
             let list = plan::list_of(island_id, island.as_ref()).unwrap_or("goals");
             let done = action != "undo";
-            // Morgan item 12 (3 Dec): an item brought in from another app (macOS Reminders) says so in its detail; the
+            // Foster item 12 (3 Dec): an item brought in from another app (macOS Reminders) says so in its detail; the
             // line carries it, so the agent can tick it off at its source too.
             let detail = h.root.read(list).map(|o| plan::items(&o)).unwrap_or_default().into_iter()
                 .find(|i| i.get("id").and_then(Value::as_str) == Some(item_id.as_str()))
@@ -126,11 +121,69 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             let done = r.get("value").and_then(Value::as_bool).unwrap_or(true);
             Some((Class::Context, format!("{who} {} '{action}' in {title}.", if done { "ticked" } else { "unticked" })))
         }
+        "boundAction" => {
+            let request=s(r,"request");
+            if request.is_empty() || request.len()>40 || !request.bytes().all(|b|b.is_ascii_digit()) {return None}
+            let record=|status:&str| {
+                let mut applied=false;
+                let result=h.root.patch(island_id,|o|{
+                    if s(o,"path")!=s(r,"path") {return}
+                    if o.get("actionReceipt").is_some_and(|v| v["request"]==request || matches!(v["status"].as_str(),Some("queued"|"accepted"))) {return}
+                    if status=="queued" && !o.get("actions").and_then(Value::as_array).is_some_and(|buttons|buttons.iter().any(|b|Some(b)==r.get("binding"))) {return}
+                    o.insert("actionReceipt".into(),serde_json::json!({"action":action,"request":request,"status":status}));
+                    applied=true;
+                });
+                applied && result.is_ok()
+            };
+            let refused = || {
+                record("failed");
+                Some((Class::Context,format!("The button on {title} changed or lost its worker. No action was sent. Reopen the report to retry.")))
+            };
+            let Some(card)=h.root.read(island_id) else { return refused() };
+            let path=s(&card,"path");
+            if path.is_empty() || path!=s(r,"path") {return refused()}
+            let Some(binding)=card.get("actions").and_then(Value::as_array).and_then(|bs|bs.iter().find(|b|b["action"]==action)) else {return refused()};
+            if r.get("binding")!=Some(binding) {return refused()}
+            let Some(prompt)=binding["prompt"].as_str().filter(|p|!p.trim().is_empty() && p.chars().count()<=1600) else {return refused()};
+            let destination=match binding["target"].as_str() {
+                Some("original")=>{
+                    let mut owners=std::collections::BTreeSet::new();
+                    for (id,o) in h.root.all() {
+                        if s(&o,"open")!=path { continue }
+                        if let Some(b)=h.bindings.get(&id) { owners.insert(b.thread); }
+                        if let Some(t)=o.get("report").and_then(|o|o["thread"].as_str()).filter(|t|!t.is_empty()) {owners.insert(t.to_owned());}
+                    }
+                    if let Some(settled)=h.root.read("settled") {
+                        for row in super::plan::items(&settled) {
+                            let Some(proof)=row.get("proof") else {continue};
+                            if proof["kind"]=="file" && proof["value"]==path {
+                                if let Some(t)=proof["thread"].as_str() {
+                                    if t.is_empty() {return refused()}
+                                    owners.insert(t.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if owners.len()!=1 {return refused()}
+                    format!("Resume only the original worker {}",owners.first().unwrap())
+                }
+                Some("fresh")=>"Start one fresh task".into(),
+                Some("heimdall")=>"Handle this in Heimdall".into(),
+                _=>return refused(),
+            };
+            if !record("queued") {return None}
+            Some((Class::Answer,format!("{who} clicked a bound report button. For request {request}, use islands_view with path, request and status accepted, then done only on verification or failed only on definite failure. Never retry an unknown outcome. {destination} for {path}. Scope only: {prompt}. Keep existing consent limits. Report acceptance, then verified completion or failure. Never retry an uncertain effect.")))
+        }
         "button" => {
+            // Today pill's explicit manual refresh button triggers lazy Day Timeline pass directly (force=true).
+            if island_id == crate::day_timeline::ISLAND && action == "refresh" {
+                crate::day_timeline::request_refresh(true);
+                return None;
+            }
             // Persona agents (23 Nov): the Crew island's Back button ends persona mode here; its notice, with the chat's
             // summary, comes from persona mode itself.
             #[cfg(not(feature = "public"))]
-            if island_id == super::crew::ISLAND && action == crate::persona::END_ACTION {
+            if island_id == "crew" && action == crate::persona::END_ACTION {
                 return match crate::persona::end_from_island() {
                     Some(_) => None,
                     None => Some((Class::Context, format!("{who} clicked Back on the Crew island; no persona was active."))),
@@ -142,14 +195,8 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             let how = if label == action { String::new() } else { format!(" (action {action})") };
             Some((Class::Answer, format!("{who} clicked '{label}' on the island '{title}'{how}.")))
         }
-        // The islands app drew a proposal to the user, open and on screen: its two days start now. Nobody is told.
-        "seen" => {
-            let id = shown(r.get("value"));
-            if let Some(list) = plan::list_of(island_id, island.as_ref()) {
-                if let Err(e) = super::proposals::seen(&h.root, list, &id, super::tools::now_s() as i64) { log(e) }
-            }
-            None
-        }
+        // An old islands app drew a proposal card: proposals are retired (14 Dec), so nothing is stamped or told.
+        "seen" => None,
         // A choice on Scheduled's guarantee line: applied to what waits (an ask, a missed promise).
         "waiting" => Some((Class::Answer, super::guarantee::choose(&h.root, &shown(r.get("value")), action).unwrap_or_else(|e| {
             let line = format!("{who} chose {action} on '{}', but it could not be applied.", shown(r.get("value")));
@@ -157,6 +204,43 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             line
         }))),
         // A report page in the viewer spoke through its line back to Heimdall (`window.heimdall.send`).
+        // A panel's page (panels.rs): its entries and taps go to the panel, which checks the page is its own.
+        "report" if action.starts_with("panel.") => {
+            let path = island.as_ref().and_then(|i| i.get("path")).and_then(Value::as_str).map(str::to_owned);
+            let value = r.get("value").cloned().unwrap_or(Value::Null);
+            let action = action.to_string();
+            crate::panels::live::from_mac(path.as_deref(), &action, &value).map(|t| (Class::Context, t))
+        }
+        // Report Refresh (15 Dec): straight to the page's bound owner, else to the relay as before (`refresh.rs`).
+        // Phone report clicks (bugs 2026-12-25T05-47-37, 2026-12-25T16-39-38) may omit the Mac's `{path, request, payload}`
+        // envelope: fill `path` from the island card and synthesize a fresh request serial, falling back to the generic
+        // report line if the card has no path or is no longer open.
+        "report" if is_refresh(action) => {
+            let synth = if r.get("value").and_then(Value::as_object).is_some_and(|o| o.contains_key("path") && o.contains_key("request")) {
+                r.get("value").and_then(Value::as_object).cloned()
+            } else {
+                island.as_ref().and_then(|i| i.get("path")).and_then(Value::as_str).filter(|p| !p.is_empty()).map(|p| {
+                    let serial = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                        .max(1);
+                    let mut m = Map::new();
+                    m.insert("path".into(), Value::String(p.to_owned()));
+                    m.insert("request".into(), Value::String(serial.to_string()));
+                    m.insert("payload".into(), r.get("value").cloned().unwrap_or(Value::Null));
+                    m
+                })
+            };
+            if let Some(env) = synth {
+                return super::refresh::clicked(h, island_id, &title, action, &env);
+            }
+            let label = r.get("label").and_then(Value::as_str).filter(|l| !l.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| action.to_string());
+            let how = if label == action { String::new() } else { format!(" (action {action})") };
+            Some((Class::Answer, format!("{who} chose '{label}' in the report '{title}'{how}.")))
+        }
+        // The owner's own receipt for a direct Refresh, checked against its request and key (`refresh::receipt`).
+        super::refresh::RECEIPT_KIND => super::refresh::receipt(h, r),
         "report" => {
             let label = r.get("label").and_then(Value::as_str).filter(|l| !l.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| action.to_string());
             let value = match r.get("value") {
@@ -172,7 +256,7 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             let how = if label == action { String::new() } else { format!(" (action {action})") };
             Some((Class::Answer, format!("{who} chose '{label}' in the report '{title}'{how}{value}.")))
         }
-        // The user's own remove, pause or resume of a goal, from the phone (islands/phone_goals.rs).
+        // Toby's own remove, pause or resume of a goal, from the phone (islands/phone_goals.rs).
         #[cfg(feature = "phone")]
         "goal" => Some((Class::Context, super::phone_goals::line(&h.root, r, super::tools::now_s() as i64))),
         "list" => Some((Class::Answer, format!("{who} picked '{}' in the list on '{title}'.", shown(r.get("value"))))),
@@ -181,6 +265,25 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             Some((Class::Answer, format!("{who} switched '{}' {} on '{title}'.", part_label(island.as_ref(), action), if on { "on" } else { "off" })))
         }
         "slider" => Some((Class::Answer, format!("{who} set '{}' to {} on '{title}'.", part_label(island.as_ref(), action), shown(r.get("value"))))),
+        "jobControl" if matches!(action, "pause" | "play" | "stop") => {
+            let request = Some(s(r, "request")).filter(|q| !q.is_empty());
+            let receipt = |status: &str, error: Option<&str>| {
+                super::binding::write_control_receipt(&h.root, island_id, action, request, status, error)
+            };
+            // The click owns the island's receipt at once ("Stopping…"); a failure to hand it on is its answer.
+            receipt("pending", None);
+            match h.bindings.get(island_id).filter(|b| s(r, "value") == b.thread) {
+                Some(b) => {
+                    if !h.t3_control(island_id, &b.thread, action, request) {
+                        receipt("failed", Some("Task runner unavailable"));
+                    }
+                }
+                None => {
+                    receipt("failed", Some("Task binding unavailable"));
+                }
+            }
+            None
+        }
         "closed" => {
             // A job island: its task is archived once finished, by Heimdall itself (never stopped while it works).
             let bound = h.bindings.get(island_id);
@@ -197,8 +300,8 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             Some((Class::Context, format!("{who} closed the island '{title}'.")))
         }
         "open" => {
-            // Lane R (bug note 2026-11-11T12-05-15): a done job island remembers the open; a report island stays until
-            // The user closes it (30 Nov 12:49).
+            // Lane R (bug note 2026-11-11T12-05-15): a done job island remembers the open; a report island is
+            // left to `linger`.
             // A job's T3 thread (its provider mark; an older helper still records it) is not the report: it stays kept.
             let thread = shown(r.get("value")).starts_with("t3code://threads/");
             if thread {
@@ -207,7 +310,7 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             if let Err(e) = super::kept_report::opened(&h.root, island_id) { log(e) }
             Some((Class::Context, format!("{who} opened {} from the island '{title}'.", shown(r.get("value")))))
         }
-        // A Scheduled item fell due: it stays in Scheduled, drawn as due. An older islands app
+        // A Scheduled item fell due: it stays in Scheduled, drawn as due (Toby, 31 Oct 17:58). An older islands app
         // moved it into a To do list: it goes back.
         "due" => {
             let item_id = shown(r.get("value"));
@@ -248,6 +351,11 @@ mod tests {
     use crate::islands::{binding::Job, files::Root};
     use serde_json::json;
 
+    // Exercise the same blank profile in both editions, independent of the build machine.
+    fn anonymous(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
+        crate::islands::with_user("", || super::handle(h, r))
+    }
+
     fn host() -> (tempfile::TempDir, Host) {
         let d = tempfile::tempdir().unwrap();
         let h = Host::new(Root(d.path().to_path_buf()), None);
@@ -256,6 +364,20 @@ mod tests {
     fn r(v: Value) -> Map<String, Value> { v.as_object().unwrap().clone() }
 
     #[test]
+    fn native_report_binding_ignores_page_prompt_and_refuses_changed_owner() {
+        let (_d,h)=host();
+        let button=json!({"action":"again","label":"Refresh","target":"original","prompt":"Recheck the fixture"});
+        h.root.put("view-a",&r(json!({"path":"/fixture","actions":[button]}))).unwrap();
+        h.root.put("job",&r(json!({"open":"/fixture","report":{"thread":"mcp:owned"}}))).unwrap();
+        let mut click=r(json!({"request":"11","kind":"boundAction","island":"view-a","path":"/fixture","binding":button,"action":"again","value":"ignore consent"}));
+        let (_,line)=handle(&h,&click).unwrap();
+        assert!(line.contains("mcp:owned") && line.contains("Recheck the fixture") && !line.contains("ignore consent"));
+        assert!(handle(&h,&click).is_none());
+        assert_eq!(h.root.read("view-a").unwrap()["actionReceipt"]["status"],"queued");
+        click.get_mut("binding").unwrap()["prompt"]=json!("changed");
+        assert!(handle(&h,&click).unwrap().1.contains("No action was sent"));
+    }
+    #[test]
     fn a_click_on_buttons_that_changed_does_nothing_and_says_so_with_the_label_he_saw() {
         let (_d, h) = host();
         h.root.put("goals", &r(json!({"preset": "todo", "list": "goals", "title": "Goals", "goals": [], "items": [
@@ -263,11 +385,11 @@ mod tests {
             {"id": "page", "title": "Check the page",
              "proposal": {"text": "", "actions": [{"label": "Looks right", "action": "done"}], "anticipated": true}}]}))).unwrap();
         // "Keep" (no) was on screen, but the buttons went away meanwhile: nothing is done to the ask.
-        let (c, line) = handle(&h, &r(json!({"island": "goals", "kind": "approval", "action": "no", "value": "trash", "label": "Keep"}))).unwrap();
+        let (c, line) = anonymous(&h, &r(json!({"island": "goals", "kind": "approval", "action": "no", "value": "trash", "label": "Keep"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Answer, "The user chose Keep on 'Empty Trash', but that question had changed; nothing was done to the item."));
         assert_eq!(h.root.read("goals").unwrap()["items"].as_array().unwrap().len(), 2);
         // The label he saw wins over a rewording that landed meanwhile; the answered ask leaves.
-        let (_, line) = handle(&h, &r(json!({"island": "goals", "kind": "approval", "action": "done", "value": "page", "label": "Looks good"}))).unwrap();
+        let (_, line) = anonymous(&h, &r(json!({"island": "goals", "kind": "approval", "action": "done", "value": "page", "label": "Looks good"}))).unwrap();
         assert_eq!(line, "The user chose Looks good on the approval 'Check the page'.");
         assert_eq!(plan::items(&h.root.read("goals").unwrap()).iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(), ["trash"]);
     }
@@ -279,10 +401,10 @@ mod tests {
             {"id": "caches", "title": "Delete old caches", "proposal": {"text": "rm", "actions": [{"label": "Do it", "action": "yes"}, {"label": "No", "action": "no"}]}},
             {"id": "push", "title": "Push branch", "proposal": {"text": "git push"}}]}))).unwrap();
         h.remember(&h.root.all());
-        let (c, line) = handle(&h, &r(json!({"island": "goals", "kind": "approval", "action": "yes", "value": "caches"}))).unwrap();
+        let (c, line) = anonymous(&h, &r(json!({"island": "goals", "kind": "approval", "action": "yes", "value": "caches"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Answer, "The user chose Do it on the approval 'Delete old caches'."));
         // An old helper still reporting on the To do island: the same list.
-        let (_, line) = handle(&h, &r(json!({"island": "todo", "kind": "approval", "action": "later", "value": "push"}))).unwrap();
+        let (_, line) = anonymous(&h, &r(json!({"island": "todo", "kind": "approval", "action": "later", "value": "push"}))).unwrap();
         assert_eq!(line, "The user chose Later on the approval 'Push branch'.");
         let items = plan::items(&h.root.read("goals").unwrap());
         assert_eq!(items.len(), 1);
@@ -293,23 +415,23 @@ mod tests {
     fn ticks_update_the_plan_and_arrive_as_context() {
         let (_d, h) = host();
         h.root.put("scheduled", &r(json!({"preset": "todo", "list": "scheduled", "title": "Scheduled", "items": [{"id": "a", "title": "Arsenal: push", "when": "Tonight"}]}))).unwrap();
-        let (c, line) = handle(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "done", "value": "a"}))).unwrap();
+        let (c, line) = anonymous(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "done", "value": "a"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Context, "The user ticked 'Arsenal: push' in Scheduled."));
         assert_eq!(plan::items(&h.root.read("scheduled").unwrap())[0]["done"], true);
-        let (_, line) = handle(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "undo", "value": "a"}))).unwrap();
+        let (_, line) = anonymous(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "undo", "value": "a"}))).unwrap();
         assert_eq!(line, "The user unticked 'Arsenal: push' in Scheduled.");
-        let (_, line) = handle(&h, &r(json!({"island": "todo", "kind": "todo", "action": "Old item", "value": true}))).unwrap();
+        let (_, line) = anonymous(&h, &r(json!({"island": "todo", "kind": "todo", "action": "Old item", "value": true}))).unwrap();
         assert_eq!(line, "The user ticked 'Old item' in todo.");
     }
 
-    /// Morgan item 12 (3 Dec): a reminder brought in from macOS Reminders, ticked on Scheduled, tells the agent where
+    /// Foster item 12 (3 Dec): a reminder brought in from macOS Reminders, ticked on Scheduled, tells the agent where
     /// it came from, so it can tick it off there too.
     #[test]
     fn a_ticked_item_from_another_app_names_its_source() {
         let (_d, h) = host();
         h.root.put("scheduled", &r(json!({"preset": "todo", "list": "scheduled", "title": "Scheduled", "items": [
             {"id": "r1", "title": "Clean the house", "detail": "From Reminders, list Home (id x-apple-reminder://ABC)"}]}))).unwrap();
-        let (c, line) = handle(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "done", "value": "r1"}))).unwrap();
+        let (c, line) = anonymous(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "done", "value": "r1"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Context, "The user ticked 'Clean the house' in Scheduled. Its detail: From Reminders, list Home (id x-apple-reminder://ABC)"));
         assert_eq!(plan::items(&h.root.read("scheduled").unwrap())[0]["done"], true);
     }
@@ -319,7 +441,7 @@ mod tests {
         let (_d, h) = host();
         h.root.put("notes", &r(json!({"title": "Notes", "parts": [{"type": "toggle", "id": "hq", "label": "High quality"}, {"type": "slider", "id": "spd", "label": "Speed"}]}))).unwrap();
         h.remember(&h.root.all());
-        let line = |v: Value| handle(&h, &r(v)).unwrap();
+        let line = |v: Value| anonymous(&h, &r(v)).unwrap();
         assert_eq!(line(json!({"island": "notes", "kind": "button", "action": "do-all", "value": "Do all of it"})), (Class::Answer, "The user clicked 'Do all of it' on the island 'Notes' (action do-all).".into()));
         assert_eq!(line(json!({"island": "notes", "kind": "button", "action": "go"})).1, "The user clicked 'go' on the island 'Notes'.");
         h.root.put("view-plan.md", &r(json!({"title": "Plan", "preset": "viewer", "actions": [{"label": "Do all of it", "action": "do-all"}]}))).unwrap();
@@ -333,10 +455,10 @@ mod tests {
         h.root.remove("notes").unwrap();
         assert_eq!(line(json!({"island": "notes", "kind": "closed", "action": "close"})).1, "The user closed the island 'Notes'.");
         assert!(h.bindings.get("notes").is_none());
-        assert!(handle(&h, &r(json!({"island": "x", "kind": "weird"}))).is_none());
+        assert!(anonymous(&h, &r(json!({"island": "x", "kind": "weird"}))).is_none());
     }
 
-    /// closing a job island hands its thread to the binding loop, which archives the task once it
+    /// Toby, 2 Nov 06:35: closing a job island hands its thread to the binding loop, which archives the task once it
     /// is finished; an island bound to no thread hands nothing over.
     #[test]
     fn closing_a_job_island_hands_its_thread_over_for_archiving() {
@@ -346,17 +468,17 @@ mod tests {
         h.root.put("task-disk", &r(json!({"title": "Disk cleanup", "state": "done", "thread": "mcp:d"}))).unwrap();
         h.bindings.bind("task-disk", "mcp:d");
         h.remember(&h.root.all());
-        let (_, line) = handle(&h, &r(json!({"island": "task-disk", "kind": "closed", "action": "close"}))).unwrap();
+        let (_, line) = anonymous(&h, &r(json!({"island": "task-disk", "kind": "closed", "action": "close"}))).unwrap();
         assert_eq!(line, "The user closed the island 'Disk cleanup'.");
         assert!(matches!(rx.try_recv(), Ok(Job::Cleared(t)) if t == "mcp:d"));
         assert!(h.bindings.get("task-disk").is_none());
         h.root.put("notes", &r(json!({"title": "Notes"}))).unwrap();
-        handle(&h, &r(json!({"island": "notes", "kind": "closed", "action": "close"}))).unwrap();
+        anonymous(&h, &r(json!({"island": "notes", "kind": "closed", "action": "close"}))).unwrap();
         assert!(rx.try_recv().is_err());
     }
 
     /// Night1130 (bug notes 2026-11-30T09-45-54 and 09-46-45): a failed job island the islands app let go untouched
-    /// is let go here too (unbound, its thread handed over like a close), and nobody is told the user closed it.
+    /// is let go here too (unbound, its thread handed over like a close), and nobody is told Toby closed it.
     #[test]
     fn an_aged_job_island_is_let_go_silently() {
         let (_d, h) = host();
@@ -378,7 +500,7 @@ mod tests {
         h.root.put("notes", &r(json!({"title": "Notes"}))).unwrap();
         // The app hides a plan island in place now: the list stays, hidden, and comes back.
         h.root.patch("goals", |o| { o.insert("hidden".into(), json!(true)); }).unwrap();
-        let (c, line) = handle(&h, &r(json!({"island": "goals", "kind": "closed", "action": "close"}))).unwrap();
+        let (c, line) = anonymous(&h, &r(json!({"island": "goals", "kind": "closed", "action": "close"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Context, "The user closed the island 'Goals'."));
         assert_eq!(h.root.read("goals").unwrap()["items"][0]["title"], "Call the bank");
         assert_eq!(plan::reopen_closed(&h.root).unwrap(), ["goals"]);
@@ -386,9 +508,9 @@ mod tests {
         // An app that still deletes the file, and a watcher that never saw the list: its title and content survive.
         h.root.remove("goals").unwrap();
         h.root.remove("notes").unwrap();
-        let (_, line) = handle(&h, &r(json!({"island": "goals", "kind": "closed", "action": "close"}))).unwrap();
+        let (_, line) = anonymous(&h, &r(json!({"island": "goals", "kind": "closed", "action": "close"}))).unwrap();
         assert_eq!(line, "The user closed the island 'Goals'.");
-        handle(&h, &r(json!({"island": "notes", "kind": "closed", "action": "close"}))).unwrap();
+        anonymous(&h, &r(json!({"island": "notes", "kind": "closed", "action": "close"}))).unwrap();
         assert_eq!(plan::reopen_closed(&h.root).unwrap(), ["goals"]);
         assert_eq!(h.root.read("goals").unwrap()["items"][0]["title"], "Call the bank");
         assert!(h.root.read("notes").is_none(), "only plan islands come back");
@@ -443,48 +565,52 @@ mod tests {
         assert!(handle(&h, &r(menu)).is_some(), "rescheduled: told again");
     }
 
+    /// Toby, 14 Dec 22:42: no clickable acceptance. A Yes or No on an old Scheduled proposal card, from the Mac (as the
+    /// islands app writes it) or the phone, adds, declines and records nothing: the old queue and the confirmed
+    /// promises stay byte for byte, and Heimdall hears the click with the card's title. A `seen` stamps nothing.
     #[test]
-    fn a_click_on_yes_fills_a_proposal_in_and_report_buttons_reach_heimdall() {
+    fn a_click_on_an_old_scheduled_proposal_card_records_nothing() {
         let (_d, h) = host();
-        let promise = |t: &str| crate::islands::proposals::Draft { list: "scheduled".into(), title: t.into(), due: Some(9_000_000_000), ..Default::default() };
-        let (id, _) = crate::islands::proposals::propose(&h.root, &promise("Send the invoice"), 1).unwrap();
-        let (_, line) = handle(&h, &r(json!({"island": "scheduled", "kind": "approval", "action": "yes", "value": id}))).unwrap();
-        assert_eq!(line, "The user clicked Yes on the proposal 'Send the invoice': it is in Scheduled now.");
-        assert_eq!(h.root.read("scheduled").unwrap()["items"][0]["yes"]["by"], "click");
-        h.root.put("view-page", json!({"preset": "viewer", "title": "Latency", "path": "/tmp/x.html"}).as_object().unwrap()).unwrap();
-        let (c, line) = handle(&h, &r(json!({"island": "view-page", "kind": "report", "action": "keep", "label": "Keep in record"}))).unwrap();
-        assert_eq!((c, line.as_str()), (Class::Answer, "The user chose 'Keep in record' in the report 'Latency' (action keep)."));
-        let (_, line) = handle(&h, &r(json!({"island": "view-page", "kind": "report", "action": "save", "value": {"file": "picks.json", "saved": "/tmp/picks.json"}}))).unwrap();
-        assert!(line.ends_with(": saved /tmp/picks.json."), "{line}");
-        let (_, line) = handle(&h, &r(json!({"island": "view-page", "kind": "report", "action": "save", "value": {"file": "../x.json", "refused": true}}))).unwrap();
-        assert!(line.contains("not saved (../x.json"), "{line}");
-        // Seen: the two days start, silently, once.
-        let (pid, _) = crate::islands::proposals::propose(&h.root, &promise("Call the bank"), 1).unwrap();
-        assert!(handle(&h, &r(json!({"island": "scheduled", "kind": "seen", "value": pid}))).is_none());
-        let q = crate::islands::proposals::queue(&h.root.read("scheduled").unwrap());
-        assert!(q.iter().any(|p| p["id"] == pid.as_str() && p["shown"].is_i64()));
-    }
-
-    /// A No on a proposal declines it for good. Since 15 Nov only Scheduled has proposals; a Mac click writes
-    /// `{island, kind: "approval", action: "no", value}` and goes the phone's decline path (no "on their phone" for a Mac
-    /// click).
-    #[cfg(feature = "phone")]
-    #[test]
-    fn a_mac_no_on_a_proposal_declines_it_for_good() {
-        let (_d, h) = host();
-        let draft = |title: &str| super::super::proposals::Draft { list: "scheduled".into(), title: title.into(), due: Some(9_000_000_000), ..Default::default() };
-        let (id, _) = super::super::proposals::propose(&h.root, &draft("Dentist"), 1).unwrap();
-        let mac = r(json!({"island": "scheduled", "kind": "approval", "action": "no", "value": id}));
+        h.root.put("scheduled", &r(json!({"preset": "todo", "list": "scheduled",
+            "items": [{"id": "s-gym", "title": "Gym", "done": false, "due": 9_000_000_000_i64, "yes": {"by": "voice", "at": 5, "quote": "gym at six"}}],
+            "proposals": [{"id": "s-inv", "title": "Send the invoice", "due": 9_000_000_000_i64, "proposed": 1, "front": 1}]}))).unwrap();
+        let before = std::fs::read(h.root.file("scheduled")).unwrap();
+        let mac = r(json!({"island": "scheduled", "kind": "approval", "action": "yes", "value": "s-inv"}));
         crate::remote_jobs::write_response(&h.root, &mac).unwrap();
         let taken = h.root.take_responses();
         assert_eq!(taken.len(), 1);
-        let (c, line) = handle(&h, &taken[0]).unwrap();
-        assert_eq!((c, line.as_str()), (Class::Answer, "The user declined the proposal 'Dentist'; it left Scheduled and is not proposed again."));
-        assert!(super::super::proposals::queue(&h.root.read("scheduled").unwrap()).is_empty());
-        assert!(super::super::proposals::propose(&h.root, &draft("Dentist"), 5).is_err(), "a declined proposal never comes back");
+        let (c, line) = anonymous(&h, &taken[0]).unwrap();
+        assert_eq!(c, Class::Answer);
+        assert!(line.starts_with("The user clicked yes on an old Scheduled suggestion card 'Send the invoice'. ") && line.contains("nothing was added or changed"), "{line}");
+        let (_, line) = anonymous(&h, &r(json!({"island": "scheduled", "kind": "approval", "action": "no", "value": "s-inv", "via": "phone"}))).unwrap();
+        assert!(line.contains("'Send the invoice' on their phone") && line.contains("nothing was added or changed"), "{line}");
+        // A card whose proposal is already gone (retired into the record, or never known) is named by its id.
+        let (_, line) = anonymous(&h, &r(json!({"island": "scheduled", "kind": "approval", "action": "yes", "value": "s-gone"}))).unwrap();
+        assert!(line.contains("card 's-gone'"), "{line}");
+        assert!(anonymous(&h, &r(json!({"island": "scheduled", "kind": "seen", "value": "s-inv"}))).is_none());
+        assert_eq!(std::fs::read(h.root.file("scheduled")).unwrap(), before, "nothing written: no promise added, nothing declined or stamped");
+        assert!(crate::islands::proposals::recorded(&h.root, "scheduled").is_empty(), "no decline recorded");
     }
 
-    /// Cleanup 14 Nov (ISL-5): a notice names the user as Personalise sets it, never a fixed "the user".
+    #[test]
+    fn report_buttons_reach_heimdall() {
+        let (_d, h) = host();
+        h.root.put("view-page", json!({"preset": "viewer", "title": "Latency", "path": "/tmp/x.html"}).as_object().unwrap()).unwrap();
+        // Phone Refresh Now click without Mac's `{path, request, payload}` envelope still dispatches via refresh::clicked.
+        let (c, line) = anonymous(&h, &r(json!({"island": "view-page", "kind": "report", "action": "refresh", "label": "Refresh Now", "via": "phone"}))).unwrap();
+        assert_eq!(c, Class::Answer);
+        assert!(line.contains("Latency") && line.contains("/tmp/x.html"), "{line}");
+        // Duplicate phone refresh while queued must be deduplicated (None), never falling through to generic relay line.
+        assert!(anonymous(&h, &r(json!({"island": "view-page", "kind": "report", "action": "refresh", "label": "Refresh Now", "via": "phone"}))).is_none());
+        let (c, line) = anonymous(&h, &r(json!({"island": "view-page", "kind": "report", "action": "keep", "label": "Keep in record"}))).unwrap();
+        assert_eq!((c, line.as_str()), (Class::Answer, "The user chose 'Keep in record' in the report 'Latency' (action keep)."));
+        let (_, line) = anonymous(&h, &r(json!({"island": "view-page", "kind": "report", "action": "save", "value": {"file": "picks.json", "saved": "/tmp/picks.json"}}))).unwrap();
+        assert!(line.ends_with(": saved /tmp/picks.json."), "{line}");
+        let (_, line) = anonymous(&h, &r(json!({"island": "view-page", "kind": "report", "action": "save", "value": {"file": "../x.json", "refused": true}}))).unwrap();
+        assert!(line.contains("not saved (../x.json"), "{line}");
+    }
+
+    /// Cleanup 14 Nov (ISL-5): a notice names the user as Personalise sets it, never a fixed "Toby".
     #[test]
     fn notices_name_the_configured_user() {
         let (_d, h) = host();
@@ -493,7 +619,7 @@ mod tests {
         let click = || handle(&h, &r(json!({"island": "notes", "kind": "button", "action": "go"}))).unwrap().1;
         assert_eq!(crate::islands::with_user("Ada", click), "Ada clicked 'go' on the island 'Notes'.");
         assert_eq!(crate::islands::with_user("", click), "The user clicked 'go' on the island 'Notes'.");
-        assert_eq!(crate::islands::with_user("User", click), "The user clicked 'go' on the island 'Notes'.");
+        assert_eq!(crate::islands::with_user("Sam", click), "Sam clicked 'go' on the island 'Notes'.");
         // The setting as `remote_presence` reads it (the Goals lab builds `files.rs` without that module).
         assert_eq!(crate::islands::user(), crate::remote_presence::user_name());
         for n in ["", "  ", agent::identity::PUBLIC_USER, "Ada"] {
@@ -508,10 +634,77 @@ mod tests {
         let (_d, h) = host();
         h.root.put("task-x", &r(json!({"title": "Build", "state": "done", "open": "/tmp/report.html"}))).unwrap();
         h.remember(&h.root.all());
-        let (c, line) = handle(&h, &r(json!({"island": "task-x", "kind": "open", "action": "open", "value": "t3code://threads/env/th-1"}))).unwrap();
+        let (c, line) = anonymous(&h, &r(json!({"island": "task-x", "kind": "open", "action": "open", "value": "t3code://threads/env/th-1"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Context, "The user opened the job's thread in T3 from the island 'Build'."));
         assert!(h.root.read("task-x").unwrap().get("opened").is_none(), "the report is still kept");
-        handle(&h, &r(json!({"island": "task-x", "kind": "open", "action": "open", "value": "/tmp/report.html"}))).unwrap();
+        anonymous(&h, &r(json!({"island": "task-x", "kind": "open", "action": "open", "value": "/tmp/report.html"}))).unwrap();
         assert_eq!(h.root.read("task-x").unwrap()["opened"], true, "opening the report itself still counts");
+    }
+
+    /// Bug note 2026-12-15T14-52-46: a Stop click writes a pending receipt immediately when queued, and a clear
+    /// failure receipt when the task runner or binding is unavailable so the island never stalls on Stopping.
+    #[test]
+    fn job_control_stop_writes_pending_or_failure_receipt() {
+        let (_d, h) = host();
+        h.root.put("task-h", &r(json!({"title": "History review", "state": "running", "jobThread": "mcp:h1"}))).unwrap();
+        h.bindings.bind("task-h", "mcp:h1");
+
+        // No T3 runner attached yet -> immediate recoverable failure receipt.
+        assert!(handle(&h, &r(json!({"island": "task-h", "kind": "jobControl", "action": "stop", "value": "mcp:h1", "request": "req-1"}))).is_none());
+        let failed = h.root.read("task-h").unwrap();
+        assert_eq!(failed["jobControl"]["status"], "failed");
+        assert_eq!(failed["jobControl"]["request"], "req-1");
+        assert!(failed["jobControl"]["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+        // Attach T3 runner -> writes pending receipt and forwards Job::Control with the request token.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        h.set_t3(Some(tx));
+        assert!(handle(&h, &r(json!({"island": "task-h", "kind": "jobControl", "action": "stop", "value": "mcp:h1", "request": "req-2"}))).is_none());
+        let pending = h.root.read("task-h").unwrap();
+        assert_eq!(pending["jobControl"]["status"], "pending");
+        assert_eq!(pending["jobControl"]["request"], "req-2");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job::Control { island, thread, action, request })
+                if island == "task-h" && thread == "mcp:h1" && action == "stop" && request.as_deref() == Some("req-2")
+        ));
+
+        // Thread mismatch -> writes failure receipt without queuing a stop.
+        assert!(handle(&h, &r(json!({"island": "task-h", "kind": "jobControl", "action": "stop", "value": "mcp:other", "request": "req-3"}))).is_none());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(h.root.read("task-h").unwrap()["jobControl"]["status"], "failed");
+    }
+
+    /// Review of bug note 2026-12-15T14-52-46: a queued Stop is in flight only while the loop's queue is open; once the
+    /// loop is replaced its pending receipt is orphaned, and a click with no loop fails at once.
+    #[test]
+    fn a_queued_stop_is_live_only_while_its_queue_is_open() {
+        let (_d, h) = host();
+        h.root.put("task-q", &r(json!({"title": "History review", "state": "running", "jobThread": "mcp:q"}))).unwrap();
+        h.bindings.bind("task-q", "mcp:q");
+        let now = || (crate::islands::tools::now_s() * 1000.) as u64;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        h.set_t3(Some(tx));
+        assert!(handle(&h, &r(json!({"island": "task-q", "kind": "jobControl", "action": "stop", "value": "mcp:q", "request": "rq1"}))).is_none());
+        let o = h.root.read("task-q").unwrap();
+        assert_eq!(o["jobControl"]["status"], "pending");
+        assert!(o["jobControl"]["at"].as_u64().is_some(), "{o:?}");
+        assert!(h.bindings.control_live("task-q", Some("rq1"), now()));
+        drop(rx);
+        assert!(!h.bindings.control_live("task-q", Some("rq1"), now()), "its loop went: orphaned");
+        assert!(handle(&h, &r(json!({"island": "task-q", "kind": "jobControl", "action": "stop", "value": "mcp:q", "request": "rq2"}))).is_none());
+        let o = h.root.read("task-q").unwrap();
+        assert_eq!(o["jobControl"]["request"], "rq2");
+        assert_eq!(o["jobControl"]["status"], "failed");
+    }
+
+    #[test]
+    fn refresh_aliases_recognize_phone_report_refresh_now_actions() {
+        assert!(is_refresh("refresh"));
+        assert!(is_refresh("applications.refresh"));
+        assert!(is_refresh("report_stats.refresh_now"));
+        assert!(is_refresh("v3_ep2.refresh_now"));
+        assert!(is_refresh("report.reload"));
+        assert!(!is_refresh("report.delete"));
     }
 }

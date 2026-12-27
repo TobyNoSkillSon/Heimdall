@@ -141,10 +141,8 @@ In the same lock hold, each kept `progress` done op becomes a `shipped` row (`ta
 - A closed job's row for the same work (`by: "job"`, within 30 min, 60 % shared words: `JOB_SAME_WORK_S`,
   `JOB_SAME_SHARE`) is taken over, keeping its file proof.
 
-At each start, after the clean slate, `ops::ensure` restores goals from a closed or kept copy when the file lost them,
-starts an empty list on a first run (no seed goals in either edition since 15 Nov), and migrates a leftover `todo.json`
-once (timed items to Scheduled, waiting ones to asks, after a one-time
-`backup-goals-<stamp>/` copy beside the islands folder).
+Startup leaves old `todo.json` files alone. A first run starts empty. When a writer calls `ops::current` and the
+Goals file has lost its goals, the writer recovers them from a closed or kept copy and merges the asks.
 
 ## Replay a day (`goals-lab`)
 
@@ -170,7 +168,7 @@ goals-lab prompt
 ## Check it
 
 - `cargo test -p app goals`: stream, cursor across compaction and restart, triggers in simulated time, ledger, ops
-  checks and caps, apply with ticks and clicked asks, Settled and proof, compaction, seed and migration, the call's
+  checks and caps, apply with ticks and clicked asks, Settled and proof, compaction, legacy list preservation, the call's
   history and session, a lab replay.
 - `cargo test -p app islands::`: close-hide, `plan_edit` (a goal from the user's words, no Goals proposals), proposals
   and responses.

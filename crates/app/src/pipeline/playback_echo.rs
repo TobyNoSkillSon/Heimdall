@@ -3,8 +3,8 @@
 //! 27 Nov 19:35: an interview in ego lite played through the MacBook speakers; the Shure heard it faintly and the
 //! recogniser garbled it ("and we read the creating process that we have equivalent or end gamers don't like"), so the
 //! same-words rule (playback.rs) found too few shared runs, and the voice check (0.33 against his print) had no app
-//! "talking" around it: the app's utterance was still open, with no words yet. The line woke the agent as the user's.
-//! The user: "I don't really know and I don't really care how you will do it, I just want you to do it."
+//! "talking" around it: the app's utterance was still open, with no words yet. The line woke the agent as Toby's.
+//! Toby: "I don't really know and I don't really care how you will do it, I just want you to do it."
 //!
 //! Every recorded app and Heimdall's own output are tapped on the microphone's host clock, and the pipeline keeps 30 s
 //! of each (`AudioRing`). At a microphone line's final, the stretch of its words is compared with what those taps
@@ -78,12 +78,15 @@ impl Pipeline {
             return None;
         }
         let ring = self.audio.get(source)?;
+        // The apps' taps keep 30 s (mod.rs `RING_SAMPLES`); the microphones his print judges keep more
+        // (`VOICE_RING_SAMPLES`): compared over their last 30 s only, never against a tap's missing (silent) head.
+        let floor = ring.start.max(ring.end().saturating_sub(RING_SAMPLES as u64 * SAMPLE_NS));
         let to = to.min(ring.end());
-        let from = from.max(ring.start);
+        let from = from.max(floor);
         if to <= from {
             return None;
         }
-        let ctx = from.saturating_sub(context).max(ring.start);
+        let ctx = from.saturating_sub(context).max(floor);
         let mic = ring.padded(ctx, to);
         let pre = playback_match::PRE_SAMPLES as u64 * SAMPLE_NS;
         let ids: Vec<&String> = self.audio.keys().filter(|id| self.played_source(id)).collect();

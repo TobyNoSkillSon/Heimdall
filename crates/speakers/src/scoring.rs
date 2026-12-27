@@ -52,16 +52,17 @@ pub fn score_der(
         start.is_finite() && end.is_finite() && end > start,
         "invalid scoring region"
     );
+    let overlaps = |a: &&Annotation| a.start.max(start) < a.end.min(end);
     let refs: Vec<_> = reference
         .iter()
-        .filter(|a| a.end > start && a.start < end)
+        .filter(overlaps)
         .map(|a| a.speaker.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let hyps: Vec<_> = hypothesis
         .iter()
-        .filter(|a| a.end > start && a.start < end)
+        .filter(overlaps)
         .map(|a| a.speaker.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -71,11 +72,9 @@ pub fn score_der(
         "scorer is bounded to eight speakers"
     );
     let mut cuts = vec![start, end];
-    for a in reference.iter().chain(hypothesis) {
-        if a.end > start && a.start < end {
-            cuts.push(a.start.max(start));
-            cuts.push(a.end.min(end));
-        }
+    for a in reference.iter().chain(hypothesis).filter(overlaps) {
+        cuts.push(a.start.max(start));
+        cuts.push(a.end.min(end));
     }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
@@ -191,6 +190,24 @@ mod tests {
             speaker: speaker.into(),
         }
     }
+    #[test]
+    fn empty_intervals_do_not_use_a_speaker_slot() {
+        let active: Vec<_> = (0..8)
+            .map(|i| a(i as f64, (i + 1) as f64, &i.to_string()))
+            .collect();
+        let mut extra = active.clone();
+        extra.extend(parse_rttm("SPEAKER file 1 1.5 0 <NA> <NA> silent").unwrap());
+        let baseline = score_der(&active, &active, 0., 8.).unwrap();
+        for (r, h) in [(&extra, &active), (&active, &extra)] {
+            let score = score_der(r, h, 0., 8.).unwrap();
+            assert_eq!(score.mapping, baseline.mapping);
+            assert_eq!(score.reference_speaker_seconds, 8.);
+            assert_eq!(score.der_percent, 0.);
+        }
+        extra.last_mut().unwrap().end = 2.;
+        assert!(score_der(&active, &extra, 0., 8.).is_err());
+    }
+
     #[test]
     fn mapping_overlap_and_false_alarm_are_scored() {
         let refs = vec![a(0., 2., "A"), a(1., 3., "B")];

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The model tests `scripts/check.sh` runs in its full (pre-install) mode: one at a time, under the GPU lock.
 
-The default suite runs no model inference (User's rule): a test that loads a model is marked
+The default suite runs no model inference (Toby's rule): a test that loads a model is marked
 `#[ignore = "model: <what it loads>"]`, so `cargo nextest run` and `--change`/`--tests` skip it, and the full check still
 runs every case before an install. A marked test must pass with the checkout's models/ and no extra environment.
 nextest cannot select by an ignore reason, so this reads the marks from the sources and prints a nextest filterset.

@@ -1,8 +1,8 @@
-//! Settled, written by the shadow ("the shadow job that runs Goals should also write Settled"; Settled is
+//! Settled, written by the shadow (Toby, 2 Nov: "the shadow job that runs Goals should also write Settled"; Settled is
 //! proof of progress, drawn as day columns). One item per finished piece of goal work (a Goals task newly done:
-//! `shipped`) or decision of the user's that moves a goal (`decided`), each with `at`: the epoch second of the line that
+//! `shipped`) or decision of Toby's that moves a goal (`decided`), each with `at`: the epoch second of the line that
 //! shows it, never a word like "Today" (the plan refresher's "Today" was never turned into a date, so every row read
-//! Today for days). Code does what code can: the date, the dedupe, the goal check, and items the user removed never come
+//! Today for days). Code does what code can: the date, the dedupe, the goal check, and items Toby removed never come
 //! back (`removed`, written by `plan_edit` remove); the model only judges what happened.
 
 use crate::goals::ops::{normalise, Evidence, Op};
@@ -18,11 +18,11 @@ pub const KEEP: usize = 300;
 pub const REMOVED_KEEP: usize = 300;
 /// An item counts as one already there when their titles share this share of content words (or one names the same task).
 pub const SAME_SHARE: f64 = 0.75;
-/// What the user removed matches more loosely (half the shorter title's content words): a removal is a strong no.
+/// What Toby removed matches more loosely (half the shorter title's content words): a removal is a strong no.
 pub const REMOVED_SHARE: f64 = 0.6;
 /// A removal holds this long (later work on the same thing is new work).
 pub const REMOVED_DAYS: i64 = 14;
-/// Within this many seconds: the same work told twice (a worker's notice, then Heimdall telling the user).
+/// Within this many seconds: the same work told twice (a worker's notice, then Heimdall telling Toby).
 pub const SAME_WINDOW: i64 = 3 * 86_400;
 /// Decisions settled from one turn, at most.
 pub const DECISIONS: usize = 2;
@@ -41,7 +41,7 @@ pub struct Entry {
     /// Epoch seconds of the line that shows it.
     pub at: i64,
     pub quote: String,
-    /// What proves it (`goals::proof`): a commit, test, install or file on its line, or the user's quote for a decision.
+    /// What proves it (`goals::proof`): a commit, test, install or file on its line, or Toby's quote for a decision.
     /// `None`: claimed (drawn dashed, never counted).
     pub proof: Option<Value>,
 }
@@ -80,9 +80,25 @@ pub fn words(t: &str) -> Vec<String> {
     out
 }
 
+/// A short version token can be the only difference between two runs.
+fn versions(title: &str) -> Vec<String> {
+    title.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| w.starts_with(['v', 'V']) && w[1..].split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        .map(str::to_ascii_lowercase).collect()
+}
+
+fn proof_file(proof: Option<&Value>) -> Option<&str> {
+    proof.filter(|p| p["kind"] == "file")?.get("value")?.as_str().filter(|v| !v.is_empty())
+}
+
+fn distinct_files(a: Option<&Value>, b: Option<&Value>) -> bool {
+    matches!((proof_file(a), proof_file(b)), (Some(x), Some(y)) if x != y)
+}
+
 /// Two titles name the same thing: equal once normalised, or sharing `SAME_SHARE` of the shorter's content words
 /// (at least two words when both have three or more).
-pub fn same(a: &str, b: &str) -> bool { overlap(a, b, SAME_SHARE) }
+pub fn same(a: &str, b: &str) -> bool { versions(a) == versions(b) && overlap(a, b, SAME_SHARE) }
 
 /// Equal once normalised, or sharing `share` of the shorter title's content words (two at least when both have three).
 pub fn overlap(a: &str, b: &str, share: f64) -> bool {
@@ -121,7 +137,7 @@ fn same_quote(a: &str, b: &str) -> bool {
     !wa.is_empty() && !wb.is_empty() && shared >= 3 && shared as f64 >= SAME_SHARE * wa.len().min(wb.len()) as f64
 }
 
-/// Something the user removed (from Settled, or an ask from Goals) names this title, or came from this quote: never
+/// Something Toby removed (from Settled, or an ask from Goals) names this title, or came from this quote: never
 /// written again, however the model words it next time.
 pub fn removed_like(file: &Map<String, Value>, title: &str, quote: &str, now: i64) -> bool {
     removed_in(file.get("removed").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), title, quote, now)
@@ -142,7 +158,7 @@ pub fn removed_in(list: &[Value], title: &str, quote: &str, now: i64) -> bool {
     })
 }
 
-/// A title the user removed.
+/// A title Toby removed.
 pub fn removed(file: &Map<String, Value>, title: &str) -> bool { removed_like(file, title, "", 0) }
 
 /// Remembers a removed item (its title and the quote it came from) in `file` (newest `REMOVED_KEEP`).
@@ -156,7 +172,7 @@ pub fn remember_removed(file: &mut Map<String, Value>, title: &str, quote: &str,
     a.drain(..over);
 }
 
-/// Why `e` is not written, or `None`: it serves no goal, the user removed it, or it is already there (the same task, or the
+/// Why `e` is not written, or `None`: it serves no goal, Toby removed it, or it is already there (the same task, or the
 /// same title within `SAME_WINDOW`).
 pub fn refuse(file: &Map<String, Value>, e: &Entry) -> Option<String> {
     if e.goal.is_empty() { return Some("serves no goal".into()) }
@@ -164,6 +180,7 @@ pub fn refuse(file: &Map<String, Value>, e: &Entry) -> Option<String> {
     if removed_like(file, &e.title, &e.quote, e.at) { return Some(format!("{} removed it", agent::identity::user_start())) }
     let items = file.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object);
     for i in items {
+        if distinct_files(i.get("proof"), e.proof.as_ref()) { continue }
         if !e.task.is_empty() && s(i, "task") == e.task { return Some("already settled (same task)".into()) }
         let at = i.get("at").and_then(Value::as_i64);
         let near = at.is_none_or(|a| (a - e.at).abs() <= SAME_WINDOW);
@@ -180,9 +197,11 @@ pub fn add(file: &mut Map<String, Value>, entries: &[Entry]) -> Vec<String> {
         // Lane R (bug note 2026-11-11T12-05-15): a closed job wrote this work's row with its report as proof; this
         // entry takes that row over rather than standing beside it (before the title dedupe, which would keep the
         // job's shorter words).
-        let settled_task = !e.task.is_empty() && file.get("items").and_then(Value::as_array).into_iter().flatten().any(|i| i["task"] == e.task.as_str());
+        let settled_task = !e.task.is_empty() && file.get("items").and_then(Value::as_array).into_iter().flatten().any(|i| {
+            i["task"] == e.task.as_str() && !distinct_files(i.get("proof"), e.proof.as_ref())
+        });
         if e.kind == "shipped" && !e.goal.is_empty() && !settled_task && !removed_like(file, &e.title, &e.quote, e.at)
-            && take_over(file, &e.title, &e.goal, &e.task, &e.quote, e.at) { out.push(String::new()); continue }
+            && take_over(file, e) { out.push(String::new()); continue }
         if let Some(r) = refuse(file, e) { out.push(r); continue }
         // At most `DECISIONS` a turn (counted after dedupe): a decision sets a goal's direction; a run of instructions
         // is the work itself.
@@ -218,14 +237,16 @@ pub fn entries(before: &Map<String, Value>, _after: &Map<String, Value>, outcome
         // An old step named by id (its history): its title.
         let named = if o.title.trim().is_empty() { goal_of(&o.goal).and_then(|g| crate::goals::ops::task_title(g, &o.task)).unwrap_or_default() } else { o.title.clone() };
         let title = crate::goals::ops::cap(&named, TITLE_CHARS);
-        if title.is_empty() || old_done(&o.goal, &title) || out.iter().any(|e| e.goal == o.goal && same(&e.title, &title)) { continue }
+        if title.is_empty() || old_done(&o.goal, &title) { continue }
         let at = when(&o.quote, lines).unwrap_or(now).min(now);
         let proof = line_of(&o.quote, lines).and_then(|l| crate::goals::proof::near(l, &o.quote, at));
+        if out.iter().any(|e: &Entry| e.goal == o.goal && same(&e.title, &title)
+            && !distinct_files(e.proof.as_ref(), proof.as_ref())) { continue }
         out.push(Entry { title: title.clone(), kind: "shipped", goal: o.goal.clone(), task: work_id(&o.goal, &title), at, quote: o.quote.clone(), proof });
     }
     for o in kept.iter().filter(|o| o.op == "decided") {
         let at = when(&o.quote, lines).unwrap_or(now);
-        // A decision is the user's (checked in `ops::needs_owner`): his words are its proof.
+        // A decision is Toby's (checked in `ops::needs_toby`): his words are its proof.
         out.push(Entry { title: crate::goals::ops::cap(&o.title, TITLE_CHARS), kind: "decided", goal: o.goal.clone(), task: String::new(), at, quote: o.quote.clone(),
                          proof: Some(crate::goals::proof::quote(&o.quote, at)) });
     }
@@ -258,9 +279,9 @@ pub const JOB_BY: &str = "job";
 /// A Settled row is the same work as a closed job's within this long and two shared content words.
 pub const JOB_SAME_WORK_S: i64 = 30 * 60;
 /// A Settled row and a closed job are the same work: within `JOB_SAME_WORK_S`, sharing two content words and at least
-/// `SAME_SHARE` of the shorter title's ("Heimdall latency" is not "Heimdall menu revamp").
+/// `JOB_SAME_SHARE` of the shorter title's ("Heimdall latency" is not "Heimdall menu revamp").
 pub fn same_job_work(row_title: &str, row_at: i64, title: &str, at: i64) -> bool {
-    if (row_at - at).abs() > JOB_SAME_WORK_S { return false }
+    if (row_at - at).abs() > JOB_SAME_WORK_S || versions(row_title) != versions(title) { return false }
     let (a, b) = (words(row_title), words(title));
     let shared = a.iter().filter(|w| b.contains(w)).count();
     shared >= 2 && shared as f64 >= JOB_SAME_SHARE * a.len().min(b.len()) as f64
@@ -270,13 +291,49 @@ pub const JOB_SAME_SHARE: f64 = 0.6;
 
 /// The Goals job's row for work a closed job already wrote (`settle`): it takes that row over, its words and goal
 /// over the job's, keeping the file proof, instead of standing beside it. True when it did.
-pub fn take_over(file: &mut Map<String, Value>, title: &str, goal: &str, task: &str, quote: &str, at: i64) -> bool {
+fn take_over(file: &mut Map<String, Value>, e: &Entry) -> bool {
     let Some(a) = file.get_mut("items").and_then(Value::as_array_mut) else { return false };
-    let Some(row) = a.iter_mut().rev().find(|i| i["by"] == JOB_BY && same_job_work(i["title"].as_str().unwrap_or(""), i["at"].as_i64().unwrap_or(0), title, at)) else { return false };
-    row["title"] = json!(crate::goals::ops::cap(title, TITLE_CHARS));
-    row["goal"] = json!(goal);
-    row["task"] = json!(task);
+    let Some(row) = a.iter_mut().rev().find(|i| {
+        i["by"] == JOB_BY && !distinct_files(i.get("proof"), e.proof.as_ref())
+            && same_job_work(i["title"].as_str().unwrap_or(""), i["at"].as_i64().unwrap_or(0), &e.title, e.at)
+    }) else { return false };
+    row["title"] = json!(crate::goals::ops::cap(&e.title, TITLE_CHARS));
+    row["goal"] = json!(e.goal);
+    row["task"] = json!(e.task);
     row["by"] = json!(crate::goals::ops::BY);
-    if !quote.is_empty() { row["quote"] = json!(crate::goals::ops::cap(quote, 200)) }
+    if !e.quote.is_empty() { row["quote"] = json!(crate::goals::ops::cap(&e.quote, 200)) }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midnight_takeover_keeps_versions_and_distinct_proof_files_separate() {
+        let old = "Decider v7 training report";
+        let midnight = 86_400;
+        let job = json!({"by": JOB_BY, "title": old, "at": midnight - 60,
+                         "proof": {"kind":"file", "value":"/first/report.html"}});
+        for (title, path) in [
+            ("Decider V9 training report", None),
+            ("Decider training report", None),
+            (old, Some("/second/report.html")),
+        ] {
+            let mut file = fresh();
+            file["items"] = json!([job]);
+            let entry = Entry {
+                title: title.into(), kind: "shipped", goal: "g".into(), task: work_id("g", title),
+                at: midnight + 60, quote: String::new(),
+                proof: path.map(|value| json!({"kind":"file", "value":value})),
+            };
+            assert_eq!(add(&mut file, &[entry]), [""]);
+            let rows = file["items"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], job);
+            assert_eq!(rows[1]["title"], title);
+            assert_eq!(proof_file(rows[1].get("proof")), path);
+        }
+        assert!(same_job_work(old, midnight - 60, "Decider V7 training report shipped", midnight + 60));
+    }
 }

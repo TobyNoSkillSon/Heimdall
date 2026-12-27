@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 
-pub const COLD_BITRATE: i32 = 32_000; // Opus experiment rate; shipping codec is COLD_CODEC.
-pub const COLD_CODEC: &str = "flac16";
+pub const COLD_BITRATE: i32 = 32_000; // Legacy Opus experiment rate; shipping codec is COLD_CODEC.
+pub const COLD_CODEC: &str = "f32-zstd-planar-v1";
 #[derive(Default, Debug)]
 pub struct Receipt {
     pub audio_groups: usize,
@@ -244,7 +244,6 @@ struct Group {
     start: u64,
     end: u64,
     rows: Vec<(i64, usize, Option<String>)>,
-    equivalent: Option<(String, i64, f32)>,
     quality: i64,
     fingerprint: String,
     id: String,
@@ -279,11 +278,6 @@ fn prepare_group(
             |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as usize, r.get(3)?, r.get::<_, i64>(4)? as u64, r.get(5)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
-    let ranges = records::non_speech_ranges_in(db, session, source, start, start + GROUP_NS)?;
-    let is_low = |a: u64, b: u64| ranges.iter().any(|(x, y)| *x <= a && *y >= b);
-    let low = candidates
-        .first()
-        .is_some_and(|(_, ns, n, _, _, _)| is_low(*ns, *ns + *n as u64 * 1_000_000_000 / rate as u64));
     let wall = candidates.first().map_or(cutoff, |c| c.4);
     let mut pcm = vec![];
     let mut rows = vec![];
@@ -293,8 +287,7 @@ fn prepare_group(
         if !rows.is_empty()
             && (discontinuous
                 || ns.abs_diff(expected) > 1_000_000_000 / rate as u64
-                || (frames + n) as u64 * 1_000_000_000 > rate as u64 * GROUP_NS
-                || is_low(ns, ns + n as u64 * 1_000_000_000 / rate as u64) != low)
+                || (frames + n) as u64 * 1_000_000_000 > rate as u64 * GROUP_NS)
         {
             break;
         }
@@ -306,70 +299,13 @@ fn prepare_group(
         expected = ns + n as u64 * 1_000_000_000 / rate as u64;
     }
     ensure!(!rows.is_empty(), "compactor made no progress");
-    let mono = audio::mono_16k(&pcm, rate, channels)?;
-    // Exceptional PCM stays in its original geometry and must not stall other sources.
-    let native_fallback = mono.is_empty() || !mono.iter().all(|x| x.is_finite());
-    let fingerprint = if native_fallback {
-        format!("native:{}", hash(&audio::pcm_bytes(&pcm)))
-    } else {
-        signal_fingerprint(&mono)
-    };
+    // 15 Dec 22:18 lossless policy: preserve exact native samples, rate, channels, and float bits
+    // across all sources and speech/non-speech age tiers. Exact bit-identical native groups still
+    // share one content-addressed cold object without approximate gain/correlation merging.
+    let fingerprint = format!("native:{}", audio::native_id(rate, channels, &pcm));
     let quality = source_quality(db, segment, source, rate)?;
-    let voice = voice_source(db, segment, source)?;
-    let target_rate = if !voice { 16000 } else if low { audio::opus_rate(rate) } else { rate };
-    let matches: Vec<(String, i64)> = db
-        .prepare_cached("SELECT object_id,quality FROM audio_spans WHERE fingerprint=?1 AND abs(start_ns-?2)<=62500 AND abs(end_ns-?3)<=62500 LIMIT 8")?
-        .query_map(params![fingerprint, start as i64, expected as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut equivalent = None;
-    for (object, prior_quality) in matches {
-        if native_fallback {
-            break;
-        }
-        let prior_codec: Option<String> = db
-            .prepare_cached("SELECT codec FROM audio_objects WHERE id=?1")?
-            .query_row([&object], |r| r.get(0))
-            .optional()?;
-        let Some(prior_codec) = prior_codec else { continue };
-        // Speech/unknown coverage cannot inherit a lower non-speech codec
-        // merely because another source's VAD classified the same span low.
-        if !low && (prior_codec == "opus-har1" || prior_codec == audio::OPUS_NATIVE) {
-            continue;
-        }
-        let old = audio::read_object(db, &object)?;
-        // Nor a voice source's capture-rate audio a lower rate or fewer channels stored for another source.
-        if voice && (old.rate < target_rate || (!low && old.channels < cold_channels(&pcm, channels))) {
-            continue;
-        }
-        // The group's blocks must fit inside the shared object at its rate (the read path maps frames by rate ratio).
-        let old_frames = old.samples.len() / old.channels as usize;
-        if (frames as u64 * old.rate as u64).div_ceil(rate as u64) > old_frames as u64 {
-            continue;
-        }
-        // Resampled objects are padded to the rounded-up length (`fit`); compare the common length.
-        let mut old_mono = audio::mono_16k(&old.samples, old.rate, old.channels)?;
-        if (mono.len()..=mono.len() + 2).contains(&old_mono.len()) {
-            old_mono.truncate(mono.len());
-        }
-        if let Some(gain) = same_signal(&mono, &old_mono) {
-            let packed: bool = db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM packed_audio_refs WHERE object_id=?1)")?
-                .query_row([&object], |r| r.get(0))?;
-            // A signal already stored at a higher rate (a voice source's) is kept, never replaced by a 16 kHz copy.
-            // Nor may this group replace another source's richer object (more channels, FLAC under its Opus).
-            let richer = old.rate > target_rate
-                || old.channels > if voice && !low { cold_channels(&pcm, channels) } else { 1 }
-                || (low && !prior_codec.starts_with("opus"));
-            equivalent = Some((object, if packed || richer { i64::MAX } else { prior_quality }, gain));
-            break;
-        }
-    }
-    let cold = if native_fallback {
-        Cold { codec: "f32-zstd", rate, channels, bytes: zstd::bulk::compress(&audio::pcm_bytes(&pcm), 19)?, samples: pcm.len() }
-    } else {
-        encode_cold(&pcm, rate, channels, &mono, voice, low)?
-    };
-    let Cold { codec, rate: encoded_rate, channels: encoded_channels, bytes, samples: encoded_len } = cold;
+    let Cold { codec, rate: encoded_rate, channels: encoded_channels, bytes, samples: encoded_len } =
+        encode_cold(&pcm, rate, channels, &[], true, false)?;
     let stored_sha = hash(&bytes);
     let mut identity = encoded_rate.to_le_bytes().to_vec();
     identity.extend(encoded_channels.to_le_bytes());
@@ -381,13 +317,11 @@ fn prepare_group(
     let stored = store::get(root, &pack, &key)?.context("cold object vanished after commit")?;
     let frames = encoded_len / encoded_channels as usize;
     let checked = audio::decode_object(encoded_rate, encoded_channels, frames, codec, &stored)?;
-    // Read back byte for byte and decoded independently. Float objects decode deterministically from those bytes; they
-    // hold the policy's samples (16 kHz mono for an app), not always `pcm` (13 Nov: comparing with `pcm` failed every
-    // app group with a sample outside ±1 on a real day).
     ensure!(
         stored == bytes
-            && checked.samples.len() == encoded_len
-            && (codec == "f32-zstd" || checked.samples.iter().all(|x| x.is_finite())),
+            && checked.rate == rate
+            && checked.channels == channels
+            && checked.samples.iter().map(|x| x.to_bits()).eq(pcm.iter().map(|x| x.to_bits())),
         "cold verification failed"
     );
     crash_point("verified");
@@ -398,7 +332,6 @@ fn prepare_group(
         start,
         end: expected,
         rows,
-        equivalent,
         quality,
         fingerprint,
         id,
@@ -412,42 +345,21 @@ fn prepare_group(
         stored_sha,
     })
 }
-/// The reference move, in one writer job: the group's rows point at the cold object (or at an equivalent one already
-/// there), and objects nothing references any more lose their catalogue row (their blobs are collected later). Fails
-/// (and changes nothing) when a row is no longer the hot row the group read.
+/// The reference move, in one writer job: the group's rows point at the cold lossless object, and
+/// objects nothing references any more lose their catalogue row (their blobs are collected later).
+/// Fails (and changes nothing) when a row is no longer the hot row the group read.
 fn publish_group(db: &Connection, root: &Path, g: &Group) -> Result<usize> {
-    let mut id = g.id.clone();
-    let mut gain = 1f32;
+    let id = g.id.clone();
+    let gain = 1f32;
     let mut obsolete: Vec<String> = g.rows.iter().filter_map(|(_, _, o)| o.clone()).collect();
-    let catalogue = |id: &str| -> Result<()> {
-        store::ensure_blob(root, &g.pack, &g.key, &g.bytes)?;
-        db.prepare_cached("INSERT OR IGNORE INTO audio_objects VALUES(?1,?2,?3,?4,?5,?6,?7)")?
-            .execute(params![id, g.rate, g.channels, g.frames, g.codec, g.pack, g.stored_sha])?;
-        // Since 8 Dec capture writes its hot objects in the kept form (`audio::encode_hot`): a group that is exactly one
-        // such object encodes to the same bytes and ID. The object is re-pointed to its month pack (the blob just
-        // ensured there) and its hot blob queued for collection, instead of staying catalogued in the hot pack.
-        let moved = db
-            .prepare_cached("UPDATE audio_objects SET pack=?2 WHERE id=?1 AND pack=?3 AND stored_sha256=?4")?
-            .execute(params![id, g.pack, store::HOT, g.stored_sha])?;
-        if moved == 1 && g.pack != store::HOT {
-            store::queue_gc(db, store::HOT, &store::audio_key(id))?;
-        }
-        Ok(())
-    };
-    if let Some((old, old_quality, ratio)) = &g.equivalent {
-        if *old_quality >= g.quality {
-            id = old.clone();
-            gain = *ratio;
-        } else {
-            catalogue(&id)?;
-            db.prepare_cached("UPDATE blocks SET object_id=?2,gain=gain/?3 WHERE object_id=?1")?
-                .execute(params![old, id, ratio])?;
-            obsolete.push(old.clone());
-            db.prepare_cached("UPDATE audio_spans SET object_id=?2,quality=?3 WHERE object_id=?1")?
-                .execute(params![old, id, g.quality])?;
-        }
-    } else {
-        catalogue(&id)?;
+    store::ensure_blob(root, &g.pack, &g.key, &g.bytes)?;
+    db.prepare_cached("INSERT OR IGNORE INTO audio_objects VALUES(?1,?2,?3,?4,?5,?6,?7)")?
+        .execute(params![id, g.rate, g.channels, g.frames, g.codec, g.pack, g.stored_sha])?;
+    let moved = db
+        .prepare_cached("UPDATE audio_objects SET pack=?2 WHERE id=?1 AND pack=?3 AND stored_sha256=?4")?
+        .execute(params![id, g.pack, store::HOT, g.stored_sha])?;
+    if moved == 1 && g.pack != store::HOT {
+        store::queue_gc(db, store::HOT, &store::audio_key(&id))?;
     }
     for (row, offset, _) in &g.rows {
         let moved = db
@@ -457,10 +369,6 @@ fn publish_group(db: &Connection, root: &Path, g: &Group) -> Result<usize> {
     }
     db.prepare_cached("INSERT INTO audio_spans VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![g.source, g.start as i64, g.end as i64, id, g.quality, g.fingerprint])?;
-    if id != g.id {
-        // An equivalent existing signal was kept; the new blob is not referenced.
-        store::queue_gc(db, &g.pack, &g.key)?;
-    }
     obsolete.sort();
     obsolete.dedup();
     let mut reclaimed = 0;
@@ -480,7 +388,7 @@ fn publish_group(db: &Connection, root: &Path, g: &Group) -> Result<usize> {
     }
     Ok(reclaimed)
 }
-/// Non-speech of a voice source: mono Opus at the capture rate (48 kHz when Opus does not take it), fullband.
+/// Legacy constant kept for CLI compatibility; cold compaction never encodes lossy Opus.
 pub const VOICE_NON_SPEECH_BITRATE: i32 = 32_000;
 /// One cold encoding of a group: codec, catalogued geometry, bytes, decoded sample count.
 pub struct Cold {
@@ -490,75 +398,17 @@ pub struct Cold {
     pub bytes: Vec<u8>,
     pub samples: usize,
 }
-/// Channels a voice source's speech keeps: one when every frame's channels are equal (a mono microphone presented as
-/// stereo, the Shure MV7i), else up to two; more than two are mixed to one.
-pub fn cold_channels(pcm: &[f32], channels: u16) -> u16 {
-    let c = channels as usize;
-    if c == 2 && !pcm.chunks_exact(2).all(|f| f[0] == f[1]) { 2 } else { 1 }
+/// Under Toby's 15 Dec 22:18 lossless archive policy, native channel count is always preserved.
+pub fn cold_channels(_pcm: &[f32], channels: u16) -> u16 {
+    channels
 }
-/// The cold codec policy (13 Nov; "can you store a proper high quality audio? I never said to store low
-/// quality audio."). `pcm` is the group's native interleaved audio, `mono` its mono 16 kHz copy, `low` whether VAD
-/// covers it as non-speech.
-/// - Voice sources (microphones, the phone's mic, calls, Heimdall's voice): speech and unknown coverage as FLAC 16-bit at
-///   the capture rate, mono unless the channels differ (≤2); non-speech as mono Opus at the capture rate, 32 kb/s.
-/// - Other sources (apps, media): unchanged since 11 Oct, FLAC 16 kHz mono for speech, Opus 12 kb/s 16 kHz for the rest.
-/// - Values outside [-1, 1] are never clipped: they stay float (zstd) in the geometry the policy chose.
-pub fn encode_cold(pcm: &[f32], rate: u32, channels: u16, mono: &[f32], voice: bool, low: bool) -> Result<Cold> {
-    let original_rate = rate;
-    // The native frame count must use the native channel count: the binding below shadows `channels` with the cold
-    // copy's (review B1, 13 Nov: stereo app audio went cold at twice its length).
-    let native_frames = (pcm.len() / channels.max(1) as usize) as u64;
-    let (samples, rate, channels): (std::borrow::Cow<[f32]>, u32, u16) = if !voice {
-        (mono.into(), 16000, 1)
-    } else if low {
-        (audio::mono_at(pcm, rate, channels, audio::opus_rate(rate))?.into(), audio::opus_rate(rate), 1)
-    } else {
-        match cold_channels(pcm, channels) {
-            c if c == channels => (pcm.into(), rate, c),
-            1 if channels == 2 => (pcm.iter().step_by(2).copied().collect::<Vec<_>>().into(), rate, 1),
-            _ => (audio::mono_at(pcm, rate, channels, rate)?.into(), rate, 1),
-        }
-    };
-    // A resampled object holds the rounded-up length, so the last callback of a group (whose end the clip reader rounds
-    // up) always fits: 16 kHz objects of 48 kHz callbacks lost up to 0.3 s per 5 minutes in clips to "callback exceeds
-    // its audio object" (10 Nov), and 44.1 kHz voice non-speech stored at 48 kHz would have too (review, 13 Nov).
-    let samples = fit(samples, native_frames, original_rate, rate);
-    let n = samples.len();
-    if !samples.iter().all(|x| (-1.0..=1.0).contains(x)) {
-        return Ok(Cold { codec: "f32-zstd", rate, channels, bytes: zstd::bulk::compress(&audio::pcm_bytes(&samples), 19)?, samples: n });
-    }
-    Ok(match (voice, low) {
-        (false, true) => Cold { codec: "opus-har1", rate, channels, bytes: audio::encode_opus(&samples, 12_000)?, samples: n },
-        (true, true) => Cold { codec: audio::OPUS_NATIVE, rate, channels, bytes: audio::encode_opus_native(&samples, rate, VOICE_NON_SPEECH_BITRATE)?, samples: n },
-        (_, false) => Cold { codec: COLD_CODEC, rate, channels, bytes: audio::encode_flac_as(&samples, rate, channels)?, samples: n },
-    })
-}
-/// Pads a mono resampled copy of `frames` native frames to ceil(frames × out / native) with its last value.
-fn fit(samples: std::borrow::Cow<'_, [f32]>, frames: u64, native: u32, out: u32) -> std::borrow::Cow<'_, [f32]> {
-    let want = (frames * out as u64).div_ceil(native as u64) as usize;
-    if native == out || samples.len() >= want || samples.is_empty() {
-        return samples;
-    }
-    let mut v = samples.into_owned();
-    let last = *v.last().unwrap();
-    v.resize(want, last);
-    v.into()
-}
-/// Microphones (the Mac's and the phone's), calls and Heimdall's own voice; a source without a catalogue entry counts
-/// by its ID (`mic:…`).
-fn voice_source(db: &Connection, segment: i64, source: &str) -> Result<bool> {
-    let metadata: Option<String> = db
-        .prepare_cached("SELECT metadata_json FROM sources WHERE segment=?1 AND id=?2")?
-        .query_row(params![segment, source], |r| r.get(0))
-        .optional()?;
-    Ok(match metadata {
-        Some(m) => match crate::clip::describe_source(source, &m).0.as_str() {
-            "mic" | "call" | "heimdall" => true,
-            "audio" => source.starts_with("mic"),
-            _ => false,
-        },
-        None => source.starts_with("mic"),
-    })
+/// Lossless cold audio encoding (15 Dec 22:18 policy): preserves exact native sample rate,
+/// channel count, and float32 bit patterns across all sources and speech/non-speech age tiers
+/// using planar byte-shuffled zstd at level 3 (`f32-zstd-planar-v1`). Never resamples, downmixes,
+/// clips, quantizes to 16-bit FLAC, or encodes lossy Opus.
+pub fn encode_cold(pcm: &[f32], rate: u32, channels: u16, _mono: &[f32], _voice: bool, _low: bool) -> Result<Cold> {
+    let bytes = audio::encode_lossless_planar_bytes(rate, channels, pcm, 3)?;
+    Ok(Cold { codec: COLD_CODEC, rate, channels, bytes, samples: pcm.len() })
 }
 fn source_quality(db: &Connection, segment: i64, source: &str, rate: u32) -> Result<i64> {
     let metadata: Option<String> = db
@@ -569,36 +419,6 @@ fn source_quality(db: &Connection, segment: i64, source: &str, rate: u32) -> Res
         .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
         .is_some_and(|v| v["kind"].get("Process").is_some());
     Ok(if digital { 1_000_000 } else { 0 } + rate as i64)
-}
-fn signal_fingerprint(pcm: &[f32]) -> String {
-    let peak = pcm.iter().map(|x| x.abs()).fold(0f32, f32::max);
-    if peak == 0. {
-        return "zero".into();
-    }
-    let mut bytes = (pcm.len() as u64).to_le_bytes().to_vec();
-    for x in pcm.iter().step_by(16) {
-        bytes.push((x / peak * 63.).round() as i8 as u8);
-    }
-    hash(&bytes)
-}
-/// Conservative linear-equivalence gate. Distinct sources/utterances stay distinct.
-/// Gain stays in each reference; canonical source preference is direct digital then native rate.
-fn same_signal(a: &[f32], b: &[f32]) -> Option<f32> {
-    if a.len() != b.len() || a.len() < 8000 {
-        return None;
-    }
-    let aa = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
-    let bb = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
-    let ab = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>();
-    if aa < 1e-10 || bb < 1e-10 || ab / (aa * bb).sqrt() < 0.99999 {
-        return None;
-    }
-    let gain = (ab / bb) as f32;
-    if !(0.05..=20.).contains(&gain) {
-        return None;
-    }
-    let residual = a.iter().zip(b).map(|(x, y)| (x - y * gain).abs()).fold(0f32, f32::max);
-    (residual <= 1.0 / 16384.0 * gain.abs().max(1.)).then_some(gain)
 }
 // Test-only failpoints are enabled explicitly by the lab CLI.
 static CRASH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -733,13 +553,21 @@ fn compact_records_while(root: &Path, now: u64, more: &mut dyn FnMut() -> bool) 
     Ok(result)
 }
 pub fn compact_once(root: &Path, now: u64) -> Result<Receipt> {
-    compact_pass(root, now, &mut || true)
+    pass_at(root, now, now, &mut || true)
 }
 /// One compaction pass over the store: legacy migration (one session), collection and the
 /// hourly orphan sweep, up to `PASS_AUDIO_GROUPS` audio groups, `PASS_CHUNKS` chunks per kind,
 /// then cold payloads and screenshots. `more()` is asked before each step; once it returns
 /// false the pass ends after the step in progress.
 pub fn compact_pass(root: &Path, now: u64, more: &mut dyn FnMut() -> bool) -> Result<Receipt> {
+    // Don't chase the rolling 24-hour boundary on every busy poll. Conversion and
+    // packing share one cutoff, even if disk pressure changes between phases.
+    const MINUTE_NS: u64 = 60_000_000_000;
+    let audio_now = if store::routine_reclaim(root) { now } else { now - now % MINUTE_NS };
+    pass_at(root, now, audio_now, more)
+}
+
+fn pass_at(root: &Path, now: u64, audio_now: u64, more: &mut dyn FnMut() -> bool) -> Result<Receipt> {
     let mut result = Receipt::default();
     if !more() {
         return Ok(result);
@@ -789,7 +617,7 @@ pub fn compact_pass(root: &Path, now: u64, more: &mut dyn FnMut() -> bool) -> Re
         }
     }
     let mut groups = budget(PASS_AUDIO_GROUPS);
-    match compact_audio_while(root, now, &mut || groups() && more()) {
+    match compact_audio_while(root, audio_now, &mut || groups() && more()) {
         Ok(r) => result.add(r),
         Err(e) => result.errors.push(format!("audio: {e:#}")),
     }
@@ -808,7 +636,8 @@ pub fn compact_pass(root: &Path, now: u64, more: &mut dyn FnMut() -> bool) -> Re
             return Ok(result);
         }
         let mut chunks = budget(PASS_CHUNKS);
-        match compact_metadata_while(root, now, audio, &mut || chunks() && more()) {
+        let metadata_now = if audio { audio_now } else { now };
+        match compact_metadata_while(root, metadata_now, audio, &mut || chunks() && more()) {
             Ok(n) => result.chunks += n,
             Err(e) => result.errors.push(format!("{} chunks: {e:#}", if audio { "timeline" } else { "evidence" })),
         }
@@ -832,7 +661,54 @@ fn maintenance_allowed()->bool {
 /// Recheck AC + idle at every cancellation boundary, including before decoding
 /// and committing a recording projection. The audio gate remains separate.
 pub fn backfill_chunks_while(root:&Path,more:&mut impl FnMut()->bool,maintenance:&mut impl FnMut()->bool)->Result<usize> {
-    crate::timeline::backfill(root,&mut || more() && maintenance())
+    Ok(backfill_chunks_progress(root,more,maintenance)?.count)
+}
+/// `backfill_chunks_while`, saying whether work remains (`timeline::Progress::backlog`).
+pub fn backfill_chunks_progress(root:&Path,more:&mut impl FnMut()->bool,maintenance:&mut impl FnMut()->bool)->Result<crate::timeline::Progress> {
+    crate::timeline::backfill_progress(root,&mut || more() && maintenance())
+}
+/// A pass's index catch-up (at most 256 rows): only while the pass may go on and `index_gate` allows it, asked before
+/// it starts and again before every row with the AC + idle check. Closed, nothing is read and no backlog is reported,
+/// so the pass waits its normal interval.
+pub(crate) fn index_catch_up(
+    more: &mut dyn FnMut() -> bool,
+    index_gate: &mut dyn FnMut() -> bool,
+    maintenance: &mut dyn FnMut() -> bool,
+    backfill: &mut dyn FnMut(&mut dyn FnMut() -> bool, &mut dyn FnMut() -> bool) -> Result<crate::timeline::Progress>,
+) -> crate::timeline::Progress {
+    if !more() || !index_gate() {
+        return Default::default();
+    }
+    let mut remaining = 256usize;
+    let mut rows = || {
+        if remaining == 0 || !more() {
+            return false;
+        }
+        remaining -= 1;
+        true
+    };
+    let mut allowed = || maintenance() && index_gate();
+    match backfill(&mut rows, &mut allowed) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("timeline backfill delayed: {e:#}");
+            Default::default()
+        }
+    }
+}
+/// The wait after a pass: back to back (250 ms) only while compaction worked or the index catch-up has a backlog. A
+/// catch-up that only reached the live session's tail waits the normal interval (bug note 2026-12-13T04-05-43: the
+/// pass re-ran every 250 ms to chase rows the live writer had already projected, 85-90% of a core all night).
+pub(crate) fn pass_delay(open: bool, worked: bool, backlog: bool, errors: bool, wait: Duration) -> Duration {
+    if !open {
+        wait
+    } else if worked || backlog {
+        Duration::from_millis(250)
+    } else if errors {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(300)
+    }
 }
 /// How often a running pass re-asks the caller's gate between steps.
 pub const GATE_RECHECK: Duration = Duration::from_secs(1);
@@ -895,10 +771,29 @@ impl Compactor {
     pub fn start_gated(root: PathBuf, gate: impl FnMut() -> bool + Send + 'static) -> Result<Self> {
         Self::start_with(root, gate, GATE_RECHECK, GATE_WAIT)
     }
+    /// `start_gated` with the index catch-up (the timeline backfill) behind `index_gate` as well (the app: Toby's
+    /// confirmed sleep, `embeddings::background_index_allowed`). Compaction and video tiering never ask it.
+    pub fn start_gated_indexing(
+        root: PathBuf,
+        gate: impl FnMut() -> bool + Send + 'static,
+        index_gate: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_index(root, gate, index_gate, GATE_RECHECK, GATE_WAIT)
+    }
     #[doc(hidden)]
     pub fn start_with(
         root: PathBuf,
+        gate: impl FnMut() -> bool + Send + 'static,
+        recheck: Duration,
+        wait: Duration,
+    ) -> Result<Self> {
+        Self::start_with_index(root, gate, || true, recheck, wait)
+    }
+    #[doc(hidden)]
+    pub fn start_with_index(
+        root: PathBuf,
         mut gate: impl FnMut() -> bool + Send + 'static,
+        mut index_gate: impl FnMut() -> bool + Send + 'static,
         recheck: Duration,
         wait: Duration,
     ) -> Result<Self> {
@@ -944,14 +839,9 @@ impl Compactor {
                         match compact_pass(&root, wall_ns(), &mut more) {
                             Ok(r) => {
                                 // Cold audio keeps its existing admission/priority. Index catch-up
-                                // additionally requires idle AC; emergency audio admission cannot open it.
-                                let mut remaining=256usize;
-                                let indexed=if more() {
-                                    match backfill_chunks_while(&root,&mut || {
-                                        if remaining==0 || !more() {return false;}
-                                        remaining-=1; true
-                                    }, &mut maintenance_allowed) {Ok(n)=>n,Err(e)=>{eprintln!("timeline backfill delayed: {e:#}");0}}
-                                } else {0};
+                                // additionally requires idle AC and its own gate; emergency audio admission cannot open it.
+                                let index=index_catch_up(&mut more, &mut index_gate, &mut maintenance_allowed,
+                                    &mut |rows: &mut dyn FnMut() -> bool, allowed: &mut dyn FnMut() -> bool| backfill_chunks_progress(&root, &mut || rows(), &mut || allowed()));
                                 let stopped = *state.0.lock().unwrap() || preempt.load(Ordering::Acquire);
                                 let (status, line) = outcome(&r.errors, stopped);
                                 *reported.lock().unwrap() = status;
@@ -959,15 +849,7 @@ impl Compactor {
                                     eprintln!("{line}");
                                     last_error = Some(std::time::Instant::now());
                                 }
-                                if !open {
-                                    wait
-                                } else if r.worked() || indexed>0 {
-                                    Duration::from_millis(250)
-                                } else if !r.errors.is_empty() {
-                                    Duration::from_secs(60)
-                                } else {
-                                    Duration::from_secs(300)
-                                }
+                                pass_delay(open, r.worked(), index.backlog, !r.errors.is_empty(), wait)
                             }
                             Err(e) => {
                                 let stopped = *state.0.lock().unwrap() || preempt.load(Ordering::Acquire);
@@ -1086,5 +968,57 @@ mod outcome_tests {
         let (status, line) = super::outcome(&e(&["database disk image is malformed"]), true);
         assert_eq!(status.as_deref(), Some("Archive compaction delayed"));
         assert!(line.unwrap().contains("malformed"));
+    }
+}
+
+#[cfg(test)]
+mod index_gate_tests {
+    use crate::timeline::Progress;
+    /// The app's sleep gate holds the timeline catch-up alone: closed, the backfill never runs; opened, it runs and
+    /// re-asks the gate with every row's AC + idle check, stopping when it closes. Compaction never asks it.
+    #[test]
+    fn the_index_catch_up_waits_for_its_own_gate() {
+        let backlog = Progress { count: 3, backlog: true };
+        let mut ran = 0;
+        let p = super::index_catch_up(&mut || true, &mut || false, &mut || true, &mut |_, _| { ran += 1; Ok(backlog) });
+        assert_eq!((ran, p), (0, Progress::default()), "closed: nothing read, no backlog");
+        let p = super::index_catch_up(&mut || false, &mut || true, &mut || true, &mut |_, _| { ran += 1; Ok(backlog) });
+        assert_eq!((ran, p), (0, Progress::default()), "the pass is stopping");
+        let mut open = 3;
+        let mut rows = 0;
+        let p = super::index_catch_up(&mut || true, &mut || { open -= 1; open >= 0 }, &mut || true, &mut |row, allowed| {
+            while row() && allowed() { rows += 1; }
+            Ok(Progress { count: rows, backlog: true })
+        });
+        assert_eq!(rows, 2, "the gate closed between rows");
+        assert_eq!(p, Progress { count: 2, backlog: true });
+        let p = super::index_catch_up(&mut || true, &mut || true, &mut || true, &mut |_, _| Err(anyhow::anyhow!("busy")));
+        assert_eq!(p, Progress::default());
+    }
+    #[test]
+    fn the_row_budget_still_holds() {
+        let mut rows = 0;
+        super::index_catch_up(&mut || true, &mut || true, &mut || true, &mut |row, allowed| {
+            while row() && allowed() { rows += 1; }
+            Ok(Progress::default())
+        });
+        assert_eq!(rows, 256);
+    }
+}
+
+#[cfg(test)]
+mod pass_delay_tests {
+    use std::time::Duration;
+    /// Bug note 2026-12-13T04-05-43: a pass whose index catch-up only reached the live session's tail (work done, no
+    /// backlog) waits the normal five minutes; a real backlog or compaction work still runs back to back.
+    #[test]
+    fn only_a_backlog_or_compaction_work_runs_the_next_pass_at_once() {
+        let wait = Duration::from_secs(30);
+        let d = super::pass_delay;
+        assert_eq!(d(true, false, false, false, wait), Duration::from_secs(300), "live tail caught up");
+        assert_eq!(d(true, false, true, false, wait), Duration::from_millis(250), "backlog");
+        assert_eq!(d(true, true, false, false, wait), Duration::from_millis(250), "compaction worked");
+        assert_eq!(d(true, false, false, true, wait), Duration::from_secs(60), "errors");
+        assert_eq!(d(false, true, true, false, wait), wait, "gate closed");
     }
 }

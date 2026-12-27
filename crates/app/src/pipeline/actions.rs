@@ -36,21 +36,25 @@ impl Pipeline {
                 }
             }
         }
-        if let ui::UiAction::AgentWindow(ui::AgentWindowAction::Send { text, .. }) = &a {
-            if self.suggest_feedback(text) {
-                return Ok(());
-            }
-        }
         match a {
             // Setup's own actions (setup_wizard.rs).
             a @ (ui::UiAction::SetupOpened | ui::UiAction::ChooseHome(_) | ui::UiAction::ConfirmHomeMove | ui::UiAction::KeepHome
-                | ui::UiAction::SetupDone | ui::UiAction::SetupAt(_) | ui::UiAction::ConnectT3 | ui::UiAction::WriteHarnessMcp(_) | ui::UiAction::InstallT3 | ui::UiAction::InstallVella | ui::UiAction::InstallArsenal
+                | ui::UiAction::SetupDone | ui::UiAction::SetupAt(_) | ui::UiAction::ConnectT3 | ui::UiAction::WriteHarnessMcp(_) | ui::UiAction::SetupT3Help(..) | ui::UiAction::SetupT3Retry | ui::UiAction::SetupT3Login(_) | ui::UiAction::InstallT3 | ui::UiAction::InstallVella | ui::UiAction::InstallArsenal
                 | ui::UiAction::SetHarnessAutonomy(_)) => {
                 for update in crate::setup_wizard::action(self, a) { self.ui(update); }
                 return Ok(());
             }
+            // The island's word that promised files never landed, for a drop with no place held (drop_reserve.rs): nothing
+            // to send.
+            ui::UiAction::Dropped(d) if d.items.is_empty() => return Ok(()),
             // Loki's private mode (pipeline/loki.rs): a drop goes to Loki as his typed message; drawing mode's Send is
-            // refused (Loki takes words only, and Heimdall's next wake must not carry it).
+            // refused (Loki takes words only, and Heimdall's next wake must not carry it). Promised files hold no place
+            // for him: they go to him when they land, and those already landed go now.
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::DropPromised { at_ms } if self.loki().is_some_and(|l| l.private()) => {
+                if let Some(d) = crate::drop_reserve::promises().release(at_ms).filter(|d| !d.items.is_empty()) { self.loki_drop(None, d); }
+                return Ok(());
+            }
             #[cfg(not(feature = "public"))]
             ui::UiAction::DrawingSent(_) if self.loki().is_some_and(|l| l.private()) => { self.loki_refuse_drawing(); return Ok(()); }
             #[cfg(not(feature = "public"))]
@@ -85,16 +89,20 @@ impl Pipeline {
                 return Ok(());
             }
             // A drop onto the notch: held for his words, or alone after a few seconds (drops.rs).
-            // Invites on the notch go to the friends bridge. An image's QR code is read on its own thread, so the live loop
-            // never waits for it; what is left of the drop comes back as a completion on this thread and takes the same
-            // `dropped` path as any other drop.
-            ui::UiAction::Dropped(d) => {
-                let back = self.internal.0.clone();
-                let forward = move |rest: ui::drop::Dropped| {
-                    let _ = back.send(super::resilience::Internal::Inference(Box::new(move |p: &mut Pipeline| p.dropped(rest))));
-                };
-                let Some(d) = crate::friends::intake(d, forward) else { return Ok(()) };
-                return self.dropped(d);
+            ui::UiAction::Dropped(d) => return self.dropped(d),
+            // Files only promised (Photos, Mail): their place is held from the drop, and they are screened and described
+            // on their own thread when they land (drop_reserve.rs).
+            ui::UiAction::DropPromised { at_ms } => return self.reserve_promised(at_ms),
+            // Their files, when main.rs's callback did not take them on the main thread first (it always does in the
+            // app): the same table decides, and they never become a drop of their own unless no place was ever held.
+            ui::UiAction::PromisedFiles(d) => {
+                use crate::drop_reserve::{self as r, Fulfil};
+                match r::promises().fulfil(&d) {
+                    Fulfil::Taken => {}
+                    Fulfil::Late => r::notice(self.ui, r::TOO_LATE),
+                    Fulfil::Ordinary => return self.handle_action(ui::UiAction::Dropped(d)),
+                }
+                return Ok(());
             }
             // The open pull-down's composer sent with a drop attached: his typed words and the drop as one message
             // (drops.rs), the same delivery as a notch drop's, so Pi and the relay take it alike.
@@ -122,6 +130,12 @@ impl Pipeline {
                     // The mode ended meanwhile: the words go to Heimdall as typed.
                     _ => if let Some(runtime) = self.agent.as_ref() { runtime.window_action(ui::AgentWindowAction::Send { text, steer: false })?; },
                 }
+            }
+            ui::UiAction::NotchOpened(id) => {
+                if let Some(at) = id.as_deref().and_then(crate::chat_read::visible_time) {
+                    crate::remote::mark_chat_read(at, "mac_notch");
+                }
+                return Ok(());
             }
             // ---- Night 1022 [notch]: a turn pulled out of the notch becomes floating document islands
             // (`islands::nudge::pull_out_turn`: its reply and its notes, 23 Oct, in the islands folder's docs/, viewer
@@ -163,7 +177,7 @@ impl Pipeline {
                 // Missing weights never start it (Splash would download them): the tile says so instead.
                 if unchanged { self.sync_engine(true); }
             }
-            // The user's own words (the island's "Switch to the local model?" Yes, the `settings` tool): the agent on that
+            // Toby's own words (the island's "Switch to the local model?" Yes, the `settings` tool): the agent on that
             // engine model; a precision not on this Mac downloads first, then is selected (pipeline/engine_models.rs).
             ui::UiAction::SelectEngineModel(id) => self.select_engine_model(id)?,
             // The Engine section's quick-pick: that precision loads; the agent keeps its model.
@@ -235,7 +249,7 @@ impl Pipeline {
             ui::UiAction::CancelEngineDownload { id } => self.cancel_engine_download(&id),
             ui::UiAction::DeleteEngineModel { id, quant } => self.delete_engine_model(id, quant)?,
             // Add Provider's and Setup's "Claude Code subscription": the relay is added as a provider, its row joins Agent ▸
-            // Model; the agent keeps its model until the user picks the relay there (30 Oct 01:15).
+            // Model; the agent keeps its model until Toby picks the relay there (30 Oct 01:15).
             // An agent with nothing chosen (Setup's Claude Code tile on a blank start) becomes the relay at once.
             ui::UiAction::ClaudeViaT3 => {
                 let adopt = !self.settings.agent_model.is_chosen() && !self.settings.agent_relay;
@@ -291,6 +305,18 @@ impl Pipeline {
                 // His next line is said in it (`Loki::voice`), no restart.
                 self.loki_configure();
             }
+            ui::UiAction::SetupT3Pick { account, model, background } => {
+                if !crate::edition::PUBLIC || !crate::edition::RELAY_ONLY ||
+                    !self.tools.relay_catalog.setup_routes().iter().any(|(a,m,_)| a == &account && m == &model) { return Ok(()); }
+                let pick = if background {
+                    ui::UiAction::SetBackgroundModel { provider: format!("t3:{account}"), id: model }
+                } else {
+                    ui::UiAction::SelectRelayRoute { account, model: Some(model) }
+                };
+                self.action(pick)?;
+                crate::setup_wizard::note_relay(self);
+                self.ui(ui::UiUpdate::T3Setup(crate::setup_wizard::current_t3(ui::T3Install::Idle)));
+            }
             ui::UiAction::SelectRelayModel(model) => {
                 if self.settings.agent_relay && self.settings.agent_relay_model.as_deref() == Some(model.as_str()) { return Ok(()); }
                 let mut next = self.settings.clone();
@@ -318,6 +344,15 @@ impl Pipeline {
             // Stay on the replacement after a failure (`emergency_recovery`): account and model in one change, so the relay
             // restarts once and `Emergency::choose` finds what it already runs (no move).
             ui::UiAction::SelectRelayRoute { model, account } => {
+                if crate::edition::RELAY_ONLY && model.as_ref().is_some_and(|id|
+                    !self.tools.emergency.is_incumbent(&account, id) &&
+                    (!self.tools.relay_catalog.offers(&account, id)
+                    || !crate::background_call::t3::selectable(&account, agent::now_ms()))) {
+                    self.tools.agent_notice("That relay is no longer available.".into());
+                    self.publish_settings();
+                    self.tools.refresh_relay_catalog();
+                    return Ok(());
+                }
                 let mut next = self.settings.clone();
                 next.agent_relay = true;
                 next.agent_relay_account = Some(account);
@@ -337,7 +372,7 @@ impl Pipeline {
                 let mut next = self.settings.clone();
                 next.agent_model = agent::provider::AgentModel::Api { provider, id };
                 next.agent_relay = false;
-                crate::background_model::follow_agent(&mut next); // Morgan item 6: no background model yet takes it
+                crate::background_model::follow_agent(&mut next); // Foster item 6: no background model yet takes it
                 self.apply_menu_settings(next)?;
             }
             ui::UiAction::SetApiModelAdded { provider, id, on } => {
@@ -415,6 +450,23 @@ impl Pipeline {
                 next.background_efforts = efforts;
                 self.apply_menu_settings(next)?;
             }
+            // Agent and Model ▸ a T3 model's thinking level: persisted and wired through the T3 relay (empty: T3's default).
+            ui::UiAction::SetAgentRelayEffort { provider, id, level } => {
+                let Some(instance) = ui::t3_instance(&provider) else { return Ok(()) };
+                let id_ok = id.len() <= 256 && !id.trim().is_empty();
+                let level_ok = level.len() <= 64 && level.chars().all(|c| c.is_ascii_graphic());
+                if !id_ok || !level_ok || !self.tools.relay_catalog.offers(instance, &id) { return Ok(()); }
+                let pick = crate::background_model::BackgroundEffort {
+                    provider: format!("{}{instance}", ui::T3_PROVIDER_PREFIX),
+                    id,
+                    level,
+                };
+                let efforts = crate::background_model::with_effort(&self.settings.agent_relay_efforts, &pick);
+                if efforts == self.settings.agent_relay_efforts { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.agent_relay_efforts = efforts;
+                self.apply_menu_settings(next)?;
+            }
             // Background Tasks ▸ a task's own Model: that task's calls run on it from its next pass; an empty provider puts
             // the task back on Background Tasks ▸ Model. A model the menu would not offer is refused.
             ui::UiAction::SetTaskModel { task, provider, id } => {
@@ -431,7 +483,7 @@ impl Pipeline {
                 next.task_models = models;
                 self.apply_menu_settings(next)?;
             }
-            // The background fallback's paid step (the Anthropic API key): the user's money, off by default; the `settings`
+            // The background fallback's paid step (the Anthropic API key): Toby's money, off by default; the `settings`
             // tool sends it.
             ui::UiAction::SetBackgroundFallbackPaid(on) => {
                 if self.settings.background_fallback_paid == on { return Ok(()); }
@@ -455,7 +507,7 @@ impl Pipeline {
                 next.background_all_off = !on;
                 self.apply_menu_settings(next)?;
             }
-            // Agent ▸ Allowed Accounts, or the user's words through the settings tool (30 Nov 10:05).
+            // Agent ▸ Allowed Accounts, or Toby's words through the settings tool (30 Nov 10:05).
             ui::UiAction::SetAllowedAccounts(list) => {
                 let mut list: Vec<String> = list.iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
                 list.dedup();
@@ -465,7 +517,7 @@ impl Pipeline {
                 self.apply_menu_settings(next)?;
             }
             // ---- end night1130 accounts-routing ----
-            // ---- custom1204 allow ---- The user's intent: pasting a custom endpoint IS the choice to use it;
+            // ---- custom1204 allow ---- Toby's intent, 4 Dec 22:11: pasting a custom endpoint IS the choice to use it;
             // its account joins the list, so the model he then picks runs there instead of moving to Haiku.
             ui::UiAction::AllowAccount { instance, why } => {
                 let Some(list) = agent::accounts::with_allowed(&self.settings.allowed_accounts, &instance) else { return Ok(()) };
@@ -534,7 +586,7 @@ impl Pipeline {
                 if !next.api_models.iter().any(|m| m.key() == model.key()) { next.api_models.push(model.clone()); }
                 if adopt {
                     next.agent_model = agent::provider::AgentModel::Api { provider: model.provider.clone(), id: model.id.clone() };
-                    // Morgan item 6 (3 Dec): Setup's API choice runs the background jobs too, not "No model".
+                    // Foster item 6 (3 Dec): Setup's API choice runs the background jobs too, not "No model".
                     crate::background_model::follow_agent(&mut next);
                 }
                 if next.api_models == self.settings.api_models && next.agent_model == self.settings.agent_model && next.background_model == self.settings.background_model { return Ok(()); }
@@ -593,6 +645,7 @@ impl Pipeline {
                 // Tests never reach the speaker or load a voice.
                 #[cfg(not(test))]
                 if matches!(action, ui::speech_voice::SpeechVoiceAction::SetLocal(_) | ui::speech_voice::SpeechVoiceAction::SetPreset(_)
+                    | ui::speech_voice::SpeechVoiceAction::SetPokkaVoice { .. }
                     | ui::speech_voice::SpeechVoiceAction::SetElevenLabsVoice { .. } | ui::speech_voice::SpeechVoiceAction::SetOwnVoice { .. }
                     | ui::speech_voice::SpeechVoiceAction::SetApi(true)) && !self.replay && !crate::remote_settings::from_phone() {
                     self.tools.preview_voice();
@@ -616,7 +669,7 @@ impl Pipeline {
                 if !self.replay && !cfg!(test) { crate::custom_opencode::connect_in_background(provider, url, key, self.tools.mcp_actions.menu.lock().unwrap().clone()); }
                 return Ok(());
             }
-            // [providers] An OpenAI-compatible server or the user's own local engine.
+            // [providers] An OpenAI-compatible server or Toby's own local engine.
             ui::UiAction::ConnectProviderEndpoint { provider, url, key } => {
                 self.tools.api.connect_endpoint(provider, url, key);
                 return Ok(());
@@ -631,9 +684,17 @@ impl Pipeline {
                 // The menu opened: which engine precisions are on this Mac now; old reasons on their rows go.
                 self.engine_menu_opened();
                 #[cfg(not(test))]
+                if !self.replay { crate::engine_picker::live().refresh_async(self.data.clone(), self.ui); }
+                #[cfg(not(test))]
                 if !self.replay { if crate::api_providers::starts_providers() { self.tools.api.refresh(false); } self.tools.emergency.refresh_relay_models(); self.tools.refresh_relay_catalog(); } // ---- t3native ---- no catalog fetch in Heimdall T3 (F21)
                 // The menu opened: "Bug Notes (N)" counts the inbox as it is now (the night round may have cleared it).
                 if self.bugs.refresh() { self.ui(ui::UiUpdate::BugNotes(self.bugs.listed.clone())); }
+                return Ok(());
+            }
+            ui::UiAction::RefreshHarnessModels { provider } => {
+                #[cfg(not(test))]
+                if !self.replay { self.tools.refresh_harness_models(&provider); }
+                let _ = provider;
                 return Ok(());
             }
             ui::UiAction::SetDryRun(_) => {
@@ -674,7 +735,7 @@ impl Pipeline {
             ui::UiAction::SetWakeSound(b) => {
                 let mut next = self.settings.clone(); next.wake_sound = b; self.apply_menu_settings(next)?;
             }
-            // The user's live labels for the decider (hotkeys.rs): not settings, so nothing to save.
+            // Toby's live labels for the decider (hotkeys.rs): not settings, so nothing to save.
             ui::UiAction::ForceWake => return self.force_wake(),
             ui::UiAction::ForceSuggest => return self.force_suggest(),
             ui::UiAction::StopSpeaking => return self.stop_press(),
@@ -694,28 +755,12 @@ impl Pipeline {
             ui::UiAction::SelectCamera(id) => {
                 let mut next = self.settings.clone(); next.camera_device = id; self.apply_menu_settings(next)?;
             }
-            // ---- hands (n1122/gestures) ----
-            ui::UiAction::SetHandBar(b) => {
-                let mut next = self.settings.clone(); next.hand_bar = b; self.apply_menu_settings(next)?;
-            }
-            ui::UiAction::SetHandBarActions(b) => {
-                // Re-review R1: used here, where it takes effect, so a line of his since the tool planned still counts.
-                #[cfg(feature = "t3native")]
-                {
-                    let mut ask = self.tools.hand_ask.lock().unwrap();
-                    if !b {
-                        ask.take_back();
-                    } else if !self.settings.hand_bar_actions {
-                        ask.take(capture::host_now_ns()).map_err(|why| anyhow::anyhow!("hand actions stay watch-only: {why}"))?;
-                    }
-                }
-                let mut next = self.settings.clone(); next.hand_bar_actions = b; self.apply_menu_settings(next)?;
-            }
-            // ---- end hands ----
+            // Ignore stale events from pre-retirement menus without changing saved preferences.
+            ui::UiAction::SetHandBar(_) | ui::UiAction::SetHandBarActions(_) => {}
             ui::UiAction::SetShowGaze(b) => {
                 let mut next = self.settings.clone(); next.show_gaze = b; self.apply_menu_settings(next)?;
             }
-            // Camera ▸ Eye Tracking: kept; the live loop's camera tick starts or stops gaze on the
+            // Camera ▸ Eye Tracking (Toby, 22 Nov 19:41): kept; the live loop's camera tick starts or stops gaze on the
             // running camera at once.
             ui::UiAction::SetEyeTracking(b) => {
                 let mut next = self.settings.clone(); next.eye_tracking = b; self.apply_menu_settings(next)?;
@@ -726,7 +771,7 @@ impl Pipeline {
             }
             ui::UiAction::SetComputerControl(b) => {
                 let mut next = self.settings.clone(); next.computer_control = b;
-                // Review 19 Nov (S2): an off is the user's unless the agent's settings tool sent it; any on clears the mark.
+                // Review 19 Nov (S2): an off is Toby's unless the agent's settings tool sent it; any on clears the mark.
                 let by_agent = crate::settings_tool::take_agent_control();
                 next.computer_control_off_by_user = !b && !by_agent;
                 self.apply_menu_settings(next)?;
@@ -807,15 +852,6 @@ impl Pipeline {
                     return Err(e);
                 }
             }
-            // A partial pick on a suggester card is kept by the island until the card is complete: nothing to do here.
-            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Pick { request_id, .. })
-                if request_id.starts_with(crate::suggester::CARD_PREFIX) => {}
-            // The suggester's card (suggest.rs): a pick wakes the agent with the handoff; "Not now" only paces.
-            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. })
-                if request_id.starts_with(crate::suggester::CARD_PREFIX) =>
-            {
-                self.suggest_answer(&request_id, &answers)?;
-            }
             // A voice card's name field: each keystroke is a pick the island keeps until Return; nothing to do here.
             ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Pick { request_id, .. })
                 if request_id.starts_with(crate::voice_namer::CARD_PREFIX) || request_id.starts_with(crate::voice_suggest::CARD_PREFIX) => {}
@@ -892,7 +928,7 @@ impl Pipeline {
             {
                 self.emergency_local_answer(&request_id, crate::emergency_local::NO)?;
             }
-            // The main model answers again after the local stand-in: Yes picks it, as the user's own pick in the menu would.
+            // The main model answers again after the local stand-in: Yes picks it, as Toby's own pick in the menu would.
             ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. })
                 if request_id.starts_with(crate::emergency_local::BACK_PREFIX) =>
             {
@@ -901,10 +937,10 @@ impl Pipeline {
                 if crate::emergency_local::open_back(&request_id) {
                     match crate::emergency_local::take_back(&request_id, &choice) {
                         Some(back) => {
-                            eprintln!("emergency: User chose to go back to {}", back.id);
+                            eprintln!("emergency: user chose to go back to {}", back.id);
                             return self.action(ui::UiAction::SelectApiModel { provider: back.provider, id: back.id });
                         }
-                        None => { eprintln!("emergency: User stays on the local model"); self.tools.emergency.keep_local(); }
+                        None => { eprintln!("emergency: user stays on the local model"); self.tools.emergency.keep_local(); }
                     }
                 }
                 return Ok(());
@@ -934,10 +970,118 @@ impl Pipeline {
             ui::UiAction::SetLaunchAtLogin(b) => {
                 let mut next = self.settings.clone(); next.launch_at_login = b; self.apply_menu_settings(next)?;
             }
+            // Engine packages v1: manifest refresh, off-main switching, folder reveal, and local author docs.
+            // The rescan hashes package files: off the pipeline thread, the new rows pushed when it lands.
+            ui::UiAction::ChooseStockSpeaker { option, pin, speaker } => {
+                if self.replay { return Ok(()); }
+                let result = heimdall_engines::choose_stock_speaker(&option, &pin, &speaker);
+                let mut state = crate::engine_picker::live().ui_state(&self.data);
+                if result.is_err() {
+                    if let Some(row) = state.capabilities.iter_mut().find(|r| r.capability == "speech") {
+                        row.error = Some("Could not save this speaker. Refresh the pack.".into());
+                    }
+                }
+                self.ui(ui::UiUpdate::EnginePackages(state));
+                return Ok(());
+            }
+            ui::UiAction::RefreshEngines => {
+                if self.replay { return Ok(()); }
+                crate::engine_picker::live().refresh_async(self.data.clone(), self.ui);
+                return Ok(());
+            }
+            ui::UiAction::SelectEngine { capability, option, local, approve_custom, pin } => {
+                if self.replay { return Ok(()); }
+                if let Some(cap) = heimdall_engines::Capability::from_key(&capability) {
+                    crate::engine_picker::live().select_async(cap, option, local, approve_custom, pin, self.data.clone(), self.ui);
+                } else {
+                    self.ui(ui::UiUpdate::EnginePackages(crate::engine_picker::live().ui_state(&self.data)));
+                }
+                return Ok(());
+            }
+            // The host settled a selection (Mac, phone, put-back or start): the decider follows it now, no restart.
+            ui::UiAction::EngineSettled { capability } => {
+                if capability == heimdall_engines::Capability::Decider.key() {
+                    self.decider_engine_changed();
+                }
+                return Ok(());
+            }
+            ui::UiAction::OpenEnginesFolder => {
+                let dir = crate::engine_picker::ensure_engines_dir(&self.data)?;
+                #[cfg(not(test))]
+                std::process::Command::new("/usr/bin/open").arg(dir).spawn()?;
+                #[cfg(test)]
+                let _ = dir;
+                return Ok(());
+            }
+            ui::UiAction::OpenEngineDoc(capability) => {
+                match crate::engine_picker::resolve_or_materialize_doc(&self.data, capability.as_deref()) {
+                    Ok(path) => {
+                        #[cfg(not(test))]
+                        std::process::Command::new("/usr/bin/open").arg(path).spawn()?;
+                        #[cfg(test)]
+                        let _ = path;
+                    }
+                    Err(e) => self.note_line(&format!("Engine docs unavailable: {e:#}")),
+                }
+                return Ok(());
+            }
             _ => {}
         }
         self.runtime_settings_ui();
         self.save_or_note();
+        Ok(())
+    }
+}
+
+// ---- drop reservations (drop_reserve.rs): a drop's place held from its moment while its contents are made ready ----
+impl Pipeline {
+    /// Files promised at `at_ms` (main.rs promised them in `drop_reserve::promises`): their place is held now; they are
+    /// described when they land, by `PROMISE_LIMIT` (less `MARGIN`). Nothing promised there (released, or
+    /// forgotten): nothing to hold, and files that land take the ordinary path.
+    fn reserve_promised(&mut self, at_ms: u64) -> Result<()> {
+        use crate::drop_reserve as r;
+        let Some(files) = r::promises().attach(at_ms) else { return Ok(()) };
+        let by = std::time::Instant::now() + r::PROMISE_LIMIT - r::MARGIN;
+        let work = move || r::await_promised(files, at_ms, by, r::promises(), crate::drops::describe);
+        self.hold_reserved(at_ms, r::not_arrived(), r::PROMISE_LIMIT, serde_json::json!({"label": "files", "kind": "file", "items": 0, "reserved": "promised"}), work)
+    }
+
+    /// Holds a drop's place in `DropHold` at its island moment until `limit` from now, with `quick` (never an
+    /// unscreened image or an invite) should its message not come, and runs `work` on its own thread to write it. Once
+    /// written the live loop looks at once (`drop_tick`): a final waiting on it goes. A failure is said on the island.
+    fn hold_reserved(&mut self, at_ms: u64, quick: crate::drops::Message, limit: std::time::Duration, facts: serde_json::Value, work: impl FnOnce() -> crate::drop_reserve::Outcome + Send + 'static) -> Result<()> {
+        use crate::drop_reserve::Outcome;
+        let now = std::time::Instant::now();
+        let wall_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64);
+        let at = super::drops::drop_instant(at_ms, wall_ms, now);
+        let speaking = self.drops.is_open(at);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (back, ui) = (self.internal.0.clone(), self.ui);
+        let spawned = std::thread::Builder::new().name("notch-drop-reserve".into()).spawn(move || {
+            let outcome = work();
+            let failed = match &outcome { Outcome::Failed { notice, .. } => Some(*notice), Outcome::Ready(_) => None };
+            if let Some(text) = failed { crate::drop_reserve::notice(ui, text); }
+            let m = outcome.message();
+            let ready = serde_json::json!({"lines": m.lines.len(), "images": m.images.len(), "failed": failed});
+            let _ = tx.send(match outcome { Outcome::Ready(m) | Outcome::Failed { message: m, .. } => m });
+            let _ = back.send(super::resilience::Internal::Inference(Box::new(move |p: &mut Pipeline| {
+                p.index.evidence.event("notch_drop_ready", "notch", &[], capture::host_now_ns(), ready)?;
+                p.drop_tick()
+            })));
+        });
+        if let Err(e) = spawned {
+            // Its sender went with the closure: the hold takes `quick` (screened) at its next look, which comes at once,
+            // and the island says so.
+            eprintln!("drop: its reader did not start: {e}");
+            crate::drop_reserve::notice(self.ui, crate::drop_reserve::NOT_ARRIVED);
+            let _ = self.internal.0.send(super::resilience::Internal::Inference(Box::new(|p: &mut Pipeline| p.drop_tick())));
+        }
+        self.drops.dropped_reserved(rx, quick, at, now + limit);
+        let mut facts = facts;
+        facts["toby_speaking"] = speaking.into();
+        facts["handed_ms"] = (now.saturating_duration_since(at).as_millis() as u64).into();
+        facts["limit_ms"] = (limit.as_millis() as u64).into();
+        self.index.evidence.event("notch_drop", "notch", &[], capture::host_now_ns(), facts)?;
         Ok(())
     }
 }
@@ -948,7 +1092,6 @@ impl Pipeline {
 /// question path and failed with ASK_NOT_FOUND). Friends' cards are answered in main.rs itself.
 pub(crate) fn app_owns_card(request_id: &str) -> bool {
     [
-        crate::suggester::CARD_PREFIX,
         crate::emergency_recovery::PREFIX,
         crate::emergency_recovery::RETURN_PREFIX,
         crate::emergency_local::CARD_PREFIX,
@@ -972,7 +1115,7 @@ impl Pipeline {
         let Some(answer) = crate::emergency_local::take_answer(request_id, choice) else { return Ok(()) };
         match answer {
             crate::emergency_local::Answer::Switch(offer) => {
-                eprintln!("emergency: User chose the local model ({}) while no relay covers", offer.model);
+                eprintln!("emergency: the user chose the local model ({}) while no relay covers", offer.model);
                 self.tools.emergency.local_fallback(self.settings.selected_api_model().cloned());
                 self.action(ui::UiAction::SelectEngineModel(offer.model))
             }

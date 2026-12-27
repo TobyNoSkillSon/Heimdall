@@ -22,7 +22,7 @@
         decide::DecisionInput {
             source: decide::DecisionSource::Microphone,
             is_final: false,
-            current: decide::Turn { id: id.into(), role: decide::Role::Owner, transcript: text.into(), audio: decide::AudioClip::default() },
+            current: decide::Turn { id: id.into(), role: decide::Role::Toby, transcript: text.into(), audio: decide::AudioClip::default() },
             context: vec![],
             pending_transcript: String::new(),
             agent_state: "collecting".into(),

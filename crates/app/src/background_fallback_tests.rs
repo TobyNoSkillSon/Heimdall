@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const ACCT1: &str = "t3:claudeAgent";
-const ACCT2: &str = "t3:claudeAgent_2";
+const ACCT2: &str = "t3:claudeAgent_claude_code_2";
 const HAIKU: &str = "claude-haiku-5-5";
 
 fn m(p: &str, id: &str) -> BackgroundModel { BackgroundModel { provider: p.into(), id: id.into() } }
@@ -27,11 +27,12 @@ fn pick_of(steps: &[Step], w: &World, missing: &'static [&'static str], spent: &
     choose(steps, w, &table_endpoint(missing), &|p: &str| !spent.iter().any(|s| s == p)).map(|(s, _)| format!("{}/{}", s.model.provider, s.model.id))
 }
 
-/// The user's order (30 Oct 07:37): the other Claude Code account, Codex, OpenCode Go, the local engine, API keys last.
+/// Toby's order (30 Oct 07:37): the other Claude Code account, Codex, OpenCode Go, the local engine, API keys last.
 #[test]
-#[cfg_attr(feature = "public", ignore = "the table is the personal edition's: two Claude accounts, the second the default; the public edition has one")]
 #[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn the_fallback_order_table() {
+    // The scenario requires two explicitly discovered accounts even on a public Mac.
+    let world = || World { claude: vec!["claudeAgent".into(), "claudeAgent_claude_code_2".into()], ..world() };
     let w = world();
     let steps = chain(&m(ACCT2, HAIKU), false, &w);
     assert_eq!(names(&steps), [format!("{ACCT2}/{HAIKU}"), format!("{ACCT1}/{HAIKU}"), "openai/gpt-6-luna".into(), "opencode-go/kimi-k3".into(), "local/".into(), format!("anthropic/{HAIKU}")]);
@@ -56,10 +57,12 @@ fn the_fallback_order_table() {
     assert_eq!(names(&chain(&m(ACCT1, "claude-sonnet-5-5"), false, &sol))[1], format!("{ACCT2}/claude-sonnet-5-5"));
     // A Codex pick (Luna) falls to the Claude accounts on Haiku first; "t3:" is the default instance.
     assert_eq!(names(&chain(&luna(), false, &w))[..3], ["openai/gpt-6-luna".to_string(), format!("{ACCT1}/{HAIKU}"), format!("{ACCT2}/{HAIKU}")]);
-    assert_eq!(names(&chain(&m("t3:", HAIKU), false, &w))[1], format!("{ACCT1}/{HAIKU}"));
+    let (preferred, alternate) = if crate::edition::PUBLIC { (ACCT1, ACCT2) } else { (ACCT2, ACCT1) };
+    assert_eq!(names(&chain(&m("t3:", HAIKU), false, &w))[..2],
+        [format!("{preferred}/{HAIKU}"), format!("{alternate}/{HAIKU}")]);
 }
 
-/// Review 30 Oct: the paid step (the Anthropic API key) only when the user allowed it; a custom provider (maybe on this Mac
+/// Review 30 Oct: the paid step (the Anthropic API key) only when Toby allowed it; a custom provider (maybe on this Mac
 /// or the private network) never falls back; the quota is read only when the choice depends on it.
 #[test]
 #[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
@@ -207,7 +210,7 @@ fn a_call_never_switches_backend_midway() {
     assert_eq!(e.provider, ACCT2);
     let c = crate::background_call::Call { job: "island agent", model: HAIKU.into(), system: "s", schema: json!({"type": "object"}), effort: "low", prompt: "x".into(), history: Vec::new(), session: None };
     assert!(crate::background_call::ask_blocking(&e, &c).is_err(), "the call fails on account 2");
-    assert_eq!(*LAUNCHES.lock().unwrap(), ["claudeAgent_2"], "nothing launched elsewhere during the call");
+    assert_eq!(*LAUNCHES.lock().unwrap(), ["claudeAgent_claude_code_2"], "nothing launched elsewhere during the call");
     assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT1, "the next call moves");
 }
 
@@ -282,13 +285,13 @@ fn a_down_pick_is_retried_when_nothing_else_is_usable() {
 #[test]
 fn a_limit_a_background_call_met_marks_the_account_in_the_reading() {
     let now = agent::now_ms();
-    let reading = vec![acct("claudeAgent", 40.0, now + 86_400_000), acct("claudeAgent_2", 3.0, now + 86_400_000)];
+    let reading = vec![acct("claudeAgent", 40.0, now + 86_400_000), acct("claudeAgent_claude_code_2", 3.0, now + 86_400_000)];
     assert_eq!(with_seen_limits(reading.clone(), now), reading, "nothing seen: the reading as it was");
     crate::background_gate::quota_spent(ACCT1, Some(now + 3_600_000), now);
     let seen = with_seen_limits(reading.clone(), now);
     assert_eq!(accounts::spent_until(&seen[0], now), Some(now + 3_600_000));
     assert!(accounts::usable(&seen[1], now));
-    assert_eq!(t3::failover::default_account(&["claudeAgent", "claudeAgent_2"], &seen, &[], now).as_deref(), Some("claudeAgent_2"));
+    assert_eq!(t3::failover::default_account(&["claudeAgent", "claudeAgent_claude_code_2"], &seen, &[], now).as_deref(), Some("claudeAgent_claude_code_2"));
 }
 
 /// Night 8 Nov log sweep, finding 7 (6 Nov 13:23, 13:37, 14:08): a blocking job's call that meets a usage limit, in
@@ -318,32 +321,21 @@ fn a_blocking_call_that_meets_a_usage_limit_runs_once_more_on_the_fallback() {
 }
 
 /// Cleanup 14 Nov (DEC-25): before T3 lists its instances the public edition falls back only to T3's default Claude
-/// instance, never to the name of the user's second account; the personal edition keeps both.
+/// instance, never to the name of Toby's second account; the personal edition keeps both.
 #[test]
 fn the_public_edition_knows_only_the_default_claude_account_before_t3_lists_its_own() {
     if cfg!(feature = "public") {
         assert_eq!(CLAUDE_ACCOUNTS, ["claudeAgent"]);
     } else {
-        assert_eq!(CLAUDE_ACCOUNTS, ["claudeAgent", "claudeAgent_2"]);
+        assert_eq!(CLAUDE_ACCOUNTS, ["claudeAgent", "claudeAgent_claude_code_2"]);
     }
-}
-
-/// Release 1114: a stranger's T3 has its standard Claude instance, `claudeAgent`, and no second account. The public
-/// edition's bare "t3:" choice and the Islands default name that instance.
-#[cfg(feature = "public")]
-#[test]
-fn the_public_default_t3_instance_is_t3s_standard_claude() {
-    assert_eq!(ui::T3_DEFAULT_INSTANCE, "claudeAgent");
-    assert_eq!(ui::t3_instance(ui::T3_PROVIDER_PREFIX), Some("claudeAgent"));
-    assert_eq!(ui::ISLANDS_DEFAULT.0, "t3:claudeAgent");
-    assert_eq!(CLAUDE_ACCOUNTS, ["claudeAgent"]);
 }
 
 // ---- t3native ----
 /// Review F28: Heimdall T3 has no ChatGPT sign-in, OpenCode Go, engine or API key, so a task falls back only to another
 /// Claude Code account through T3, whatever the world says; a tool loop (Suggestions) has nowhere to run.
 #[test]
-#[cfg(all(feature = "relay-only", not(feature = "public")))]
+#[cfg(feature = "relay-only")]
 fn heimdall_t3_falls_back_only_to_another_claude_account() {
     let w = world();
     let steps = chain(&m(ACCT2, HAIKU), false, &w);
@@ -353,10 +345,10 @@ fn heimdall_t3_falls_back_only_to_another_claude_account() {
     assert!(chain(&m(ACCT2, HAIKU), true, &w).is_empty(), "a tool loop: nowhere to run");
 }
 
-/// The app's path: Suggestions in Heimdall T3 (shared model on T3) runs on that T3 instance
+/// The app's path, Toby 21 Nov: Suggestions in Heimdall T3 (shared model on T3) runs on that T3 instance
 /// (`suggester::t3`), falls back to the other Claude account like any task, and a T3 pick for it is accepted.
 #[test]
-#[cfg(all(feature = "relay-only", not(feature = "public")))]
+#[cfg(feature = "relay-only")]
 fn heimdall_t3_suggestions_run_on_t3() {
     app_state(Arc::new(Quiet));
     crate::background_model::publish(&m(ACCT2, HAIKU), &[]);
@@ -380,11 +372,11 @@ fn public_t3_background_jobs_can_run_on_another_t3_agent() {
 }
 
 // ---- night1130 accounts-routing ----
-/// Background jobs failed on the second account's lapsed payment every pass, and nobody was told: the lapsed payment
-/// pauses the account's jobs, a job with another allowed account moves there, one with nowhere to go makes no call and
-/// the agent hears it once, and the account is skipped by every choice until a try works.
+/// Bug note 2026-11-30T07-13-55 (06:57-07:01: Goals, Plan refresher and Day timeline failed on Claude code 2's lapsed
+/// payment every pass, and nobody was told): the lapsed payment pauses the account's jobs, a job with another allowed
+/// account moves there, one with nowhere to go makes no call and the agent hears it once, and the account is skipped by
+/// every choice until a try works.
 #[test]
-#[cfg_attr(feature = "public", ignore = "the personal edition's two Claude accounts, the second the default pick; the public edition has one")]
 fn a_lapsed_payment_pauses_the_job_and_tells_the_agent_once() {
     const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due";
     agent::accounts::isolate_this_thread();
@@ -397,29 +389,28 @@ fn a_lapsed_payment_pauses_the_job_and_tells_the_agent_once() {
     let fault = crate::background_gate::fault(None, PAST_DUE);
     assert_eq!(fault, Some(crate::background_gate::Fault::Gone(agent::accounts::GoneReason::Billing)));
     crate::background_gate::mark_fault(ACCT2, fault, None, PAST_DUE, now);
-    assert!(agent::accounts::gone("claudeAgent_2", now).is_some(), "skipped by every account choice");
+    assert!(agent::accounts::gone("claudeAgent_claude_code_2", now).is_some(), "skipped by every account choice");
     assert!(crate::background_gate::quota_check(ACCT2, now + 1).is_err(), "no call on it until a try is due");
     // The main account is allowed and answers: the job moves there.
     assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT1);
     assert!(told.lock().unwrap().is_empty(), "moved, not paused: nothing to decide");
-    // The user allows only account 2 (their list): nowhere else to go; no call, one notice.
-    agent::accounts::set_allowed(Some(vec!["claudeAgent_2".into()]));
+    // Toby allows only account 2 (his list): nowhere else to go; no call, one notice.
+    agent::accounts::set_allowed(Some(vec!["claudeAgent_claude_code_2".into()]));
     for _ in 0..3 { assert!(crate::background_model::task_endpoint(Task::Islands).key.is_none()); }
     let got = told.lock().unwrap().clone();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].0.starts_with("background-paused:islands:"));
-    assert!(got[0].1.starts_with("Background job Island Agent is paused: Claude code 2 cannot answer: its payment is past due"), "{}", got[0].1);
+    assert!(got[0].1.starts_with("Background job Islands is paused: Claude code 2 cannot answer: its payment is past due"), "{}", got[0].1);
     assert!(got[0].1.contains("settings background_task, item islands, false"), "{}", got[0].1);
     // Paid again, a try works: the job runs on its pick, and a later pause is news again.
     crate::background_gate::quota_back(ACCT2);
-    assert!(agent::accounts::gone_record("claudeAgent_2").is_none());
+    assert!(agent::accounts::gone_record("claudeAgent_claude_code_2").is_none());
     assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT2);
 }
 
-/// A job never falls back onto an account the user did not allow, and one whose own pick is off their list moves to an
-/// allowed account.
+/// Toby, 30 Nov 10:05: a job never falls back onto an account he did not allow, and one whose own pick is off his list
+/// moves to an allowed account.
 #[test]
-#[cfg_attr(feature = "public", ignore = "the personal edition's two Claude accounts, the second the default pick; the public edition has one")]
 fn background_jobs_use_only_allowed_accounts() {
     agent::accounts::isolate_this_thread();
     app_state(Arc::new(Quiet));
@@ -428,13 +419,13 @@ fn background_jobs_use_only_allowed_accounts() {
     agent::accounts::set_allowed(Some(vec!["claudeAgent".into()]));
     assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT1, "its pick (account 2) is off the list");
     assert_eq!(routes(), [(Task::Islands, ACCT1.to_string(), HAIKU.to_string())]);
-    agent::accounts::set_allowed(Some(vec!["claudeAgent_2".into()]));
+    agent::accounts::set_allowed(Some(vec!["claudeAgent_claude_code_2".into()]));
     crate::background_gate::quota_spent(ACCT2, Some(now + 3_600_000), now);
     assert!(crate::background_model::task_endpoint(Task::Islands).key.is_none(), "spent, and the main account not allowed: no call");
 }
 // ---- end night1130 accounts-routing ----
 
-/// ---- custom1204 allow ---- Found live: Background Tasks ▸ Model on the Custom Qwen (OpenCode in T3), with
+/// ---- custom1204 allow ---- Found live 4 Dec 22:11: Background Tasks ▸ Model on the Custom Qwen (OpenCode in T3), with
 /// `opencode` off the allowed accounts, ran its jobs on Haiku with only a log line. A Custom model is the user's own
 /// endpoint: it never moves to a cloud account; off the list it pauses and the agent is told once, and once the
 /// instance is allowed (the connect adds it) the job runs on it.
@@ -464,4 +455,125 @@ fn a_custom_pick_never_falls_back_and_its_pause_is_told() {
     agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into(), "antigravity".into(), "opencode".into()]));
     let e = crate::background_model::task_endpoint(Task::Islands);
     assert_eq!((e.provider, e.model.as_deref(), e.key.is_some()), (OPENCODE, Some(QWEN), true));
+}
+
+#[cfg(feature="relay-only")]
+#[test]
+fn ultra_only_blocks_shared_overrides_suggestions_and_retries() {
+    use crate::background_model as bg;
+    app_state(Arc::new(Quiet));
+    let ultra = m("t3:opencode_ultra","google-ai-plan/gemini-helium");
+    let other = m(ACCT2, HAIKU);
+    bg::publish(&ultra,&[]);
+    bg::publish_tasks(&bg::with_task_model(&[],Task::Suggestions,Some(other.clone())));
+    for task in [Task::Islands,Task::Plan,Task::Goals,Task::VoiceNames,Task::DayTimeline,Task::Suggestions] {
+        let e = bg::task_endpoint(task);
+        assert!(e.key.is_none());
+        assert_eq!(e.provider,ultra.provider);
+    }
+    bg::publish(&other,&[]);
+    bg::publish_tasks(&bg::with_task_model(&[],Task::Suggestions,Some(ultra.clone())));
+    assert!(bg::task_endpoint(Task::Suggestions).key.is_none());
+    assert!(bg::task_endpoint(Task::Plan).key.is_some());
+    for model in [ultra,m("t3:opencode_ultra","other"),m("t3:opencode","google-ai-plan/gemini-helium")] {
+        assert!(!falls_back(&model));
+        for tools in [false,true] { assert!(chain(&model,tools,&world()).is_empty()); }
+        let first = table_endpoint(&[])(&model);
+        let next = table_endpoint(&[])(&other);
+        assert!(elsewhere(&first,next,&anyhow::anyhow!("spent")).is_none());
+        assert!(bt3::endpoint(&model.provider,&model.id).key.is_none());
+    }
+}
+
+#[cfg(feature="relay-only")]
+#[test]
+fn ultra_only_exact_listed_helium_or_pause() {
+    use crate::{background_model as bg, background_gate as gate};
+    app_state(Arc::new(Quiet));
+    let p = "t3:opencode_ultra";
+    let id = "google-ai-plan/gemini-helium";
+    let pick = m(p,id);
+    let mut catalog = json!({"providers":[{"providerInstanceId":"opencode_ultra","driverKind":"opencode",
+        "canRunChildTask":true,"models":[{"id":id}]}]});
+    bg::publish(&pick,&[]);
+    bg::publish_fallback_paid(true);
+    let ready = || bg::task_endpoint(Task::Suggestions).key.is_some();
+    assert!(!ready());
+    bt3::publish_catalog(&catalog);
+    for task in [Task::Islands, Task::Plan, Task::Goals, Task::VoiceNames, Task::DayTimeline, Task::Suggestions] {
+        bg::publish_tasks(&bg::with_task_model(&[],task,Some(m(ACCT2, HAIKU))));
+        let e = bg::task_endpoint(task);
+        assert_eq!((e.provider,e.model.as_deref(),e.key.is_some()),(p,Some(id),true));
+    }
+    assert!(route(None,pick.clone(),true).key.is_none());
+    assert!(bt3::endpoint(p,"google-ai-plan/gemini-4-neon").key.is_none());
+    assert!(bt3::endpoint("t3:opencode",id).key.is_none());
+    agent::accounts::set_allowed(Some(vec!["codex".into()]));
+    assert!(!ready());
+    agent::accounts::set_allowed(None);
+    let now = agent::now_ms();
+    gate::quota_spent(p,Some(now+60000),now);
+    assert!(!ready());
+    gate::quota_back(p);
+    assert!(ready());
+    bt3::catalog_unavailable();
+    assert!(!ready());
+    catalog["providers"][0]["enabled"]=json!(false);
+    bt3::publish_catalog(&catalog);
+    assert!(!ready());
+    catalog["providers"][0]["enabled"]=json!(true);
+    bt3::publish_catalog(&catalog);
+    assert!(ready());
+    gate::backend_down(p,"API Error: 529 overloaded",now);
+    assert!(!ready());
+}
+
+#[test]
+fn glimmer_offline_dedups_notice_and_falls_back_or_pauses_quietly() {
+    use crate::{background_gate as gate, background_model as bg};
+    agent::accounts::isolate_this_thread();
+    app_state(Arc::new(Quiet));
+    let id = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+    let pick = m("t3:muse", id);
+    bg::publish(&pick, &[]);
+    let catalog = json!({"providers":[
+        {"providerInstanceId":"muse","driverKind":"muse","displayName":"Muse Code","models":[{"id":id}]},
+        {"providerInstanceId":"antigravity","driverKind":"antigravity","displayName":"Antigravity","models":[{"id":"gemini-4-flash"}]}
+    ]});
+    bt3::publish_catalog(&catalog);
+    let notices = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sent = notices.clone();
+    set_notice_sink(Arc::new(move |id, text| sent.lock().unwrap().push((id, text))));
+
+    // Repeated offline failures only emit ONE notice until Glimmer succeeds again.
+    glimmer_failed("island agent", false);
+    glimmer_failed("island agent", false);
+    glimmer_failed("island agent", false);
+    assert_eq!(notices.lock().unwrap().len(), 1, "no repeated Glimmer failure spam");
+    assert!(glimmer_unreachable(&anyhow::anyhow!("error sending request for url (http://127.0.0.1:8127/v1): connection refused")));
+    assert!(!glimmer_unreachable(&anyhow::anyhow!("invalid JSON schema")));
+
+    // When Glimmer is marked down, route falls back to an allowed fast T3 account (e.g. Gemini Flash).
+    agent::accounts::set_allowed(Some(vec!["antigravity".into()]));
+    let now = agent::now_ms();
+    gate::backend_down("t3:muse", "connection refused", now);
+    let e = bg::task_endpoint(Task::Islands);
+    assert_eq!(e.provider, "t3:antigravity");
+    assert_eq!(e.model.as_deref(), Some("gemini-4-flash"));
+
+    // With no allowed fast fallback, route pauses quietly with at most one pause notice.
+    agent::accounts::set_allowed(Some(vec!["muse".into()]));
+    let e2 = bg::task_endpoint(Task::Islands);
+    assert!(e2.key.is_none());
+    let e3 = bg::task_endpoint(Task::Islands);
+    assert!(e3.key.is_none());
+    assert_eq!(notices.lock().unwrap().len(), 2, "one initial failure + one pause notice, never spammed");
+
+    // Recovery clears the dedup state and returns to Glimmer.
+    gate::quota_back("t3:muse");
+    glimmer_succeeded("island agent");
+    let e4 = bg::task_endpoint(Task::Islands);
+    assert_eq!(e4.provider, "t3:muse");
+    assert!(e4.key.is_some());
+    agent::accounts::set_allowed(None);
 }

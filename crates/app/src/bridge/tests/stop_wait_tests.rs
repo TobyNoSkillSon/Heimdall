@@ -1,4 +1,4 @@
-    //! Agent off lets crucial work finish, then stops ("When the user turns the Agent toggle off,
+    //! Agent off lets crucial work finish, then stops ("When Toby turns the Agent toggle off,
     //! Heimdall must first let crucial in-flight work finish, then stop. Crucial work means a running compaction, plus
     //! any tool call that is writing state … Show 'Stopping after compaction…' in the menu while it waits. Anything
     //! else stops at once."). The mock Pi holds its compaction while `hold-turn-compaction` exists; no model, no sound.
@@ -90,7 +90,7 @@
         drop(runtime);Ok(())
     }
     /// Agent back on during the wait cancels the stop: the compaction still finishes, then Pi restarts in the new
-    /// epoch (an old epoch is never revived), and what the user sent meanwhile reaches the restarted Pi, not the old one.
+    /// epoch (an old epoch is never revived), and what Toby sent meanwhile reaches the restarted Pi, not the old one.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_back_on_during_the_wait_cancels_the_stop() -> Result<()> {

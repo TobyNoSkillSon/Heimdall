@@ -130,7 +130,7 @@ fn typed_words_go_to_the_persona_while_the_mode_lasts() {
 }
 
 #[test]
-/// Bug 2026-11-25T07-38-18 (the user: "exactly the same as the normal one with Heimdall, just different colour schemes"):
+/// Bug 2026-11-25T07-38-18 (Toby: "exactly the same as the normal one with Heimdall, just different colour schemes"):
 /// Heimdall's helmet, waveform, dots and speaking row, only in his accent; no monogram disc anywhere.
 fn the_notch_is_heimdall_s_own_in_his_accent() {
     let mut i = island();
@@ -213,4 +213,13 @@ fn only_his_own_lines_wear_his_accent() {
     i.apply(Event::SpokenText(Some("Ada couldn't answer; say Heimdall to come back.".into())), 3.3);
     run_to(&mut i, 3.8);
     assert_eq!(header(&i), None);
+}
+
+#[test]
+fn scrolled_persona_fades_into_its_own_surface() {
+    let mut i = island();
+    i.apply(view((0..30).flat_map(|_| replied()).collect(), false), 1.0);
+    open(&mut i, 1.2);
+    assert!(i.items().any(|(id, c, _)| &**id == "reply.fade.top"
+        && matches!(&**c, Content::FadeTop { on: true, surface } if *surface == Rgba([11, 21, 17, 255]))));
 }

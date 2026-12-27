@@ -1,4 +1,4 @@
-//! Heimdall's resource watch: swap and GPU time, read once a minute on its own thread, and power and disk writes by
+//! Heimdall's resource watch: swap and GPU time, read on its own thread, and power and disk writes by
 //! part every 10 minutes (`power_parts`, a `power:` line and `logs/power.jsonl`).
 //!
 //! - Swap (bug note 24 Oct 20:34: 16 GB of swap while several workers ran; bug note 2026-11-29T09-09-39: a fixed
@@ -10,17 +10,19 @@
 //! - Swap surges (bug note 2026-12-02T03-17-44: at about 03:15 on 2 Dec one training step of a crewmate's run asked for
 //!   about 340 GB and swap went from 2.6 GB to 78.6 GB between two readings a minute apart, so the only warning came
 //!   after 76 GB): swap is read every `SWAP_TICK` (5 s; a sysctl, microseconds). At least `SURGE_GROWTH` within
-//!   `SURGE_WINDOW` (+5 GB in 5 min, the user's example) is a surge: the agent is warned at once, with no hourly limit, and
+//!   `SURGE_WINDOW` (+5 GB in 5 min, Toby's example) is a surge: the agent is warned at once, with no hourly limit, and
 //!   again for each further GB while it keeps growing (at most once a minute). The swap guard (`swap_guard`) looks at
 //!   the Mac's largest processes and pauses the one a crewmate or a delegated task started that grew most (every
-//!   process's footprint is read every 30 s for that); the warning names it, or the largest, with its footprint and
-//!   resident size and what the guard did.
+//!   process's footprint is read every 30 s while swap moves or surges, and every 2.5 min while swap is flat, keeping
+//!   at least two pre-surge baselines inside the 5-min window); the warning names it, or the largest, with its
+//!   footprint and resident size and what the guard did.
 //! - GPU (bug note 26 Oct 17:00: the GPU at about 57% with nothing heavy running): the GPU time each process of
 //!   Heimdall's tree used, grouped by the Memory row's parts (`ui::memory::members`: Drama 3, the Search Index's
 //!   embedding worker, Speakers, the local engine, the islands, and Heimdall's own process, "Listening & Decider", which holds Parakeet, the
-//!   decider, Smart Turn and the Supertonic voice together), beside the device's utilisation and the busiest other
-//!   processes. One `gpu:` line per 10 minutes when the GPU was busy. The source is the IORegistry's per-client
-//!   `accumulatedGPUTime` (what Activity Monitor's GPU Time reads), through `/usr/sbin/ioreg`, about 25 ms a read.
+//!   decider, and Smart Turn together), beside the device's utilisation and the busiest other
+//!   processes. One `gpu:` line per 10 minutes when the GPU was busy. Device utilisation is read in-process from IOKit
+//!   (`IOAccelerator` `PerformanceStatistics`, falling back to `/usr/sbin/ioreg`); per-client `accumulatedGPUTime` is
+//!   read once per 10-minute window and shared between `power_parts` and `GpuWindow`.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -36,9 +38,14 @@ pub const SWAP_EVERY: f64 = 3600.0;
 const SWAP_TICK: Duration = Duration::from_secs(5);
 /// The GPU is read once a minute, every this many swap readings.
 const GPU_EVERY: u32 = 12;
-/// Every process's footprint is read every 30 s for the swap guard's `History` (review 1203 #3).
+/// Every process's footprint is read every 30 s while swap is moving or surging (review 1203 #3).
 const HISTORY_EVERY: u32 = 6;
-/// A surge: at least this much growth within `SURGE_WINDOW` (the user's example in the note: +5 GB in 5 minutes).
+/// Baseline process footprint scan cadence when swap is flat (2.5 min): keeps at least two pre-surge snapshots inside
+/// `SURGE_WINDOW` (5 min) while cutting idle full-PID scans by 80% (2,880/day -> 576/day).
+pub const IDLE_HISTORY_EVERY: u32 = 30;
+/// Swap movement from the last scanned level that wakes the 30 s active scan cadence (256 MiB).
+pub const HISTORY_SWAP_DELTA: u64 = 256 << 20;
+/// A surge: at least this much growth within `SURGE_WINDOW` (Toby's example in the note: +5 GB in 5 minutes).
 pub const SURGE_GROWTH: u64 = 5 * GIB;
 pub const SURGE_WINDOW: f64 = 5.0 * 60.0;
 /// While a surge lasts, a warning for each further GB of growth, at most once per this many seconds; no hourly limit.
@@ -85,6 +92,11 @@ pub struct SwapWatch {
 }
 
 impl SwapWatch {
+    /// Whether a swap surge is currently active.
+    pub fn in_surge(&self) -> bool {
+        self.surge.is_some()
+    }
+
     /// One reading of swap in use at `now` (epoch seconds). A rise of at least `SWAP_GROWTH` over the lowest reading
     /// within `SWAP_WINDOW` warns, at most once per `SWAP_EVERY`; the warned level becomes the new floor, so a level
     /// that stays high, however high, never warns again.
@@ -135,6 +147,34 @@ impl SwapWatch {
                 None
             }
         }
+    }
+}
+
+/// Gates full-PID `swap_guard::scan()` history snapshots: runs every `HISTORY_EVERY` (30 s) when swap moved by at
+/// least `HISTORY_SWAP_DELTA`, during an active surge, or when swap cannot be read; slows to `IDLE_HISTORY_EVERY`
+/// (2.5 min) while swap is flat.
+#[derive(Debug, Default)]
+pub struct HistoryGate {
+    last_scan_tick: Option<u32>,
+    last_scan_swap: Option<u64>,
+}
+
+impl HistoryGate {
+    pub fn should_scan(&self, tick: u32, used: Option<u64>, in_surge: bool) -> bool {
+        let Some(last_tick) = self.last_scan_tick else { return true; };
+        let elapsed = tick.wrapping_sub(last_tick);
+        if elapsed < HISTORY_EVERY { return false; }
+        if in_surge || elapsed >= IDLE_HISTORY_EVERY { return true; }
+        match (used, self.last_scan_swap) {
+            (Some(now), Some(prev)) => now.abs_diff(prev) >= HISTORY_SWAP_DELTA,
+            // Fail safe to active 30 s cadence when swap usage cannot be read.
+            _ => true,
+        }
+    }
+
+    pub fn note_scanned(&mut self, tick: u32, used: Option<u64>) {
+        self.last_scan_tick = Some(tick);
+        self.last_scan_swap = used;
     }
 }
 
@@ -231,6 +271,96 @@ fn ioreg(args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Reads GPU "Device Utilization %" directly via IOKit (`IOAccelerator` -> `PerformanceStatistics`), avoiding the
+/// once-a-minute `/usr/sbin/ioreg` subprocess; falls back to `ioreg` if IOKit yields nothing.
+#[cfg(target_os = "macos")]
+fn read_utilization() -> Option<f64> {
+    iokit_utilization().or_else(|| {
+        ioreg(&["-r", "-d", "1", "-c", "IOAccelerator", "-w0", "-l"]).and_then(|t| parse_utilization(&t))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn iokit_utilization() -> Option<f64> {
+    use std::ffi::{c_char, c_void};
+    type CF = *const c_void;
+    type IoObject = u32;
+    type IoIterator = u32;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(main_port: u32, matching: CF, existing: *mut IoIterator) -> i32;
+        fn IOIteratorNext(iterator: IoIterator) -> IoObject;
+        fn IOObjectRelease(object: IoObject) -> i32;
+        fn IORegistryEntryCreateCFProperty(entry: IoObject, key: CF, allocator: CF, options: u32) -> CF;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: CF);
+        fn CFGetTypeID(cf: CF) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringCreateWithCString(alloc: CF, c_str: *const c_char, encoding: u32) -> CF;
+        fn CFDictionaryGetValue(dict: CF, key: CF) -> CF;
+        fn CFNumberGetValue(number: CF, the_type: isize, value_ptr: *mut c_void) -> u8;
+    }
+
+    unsafe {
+        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let mut iter: IoIterator = 0;
+        // IOServiceGetMatchingServices consumes one reference to `matching`.
+        if IOServiceGetMatchingServices(0, matching.cast(), &mut iter) != 0 || iter == 0 {
+            return None;
+        }
+        let k_perf = CFStringCreateWithCString(std::ptr::null(), c"PerformanceStatistics".as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        let k_util = CFStringCreateWithCString(std::ptr::null(), c"Device Utilization %".as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        let mut result = None;
+        if !k_perf.is_null() && !k_util.is_null() {
+            loop {
+                let entry = IOIteratorNext(iter);
+                if entry == 0 {
+                    break;
+                }
+                if result.is_none() {
+                    let props = IORegistryEntryCreateCFProperty(entry, k_perf, std::ptr::null(), 0);
+                    if !props.is_null() {
+                        if CFGetTypeID(props) == CFDictionaryGetTypeID() {
+                            let val = CFDictionaryGetValue(props, k_util);
+                            if !val.is_null() && CFGetTypeID(val) == CFNumberGetTypeID() {
+                                let mut pct = 0.0f64;
+                                if CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut pct as *mut f64).cast()) != 0
+                                    && pct.is_finite()
+                                {
+                                    result = Some(pct);
+                                }
+                            }
+                        }
+                        CFRelease(props);
+                    }
+                }
+                IOObjectRelease(entry);
+                if result.is_some() {
+                    break;
+                }
+            }
+        }
+        if !k_util.is_null() {
+            CFRelease(k_util);
+        }
+        if !k_perf.is_null() {
+            CFRelease(k_perf);
+        }
+        IOObjectRelease(iter);
+        result
+    }
+}
+
 /// One window of GPU readings: the times at its start, and the device's utilisation once per tick.
 #[derive(Debug)]
 pub struct GpuWindow {
@@ -285,278 +415,269 @@ impl GpuWindow {
     }
 }
 
+/// Shares at most one `AGXDeviceUserClient` reading across `power_parts` and `GpuWindow` on a single tick.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+struct TickGpu {
+    cached: Option<Option<GpuTimes>>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl TickGpu {
+    fn new() -> Self { Self { cached: None } }
+
+    fn has_value(&self) -> bool {
+        self.cached.as_ref().is_some_and(Option::is_some)
+    }
+
+    fn get(&mut self, read: impl FnOnce() -> Option<GpuTimes>) -> Option<&GpuTimes> {
+        self.cached.get_or_insert_with(read).as_ref()
+    }
+
+    fn take_or_read(self, read: impl FnOnce() -> Option<GpuTimes>) -> Option<GpuTimes> {
+        match self.cached {
+            Some(v) => v,
+            None => read(),
+        }
+    }
+}
+
+/// System probes and sinks driven by [`WatchEngine`]; tests provide a deterministic mock with counters.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) trait WatchOps {
+    fn swap_used(&mut self) -> Option<u64>;
+    fn scan_processes(&mut self) -> Vec<crate::swap_guard::Sample>;
+    fn read_gpu_clients(&mut self) -> Option<GpuTimes>;
+    fn read_gpu_utilization(&mut self) -> Option<f64>;
+    fn handle_surge(
+        &mut self,
+        rise: &SwapRise,
+        samples: &[crate::swap_guard::Sample],
+        history: &crate::swap_guard::History,
+        guard: &mut crate::swap_guard::Guard,
+    ) -> String;
+    fn handle_swap_rise(&mut self, rise: &SwapRise) -> String;
+    fn send_swap_notice(&mut self, rise: &SwapRise, text: String) -> bool;
+    fn power_snapshot(&mut self, elapsed: f64, gpu: Option<&GpuTimes>) -> crate::power_parts::Snapshot;
+    fn record_power_breakdown(&mut self, prev: &crate::power_parts::Snapshot, next: &crate::power_parts::Snapshot, epoch_s: f64);
+    fn gpu_members(&mut self) -> BTreeMap<u32, &'static str>;
+    fn log_gpu(&mut self, line: &str);
+}
+
+/// Pure tick-by-tick state machine for the resource watch thread.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) struct WatchEngine {
+    born: Instant,
+    tick: u32,
+    swap: SwapWatch,
+    guard: crate::swap_guard::Guard,
+    history: crate::swap_guard::History,
+    history_gate: HistoryGate,
+    window: Option<GpuWindow>,
+    power: Option<crate::power_parts::Snapshot>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl WatchEngine {
+    pub(crate) fn new(born: Instant, epoch_s: f64, ops: &mut impl WatchOps) -> Self {
+        let mut swap = SwapWatch::default();
+        let mut history = crate::swap_guard::History::new(SURGE_WINDOW);
+        let mut history_gate = HistoryGate::default();
+
+        // The reading at Heimdall's start is the first baseline, not a minute later.
+        let used = ops.swap_used();
+        if let Some(u) = used {
+            swap.step(u, epoch_s);
+        }
+        // Record an initial process footprint baseline so even an early surge has growth history.
+        let samples = ops.scan_processes();
+        history.record(epoch_s, &samples);
+        history_gate.note_scanned(0, used);
+
+        // Share one AGXDeviceUserClient read across startup power_parts snapshot and GpuWindow.
+        let initial_gpu = ops.read_gpu_clients();
+        let power = Some(ops.power_snapshot(0.0, initial_gpu.as_ref()));
+        let window = initial_gpu.map(|t| GpuWindow::new(born, t));
+
+        Self {
+            born,
+            tick: 0,
+            swap,
+            guard: crate::swap_guard::Guard::new(),
+            history,
+            history_gate,
+            window,
+            power,
+        }
+    }
+
+    pub(crate) fn step(&mut self, now: Instant, epoch_s: f64, ops: &mut impl WatchOps) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let used = ops.swap_used();
+        let rise = used.and_then(|u| self.swap.step(u, epoch_s));
+        let mut scanned_this_tick = false;
+
+        if let Some(rise) = rise {
+            let text = if rise.surge > 0 {
+                // The guard first: every second of a surge is more swap.
+                let samples = ops.scan_processes();
+                self.history.record(epoch_s, &samples);
+                self.history_gate.note_scanned(tick, used);
+                scanned_this_tick = true;
+                ops.handle_surge(&rise, &samples, &self.history, &mut self.guard)
+            } else {
+                ops.handle_swap_rise(&rise)
+            };
+            if ops.send_swap_notice(&rise, text) {
+                // A pause is told: the guard may pause another at a later warning (one at a time).
+                self.guard.told();
+            }
+        }
+
+        if !scanned_this_tick && self.history_gate.should_scan(tick, used, self.swap.in_surge()) {
+            let samples = ops.scan_processes();
+            self.history.record(epoch_s, &samples);
+            self.history_gate.note_scanned(tick, used);
+        }
+
+        // Unified `now` keeps power_parts and GpuWindow locked in phase on every 10-min boundary.
+        let elapsed = now.duration_since(self.born).as_secs_f64();
+        let mut tick_gpu = TickGpu::new();
+
+        if self.power.as_ref().is_some_and(|p| elapsed - p.at >= crate::power_parts::WINDOW.as_secs_f64()) {
+            let gpu = tick_gpu.get(|| ops.read_gpu_clients());
+            let next = ops.power_snapshot(elapsed, gpu);
+            if let Some(prev) = self.power.replace(next) {
+                ops.record_power_breakdown(&prev, self.power.as_ref().unwrap(), epoch_s);
+            }
+        }
+
+        let gpu_tick = tick % GPU_EVERY == 0;
+        if gpu_tick {
+            if let Some(w) = self.window.as_mut() {
+                w.sample(ops.read_gpu_utilization());
+            } else {
+                self.window = tick_gpu.take_or_read(|| ops.read_gpu_clients()).map(|t| GpuWindow::new(now, t));
+                return;
+            }
+        }
+
+        let due = self.window.as_ref().is_some_and(|w| w.due(now));
+        if !(due && (gpu_tick || tick_gpu.has_value())) {
+            return;
+        }
+        let Some(end) = tick_gpu.take_or_read(|| ops.read_gpu_clients()) else {
+            return;
+        };
+        let members = ops.gpu_members();
+        if let Some(line) = self.window.as_ref().and_then(|w| w.line(now, &end, |pid| members.get(&pid).copied())) {
+            ops.log_gpu(&line);
+        }
+        self.window = Some(GpuWindow::new(now, end));
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct LiveOps {
+    tools: std::sync::Arc<crate::bridge::Tools>,
+    data: std::path::PathBuf,
+    settings_file: std::path::PathBuf,
+    logs: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl WatchOps for LiveOps {
+    fn swap_used(&mut self) -> Option<u64> { swap_used() }
+
+    fn scan_processes(&mut self) -> Vec<crate::swap_guard::Sample> { crate::swap_guard::scan() }
+
+    fn read_gpu_clients(&mut self) -> Option<GpuTimes> {
+        ioreg(&["-r", "-c", "AGXDeviceUserClient", "-w0", "-l"]).map(|t| parse_gpu_clients(&t))
+    }
+
+    fn read_gpu_utilization(&mut self) -> Option<f64> { read_utilization() }
+
+    fn handle_surge(
+        &mut self,
+        rise: &SwapRise,
+        samples: &[crate::swap_guard::Sample],
+        history: &crate::swap_guard::History,
+        guard: &mut crate::swap_guard::Guard,
+    ) -> String {
+        let candidates = crate::swap_guard::candidates(samples);
+        let on = !crate::settings::Settings::load(&self.settings_file).is_ok_and(|s| s.swap_guard_off);
+        let roster = crate::swap_guard::Roster::read(&self.data);
+        let chosen = guard.surge(&candidates, &crate::swap_guard::own(), &roster, &crate::swap_guard::thread_of, &|t| history.growth(t), on, &crate::swap_guard::Live);
+        if let Some((t, outcome)) = &chosen {
+            crate::diagnostics::line("memory", &format!("swap guard: {} (pid {}, {} footprint, {} resident, grew {}; {} candidates): {outcome:?}", t.name, t.pid, gb(t.footprint), gb(t.resident), gb(history.growth(t)), candidates.len()));
+        }
+        let said = chosen.as_ref().map(|(t, outcome)| crate::swap_guard::sentence(t, outcome));
+        surge_notice(rise, ui::memory::current().total, chosen.as_ref().map(|(t, _)| t), said.as_deref())
+    }
+
+    fn handle_swap_rise(&mut self, rise: &SwapRise) -> String {
+        swap_notice(rise, ui::memory::current().total, &ui::memory::largest(3))
+    }
+
+    fn send_swap_notice(&mut self, rise: &SwapRise, text: String) -> bool {
+        let what = if rise.surge > 0 { format!("swap surge (warning {})", rise.surge) } else { "swap grew".into() };
+        crate::diagnostics::line("memory", &format!("{what} from {} to {} in {}; the agent is told", gb(rise.from), gb(rise.to), span(rise.at - rise.from_at)));
+        let told = self.tools.agent_enabled.permit().and_then(|permit| self.tools.notice(format!("memory-swap:{}", agent::now_ms()), text, &permit));
+        match told {
+            Ok(_) => true,
+            Err(e) => {
+                crate::diagnostics::line("memory", &format!("swap warning not delivered: {e:#}"));
+                false
+            }
+        }
+    }
+
+    fn power_snapshot(&mut self, elapsed: f64, gpu: Option<&GpuTimes>) -> crate::power_parts::Snapshot {
+        crate::power_parts::snapshot(elapsed, gpu)
+    }
+
+    fn record_power_breakdown(&mut self, prev: &crate::power_parts::Snapshot, next: &crate::power_parts::Snapshot, epoch_s: f64) {
+        let b = crate::power_parts::breakdown(prev, next);
+        crate::diagnostics::line("power", &b.line());
+        let epoch_ms = (epoch_s * 1000.0) as u64;
+        if let Err(e) = crate::power_parts::append_jsonl(&self.logs, &b.json(epoch_ms)) {
+            crate::diagnostics::line("power", &format!("power.jsonl not written: {e}"));
+        }
+        crate::power_parts::set_latest(b);
+    }
+
+    fn gpu_members(&mut self) -> BTreeMap<u32, &'static str> {
+        let (root, own_exe, processes) = ui::memory::tree();
+        ui::memory::members(root, &own_exe, &processes).into_iter().map(|(p, label, _)| (p.pid, label)).collect()
+    }
+
+    fn log_gpu(&mut self, line: &str) {
+        crate::diagnostics::line("gpu", line);
+    }
+}
+
 /// Starts the watch on its own thread for the app's life. The agent is told about swap through `tools.notice`; with
 /// Agent off the warning is only logged. `data` is Heimdall's data folder: its crew store and task ledger (the swap guard's `Roster`) and
 /// `settings.json` (`swap_guard_off`, read at each surge).
 #[cfg(target_os = "macos")]
 pub fn start(tools: std::sync::Arc<crate::bridge::Tools>, data: std::path::PathBuf) {
     let spawned = std::thread::Builder::new().name("heimdall-resource-watch".into()).spawn(move || {
-        let mut swap = SwapWatch::default();
-        let mut guard = crate::swap_guard::Guard::new();
-        // Every process's footprint every `HISTORY_EVERY` readings, so a surge can tell which one grew.
-        let mut history = crate::swap_guard::History::new(SURGE_WINDOW);
-        let settings_file = data.join("settings.json");
-        let mut tick = 0u32;
         let epoch = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        // The reading at Heimdall's start is the first baseline, not a minute later.
-        if let Some(used) = swap_used() { swap.step(used, epoch()); }
-        let read_gpu = || ioreg(&["-r", "-c", "AGXDeviceUserClient", "-w0", "-l"]).map(|t| parse_gpu_clients(&t));
-        let mut window = read_gpu().map(|t| GpuWindow::new(Instant::now(), t));
-        // Power and disk writes by part (power_parts): a snapshot every `power_parts::WINDOW`, the breakdown between two.
-        let born = Instant::now();
-        let logs = data.join("logs");
-        let mut power = Some(crate::power_parts::snapshot(0.0, read_gpu().as_ref()));
+        let mut ops = LiveOps {
+            settings_file: data.join("settings.json"),
+            logs: data.join("logs"),
+            tools,
+            data,
+        };
+        let mut engine = WatchEngine::new(Instant::now(), epoch(), &mut ops);
         loop {
             std::thread::sleep(SWAP_TICK);
-            tick = tick.wrapping_add(1);
-            let now = Instant::now();
-            if tick % HISTORY_EVERY == 0 { history.record(epoch(), &crate::swap_guard::scan()); }
-            if let Some(used) = swap_used() {
-                if let Some(rise) = swap.step(used, epoch()) {
-                    let text = if rise.surge > 0 {
-                        // The guard first: every second of a surge is more swap.
-                        let samples = crate::swap_guard::scan();
-                        history.record(epoch(), &samples);
-                        let candidates = crate::swap_guard::candidates(&samples);
-                        let on = !crate::settings::Settings::load(&settings_file).is_ok_and(|s| s.swap_guard_off);
-                        let roster = crate::swap_guard::Roster::read(&data);
-                        let chosen = guard.surge(&candidates, &crate::swap_guard::own(), &roster, &crate::swap_guard::thread_of, &|t| history.growth(t), on, &crate::swap_guard::Live);
-                        if let Some((t, outcome)) = &chosen {
-                            crate::diagnostics::line("memory", &format!("swap guard: {} (pid {}, {} footprint, {} resident, grew {}; {} candidates): {outcome:?}", t.name, t.pid, gb(t.footprint), gb(t.resident), gb(history.growth(t)), candidates.len()));
-                        }
-                        let said = chosen.as_ref().map(|(t, outcome)| crate::swap_guard::sentence(t, outcome));
-                        surge_notice(&rise, ui::memory::current().total, chosen.as_ref().map(|(t, _)| t), said.as_deref())
-                    } else {
-                        swap_notice(&rise, ui::memory::current().total, &ui::memory::largest(3))
-                    };
-                    let what = if rise.surge > 0 { format!("swap surge (warning {})", rise.surge) } else { "swap grew".into() };
-                    crate::diagnostics::line("memory", &format!("{what} from {} to {} in {}; the agent is told", gb(rise.from), gb(used), span(rise.at - rise.from_at)));
-                    let told = tools.agent_enabled.permit().and_then(|permit| tools.notice(format!("memory-swap:{}", agent::now_ms()), text, &permit));
-                    match told {
-                        // A pause is told: the guard may pause another at a later warning (one at a time).
-                        Ok(_) => guard.told(),
-                        Err(e) => crate::diagnostics::line("memory", &format!("swap warning not delivered: {e:#}")),
-                    }
-                }
-            }
-            if power.as_ref().is_some_and(|p| born.elapsed().as_secs_f64() - p.at >= crate::power_parts::WINDOW.as_secs_f64()) {
-                let next = crate::power_parts::snapshot(born.elapsed().as_secs_f64(), read_gpu().as_ref());
-                if let Some(prev) = power.replace(next) {
-                    let b = crate::power_parts::breakdown(&prev, power.as_ref().unwrap());
-                    crate::diagnostics::line("power", &b.line());
-                    let epoch_ms = (epoch() * 1000.0) as u64;
-                    if let Err(e) = crate::power_parts::append_jsonl(&logs, &b.json(epoch_ms)) {
-                        crate::diagnostics::line("power", &format!("power.jsonl not written: {e}"));
-                    }
-                    crate::power_parts::set_latest(b);
-                }
-            }
-            if tick % GPU_EVERY != 0 { continue; }
-            let Some(w) = window.as_mut() else { window = read_gpu().map(|t| GpuWindow::new(now, t)); continue };
-            w.sample(ioreg(&["-r", "-d", "1", "-c", "IOAccelerator", "-w0", "-l"]).and_then(|t| parse_utilization(&t)));
-            if !w.due(now) { continue; }
-            let Some(end) = read_gpu() else { continue };
-            let (root, own_exe, processes) = ui::memory::tree();
-            let members: BTreeMap<u32, &'static str> = ui::memory::members(root, &own_exe, &processes).into_iter().map(|(p, label, _)| (p.pid, label)).collect();
-            if let Some(line) = w.line(now, &end, |pid| members.get(&pid).copied()) {
-                crate::diagnostics::line("gpu", &line);
-            }
-            window = Some(GpuWindow::new(now, end));
+            engine.step(Instant::now(), epoch(), &mut ops);
         }
     });
     if let Err(e) = spawned { eprintln!("Resource watch did not start: {e}"); }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MB: u64 = 1 << 20;
-
-    /// Bug note 2026-11-29T09-09-39: swap sat at 3.4 to 4.2 GB for five days and every restart warned.
-    #[test]
-    fn a_high_standing_swap_never_warns_at_start_or_while_flat() {
-        let mut w = SwapWatch::default();
-        let t0 = 1_800_000_000.0;
-        assert_eq!(w.step(3686 * MB, t0), None, "3.6 GB at start is a level, not growth");
-        for k in 1..=600 {
-            // Ten hours wandering between 3.4 and 4.2 GB.
-            let used = 3482 * MB + (k % 9) * 90 * MB;
-            assert_eq!(w.step(used, t0 + 60.0 * k as f64), None, "minute {k}");
-        }
-    }
-
-    #[test]
-    fn a_real_rise_within_the_window_warns_once_with_how_much_and_since_when() {
-        let mut w = SwapWatch::default();
-        let t0 = 1_800_000_000.0;
-        assert_eq!(w.step(3600 * MB, t0), None);
-        assert_eq!(w.step(3500 * MB, t0 + 600.0), None);
-        assert_eq!(w.step(4000 * MB, t0 + 1200.0), None, "half a GB is not a warning");
-        let rise = w.step(4600 * MB, t0 + 1800.0).expect("1.1 GB over the lowest reading in 30 min");
-        assert_eq!((rise.from, rise.from_at, rise.to, rise.start, rise.start_at), (3500 * MB, t0 + 600.0, 4600 * MB, 3600 * MB, t0));
-        // Staying there, or a little more, says nothing; the warned level is the new floor.
-        assert_eq!(w.step(4700 * MB, t0 + 1860.0), None);
-        // Another GB, but within the hour: silent.
-        assert_eq!(w.step(5800 * MB, t0 + 2400.0), None);
-        // After the hour, another GB over the floor of the window warns again.
-        assert!(w.step(5900 * MB, t0 + 5500.0).is_none());
-        assert!(w.step(7000 * MB, t0 + 5600.0).is_some());
-    }
-
-    /// Bug note 2026-12-02T03-17-44, replayed on the test clock: swap flat at 2.6 GB, then a training step fills it at
-    /// about 1 GB a second. Read every 5 s, the surge warns within seconds of the first 5 GB (not after 76 GB), and
-    /// again while it keeps growing, once a minute at most, with no hourly limit.
-    #[test]
-    fn a_surge_warns_within_seconds_and_repeats_while_it_keeps_growing() {
-        let mut w = SwapWatch::default();
-        let t0 = 1_800_000_000.0;
-        let tick = SWAP_TICK.as_secs_f64();
-        for k in 0..=360 {
-            assert_eq!(w.step(2662 * MB, t0 + tick * k as f64), None, "flat at 2.6 GB");
-        }
-        let t1 = t0 + tick * 360.0;
-        let mut warnings = vec![];
-        for k in 1..=60 {
-            let at = t1 + tick * k as f64;
-            let used = 2662 * MB + (k as u64) * 5 * GIB / 4; // 1.25 GB per 5 s tick
-            if let Some(r) = w.step(used, at) { warnings.push((k, r)); }
-        }
-        // First tick past 1 GB: the ordinary hourly warning. Then the surge, at +5 GB, 20 s in.
-        assert_eq!(warnings[0].1.surge, 0);
-        assert_eq!(warnings[0].0, 1);
-        let (k, first) = warnings[1];
-        assert_eq!((k, first.surge), (4, 1), "{first:?}");
-        assert_eq!((first.from, first.from_at), (2662 * MB, t1), "{first:?}");
-        // Repeats: one a minute while it grows (12 ticks), each from the surge's start.
-        let repeats: Vec<_> = warnings[2..].iter().map(|(k, r)| (*k, r.surge, r.from)).collect();
-        assert_eq!(repeats, vec![(16, 2, 2662 * MB), (28, 3, 2662 * MB), (40, 4, 2662 * MB), (52, 5, 2662 * MB)]);
-        // It stops growing: silence, and the surge ends after a quiet window; a new surge warns as a first one.
-        let top = 2662 * MB + 60 * 5 * GIB / 4;
-        let t2 = t1 + tick * 60.0;
-        // The 10 GB it grew after the fifth warning is told once the minute is up; then silence.
-        let late: Vec<_> = (1..=120).filter_map(|k| w.step(top, t2 + tick * k as f64).map(|r| (k, r.surge, r.to))).collect();
-        assert_eq!(late, vec![(4, 6, top)]);
-        let t3 = t2 + tick * 120.0;
-        assert_eq!(w.step(top + 2 * GIB, t3 + tick), None, "2 GB more within the hour of the last warning");
-        let again = w.step(top + 6 * GIB, t3 + 2.0 * tick).expect("a new surge");
-        assert_eq!((again.surge, again.from), (1, top));
-    }
-
-    #[test]
-    fn steady_growth_under_the_surge_rate_never_surges() {
-        let mut w = SwapWatch::default();
-        let t0 = 1_800_000_000.0;
-        // 4 GB in every 5 minutes for an hour: the hourly warning only.
-        let mut surges = 0;
-        for k in 0..=720u64 {
-            if w.step(3 * GIB + k * 4 * GIB / 60, t0 + 5.0 * k as f64).is_some_and(|r| r.surge > 0) { surges += 1; }
-        }
-        assert_eq!(surges, 0);
-    }
-
-    #[test]
-    fn the_surge_notice_names_the_largest_process_and_what_the_guard_did() {
-        let t0 = 1_800_000_000.0;
-        let rise = SwapRise { from: 2662 * MB, from_at: t0, to: 7 * GIB, at: t0 + 20.0, start: 2662 * MB, start_at: t0 - 3600.0, surge: 1 };
-        let top = crate::swap_guard::Top { pid: 4242, name: "python3.12".into(), path: "/opt/homebrew/bin/python3.12".into(), footprint: 341 * GIB, resident: 95 * GIB, start: Some((1_800_000_000, 0)) };
-        let said = crate::swap_guard::sentence(&top, &crate::swap_guard::Outcome::Paused { thread: "crew-passport".into() });
-        let text = surge_notice(&rise, 30 * GIB, Some(&top), Some(&said));
-        assert!(text.starts_with("Memory surge: macOS swap is growing fast: it grew by 4.4 GB in 20 s, from 2.6 GB at "), "{text}");
-        assert!(text.contains("Largest process: python3.12 (pid 4242), 341.0 GB in memory, 95.0 GB of it resident."), "{text}");
-        assert!(text.contains("Heimdall paused python3.12 (pid 4242) with SIGSTOP") && text.contains("kill -CONT 4242") && text.contains("kill -KILL 4242"), "{text}");
-        assert_eq!(agent::notice::NoticeKind::classify("memory-swap:1796177883949", &text), agent::notice::NoticeKind::Event);
-        let again = surge_notice(&SwapRise { surge: 3, ..rise }, 30 * GIB, None, None);
-        assert!(again.starts_with("Memory surge, warning 3: macOS swap is still growing fast"), "{again}");
-    }
-
-    #[test]
-    fn a_slow_drift_over_hours_is_not_a_rise() {
-        let mut w = SwapWatch::default();
-        let t0 = 1_800_000_000.0;
-        // 2 GB more over ten hours: never 1 GB within 30 min.
-        for k in 0..=600u64 {
-            assert_eq!(w.step(3 * GIB + k * 2 * GIB / 600, t0 + 60.0 * k as f64), None, "minute {k}");
-        }
-    }
-
-    #[test]
-    fn the_swap_notice_says_how_much_since_when_and_names_heimdall_and_the_largest_processes() {
-        let t0 = 1_800_000_000.0;
-        let rise = SwapRise { from: 3500 * MB, from_at: t0 + 600.0, to: 4800 * MB, at: t0 + 2100.0, start: 3600 * MB, start_at: t0, surge: 0 };
-        let text = swap_notice(&rise, 30 * GIB, &[("python3".into(), 24 * GIB), ("Heimdall Drama 3".into(), 23 * GIB), ("rustc".into(), 3 * GIB)]);
-        let from = clock(t0 + 600.0);
-        let start = clock(t0);
-        assert!(text.starts_with(&format!("Memory warning: macOS swap grew by 1.3 GB in 25 min, from 3.4 GB at {from} to 4.7 GB now (3.5 GB when Heimdall started at {start}).")), "{text}");
-        assert!(!text.contains("warning line"), "{text}");
-        assert!(text.contains("Heimdall and its helpers hold 30.0 GB"), "{text}");
-        assert!(text.contains("Largest processes now: python3 24.0 GB, Heimdall Drama 3 23.0 GB, rustc 3.0 GB."), "{text}");
-        // Not a context-only id: the agent gets a turn to act on it.
-        assert_eq!(agent::notice::NoticeKind::classify("memory-swap:1793026168166", &text), agent::notice::NoticeKind::Event);
-    }
-
-    /// ioreg's shape on this Mac (27 Oct): AppUsage before or after the creator, several clients per process,
-    /// clients with no usage.
-    const AGX: &str = r#"+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000014c7, !registered, !matched, active, busy 0, retain 5>
-    {
-      "AppUsage" = ()
-      "IOUserClientCreator" = "pid 406, WindowServer"
-    }
-+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000014c8>
-    {
-      "AppUsage" = ({"API"="Metal","lastSubmittedTime"=314718144509458,"accumulatedGPUTime"=46002155632208},{"API"="Metal","lastSubmittedTime"=222102488176791,"accumulatedGPUTime"=35492083},{"API"="Metal","lastSubmittedTime"=0,"accumulatedGPUTime"=0})
-      "IOUserClientCreator" = "pid 406, WindowServer"
-    }
-+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000014c9>
-    {
-      "IOUserClientCreator" = "pid 33954, heimdall-embeddi"
-      "AppUsage" = ({"API"="Metal","lastSubmittedTime"=1,"accumulatedGPUTime"=30856549791})
-    }
-"#;
-
-    #[test]
-    fn gpu_clients_are_summed_per_process() {
-        let t = parse_gpu_clients(AGX);
-        assert_eq!(t[&406], ("WindowServer".to_string(), 46002155632208 + 35492083));
-        assert_eq!(t[&33954], ("heimdall-embeddi".to_string(), 30856549791));
-        assert_eq!(parse_utilization(r#"| "PerformanceStatistics" = {"Device Utilization %"=57,"Renderer Utilization %"=50}"#), Some(57.0));
-        assert_eq!(parse_utilization("nothing"), None);
-    }
-
-    fn times(v: &[(u32, &str, u64)]) -> GpuTimes {
-        v.iter().map(|(pid, n, ns)| (*pid, (n.to_string(), *ns))).collect()
-    }
-
-    #[test]
-    fn a_busy_window_names_heimdalls_parts_and_the_busiest_elsewhere() {
-        let t0 = Instant::now();
-        let s = 1_000_000_000u64;
-        let mut w = GpuWindow::new(t0, times(&[(406, "WindowServer", 1000 * s), (100, "Heimdall", 10 * s), (101, "heimdall-embeddi", 50 * s), (900, "T3 Code", 0)]));
-        for _ in 0..10 { w.sample(Some(57.0)); }
-        let end = times(&[
-            (406, "WindowServer", 1000 * s + 180 * s), // 30%
-            (100, "Heimdall", 10 * s + 6 * s),        // 1%
-            (101, "heimdall-embeddi", 50 * s + 24 * s), // 4%
-            (102, "Heimdall Drama 3", 3 * s),         // started inside the window: 0.5%
-            (900, "T3 Code", 120 * s),                // 20%
-            (901, "Finder", 0),
-        ]);
-        let part = |pid: u32| match pid { 100 => Some("Heimdall"), 101 => Some("Search Index"), 102 => Some("Drama 3"), _ => None };
-        let line = w.line(t0 + GPU_WINDOW, &end, part).unwrap();
-        assert_eq!(line, "last 10 min: device 57% busy; Heimdall 5.5% of GPU time (Search Index 4.0%, Heimdall 1.0%, Drama 3 0.5%); elsewhere: WindowServer 30.0%, T3 Code 20.0%");
-    }
-
-    #[test]
-    fn a_quiet_window_says_nothing_and_a_reused_pid_counts_from_zero() {
-        let t0 = Instant::now();
-        let s = 1_000_000_000u64;
-        let mut w = GpuWindow::new(t0, times(&[(100, "Heimdall", 10 * s)]));
-        w.sample(Some(8.0));
-        assert_eq!(w.line(t0 + GPU_WINDOW, &times(&[(100, "Heimdall", 11 * s)]), |_| Some("Heimdall")), None);
-        // pid 100 is now another program: its whole time is this window's, under its own name.
-        let mut w = GpuWindow::new(t0, times(&[(100, "Heimdall", 10 * s)]));
-        w.sample(Some(40.0));
-        let line = w.line(t0 + GPU_WINDOW, &times(&[(100, "ollama", 60 * s)]), |_| None).unwrap();
-        assert!(line.ends_with("Heimdall 0.0% of GPU time (none); elsewhere: ollama 10.0%"), "{line}");
-    }
-}
+#[path = "resource_watch_tests.rs"]
+mod tests;

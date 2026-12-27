@@ -1,9 +1,9 @@
-//! Compaction off the user's path (night pass 19→20 Oct, H1; lab/harness/EXPECTED.md E5.2, E5.3, E5.6).
+//! Compaction off Toby's path (night pass 19→20 Oct, H1; lab/harness/EXPECTED.md E5.2, E5.3, E5.6).
 //!
 //! 19 Oct 18:12 the first wake after the agent came on waited 45 s: the cold-cache compaction ran inside that wake's
-//! prompt (the Pi extension compacted on `input`). The user: compaction happens while idle (at agent start or after a
+//! prompt (the Pi extension compacted on `input`). Toby: compaction happens while idle (at agent start or after a
 //! turn), never in front of his request. So every compaction Heimdall starts on its own runs while the agent is idle
-//! and the user has been quiet for a while. Once started it is never cancelled ("When the agent is compacting I
+//! and Toby has been quiet for a while. Once started it is never cancelled ("When the agent is compacting I
 //! should not be able to interrupt you … which is just wasting money"): his words, notices and clicks queue behind it
 //! and go out as it ends, and his Stop waits for it too.
 //!
@@ -13,7 +13,7 @@
 //!   at most 11,000 tokens between two requests).
 //! - A model switch to a smaller budget (audit 27 Oct, F6): a history past the new budget that still fits the model's
 //!   real window is carried (`Limits::carrying`): Pi's in-turn check moves up for that start, so the summary runs here,
-//!   at the first quiet moment, not in front of the user's next request.
+//!   at the first quiet moment, not in front of Toby's next request.
 //! - Cold cache: the provider's one-hour prompt cache for the conversation has expired (or the last request ran on
 //!   another model) and the history is past the break-even size (`harness::cold_cache_break_even`): summarising
 //!   then costs less than re-sending it as a new cache write.
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn reasons_need_quiet_and_size() {
         let policy = CompactionPolicy::for_limits(opus(), true);
-        assert_eq!(policy.reason(policy.mark, false, true), None, "never while User is active");
+        assert_eq!(policy.reason(policy.mark, false, true), None, "never while Toby is active");
         assert_eq!(policy.reason(policy.mark, true, false), Some("threshold"));
         assert_eq!(policy.reason(98_000, true, true), Some("cold_cache"));
         assert_eq!(policy.reason(98_000, true, false), None);

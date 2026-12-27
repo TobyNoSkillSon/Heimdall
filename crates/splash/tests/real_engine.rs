@@ -59,7 +59,7 @@ fn the_rust_port_matches_splashs_python_on_the_real_engine() {
     let tokenizer = Arc::new(PromptTokenizer::from_dir(&prepared.root.join("tokenizer")).unwrap());
     let templates = ChatTemplates::load(&prepared.root.join("tokenizer"), tokenizer.encoder()).unwrap();
     let body = json!({"messages": [
-        {"role": "system", "content": "You are Heimdall, a concise assistant on User's Mac."},
+        {"role": "system", "content": "You are Heimdall, a concise assistant on Toby's Mac."},
         {"role": "user", "content": "In two sentences: why do lighthouses use Fresnel lenses?"},
     ]});
     let mut no_files = |_: &Value| -> Result<Vec<Value>, splash::chat::ChatError> { unreachable!() };

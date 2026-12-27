@@ -6,16 +6,16 @@
   "files": [
     {
       "path": "runtime-v5/libd1v5_engine.dylib",
-      "bytes": 21922528,
-      "sha256": "84411f3e7ad512045b1b1474ac60161a5268f3e1f46afbafc0748fd34bdc2479",
+      "bytes": 22174960,
+      "sha256": "ff5cc43be0d6cd4eb15002f9eb8f0c6af4d47a6ca5f3a59286d31c725b5d0955",
       "bundle": true
     },
     {
       "path": "runtime-v5/mlx.metallib",
-      "bytes": 136397632,
-      "sha256": "29e09be728c184aafc911d565e247cabe3969a41b57e251c38af9c4c8dd9ffa4",
+      "bytes": 183778048,
+      "sha256": "89d2b5c93e39862cfea35f3bdfaa6b30e6539db6f47c0eca5f9f70fb27b4fa7a",
       "bundle": true
     }
   ],
-  "built_at_commit": "0302023aad7b28a25820e03a9134a4800dc3659e"
+  "built_at_commit": "b81c0992a8517fad804e7b93686bedbcf291c958"
 }

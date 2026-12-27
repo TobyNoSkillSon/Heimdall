@@ -190,7 +190,7 @@
     }
 
     /// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-23) Two agent notices in a row: the second waited 3.1 s and
-    /// opened after the user had picked Wait. Withdrawing the agent's notices takes both, and leaves others alone.
+    /// opened after Toby had picked Wait. Withdrawing the agent's notices takes both, and leaves others alone.
     #[test]
     fn withdrawn_agent_notices_never_open_late() {
         let mut i = Cues::default();
@@ -315,7 +315,7 @@
         assert_eq!(k.acknowledge(0.81), Some(("screen".into(), HealthControl::OpenSettings(Permission::ScreenRecording))));
     }
 
-    /// The user's live test, 16 Oct (seconds after 10:30:00): "look at the screen" at :03, "take a screenshot" at :06 and
+    /// Toby's live test, 16 Oct (seconds after 10:30:00): "look at the screen" at :03, "take a screenshot" at :06 and
     /// :12, decided at the turn's end; the three results reached the island at :14.482, :15.094 and :15.763 and each
     /// replaced the last, so he saw one ("it only showed it like for the last one … kind of annoying").
     #[test]

@@ -1,13 +1,13 @@
-//! Persona mode at the notch: while the user talks with a persona (the personal edition's persona agents), the island is
+//! Persona mode at the notch: while Toby talks with a persona (the personal edition's persona agents), the island is
 //! that persona's. The public app never sends `UiUpdate::Persona`, and nothing here names anyone.
 //!
 //! The app sends the whole view on every change (`UiUpdate::Persona(Some)`), and `None` when the mode ends. While it
-//! lasts the island is Heimdall's own (its layout, glyphs, motion and states) in the persona's accent (the user, 25 Nov
+//! lasts the island is Heimdall's own (its layout, glyphs, motion and states) in the persona's accent (Toby, 25 Nov
 //! 07:38: "I want the interface to be exactly the same as the normal one with Heimdall, just different colour
 //! schemes"). At the notch Heimdall's helmet and waveform rest in the ears in his accent, the thinking dots in the
 //! right while he prepares an answer; while he speaks, Heimdall's speaking row with Stop in his accent. Pulled down,
 //! Heimdall's panel tinted with his accent, his name and Back (`Target::PersonaBack`, `UiAction::PersonaEnd`) at the
-//! top, his conversation alone (the user's words and his replies); the composer writes to him (`UiAction::PersonaTyped`).
+//! top, his conversation alone (Toby's words and his replies); the composer writes to him (`UiAction::PersonaTyped`).
 //! Heimdall's own conversation comes back when the mode ends.
 
 use super::chat::{ChatKind, Heard};
@@ -16,7 +16,7 @@ use super::object::Rgba;
 /// One line of the persona's conversation, oldest first.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PersonaLine {
-    /// The user's words to him (spoken or typed).
+    /// Toby's words to him (spoken or typed).
     Owner(String),
     /// His answer, as plain text.
     Persona(String),
@@ -34,7 +34,7 @@ pub struct PersonaView {
     pub lines: Vec<PersonaLine>,
 }
 
-/// The persona accents, in Heimdall's palette and apart from the user's blue bubble and the alert orange: amber, sage,
+/// The persona accents, in Heimdall's palette and apart from Toby's blue bubble and the alert orange: amber, sage,
 /// lilac, rose, sky. The app gives each persona one.
 pub const ACCENTS: [Rgba; 5] = [
     Rgba([0xF2, 0xB2, 0x4E, 255]),
@@ -45,7 +45,7 @@ pub const ACCENTS: [Rgba; 5] = [
 ];
 
 /// Loki's accent (Heimdall's private mode, the app's docs/personal/loki.md): emerald, apart from every persona accent,
-/// The user's blue and the alert orange.
+/// Toby's blue and the alert orange.
 pub const LOKI_ACCENT: Rgba = Rgba([0x2F, 0xD0, 0x8A, 255]);
 
 /// How strong the panel's tint is: a wash, never a coloured panel.
@@ -61,7 +61,7 @@ impl PersonaView {
     pub fn helmet(&self) -> super::object::Glyph {
         super::object::Glyph::new(super::HELMET).colors(&[self.accent])
     }
-    /// The conversation as the pull-down's rows: his words as the user's bubbles, his answers as replies.
+    /// The conversation as the pull-down's rows: his words as Toby's bubbles, his answers as replies.
     pub fn chat(&self) -> Vec<ChatKind> {
         self.lines
             .iter()

@@ -1,4 +1,6 @@
-//! No hard-coded owner's name in how Heimdall talks (14 Nov): the name comes from the personalization. Every prompt file, in both editions, and the runtime strings of the relay, the suggester,
+//! No hard-coded owner's name in how Heimdall talks (Toby, 14 Nov 09:25: "If it's something about personality and how
+//! Heimdall should talk to you, and then it's just my name hard-coded, that's absolutely wrong, it should take the name
+//! from the personalization"). Every prompt file, in both editions, and the runtime strings of the relay, the suggester,
 //! the notices and the tools the agent reads name the user through `{user}` / `identity::user()`, which Personalise's
 //! `user_name` fills. Credits (the developer's GitHub account `TobyNoSkillSon`, `tobynoskillson.com`, bundle ids) are
 //! other words and pass; the few internal labels that remain are listed in `ALLOWED` with why.
@@ -9,7 +11,7 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Whether `text` has the word "toby" in any case ("Toby's" counts; the developer's account and site names do not).
+/// Whether `text` has the word "toby" in any case ("Toby's" counts; "TobyNoSkillSon" and the developer handle do not).
 fn names_owner(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("toby"))
 }

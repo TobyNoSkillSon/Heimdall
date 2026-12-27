@@ -333,7 +333,7 @@ Left to do on the new Mac (docs/install-by-agent.md):
      mark Setup finished, so at start it writes its missing MCP entry for Claude Code and the relay's harness (other
      harnesses: Setup's Connect T3 Code step or the guide's "harness apply"), and while no other Heimdall runs it
      points the deny-list hook at itself (the hook found before is kept in harness-backups/hook-before-t3.json).
-     The phone's pairing lives in ~/Library/Application Support/HeimdallPhone, which this move does not carry:
+     The phone's pairing lives in ~/Library/Application Support/HeimdallRemote, which this move does not carry:
      the phone pairs again on the new Mac.
   4. The user grants Microphone, Screen Recording, System Audio Recording and Accessibility, signs in to their agent
      accounts in T3 Code and re-enters any API keys (the Keychain does not travel).

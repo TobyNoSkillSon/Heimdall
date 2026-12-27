@@ -26,7 +26,7 @@
 //! | I19 | no success after speech: once the audio ends with nothing new arriving, no check mark settles in the lip (it retracts) |
 //! | I20 | a reply's words only grow while it is spoken: each sentence is added, none is replaced or dropped |
 //! | I21 | sized to its content: no state is wider than its content + 2 × 28 pt or deeper than its content + 16 pt, never less than the notch (the reader keeps its widest unit's width) |
-//! | I22 | an agent's note never stays open unattended: the pull-down it opened, on screen with the pointer away for `NOTE_UNATTENDED`, pulls itself up (one the user pulled down from the notch stays) |
+//! | I22 | an agent's note never stays open unattended: the pull-down it opened, on screen with the pointer away for `NOTE_UNATTENDED`, pulls itself up (one Toby pulled down from the notch stays) |
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
@@ -189,11 +189,11 @@ struct Runner<'a> {
     after_voice: Option<HashSet<String>>,
     /// I20: the reply's sentences at the last frame while the voice played.
     spoken_prev: Option<Vec<String>>,
-    /// I22: the pointer is over the island, or over the pull-down's band; the user pulled it down from the notch; since
+    /// I22: the pointer is over the island, or over the pull-down's band; Toby pulled it down from the notch; since
     /// when one an agent's note opened has been on screen unattended.
     pointer: bool,
     band_hot: bool,
-    note_owner: bool,
+    note_toby: bool,
     note_unattended: Option<f64>,
 }
 
@@ -227,7 +227,7 @@ impl<'a> Runner<'a> {
             spoken_prev: None,
             pointer: false,
             band_hot: false,
-            note_owner: false,
+            note_toby: false,
             note_unattended: None,
         }
     }
@@ -327,18 +327,18 @@ impl<'a> Runner<'a> {
             // Dragging it (a pull, which a turn of notes alone takes too since 23 Oct) is attending to it.
             Event::Scroll(_) | Event::Click(Target::NoteClose(_)) | Event::Pull(Some(_)) => self.note_unattended = None,
             Event::Notice { notice, .. } if notice.detail.is_some() && notice.action.is_none() => {
-                // A note opens the pull-down as the agent's unless the user has it open.
+                // A note opens the pull-down as the agent's unless Toby has it open.
                 if !self.island.reply_open() {
-                    self.note_owner = false;
+                    self.note_toby = false;
                 }
                 self.note_unattended = None;
             }
             Event::Click(Target::Token(super::Token::Reply)) | Event::OpenChat => {
-                self.note_owner = true;
+                self.note_toby = true;
                 self.band_hot = false;
             }
             Event::Click(Target::ReplyBand) => {
-                self.note_owner = false;
+                self.note_toby = false;
                 self.band_hot = false;
             }
             _ => {}
@@ -526,7 +526,7 @@ impl<'a> Runner<'a> {
         }
         // I10.
         // The window holds the widest shape plus the spring's overshoot (about 1 %) and the flares. Below the default
-        // scalings (Morgan item 3) the shape's depth, overshoot included, stays inside the window's height
+        // scalings (Foster item 3) the shape's depth, overshoot included, stays inside the window's height
         // (`Display::island_max_h`), past which the window cuts it off; at the defaults and taller the bound is as
         // tuned (`height / 2 + 120`).
         let deepest = if self.display.below_default() { self.display.island_max_h() + 0.5 } else { self.display.height / 2.0 + 120.0 };
@@ -713,7 +713,7 @@ impl<'a> Runner<'a> {
             }
         }
         self.note_last = showing.into_iter().map(|(id, _)| id).collect();
-        // I8. The pulled-down reply keeps the voice's ears by the user's choice; its bars must be flat once the audio
+        // I8. The pulled-down reply keeps the voice's ears by Toby's choice; its bars must be flat once the audio
         // has ended.
         let reply_open = matches!(self.island.scene(), super::Scene::Reply { .. });
         let voice_visible = !reply_open && f.slots.iter().any(|s| (&*s.id == "voice.helmet" || &*s.id == "voice.wave") && s.opacity > VISIBLE);
@@ -751,7 +751,7 @@ impl<'a> Runner<'a> {
         // I22: a pull-down an agent's note opened, on screen with nobody at it, pulls itself up (bug note
         // 2026-10-20T18-41-17: a note left open read as a stuck island).
         let note_open = self.island.class() == Class::Reply && matches!(self.island.scene(), super::layout::Scene::Reply { notes, .. } if !notes.is_empty());
-        if note_open && !self.note_owner && !self.pointer && !self.band_hot {
+        if note_open && !self.note_toby && !self.pointer && !self.band_hot {
             let since = *self.note_unattended.get_or_insert(self.t);
             if self.t > since + NOTE_UNATTENDED + 0.7 {
                 found.push(("I22 an agent's note pulls itself up", format!("open {:.2} s with the pointer away", self.t - since)));
@@ -790,7 +790,7 @@ impl<'a> Runner<'a> {
                     self.island = Island::new(self.display, measure(self.cfg.text));
                     self.pointer = false;
                     self.band_hot = false;
-                    self.note_owner = false;
+                    self.note_toby = false;
                     self.note_unattended = None;
                     self.prev = None;
                     self.after_voice = None;
@@ -818,7 +818,7 @@ impl<'a> Runner<'a> {
         if !persistent {
             self.find("I7 every state exitable", format!("{class:?} held for an hour without events"));
         }
-        // The exits the user and the app have: answer or dismiss, pull up, close, clear, decide, end.
+        // The exits Toby and the app have: answer or dismiss, pull up, close, clear, decide, end.
         let t = self.t;
         let mut exits: Vec<Event> = vec![Event::DrawClose, Event::ClearNotices, Event::Activity(None), Event::Speaking(false), Event::Point(0)];
         // Listening and Seeing off hold their token until they are on again (24 Oct).
@@ -955,7 +955,7 @@ pub fn vocabulary(k: usize, rng_bits: u64) -> Step {
         match i % 9 {
             0 => String::new(),
             1 => "x".into(),
-            2 => "Dave's fix landed".into(),
+            2 => "Kuba's fix landed".into(),
             3 => "word ".repeat(120),
             4 => "\n\n".into(),
             5 => "🚀✨ done".into(),

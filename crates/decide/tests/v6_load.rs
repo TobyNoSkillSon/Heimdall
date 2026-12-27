@@ -6,13 +6,8 @@
 use anyhow::Result;
 use decide::precision::{self, DeciderModel, Pick};
 use decide::*;
-use std::path::PathBuf;
-
-fn models() -> PathBuf {
-    std::env::var_os("HEIMDALL_DECIDE_MODELS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/decide"))
-}
+mod common;
+use common::models;
 
 #[test]
 #[ignore = "loads Decider V6 (2B, the app's 4-bit by default; HEIMDALL_V6_PICK=16bit|8bit|4bit) on the MLX engine"]

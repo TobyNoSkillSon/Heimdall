@@ -1,4 +1,4 @@
-//! Vella's dictation state (docs/vella.md, Channel 1). While the user dictates to Vella, Heimdall keeps capturing and
+//! Vella's dictation state (docs/vella.md, Channel 1). While Toby dictates to Vella, Heimdall keeps capturing and
 //! archiving, but nothing heard on his microphone wakes the agent; those lines reach its context marked as dictated.
 //!
 //! `Link` is the pure state: dictation intervals on Heimdall's host clock, the current session, Vella's pid and its
@@ -224,7 +224,7 @@ impl Link {
         ended
     }
 
-    /// Whether the user is dictating to Vella now (call `expire` first).
+    /// Whether Toby is dictating to Vella now (call `expire` first).
     pub fn on(&self) -> bool {
         self.open.is_some()
     }

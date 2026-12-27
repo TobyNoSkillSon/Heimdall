@@ -50,11 +50,11 @@ pub const MIN_MOMENTS: usize = 2;
 /// Two hints are separate moments when they are in different sessions or this far apart.
 const MOMENT_MS: i64 = 10 * 60_000;
 /// Context bounds: the voice's newest lines, and lines around each.
-const OWN_LINES: usize = 300;
-const BEFORE: usize = 3;
+const OWN_LINES: usize = 150;
+const BEFORE: usize = 2;
 const BEFORE_MS: i64 = 60_000;
 const AFTER_MS: i64 = 20_000;
-const LINE_CHARS: usize = 300;
+const LINE_CHARS: usize = 180;
 /// The log and ledger label.
 pub const JOB: &str = "voice namer";
 /// Island card ids: `voice-name:<code>`; answers come back with that request id.
@@ -68,8 +68,8 @@ marked VOICE. Other lines carry their speaker: {user_label}, a known person's na
 lines from several calls and, around each, the lines just before and after it.
 
 Decide whether the transcript shows this voice's name. Good evidence, strongest first:
-- the voice says its own name (\"it's Dave\", \"Dave here\");
-- someone addresses a person by name and the VOICE answers next, as the reply to that address (\"Dave, you there?\" \
+- the voice says its own name (\"it's Kuba\", \"Kuba here\");
+- someone addresses a person by name and the VOICE answers next, as the reply to that address (\"Kuba, you there?\" \
 then VOICE: \"yeah\");
 - others talk to or about the voice by name in a way only it fits.
 Not evidence: a name the VOICE itself says to someone else (that is another person); a name followed by a \
@@ -86,7 +86,7 @@ pub fn system() -> String {
 }
 /// A background prompt with the configured user's and assistant's names in its prose (`agent::identity::names_only`):
 /// `{user}` is the name, `{user_label}` the label the transcript shows the model for the user's own lines (the send
-/// words the stored `the user` label per edition, `agent::identity::for_agent`).
+/// words the stored `Toby` label per edition, `agent::identity::for_agent`).
 pub(crate) fn personal(text: &str) -> String {
     personal_for(text, &agent::identity::current())
 }
@@ -267,7 +267,7 @@ pub fn request_body_for(model: &str, prompt: &str) -> Value {
 pub struct Proposal {
     pub code: String,
     pub name: String,
-    /// The clearest hint, as said: "the user: hey John, you there?".
+    /// The clearest hint, as said: "Toby: hey John, you there?".
     pub quote: String,
     pub hints: Vec<usize>,
 }
@@ -275,8 +275,8 @@ pub struct Proposal {
 fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-')).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
 }
-/// Whether `text` says `name`, allowing the speech recogniser's spelling drift on longer names ("Morgen" for
-/// "Morgan"): same first letter and at most two edits for names of five letters or more.
+/// Whether `text` says `name`, allowing the speech recogniser's spelling drift on longer names ("Fosta" for
+/// "Foster"): same first letter and at most two edits for names of five letters or more.
 pub(crate) fn says(text: &str, name: &str) -> bool {
     let name = words(name);
     let text = words(text);
@@ -310,7 +310,7 @@ fn edits(a: &[char], b: &[char]) -> usize {
 
 /// The model's answer, checked against the transcript: a plausible name, confidence high, at least `MIN_HINTS`
 /// distinct lines that contain it in at least `MIN_MOMENTS` separate moments, a VOICE line never addressing it, and
-/// not a name the user turned down or one of his own.
+/// not a name Toby turned down or one of his own.
 pub fn verify(code: &str, answer: &str, lines: &[Line], known: &[String], declined: &[String]) -> Result<Option<Proposal>> {
     let v: Value = serde_json::from_str(answer).context("answer is not JSON")?;
     let name = v["name"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -359,7 +359,7 @@ pub(crate) fn plausible(name: &str, declined: &[String]) -> bool {
         && name.split_whitespace().count() <= 3
         && name.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-' || c == '\'')
         && lower != agent::identity::DEFAULT_USER.to_lowercase()
-        && !["heimdall", "voice", "speaker", "unknown", "yes", "not important", "forget"].contains(&lower.as_str())
+        && !["heimdall", "voice", "speaker", "unknown", "unverified", "yes", "not important", "forget"].contains(&lower.as_str())
         && ![&names.user, &names.assistant].iter().any(|n| same_names(n, name))
         && !declined.iter().any(|d| same_names(d, name))
 }
@@ -371,7 +371,7 @@ pub(crate) fn hint_counts(l: &Line, lines: &[Line], name: &str) -> bool {
     says(&l.text, name) && if l.own { introduces(&l.text, name) } else { answered() }
 }
 
-/// "I'm Dave", "it's Dave", "Dave here": the voice saying its own name.
+/// "I'm Kuba", "it's Kuba", "Kuba here": the voice saying its own name.
 pub(crate) fn introduces(text: &str, name: &str) -> bool {
     let t = format!(" {} ", words(text).join(" "));
     let n = words(name).join(" ");
@@ -412,6 +412,20 @@ impl State {
     }
     pub fn save(&self, path: &Path) -> Result<()> {
         agent::runtime::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
+    /// Prune stale/resolved voices and clear expired snoozes (23 Dec 2026 audit: 42 of 44 entries in
+    /// `voice-namer.json` remained stuck with `snoozed_until > 0` after being named, marked irrelevant, or
+    /// expiring). Returns `true` if state changed.
+    pub fn prune(&mut self, store: &EnrollmentStore, now_ms: u64) -> bool {
+        let before = self.clone();
+        self.voices.retain(|code, _| store.voices.get(code).is_some_and(|v| !v.irrelevant));
+        for v in self.voices.values_mut() {
+            if v.snoozed_until > 0 && now_ms >= v.snoozed_until {
+                v.snoozed_until = 0;
+            }
+        }
+        self.shown.retain(|t| now_ms.saturating_sub(*t) < 24 * 3600_000);
+        *self != before
     }
 }
 
@@ -476,7 +490,7 @@ pub fn pass(db: &Connection, store: &EnrollmentStore, state: &mut State, now_ms:
 
 /// The real model: one run on `e` (`background_model::endpoint`: the background model and, only while it is on
 /// Anthropic, the provider's stored key). Errors never carry the key.
-pub fn ask_model(e: &crate::plan_refresher::Endpoint, prompt: &str) -> Result<String> {
+pub fn ask_model(e: &crate::background_call::Endpoint, prompt: &str) -> Result<String> {
     let model = e.model.clone().unwrap_or_else(crate::background_model::anthropic_model);
     Ok(crate::background_call::ask_blocking(e, &call(&model, &system(), prompt))?.text)
 }

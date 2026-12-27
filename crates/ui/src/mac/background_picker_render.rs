@@ -23,9 +23,9 @@ use crate::model::*;
 
 type Sent = Rc<RefCell<Vec<UiAction>>>;
 
-const CLAUDE_CODE_2: &str = "t3:claudeAgent_2";
+const CLAUDE_CODE_2: &str = "t3:claudeAgent_claude_code_2";
 
-/// The user's setup on 30 Oct: Anthropic's API (Opus, Sonnet, Haiku added), OpenCode Go, the built-in engine ready, and
+/// Toby's setup on 30 Oct: Anthropic's API (Opus, Sonnet, Haiku added), OpenCode Go, the built-in engine ready, and
 /// T3's Claude code 2 and Codex instances.
 fn setup(s: &mut super::State) {
     let all = crate::Permission::ALL.iter().map(|p| (*p, crate::PermissionState::Granted)).collect();
@@ -48,6 +48,29 @@ fn install(mtm: MainThreadMarker) -> (Option<super::State>, Sent) {
 
 fn now<R>(f: impl FnOnce(&mut super::State) -> R) -> R {
     super::with_state_now(f).expect("the state is installed")
+}
+
+/// Simulate the app acknowledging only the action the actual Confirm control sent.
+pub(crate) fn confirm_background(sent: &Sent) {
+    let button = now(|s| s.background_rows.pending.as_ref()
+        .or_else(|| s.task_pickers.iter().find_map(|p| p.rows.pending.as_ref()))
+        .map(|p| p.confirm.clone()));
+    let Some(button) = button else { return };
+    let before = sent.borrow().len();
+    unsafe { button.performClick(None) };
+    let action = sent.borrow().get(before).cloned();
+    now(|s| {
+        let mut settings = s.settings_value.clone();
+        match action {
+            Some(UiAction::SetBackgroundModel { provider, id }) => settings.background_model = (provider, id),
+            Some(UiAction::SetTaskModel { task, provider, id }) => {
+                settings.task_models.retain(|(t, ..)| *t != task);
+                if !provider.is_empty() { settings.task_models.push((task, provider, id)); }
+            }
+            _ => return,
+        }
+        s.apply(UiUpdate::Settings(settings));
+    });
 }
 
 /// The provider rows' titles as drawn (mark, title, grey suffix, reason).
@@ -119,11 +142,13 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     let after: Vec<Retained<NSMenuItem>> = live_menu().itemArray().iter().collect();
     let same = before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| std::ptr::eq(&**a, &**b));
     check("open: Claude code 2's four models show, in place (the same items)", same && t3_rows.len() == 4 && t3_rows.iter().all(|i| !i.isHidden()), format!("{} → {}", before.len(), after.len()));
-    let (sent_any, open_kept) = (sent.borrow().is_empty(), now(|s| s.background_rows.open.get(CLAUDE_CODE_2).copied()));
-    check("open: nothing reaches the app; the choice holds for this run", sent_any && open_kept == Some(true), format!("{:?}", sent.borrow()));
+    let (sent_refresh, open_kept) = (sent.borrow().as_slice() == [UiAction::RefreshHarnessModels { provider: CLAUDE_CODE_2.into() }], now(|s| s.background_rows.open.get(CLAUDE_CODE_2).copied()));
+    check("open: refreshes harness models; the choice holds for this run", sent_refresh && open_kept == Some(true), format!("{:?}", sent.borrow()));
+    sent.borrow_mut().clear();
     unsafe { t3.performClick(None) };
-    check("close: they hide again", t3_rows.iter().all(|i| i.isHidden()), String::new());
+    check("close: they hide again and send nothing", t3_rows.iter().all(|i| i.isHidden()) && sent.borrow().is_empty(), format!("{:?}", sent.borrow()));
     unsafe { t3.performClick(None) };
+    sent.borrow_mut().clear();
     shot(dir, "picker-t3-open-api-chosen", true, &mut check);
 
     // 3. Haiku through Claude code 2: sent, the radios exclusive, its thinking row under it.
@@ -131,6 +156,8 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     let (api_n, _) = radio("anthropic", "claude-haiku-5-5").unwrap();
     check("Haiku's thinking row waits until it is chosen", thinking_shown(n) == Some(false) && thinking_shown(api_n) == Some(true), format!("{:?} {:?}", thinking_shown(n), thinking_shown(api_n)));
     unsafe { haiku.performClick(None) };
+    check("staging Haiku sends nothing", sent.borrow().is_empty(), String::new());
+    confirm_background(&sent);
     check("choose: sends SetBackgroundModel for the T3 instance", sent.borrow().as_slice() == [UiAction::SetBackgroundModel { provider: CLAUDE_CODE_2.into(), id: "claude-haiku-5-5".into() }], format!("{:?}", sent.borrow()));
     check("choose: only it is checked", checked() == [(CLAUDE_CODE_2.to_string(), "claude-haiku-5-5".to_string())], format!("{:?}", checked()));
     check("choose: its thinking row shows, the old one hides", thinking_shown(n) == Some(true) && thinking_shown(api_n) == Some(false), String::new());
@@ -201,7 +228,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     failures
 }
 
-/// Luna as the user saved it for the other jobs (30 Oct 07:37): GPT-6 Luna on Sign in with ChatGPT (the Codex
+/// Luna as Toby saved it for the other jobs (30 Oct 07:37): GPT-6 Luna on Sign in with ChatGPT (the Codex
 /// subscription), T3 listing Claude (the first account) beside Claude code 2 and Codex.
 pub(crate) fn luna_setup(s: &mut super::State) {
     setup(s);
@@ -237,7 +264,7 @@ fn section(path: &Path, mtm: MainThreadMarker, setup: impl FnOnce(&mut super::St
     super::offscreen::capture(path, &view, true)
 }
 
-/// Every task's own model: a model row under each toggle naming what it runs, the same scoped
+/// Every task's own model (Toby, 30 Oct 07:37): a model row under each toggle naming what it runs, the same scoped
 /// picker (Suggestions without T3), `SetTaskModel` per task, and the fallback's sign from `BackgroundRoutes`.
 fn sync_values_for_check(s: &super::State) { picker::sync_values(s) }
 
@@ -271,7 +298,7 @@ fn every_task(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, boo
     let expect: Vec<(BackgroundTask, String)> = BackgroundTask::ALL.into_iter()
         .map(|t| (t, if t == BackgroundTask::Islands { "Claude Haiku 5.5 · Claude code 2" } else { "GPT-6 Luna · Codex subscription, the default model" }.to_string())).collect();
     check("every task has its model row: Islands on Haiku through Claude code 2, the others on the shared Luna", titles() == expect, format!("{:?}", titles()));
-    // Bug note 2026-11-03T17-37-04 and ("too much text"): one line per row, its value the model it
+    // Bug note 2026-11-03T17-37-04 and Toby, 3 Nov 18:28 ("too much text"): one line per row, its value the model it
     // really runs as a quiet short name (never "shared" or "Default"); a chosen model after its provider's mark; where it
     // runs is the tooltip. The Default Model row says its model the same way and names the tasks it serves in its tooltip.
     let lines = now(|s| s.task_pickers.iter().map(|p| (p.task, super::menu::value_of(&p.item), super::menu::value_marked(&p.item), super::menu::subtitle_of(&p.item))).collect::<Vec<_>>());
@@ -296,7 +323,7 @@ fn every_task(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, boo
     // Climb 3 Nov round 4: each task picker's Use Default Model row names the default after it.
     let back = now(|s| s.task_pickers.iter().map(|p| p.rows.models.first().map(|(b, ..)| b.attributedTitle().string().to_string()).unwrap_or_default()).collect::<Vec<_>>());
     check("each picker's Use Default Model row names the default", back.iter().all(|t| t == &format!("{}  Luna", picker::SAME_AS_SHARED)), format!("{back:?}"));
-    // Climb 2: one native row per task in the menu, its switch first in its submenu, then its picker.
+    // Climb 2 (Toby, 30 Oct 21:11): one native row per task in the menu, its switch first in its submenu, then its picker.
     let placed = now(|s| s.task_pickers.iter().all(|p| {
         let toggle = s.background_task_rows.iter().find(|(t, _)| *t == p.task).and_then(|(_, r)| r.enclosingMenuItem());
         unsafe { p.item.menu() }.is_some_and(|m| std::ptr::eq(&*m, &*s.menu)) && super::menu::row_title(&p.item) == p.task.title()
@@ -316,6 +343,7 @@ fn every_task(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, boo
         let Some(radio) = radio else { check(&format!("{}: its picker lists {provider} {id}", task.title()), false, String::new()); continue };
         sent.borrow_mut().clear();
         unsafe { radio.performClick(None) };
+        confirm_background(&sent);
         let name = if task == BackgroundTask::Suggestions { "Claude Haiku 5.5 · Anthropic API" } else { "Claude Sonnet 5.5 · Claude code 2" };
         let row = titles().into_iter().find(|(t, _)| *t == task).map(|(_, x)| x).unwrap_or_default();
         check(&format!("{}: SetTaskModel for it alone, its row follows", task.title()), sent.borrow().as_slice() == [UiAction::SetTaskModel { task, provider: provider.into(), id: id.into() }]
@@ -337,7 +365,7 @@ fn every_task(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, boo
         (BackgroundTask::Plan, CLAUDE_CODE_2.into(), "claude-haiku-5-5".into()),
     ])));
     let (islands, tip) = badge(BackgroundTask::Islands);
-    // climb: every row's value is a model, a fallback's too (round 0's judges: "↪ Claude" named a place);
+    // Toby, 3 Nov 18:28 climb: every row's value is a model, a fallback's too (round 0's judges: "↪ Claude" named a place);
     // where it runs now is the tooltip.
     check("routes: Islands shows ↪ and the model answering now, its tooltip where and the pick it replaced", islands.as_deref() == Some("↪ Haiku 5.5")
         && tip.as_deref().is_some_and(|t| t.contains("Claude Haiku 5.5 · Claude code 2") && t.contains("Claude Haiku 5.5 · Claude")), format!("{islands:?} {tip:?}"));
@@ -374,7 +402,7 @@ fn every_task(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, boo
     check(&format!("render {}", path.display()), ok, "not written".into());
 }
 
-/// the island agent on Claude Haiku 5.5 through T3 on Claude code 2, chosen on its own; his saved
+/// Toby, 30 Oct 03:37: the island agent on Claude Haiku 5.5 through T3 on Claude code 2, chosen on its own; his saved
 /// GPT-6 Luna (T3's Codex) keeps the other jobs. Background Tasks ▸ Islands' own Model row, its picker, `SetTaskModel`.
 fn islands(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, bool, String)) {
     const LUNA: (&str, &str) = ("t3:codex", "gpt-6-luna");
@@ -392,7 +420,10 @@ fn islands(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, bool, 
     let pick = |provider: &str, id: &str| now(|s| s.task_pickers[0].rows.models.iter().find(|(_, p, i)| p == provider && i == id).map(|(b, ..)| b.clone())).unwrap();
     let disclosure = now(|s| s.task_pickers[0].rows.providers.iter().find(|p| p.id == CLAUDE_CODE_2).map(|p| p.disclosure.clone())).unwrap();
     unsafe { disclosure.performClick(None) };
+    check("task picker open: refreshes harness models", sent.borrow().as_slice() == [UiAction::RefreshHarnessModels { provider: CLAUDE_CODE_2.into() }], format!("{:?}", sent.borrow()));
+    sent.borrow_mut().clear();
     unsafe { pick(CLAUDE_CODE_2, "claude-haiku-5-5").performClick(None) };
+    confirm_background(&sent);
     check("Haiku on Claude code 2: sends SetTaskModel for Islands", sent.borrow().as_slice() == [UiAction::SetTaskModel { task, provider: CLAUDE_CODE_2.into(), id: "claude-haiku-5-5".into() }], format!("{:?}", sent.borrow()));
     let title = row().unwrap().1;
     check("the Islands row names its model; Background Tasks' caption keeps Luna", title == "Claude Haiku 5.5 · Claude code 2" && caption() == "GPT-6 Luna · Codex", format!("{title} / {}", caption()));
@@ -401,6 +432,7 @@ fn islands(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, bool, 
         && r.models[haiku_at].0.state() == NSControlStateValueOn && r.thinking[haiku_at].as_ref().is_some_and(|t| !t.item.isHidden())), String::new());
     check("the shared picker still has Luna", checked() == [(LUNA.0.to_string(), LUNA.1.to_string())], format!("{:?}", checked()));
     unsafe { pick(CLAUDE_CODE_2, "claude-haiku-5-5").performClick(None) };
+    confirm_background(&sent);
     check("Haiku again sends nothing", sent.borrow().len() == 1, format!("{:?}", sent.borrow()));
     shot_with(dir, "islands-model-haiku-claude-code-2", true, None, picker::Scope::Task(task), check);
     let path = dir.join("menu-islands-model.png");
@@ -430,6 +462,7 @@ fn islands(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str, bool, 
     sent.borrow_mut().clear();
     // Back to the shared model.
     unsafe { now(|s| s.task_pickers[0].rows.models[0].0.clone()).performClick(None) };
+    confirm_background(&sent);
     check("Use Default Model: SetTaskModel with no provider; the row names Luna again", sent.borrow().as_slice() == [UiAction::SetTaskModel { task, provider: String::new(), id: String::new() }]
         && row().unwrap().1.starts_with("GPT-6 Luna · Codex"), format!("{:?} {}", sent.borrow(), row().unwrap().1));
     sent.borrow_mut().clear();

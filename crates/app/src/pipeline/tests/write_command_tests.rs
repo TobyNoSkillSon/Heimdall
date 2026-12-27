@@ -1,4 +1,4 @@
-//! "write …" spoken (pipeline/write_command.rs; 12:44-12:47) through the real `Pipeline` with stubbed
+//! "write …" spoken (pipeline/write_command.rs; Toby, 16 Nov 12:44-12:47) through the real `Pipeline` with stubbed
 //! models: his own line on his Mac microphone puts its text at the caret at once (recorded here, never real events),
 //! with no decision and no wake; the agent gets the line as context. Anyone else's voice, a call's audio and "write"
 //! later in a sentence write nothing.

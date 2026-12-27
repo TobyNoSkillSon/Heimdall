@@ -336,6 +336,7 @@ pub fn pack_blocks(db: &Connection, queue: &crate::live::Queue, root: &Path, cut
         .query_row([cutoff as i64], |r| r.get(0))
         .optional()?;
     let Some(segment) = segment else { return Ok(0) };
+    let generation:i64=db.query_row("SELECT coalesce(max(id),0) FROM forgotten_ranges",[],|r|r.get(0))?;
     db.execute_batch("BEGIN")?;
     let built = (|| -> Result<Option<Built>> {
         let ids: Vec<i64> = db
@@ -361,7 +362,10 @@ pub fn pack_blocks(db: &Connection, queue: &crate::live::Queue, root: &Path, cut
     let tables = decode(&raw)?;
     let n = ids.len();
     let (r, p, h, raw_len) = (root.to_path_buf(), pack.clone(), sha.clone(), raw.len() as i64);
+    #[cfg(test)]
+    BEFORE_PACK_COMMIT.with(|slot| {if let Some(action)=slot.take(){ action(); }});
     let published = queue.background(move |db| {
+        anyhow::ensure!(generation==db.query_row("SELECT coalesce(max(id),0) FROM forgotten_ranges",[],|r|r.get::<_,i64>(0))?,"Forget invalidated pack snapshot");
         store::ensure_blob(&r, &p, &store::chunk_key(&h), &data)?;
         temp_ids(db, &ids)?;
         let still: i64 = db.query_row(
@@ -374,7 +378,10 @@ pub fn pack_blocks(db: &Connection, queue: &crate::live::Queue, root: &Path, cut
             "INSERT INTO cold_chunks(kind,scope,first_id,last_id,pack,raw_bytes,sha256) VALUES('blocks',?1,?2,?3,?4,?5,?6)",
             params![segment, ids[0], ids[ids.len() - 1], p, raw_len, h],
         )?;
-        index_capture_spans(db, db.last_insert_rowid(), &tables)?;
+        let chunk = db.last_insert_rowid();
+        index_capture_spans(db, chunk, &tables)?;
+        db.execute("INSERT INTO cold_wall SELECT ?1,?2,min(wall_ns),max(wall_ns+(frames*1000000000+rate-1)/rate) FROM main.blocks WHERE id IN (SELECT id FROM temp.pack_ids)",params![chunk,h])?;
+        db.execute("INSERT OR IGNORE INTO cold_objects SELECT object_id,?1 FROM main.blocks WHERE id IN (SELECT id FROM temp.pack_ids) AND object_id IS NOT NULL",[chunk])?;
         db.execute("INSERT OR IGNORE INTO packed_audio_refs SELECT DISTINCT object_id FROM main.blocks WHERE id IN (SELECT id FROM temp.pack_ids) AND object_id IS NOT NULL", [])?;
         db.execute("DELETE FROM main.blocks WHERE id IN (SELECT id FROM temp.pack_ids)", [])?;
         Ok(())
@@ -439,6 +446,7 @@ pub fn pack_evidence(db: &Connection, queue: &crate::live::Queue, root: &Path, c
         .query_row([cutoff as i64], |r| r.get(0))
         .optional()?;
     let Some(session) = session else { return Ok(0) };
+    let generation:i64=db.query_row("SELECT coalesce(max(id),0) FROM forgotten_ranges",[],|r|r.get(0))?;
     db.execute_batch("BEGIN")?;
     let built = (|| -> Result<Option<BuiltEvidence>> {
         let mut ids: Vec<i64> = db
@@ -527,7 +535,10 @@ pub fn pack_evidence(db: &Connection, queue: &crate::live::Queue, root: &Path, c
     }
     let n = ids.len();
     let (r, p, h, raw_len) = (root.to_path_buf(), pack.clone(), sha.clone(), raw.len() as i64);
+    #[cfg(test)]
+    BEFORE_PACK_COMMIT.with(|slot| {if let Some(action)=slot.take(){ action(); }});
     let published = queue.background(move |db| {
+        anyhow::ensure!(generation==db.query_row("SELECT coalesce(max(id),0) FROM forgotten_ranges",[],|r|r.get::<_,i64>(0))?,"Forget invalidated pack snapshot");
         let (root, pack, sha) = (&r, &p, &h);
         store::ensure_blob(root, pack, &store::chunk_key(sha), &data)?;
         temp_ids(db, &ids)?;
@@ -549,6 +560,9 @@ pub fn pack_evidence(db: &Connection, queue: &crate::live::Queue, root: &Path, c
             params![session, ids[0], ids[ids.len() - 1], pack, raw_len, sha],
         )?;
         let chunk_id = db.last_insert_rowid();
+        db.execute("INSERT INTO cold_wall SELECT ?1,?2,min(wall_ns),max(wall_ns)+1 FROM main.evidence WHERE id IN (SELECT id FROM temp.pack_ids)",params![chunk_id,sha])?;
+        db.execute("INSERT OR IGNORE INTO cold_lines SELECT e.session,j.value,?1 FROM temp.pack_ids i JOIN main.evidence e ON e.id=i.id JOIN json_each(e.utterance_ids) j WHERE j.type='text'",[chunk_id])?;
+        db.execute("INSERT OR IGNORE INTO cold_payload_refs SELECT e.payload_id,?1 FROM temp.pack_ids i JOIN main.evidence e ON e.id=i.id WHERE e.payload_id IS NOT NULL",[chunk_id])?;
         // A body these rows use but another row still holds live is now referenced from a chunk:
         // pin it (chunk 0) so it is never dropped when its own rows are packed.
         db.execute(
@@ -744,4 +758,9 @@ mod tests {
         assert_eq!(kept[0].2.len(), 213);
         assert!(kept[0].2.iter().all(|r| matches!(r[0], Value::Integer(i) if i > 17 && i <= 230)));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_PACK_COMMIT:std::cell::Cell<Option<Box<dyn FnOnce()>>>=const {std::cell::Cell::new(None)};
 }

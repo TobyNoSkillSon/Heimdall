@@ -1,4 +1,4 @@
-//! Night pass 19→20 Oct (docs/briefs/night-1020-issues.md): the user's words that arrive while a turn still thinks join
+//! Night pass 19→20 Oct (docs/briefs/night-1020-issues.md): Toby's words that arrive while a turn still thinks join
 //! that turn (H2), and Heimdall's own compactions never sit in front of his request (H1). Worst cases: talk-over at
 //! every phase of a turn, chunked speech, compaction and wake races, and seeded sweeps of both.
 use super::*;
@@ -26,7 +26,7 @@ fn with_policy(sim: &mut Sim, tokens: u64) {
 
 // ---- H2: speech during a running turn ----
 
-/// N1, the 18:39 replay: the user asks how such a website is called; three seconds later, while the first request still
+/// N1, the 18:39 replay: Toby asks how such a website is called; three seconds later, while the first request still
 /// thinks, he asks again. One answer for both, nothing said twice, each sentence reaches the model once, nothing is
 /// reported as stopped.
 #[test]
@@ -145,7 +145,7 @@ fn n5_stop_after_a_restart() {
     sim.check_global();
 }
 
-/// N6: a notice that arrives while the turn thinks still waits for the restarted turn to settle (E2.2), and the user's
+/// N6: a notice that arrives while the turn thinks still waits for the restarted turn to settle (E2.2), and Toby's
 /// typed text restarts a thinking turn like speech does.
 #[test]
 fn n6_notices_wait_for_the_restarted_turn_and_typed_text_restarts() {
@@ -196,9 +196,9 @@ fn n7_seeded_talk_over_sweep() {
     }
 }
 
-// ---- H1: compaction off the user's path ----
+// ---- H1: compaction off Toby's path ----
 
-/// N10, the 18:12 replay: Agent on after 1 h 47 min off, 98K-token history on a cold cache; the user speaks 7 s later.
+/// N10, the 18:12 replay: Agent on after 1 h 47 min off, 98K-token history on a cold cache; Toby speaks 7 s later.
 /// His words go out at once (no compaction in front of them); afterwards the cache is warm again, so no
 /// compaction follows.
 #[test]
@@ -244,10 +244,10 @@ fn n11_cold_cache_at_agent_on_compacts_once_quiet() {
 
 /// N12, ("When the agent is compacting I should not be able to interrupt you … I've interrupted
 /// your compaction twice, which is just wasting money"): history past the idle mark. After the turn and 30 s of quiet
-/// the compaction starts; the user speaks 10 s into it and presses Stop: the compaction runs to its end, and his words go
+/// the compaction starts; Toby speaks 10 s into it and presses Stop: the compaction runs to its end, and his words go
 /// out the moment it ends, after the summary. Pi's own threshold is never reached.
 #[test]
-fn n12_owner_never_cuts_an_idle_compaction_and_is_answered_as_it_ends() {
+fn n12_toby_never_cuts_an_idle_compaction_and_is_answered_as_it_ends() {
     let mut sim = Sim::new(EVENING_MS);
     with_policy(&mut sim, 220_000);
     sim.say("open the dashboard");
@@ -276,7 +276,7 @@ fn n12_owner_never_cuts_an_idle_compaction_and_is_answered_as_it_ends() {
     sim.check_global();
 }
 
-/// N12b: the user's Stop while Pi compacts inside a turn (its own threshold) does not cut the summary either: the turn
+/// N12b: Toby's Stop while Pi compacts inside a turn (its own threshold) does not cut the summary either: the turn
 /// stops as the compaction ends.
 #[test]
 fn n12b_stop_during_a_turns_compaction_stops_the_turn_once_it_ends() {
@@ -299,7 +299,7 @@ fn n12b_stop_during_a_turns_compaction_stops_the_turn_once_it_ends() {
     sim.check_global();
 }
 
-/// N13: the user away with the agent on. The cache-refresh pings keep the cache warm for 3 hours (day pass 26 Oct); the
+/// N13: Toby away with the agent on. The cache-refresh pings keep the cache warm for 3 hours (day pass 26 Oct); the
 /// last one goes out at 165 minutes, so the cache goes cold an hour later and the history is compacted while idle.
 /// His next words neither wait for a summary nor re-send the whole history cold.
 #[test]
@@ -328,7 +328,7 @@ fn n13_hours_away_compacts_once_the_pings_stop() {
     sim.check_global();
 }
 
-/// N14: a start whose catch-up must be compacted first (E4.2) and the user's words during that compaction: the
+/// N14: a start whose catch-up must be compacted first (E4.2) and Toby's words during that compaction: the
 /// compaction finishes, the restart message goes in before his words, and they go out as soon as it is in.
 #[test]
 fn n14_wake_during_a_start_compaction_follows_the_restart_message() {
@@ -336,13 +336,13 @@ fn n14_wake_during_a_start_compaction_follows_the_restart_message() {
     sim.say("hello");
     sim.settle();
     sim.world.lock().unwrap().context_tokens = Some(74_000);
-    sim.aside("Dave", &"we were talking about the dashboard layout ".repeat(120));
+    sim.aside("Kuba", &"we were talking about the dashboard layout ".repeat(120));
     sim.advance(MIN);
     sim.restart(None);
     assert!(sim.world.lock().unwrap().idle_compacting(), "the start compacts first (catch-up past the threshold)");
     sim.advance(3 * S);
     let spoke = sim.now();
-    sim.say("what did Dave say?");
+    sim.say("what did Kuba say?");
     assert!(sim.world.lock().unwrap().idle_compacting(), "his words do not cut it");
     sim.advance(2 * MIN);
     let inputs = sim.inputs();
@@ -384,7 +384,7 @@ fn n15_pis_own_compaction_is_waited_for_and_heimdalls_is_not() {
     sim.check_global();
 }
 
-/// N16: seeded sweep of compaction and wake races: Heimdall's compactions start at random idle moments, the user speaks
+/// N16: seeded sweep of compaction and wake races: Heimdall's compactions start at random idle moments, Toby speaks
 /// at random times. Words outside a compaction or turn go out at once, every compaction finishes, and G1/G2 hold.
 #[test]
 fn n16_seeded_compaction_wake_races() {
@@ -405,7 +405,7 @@ fn n16_seeded_compaction_wake_races() {
                 let wakes = sim.wakes();
                 assert!(wakes.len() > before && wakes.last().unwrap().at == spoke, "seed {seed}: words {i} waited");
             }
-            // Pi grows the history as the user talks.
+            // Pi grows the history as Toby talks.
             let mut w = sim.world.lock().unwrap();
             w.context_tokens = w.context_tokens.map(|t| t + next(8_000));
         }
@@ -419,7 +419,7 @@ fn n16_seeded_compaction_wake_races() {
 
 // ---- Night review 20 Oct (docs/briefs/night-1020-review.md, harness items 4 and 9) ----
 
-/// R4a: a restart never cuts a reply or a tool call being written. The user's second sentence arrives every 250 ms
+/// R4a: a restart never cuts a reply or a tool call being written. Toby's second sentence arrives every 250 ms
 /// across a turn that thinks 2 s, then writes its reply for 3 s; a second turn that thinks 1.5 s, writes a tool call
 /// for 0.5 s, then runs it. The turn restarts only while it thinks; from the first written token his words steer, the
 /// written reply is still said, and the tool runs exactly once.
@@ -477,8 +477,8 @@ fn r4b_restarts_are_bounded_per_turn_and_count_again_for_the_next() {
     sim.check_global();
 }
 
-/// R4c: a wake the decider sent for someone else's line (a call participant) never restarts the user's thinking turn: it
-/// steers. The user's own words right after still restart it.
+/// R4c: a wake the decider sent for someone else's line (a call participant) never restarts Toby's thinking turn: it
+/// steers. Toby's own words right after still restart it.
 #[test]
 fn r4c_someone_elses_line_steers_and_never_restarts() {
     let mut sim = Sim::new(EVENING_MS);
@@ -500,7 +500,7 @@ fn r4c_someone_elses_line_steers_and_never_restarts() {
     sim.check_global();
 }
 
-/// R4d: seeded sweep with written replies, written tool calls, the user's words and other speakers' lines at random
+/// R4d: seeded sweep with written replies, written tool calls, Toby's words and other speakers' lines at random
 /// moments: G1/G2 hold, no restarted delivery had a tool effect, and no turn restarts more than `MAX_RESTARTS` times
 /// in a row.
 #[test]
@@ -586,15 +586,15 @@ fn r9b_a_call_full_of_false_wakes_does_not_starve_compaction() {
     sim.check_global();
 }
 
-/// R9c: a T3 question that waits for the user (held after a start until he addresses Heimdall) does not hold the idle
-/// compaction back; the user's first words wait for it and the question goes out after his turn.
+/// R9c: a T3 question that waits for Toby (held after a start until he addresses Heimdall) does not hold the idle
+/// compaction back; Toby's first words wait for it and the question goes out after his turn.
 #[test]
-fn r9c_a_question_waiting_for_owner_does_not_block_compaction() {
+fn r9c_a_question_waiting_for_toby_does_not_block_compaction() {
     let mut sim = Sim::new(EVENING_MS);
     with_policy(&mut sim, 98_000);
     sim.world.lock().unwrap().last_request_at = Some(EVENING_MS - 2 * 60 * MIN);
     assert!(sim.t3(T3Event::Waiting { thread: "w".into(), run: "r".into(), owned: true, requests: vec!["q1".into()], text: "Worker w asks: which branch?".into() }));
-    assert!(sim.bridge.awaiting_owner());
+    assert!(sim.bridge.awaiting_toby());
     sim.advance(31 * S);
     assert!(sim.world.lock().unwrap().idle_compacting(), "the held question does not block it");
     sim.say("which thread asked?");
@@ -607,27 +607,26 @@ fn r9c_a_question_waiting_for_owner_does_not_block_compaction() {
     sim.check_global();
 }
 
-/// R9d: someone else's line after a start is not the user addressing Heimdall: T3 updates stay context (E4.3) until he
+/// R9d: someone else's line after a start is not Toby addressing Heimdall: T3 updates stay context (E4.3) until he
 /// speaks. (A task's own result wakes the agent even then, pi-exit 21 Oct: `result_scenarios`.)
 #[test]
-fn r9d_someone_elses_line_does_not_end_the_wait_for_owner_after_a_start() {
+fn r9d_someone_elses_line_does_not_end_the_wait_for_toby_after_a_start() {
     let mut sim = Sim::new(EVENING_MS);
-    sim.false_wake("Dave", "Or less.");
+    sim.false_wake("Kuba", "Or less.");
     sim.settle();
-    assert!(sim.bridge.awaiting_owner());
+    assert!(sim.bridge.awaiting_toby());
     sim.advance(MIN);
     sim.notice("t3:mcp:w:r:done", "T3 update:\n- 'w' (yours) completed: ok");
-    assert!(sim.wakes().iter().all(|i| !i.text.contains("[Heimdall notice")), "a T3 update is context until User speaks");
-    assert!(sim.bridge.awaiting_owner(), "an update is not User either");
+    assert!(sim.wakes().iter().all(|i| !i.text.contains("[Heimdall notice")), "a T3 update is context until Toby speaks");
+    assert!(sim.bridge.awaiting_toby(), "an update is not Toby either");
     sim.say("anything new?");
-    assert!(!sim.bridge.awaiting_owner());
+    assert!(!sim.bridge.awaiting_toby());
     sim.settle();
     sim.check_global();
 }
 
-/// R9e: the user's click on Heimdall's question card during an idle compaction waits for it and goes out as it ends; a
+/// R9e: Toby's click on Heimdall's question card during an idle compaction waits for it and goes out as it ends; a
 /// repeated wake (same key) during a compaction is no new input.
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[test]
 fn r9e_a_click_during_an_idle_compaction_goes_out_as_it_ends() {
     let mut sim = Sim::new(EVENING_MS);
@@ -636,11 +635,11 @@ fn r9e_a_click_during_an_idle_compaction_goes_out_as_it_ends() {
     sim.settle();
     sim.advance(31 * S);
     assert!(sim.world.lock().unwrap().idle_compacting());
-    sim.notice("ask-1", "User clicked Yes on your question \"Delete Atlas's heavy files?\"");
+    sim.notice("ask-1", "Toby clicked Yes on your question \"Delete AllForOne's heavy files?\"");
     assert!(sim.world.lock().unwrap().idle_compacting(), "the click does not cut it");
     sim.advance(45 * S);
     let ended = sim.world.lock().unwrap().compactions[0].1;
-    assert!(sim.wakes().last().unwrap().text.contains("User clicked Yes"));
+    assert!(sim.wakes().last().unwrap().text.contains("Toby clicked Yes"));
     assert_eq!(sim.wakes().last().unwrap().at, ended);
     sim.settle();
     sim.check_global();
@@ -658,7 +657,7 @@ fn r9e_a_click_during_an_idle_compaction_goes_out_as_it_ends() {
     sim.settle();
 }
 
-/// R9f: seeded sweep of compaction races with the user's words, other speakers' lines, clicks and Stops: no compaction is
+/// R9f: seeded sweep of compaction races with Toby's words, other speakers' lines, clicks and Stops: no compaction is
 /// ever cut, and G1/G2 hold.
 #[test]
 fn r9f_seeded_nothing_cuts_a_compaction() {
@@ -673,7 +672,7 @@ fn r9f_seeded_nothing_cuts_a_compaction() {
             sim.advance(next(120_000));
             match next(5) {
                 0 => { sim.false_wake("Angel", &format!("line {seed}-{i}")); }
-                1 => { sim.notice(&format!("ask-q{seed}-{i}"), &format!("User clicked No on question {i}")); }
+                1 => { sim.notice(&format!("ask-q{seed}-{i}"), &format!("Toby clicked No on question {i}")); }
                 2 => { sim.stop(); }
                 _ => { sim.say(&format!("words {seed}-{i}")); }
             }

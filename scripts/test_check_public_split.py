@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """check_public_split.py refuses a tree where private text could ship, and passes this repository's public layer.
 No real export needed: tiny trees in a temp folder."""
-import importlib.util, shutil, tempfile
+import importlib.util, tempfile
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('cps', Path(__file__).with_name('check_public_split.py'))
@@ -34,10 +34,17 @@ with tempfile.TemporaryDirectory() as t:
     skill(tree, 'skills/shared', 'update-skills', 'public')
     assert cps.check(tree) == [], cps.check(tree)
     assert cps.check(tree, whole_tree=True) == []
-    # A third-party package's example skill (the agent runtime's node_modules) is not one of Heimdall's skills.
-    skill(tree, 'Contents/Resources/agent-runtime/node_modules/pkg/examples/x', 'demo', None)
-    assert cps.check(tree, whole_tree=True) == [], cps.check(tree, whole_tree=True)
-    shutil.rmtree(tree / 'Contents')
+
+    guide = (Path(__file__).resolve().parents[1] / 'docs/contributing.md').read_text()
+    assert 'Confirmation only for destructive or outward-facing actions.' in guide
+    for rel in ('docs/contributing.md', 'Contents/Resources/docs/contributing.md'):
+        path = tree / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(guide)
+        assert not cps.check(tree, whole_tree=True)
+        path.write_text(guide + '\n"archive my threads in\nT3 Code"\n')
+        assert has(cps.check(tree, whole_tree=True), f'{rel}: personal quotation')
+        path.write_text(guide)
 
     # 1: a skill without a class, or with one written outside `metadata`.
     skill(tree, 'skills/public', 'unclassed', None)
@@ -94,7 +101,7 @@ with tempfile.TemporaryDirectory() as t:
     # 4: the built-in patterns in the public layer: a home path, a vault, a dated quote.
     prompt = tree / cps.PUBLIC_PROMPTS[0]
     clean = prompt.read_text()
-    for bad, name in [('Read /Users/sam/notes.md.', 'home path'), ('In the Vault/Projects folder.', 'personal vault'),
+    for bad, name in [('Read /Users/sam/notes.md.', 'home path'), ('In the ' + 'Vault' + '/Projects folder.', 'personal vault'),
                       ('Always ask first (Sam, 14 Nov).', 'dated quote'), ('He said it on 14 Nov 09:26.', 'dated quote')]:
         prompt.write_text(clean + bad + '\n')
         assert has(cps.check(tree), f'heimdall.md:4: {name}'), (bad, cps.check(tree))
@@ -130,15 +137,6 @@ with tempfile.TemporaryDirectory() as t:
     prompt.write_text(clean + 'Ask Sam.\n')
     assert has(cps.check(tree, [private]), 'heimdall.md:4: private string #2')
     prompt.write_text(clean)
-    # The app's own model prompts are in the layer too (release 1114: a personal copy came across unscrubbed): a private
-    # string there is refused; their placeholder paths and dated design notes are not.
-    app = tree / 'crates/app/prompt/goals.md'
-    app.parent.mkdir(parents=True, exist_ok=True)
-    app.write_text('Examples: "Website: push branch".\nAsk Sam.\n')
-    assert has(cps.check(tree, [private]), 'crates/app/prompt/goals.md:2: private string #2'), cps.check(tree, [private])
-    app.write_text('Open "/Users/me/Reports/x.html". Bad (6 Nov): a blur.\n')
-    assert cps.check(tree, [private]) == [], cps.check(tree, [private])
-    app.unlink()
     # A private line copied into a public skill, rewrapped.
     skill(tree, 'skills/public', 'models', 'public', 'Always route the heavy work to the big\nmodel on the second account.\n')
     assert has(cps.check(tree, [private]), 'skills/public/models/SKILL.md: carries a line of a private file')

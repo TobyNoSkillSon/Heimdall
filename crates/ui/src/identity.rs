@@ -5,7 +5,7 @@
 //! Personalise rows answer with `UiAction::Identity`, and the agent's `personalise` tool changes the same setting.
 //!
 //! The app, its bundle and binaries keep the name Heimdall. Everything that says the name to the user reads `name()`.
-//! Internal labels (the transcript's `User` and `Heimdall` speakers, delivery markers) stay as they are.
+//! Internal labels (the transcript's `Toby` and `Heimdall` speakers, delivery markers) stay as they are.
 
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -18,7 +18,7 @@ pub const DEFAULT_NAME: &str = "Heimdall";
 pub const DEFAULT_USER: &str = "User";
 /// The public edition's user until they choose a name (Personalisation ▸ Name & Icon, or the agent's `personalise`):
 /// neutral, never the owner's name (VM finding P-11, 28 Oct). Only a label: no claim that a decider trained on
-/// "the user" generalises to other names, which stays a separate release gate.
+/// "Toby" generalises to other names, which stays a separate release gate.
 pub const PUBLIC_USER: &str = "User";
 /// The heading of the user's own typed messages in the public edition's Agent windows (VM run 5 Nov 05:43: never the
 /// owner's name in a stranger's app).
@@ -34,9 +34,9 @@ pub fn user_subject() -> String {
     let user = current().user_name;
     if cfg!(feature = "public") || user.trim().is_empty() || user == PUBLIC_USER { "The user".into() } else { user }
 }
-/// A speaker's name as the windows show it: the user's own label (`the user` in every edition's store) is the public
+/// A speaker's name as the windows show it: the user's own label (`Toby` in every edition's store) is the public
 /// edition's chosen name, or You (VM run 5 Nov 05:43); everyone else as named.
-/// The personal edition shows the configured name too (14 Nov), so the user's own profile still reads `the user`.
+/// The personal edition shows the configured name too (14 Nov), so Toby's own profile still reads `Toby`.
 pub fn shown_speaker(speaker: &str) -> String {
     if speaker != DEFAULT_USER { return speaker.to_string(); }
     let user = current().user_name;
@@ -44,7 +44,7 @@ pub fn shown_speaker(speaker: &str) -> String {
 }
 
 /// The wake instruction's heading, as the app stores it and as the public edition sends it (agent `identity`).
-pub const WAKE_MARKERS: [&str; 2] = ["\nOwner's wake instruction:\n", "\nThe user's wake instruction:\n"];
+pub const WAKE_MARKERS: [&str; 2] = ["\nUser's wake instruction:\n", "\nThe user's wake instruction:\n"];
 
 /// A wake split at its instruction, whichever edition worded it (the last heading).
 pub fn split_wake(text: &str) -> Option<(&str, &str)> {
@@ -126,7 +126,7 @@ impl Identity {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
-    /// The names the user's own build was trained and written for: no header, no prompt fill, no other spellings.
+    /// The names Toby's own build was trained and written for: no header, no prompt fill, no other spellings.
     pub fn default_names(&self) -> bool {
         self.name == DEFAULT_NAME && self.user_name == DEFAULT_USER
     }
@@ -154,7 +154,7 @@ impl Identity {
         }
         Ok(())
     }
-    /// Text written for Heimdall and the user, with this identity's names: whole words only, never inside a path, a file
+    /// Text written for Heimdall and Toby, with this identity's names: whole words only, never inside a path, a file
     /// name or an identifier (`Heimdall.app`, `Projects/Heimdall`, `mcp__heimdall__`), never inside backticks.
     pub fn named(&self, text: &str) -> String {
         if self.default_names() {
@@ -255,7 +255,7 @@ pub fn app_title() -> String {
 pub fn title_for(name: &str) -> String {
     if cfg!(feature = "public") && name == DEFAULT_NAME { "Heimdall Alpha".into() } else { name.into() }
 }
-/// `Identity::named` with the current identity: user-facing text written with Heimdall's and the user's names.
+/// `Identity::named` with the current identity: user-facing text written with Heimdall's and Toby's names.
 pub fn named(text: &str) -> String {
     current().named(text)
 }
@@ -294,7 +294,7 @@ mod tests {
 
     #[cfg(not(feature = "public"))] // the personal edition's default
     #[test]
-    fn the_default_is_heimdall_and_owner_and_writes_nothing_extra() {
+    fn the_default_is_heimdall_and_toby_and_writes_nothing_extra() {
         let d = Identity::default();
         assert!(d.is_default() && d.default_names());
         assert_eq!(serde_json::to_value(&d).unwrap(), serde_json::json!({"name":"Heimdall","user_name":"User"}));
@@ -303,20 +303,20 @@ mod tests {
         assert_eq!(d.named("Quit Heimdall"), "Quit Heimdall");
     }
 
-    /// P-11: the public user is "User" until they choose a name; text written with the user's name says User; a chosen
-    /// name (and a saved file naming the user) loads unchanged.
+    /// P-11: the public user is "User" until they choose a name; text written with Toby's name says User; a chosen
+    /// name (and a saved file naming Toby) loads unchanged.
     #[cfg(feature = "public")]
     #[test]
     fn the_public_default_user_is_neutral_and_chosen_names_survive() {
         let d = Identity::default();
         assert_eq!((d.name.as_str(), d.user_name.as_str()), ("Heimdall", "User"));
         assert!(d.is_default() && d.default_names() && d.validate().is_ok());
-        assert_eq!(d.named("the user's Mac. User: hi."), "the user's Mac. User: hi.");
+        assert_eq!(d.named("User's Mac. User: hi."), "User's Mac. User: hi.");
         assert_eq!(serde_json::from_str::<Identity>("{}").unwrap().user_name, "User");
         let saved: Identity = serde_json::from_str(r#"{"name":"Ivy","user_name":"Evelyn"}"#).unwrap();
         assert_eq!((saved.name.as_str(), saved.user_name.as_str()), ("Ivy", "Evelyn"));
-        let owner: Identity = serde_json::from_str(r#"{"name":"Heimdall","user_name":"User"}"#).unwrap();
-        assert_eq!(owner.user_name, "User");
+        let toby: Identity = serde_json::from_str(r#"{"name":"Heimdall","user_name":"Toby"}"#).unwrap();
+        assert_eq!(toby.user_name, "Toby");
     }
 
     #[test]
@@ -373,14 +373,13 @@ mod tests {
 
     /// VM run 5 Nov 05:43: the public windows never show the owner's name for the user's own lines.
     #[test]
-    #[cfg_attr(not(feature = "public"), ignore = "the personal branch needs a stored user name other than the public `User`; this tree stores the public label")]
     fn the_users_own_label_shows_as_the_editions_user() {
-        assert_eq!(shown_speaker("Dave"), "Dave");
+        assert_eq!(shown_speaker("Kuba"), "Kuba");
         if cfg!(feature = "public") {
             assert_ne!(shown_speaker("User"), "User");
             assert_eq!((user_heading().as_str(), user_subject().as_str()), ("You", "The user"));
         } else {
-            assert_eq!(shown_speaker(DEFAULT_USER), DEFAULT_USER);
+            assert_eq!(shown_speaker("User"), "You");
         }
         for m in WAKE_MARKERS { assert_eq!(split_wake(&format!("data{m}go")), Some(("data", "go"))); }
     }

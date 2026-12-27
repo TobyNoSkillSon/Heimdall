@@ -1,0 +1,64 @@
+{
+  "files": [
+    {
+      "path": "runtime-v13/libd1v13_engine.dylib",
+      "bytes": 4891872,
+      "sha256": "6e742cf7d18b9e83fad6b8a56fbad0af670151acc1b4d44bd39093db71e83a51",
+      "bundle": true
+    },
+    {
+      "path": "runtime-v13/libmmbert_nax.dylib",
+      "bytes": 71920,
+      "sha256": "5cec0326fdd755563164ee785b36bcbbf120698e980317556cda00128d8f252a",
+      "bundle": true
+    },
+    {
+      "path": "runtime-v13/mmbert_nax.metallib",
+      "bytes": 169769,
+      "sha256": "4a728f5914b652615df8f964424fb32c9aa21e817ecbbafd0c2a6b3aa307f876",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/calibration.json",
+      "bytes": 134,
+      "sha256": "59d2de9cb9228d73f5c2edd71c816e703a555a2aca3bcff008be24b3b42ebf0f",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/config.json",
+      "bytes": 1188,
+      "sha256": "47b40fd2e1df8299426dd5f4bb18c28f028cfafcb51b73645f83e596d187eb37",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/emb.bin",
+      "bytes": 197120016,
+      "sha256": "503fbda4355a25d94329a4fa4fbcf2abd108c31a341c83007452e02b2f9b5c1a",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/layout.json",
+      "bytes": 48241,
+      "sha256": "6a77f2c40d6bbb39dac5cc5b1d5af68f3498bebc9e512eaca512d67b79a91f87",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/manifest.json",
+      "bytes": 565,
+      "sha256": "694a65816d95757e6350f76a6eb975a6ade58181db8f40b70d6fcc476ad28cf2",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/tokenizer.json",
+      "bytes": 17525329,
+      "sha256": "197d4cc5406ee12cc50c8b5511f2393cc32d9db321545979ce041c1199178356",
+      "bundle": true
+    },
+    {
+      "path": "d1/mmbert-heimdall-v13/trunk.bin",
+      "bytes": 120493256,
+      "sha256": "047d1cdd4f3e4eec512362f9cbf4d60cfd9af17743f20c3a32b7f7e5cf3936ba",
+      "bundle": true
+    }
+  ]
+}

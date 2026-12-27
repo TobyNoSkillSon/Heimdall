@@ -208,7 +208,7 @@ impl Reader {
         }
     }
 
-    /// A better starting speed arrived before the user started.
+    /// A better starting speed arrived before Toby started.
     pub fn start_wpm(&mut self, wpm: u32) {
         if self.phase == Phase::Ready {
             let wpm = on_grid(wpm.clamp(1, 2000) as f64);

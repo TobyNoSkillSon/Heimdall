@@ -58,12 +58,48 @@ pub enum ListenEvent {
     },
 }
 /// Policies are keyed by capture source ID. Capture's `mic:` sources (and the
-/// offline `mic` source) default final-only, like app audio. Responsive is an explicit lab override.
+/// offline `mic` source) default final-only, like app audio. Responsive is opt-in for live calls and lab overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartialPolicy {
     Responsive,
     FinalOnly,
 }
+/// Early fused semantic + acoustic turn gate: commits at `silence_samples` when SmartTurn's acoustic
+/// probability clears `turn_threshold` AND the speculative Decider `p_send` clears `semantic_threshold`
+/// (or when SmartTurn alone clears `acoustic_fast_threshold`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusedTurnCheck {
+    pub silence_samples: usize,
+    pub turn_threshold: f32,
+    pub semantic_threshold: f32,
+    pub acoustic_fast_threshold: f32,
+}
+
+/// Named endpointing policy tiers for A/B archival replay and runtime configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnPolicyTier {
+    /// Sub-200 ms target: 150 ms fused (ST>0.70 & p_send>0.85) -> 450 ms @ ST>0.60 -> 1200 ms ceiling.
+    TierA,
+    /// Balanced ~290 ms target: 250 ms fused (ST>0.75 & p_send>0.80) -> 600 ms @ ST>0.55 -> 1500 ms ceiling.
+    TierB,
+    /// Safe acoustic-only: 300 ms @ 0.85 -> 700 ms @ 0.65 -> 1200 ms @ 0.50 -> 2000 ms ceiling.
+    TierC,
+    /// Legacy pre-optimization policy: 300 ms @ 0.95 -> 1000 ms @ 0.95 -> 1500 ms @ 0.50 -> 2500 ms ceiling.
+    Legacy,
+}
+
+impl TurnPolicyTier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tier_a" | "tier-a" | "a" | "sub200" => Some(Self::TierA),
+            "tier_b" | "tier-b" | "b" | "balanced" => Some(Self::TierB),
+            "tier_c" | "tier-c" | "c" | "safe" => Some(Self::TierC),
+            "legacy" | "baseline" => Some(Self::Legacy),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ListenConfig {
     pub vad_start: f32,
@@ -80,14 +116,19 @@ pub struct ListenConfig {
     /// Silero probability at which a block counts as speech for word onsets (`onset::VoicedHistory`). Every decode's
     /// word starts move forward to speech; 0.5 is the value measured in lab/screen-phrase-bench.
     pub onset_threshold: f32,
-    /// The user's microphones (sources starting with `mic`, the final-only convention of `policy`, and the phone's
+    /// Toby's microphones (sources starting with `mic`, the final-only convention of `policy`, and the phone's
     /// `phone:` microphone): the Smart Turn
     /// checks of one pause, as (silence samples, threshold), ascending. Each asks once the pause reaches its length
     /// and ends the turn when the probability exceeds its threshold; the first also reports `SpeechEnd`.
     /// `maximum_silence_samples` stays the ceiling. Empty: these sources use the one check below like every other.
     pub mic_turn_checks: Vec<(usize, f32)>,
+    /// When > 0, fire a speculative ASR decode once `s.silence >= speculative_asr_samples` (e.g. 1024 = 64 ms)
+    /// so turn commit reuses the cached transcript with 0 ms ASR wait if no new speech arrives.
+    pub speculative_asr_samples: usize,
+    /// Optional early fused semantic + acoustic SmartTurn check.
+    pub fused_turn_check: Option<FusedTurnCheck>,
 }
-/// The user's tuned turn model (`models/smart-turn/owner-turn.onnx`) on his microphones: when Smart Turn is asked during a
+/// Toby's tuned turn model (`models/smart-turn/toby-turn.onnx`) on his microphones: when Smart Turn is asked during a
 /// pause, and the bar it must clear, as (silence ms, threshold); the last bar is the policy's own `threshold` (.5).
 /// Before 11 Nov one check at `minimum_silence_ms` (1500) was the only one, a fixed 1.5 s wait before every turn could
 /// end. The steps come from the model's validation sweep (`lab/eval/data/tune/turn-training.json`, 382 recordings,
@@ -96,21 +137,106 @@ pub struct ListenConfig {
 /// mid-sentence pauses, so the bar stays at the one that ended none); 1.5 s over .5 is the old check. A pause that clears no bar ends at the ceiling (`long_silence_ms`, 2.5 s), as before.
 pub const TUNED_TURN_CHECKS: [(u64, f32); 2] = [(300, 0.95), (1000, 0.95)];
 impl ListenConfig {
-    /// The user's turn policy (`owner-policy.json`): every source keeps its one check at `minimum_silence_ms` over
-    /// `threshold`, ceiling `long_silence_ms`; his microphones are asked earlier too (`TUNED_TURN_CHECKS`).
+    /// Apply a named SmartTurn endpointing policy tier (Tier A sub-200ms, Tier B balanced, Tier C safe, or Legacy).
+    pub fn apply_tier(&mut self, tier: TurnPolicyTier) {
+        match tier {
+            TurnPolicyTier::TierA => {
+                self.fused_turn_check = Some(FusedTurnCheck {
+                    silence_samples: 150 * 16,
+                    turn_threshold: 0.70,
+                    semantic_threshold: 0.85,
+                    acoustic_fast_threshold: 0.95,
+                });
+                self.pause_samples = 1000 * 16;
+                self.maximum_silence_samples = 1500 * 16;
+                self.complete_threshold = 0.60;
+                self.mic_turn_checks = vec![(450 * 16, 0.85), (1000 * 16, 0.60)];
+                self.speculative_asr_samples = 64 * 16;
+            }
+            TurnPolicyTier::TierB => {
+                self.fused_turn_check = Some(FusedTurnCheck {
+                    silence_samples: 250 * 16,
+                    turn_threshold: 0.75,
+                    semantic_threshold: 0.80,
+                    acoustic_fast_threshold: 0.95,
+                });
+                self.pause_samples = 1000 * 16;
+                self.maximum_silence_samples = 1500 * 16;
+                self.complete_threshold = 0.60;
+                self.mic_turn_checks = vec![(600 * 16, 0.85), (1000 * 16, 0.60)];
+                self.speculative_asr_samples = 64 * 16;
+            }
+            TurnPolicyTier::TierC => {
+                self.fused_turn_check = None;
+                self.pause_samples = 1200 * 16;
+                self.maximum_silence_samples = 2000 * 16;
+                self.complete_threshold = 0.50;
+                self.mic_turn_checks = vec![(300 * 16, 0.85), (700 * 16, 0.65), (1200 * 16, 0.50)];
+                self.speculative_asr_samples = 64 * 16;
+            }
+            TurnPolicyTier::Legacy => {
+                self.fused_turn_check = None;
+                self.pause_samples = 1500 * 16;
+                self.maximum_silence_samples = 2500 * 16;
+                self.complete_threshold = 0.50;
+                self.mic_turn_checks = vec![(300 * 16, 0.95), (1000 * 16, 0.95), (1500 * 16, 0.50)];
+                self.speculative_asr_samples = 0;
+            }
+        }
+    }
+    /// Toby's turn policy (`toby-policy.json`): supports named `tier` (`tier_a`, `tier_b`, `tier_c`, `legacy`),
+    /// explicit `fused_check` / `turn_checks` / `speculative_asr_ms`, or `HEIMDALL_TURN_TIER` override, while
+    /// preserving legacy `minimum_silence_ms`/`long_silence_ms`/`threshold` configs unchanged when none are set.
     pub fn apply_tuned_policy(&mut self, p: &serde_json::Value) -> Result<()> {
+        if let Some(tier) = std::env::var("HEIMDALL_TURN_TIER")
+            .ok()
+            .and_then(|v| TurnPolicyTier::parse(&v))
+            .or_else(|| p.get("tier").and_then(|v| v.as_str()).and_then(TurnPolicyTier::parse))
+        {
+            self.apply_tier(tier);
+            if let Some(ms) = p.get("speculative_asr_ms").and_then(|v| v.as_u64()) {
+                self.speculative_asr_samples = ms as usize * 16;
+            }
+            return Ok(());
+        }
         let ms = |key: &str| p[key].as_u64().map(|v| v as usize * 16).ok_or_else(|| anyhow::anyhow!("missing {key}"));
         self.pause_samples = ms("minimum_silence_ms")?;
         self.maximum_silence_samples = ms("long_silence_ms").unwrap_or(40000);
         self.complete_threshold = p["threshold"].as_f64().ok_or_else(|| anyhow::anyhow!("missing turn threshold"))? as f32;
-        self.mic_turn_checks = TUNED_TURN_CHECKS.iter().map(|&(ms, bar)| (ms as usize * 16, bar)).filter(|&(n, _)| n < self.pause_samples).collect();
+        if let Some(checks) = p.get("turn_checks").and_then(|v| v.as_array()) {
+            self.mic_turn_checks = checks
+                .iter()
+                .filter_map(|c| {
+                    let a = c.as_array()?;
+                    Some((a.first()?.as_u64()? as usize * 16, a.get(1)?.as_f64()? as f32))
+                })
+                .filter(|&(n, _)| n < self.pause_samples)
+                .collect();
+        } else {
+            self.mic_turn_checks = TUNED_TURN_CHECKS.iter().map(|&(ms, bar)| (ms as usize * 16, bar)).filter(|&(n, _)| n < self.pause_samples).collect();
+        }
         self.mic_turn_checks.push((self.pause_samples, self.complete_threshold));
+        if let Some(fc) = p.get("fused_check").and_then(|v| v.as_object()) {
+            let sil = fc.get("silence_ms").and_then(|v| v.as_u64()).unwrap_or(250) as usize * 16;
+            let tt = fc.get("turn_threshold").and_then(|v| v.as_f64()).unwrap_or(0.75) as f32;
+            let st = fc.get("semantic_threshold").and_then(|v| v.as_f64()).unwrap_or(0.80) as f32;
+            let af = fc.get("acoustic_fast_threshold").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
+            self.fused_turn_check = Some(FusedTurnCheck {
+                silence_samples: sil,
+                turn_threshold: tt,
+                semantic_threshold: st,
+                acoustic_fast_threshold: af,
+            });
+        }
+        if let Some(spec_ms) = p.get("speculative_asr_ms").and_then(|v| v.as_u64()) {
+            self.speculative_asr_samples = spec_ms as usize * 16;
+        }
         Ok(())
     }
     /// The `n`th Smart Turn check of one pause on `source`, if there is one.
-    fn turn_check(&self, source: &str, n: usize) -> Option<(usize, f32)> {
-        // His phone's microphone (`phone:<kind>:<generation>`, the app's live phone mic) is his voice too.
-        if (source.starts_with("mic") || source.starts_with("phone:")) && !self.mic_turn_checks.is_empty() {
+    fn turn_check(&self, _source: &str, n: usize) -> Option<(usize, f32)> {
+        // Endpoint decisions use this source's audio and pause counter, independent of the recognizer.
+        if !self.mic_turn_checks.is_empty() {
             self.mic_turn_checks.get(n).copied()
         } else {
             (n == 0).then_some((self.pause_samples, self.complete_threshold))
@@ -133,6 +259,8 @@ impl Default for ListenConfig {
             maximum_chunk_samples: 16000,
             onset_threshold: 0.5,
             mic_turn_checks: vec![],
+            speculative_asr_samples: 0,
+            fused_turn_check: None,
         }
     }
 }
@@ -162,6 +290,12 @@ impl<T: TurnDetector + ?Sized> TurnDetector for &mut T {
         (**self).probability(a)
     }
 }
+struct SpeculativeDecode {
+    last_voice_ns: u64,
+    outcome: crate::engine_pkg::TranscribeOutcome,
+    p_send: Option<f32>,
+}
+
 struct Source {
     faulted: bool,
     generation: u64,
@@ -183,6 +317,10 @@ struct Source {
     decode_revision: u64,
     /// Smart Turn checks already made in this pause (`ListenConfig::turn_check`).
     checks_done: usize,
+    /// Whether the early fused semantic+acoustic check ran in this pause.
+    fused_checked: bool,
+    /// Cached speculative ASR decode (+ optional semantic `p_send`) from the current silence window.
+    speculative_decode: Option<SpeculativeDecode>,
     probability: f32,
     words: Vec<Word>,
     agreement: Vec<usize>,
@@ -215,6 +353,8 @@ impl Source {
             partial_count: 0,
             decode_revision: 0,
             checks_done: 0,
+            fused_checked: false,
+            speculative_decode: None,
             probability: 0.0,
             words: vec![],
             agreement: vec![],
@@ -225,8 +365,12 @@ impl Source {
     }
 }
 pub type EvidenceHook = Box<dyn FnMut(&str, u64, serde_json::Value) -> Result<()> + Send>;
+/// Optional semantic completeness scorer invoked on the speculative transcript during silence to fuse
+/// Decider `p_send` with SmartTurn acoustic probability.
+pub type SemanticTurnHook = Box<dyn FnMut(&str, &Transcript) -> Option<f32> + Send>;
 pub struct ListenEngine<R, V = Silero, T = SmartTurn> {
     evidence: Option<EvidenceHook>,
+    semantic_turn: Option<SemanticTurnHook>,
     asr: R,
     vad: V,
     turn: T,
@@ -234,18 +378,20 @@ pub struct ListenEngine<R, V = Silero, T = SmartTurn> {
     sources: HashMap<String, Source>,
     batch_partial_sources: std::collections::HashSet<String>,
     deferred_partials: Vec<(String, Option<bool>)>,
+    runtime: std::sync::Arc<dyn crate::engine_pkg::EngineRuntime>,
+    cancel_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
-/// The turn model under `models` and the listening config that goes with it: the user's tuned model and its policy
-/// (`smart-turn/owner-policy.json`) when the policy is there, else the stock CPU model and the defaults.
+/// The turn model under `models` and the listening config that goes with it: Toby's tuned model and its policy
+/// (`smart-turn/toby-policy.json`) when the policy is there, else the stock CPU model and the defaults.
 pub fn turn_model(models: &Path) -> Result<(std::path::PathBuf, ListenConfig)> {
     let mut config = ListenConfig::default();
-    let policy = models.join("smart-turn/owner-policy.json");
+    let policy = models.join("smart-turn/toby-policy.json");
     if !policy.exists() {
         return Ok((models.join("smart-turn/smart-turn-v3.2-cpu.onnx"), config));
     }
     let p: serde_json::Value = serde_json::from_slice(&std::fs::read(policy)?)?;
     config.apply_tuned_policy(&p)?;
-    Ok((models.join("smart-turn/owner-turn.onnx"), config))
+    Ok((models.join("smart-turn/toby-turn.onnx"), config))
 }
 impl<R: Recognizer> ListenEngine<R> {
     pub fn load(models: &Path, asr: R) -> Result<Self> {
@@ -282,7 +428,28 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
     /// spoken-command side transcript. Nothing it returns enters the transcript stream.
     pub fn transcribe_side(&mut self, audio: &[f32], start_ns: u64) -> Result<Transcript> {
         anyhow::ensure!(!audio.is_empty() && audio.len() <= 240_000, "side transcript audio must be 1..240000 samples");
-        self.asr.transcribe(audio, start_ns)
+        let cancel_ref = self.cancel_check.clone();
+        let cancelled = move || cancel_ref.as_ref().is_some_and(|f| f());
+        let outcome = crate::engine_pkg::transcribe_with_runtime(
+            self.runtime.as_ref(),
+            &mut self.asr,
+            audio,
+            start_ns,
+            crate::engine_pkg::TranscriptionMode::Side,
+            false,
+            crate::engine_pkg::DEFAULT_TIMEOUT,
+            &cancelled,
+            &mut |_| {},
+        )?;
+        Ok(outcome.transcript)
+    }
+    /// Override the transcription engine runtime (deterministic offline tests).
+    pub fn set_engine_runtime(&mut self, runtime: std::sync::Arc<dyn crate::engine_pkg::EngineRuntime>) {
+        self.runtime = runtime;
+    }
+    /// Attach a cooperative cancellation check honored by runtime-selected engines.
+    pub fn set_cancel_check(&mut self, check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.cancel_check = Some(check);
     }
     pub fn replace_turn_detector(&mut self, next:T) { self.turn=next; }
     pub fn new(asr: R, vad: V, turn: T, config: ListenConfig) -> Result<Self> {
@@ -313,6 +480,7 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
         );
         Ok(Self {
             evidence: None,
+            semantic_turn: None,
             asr,
             vad,
             turn,
@@ -320,11 +488,17 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
             sources: HashMap::new(),
             batch_partial_sources: Default::default(),
             deferred_partials: vec![],
+            runtime: std::sync::Arc::new(crate::engine_pkg::LiveEngineRuntime),
+            cancel_check: None,
         })
     }
     /// Persist model results independently of UI event coalescing.
     pub fn set_evidence_hook(&mut self, hook: EvidenceHook) {
         self.evidence = Some(hook);
+    }
+    /// Attach a speculative semantic turn-completion hook returning `p_send` in `[0, 1]`.
+    pub fn set_semantic_turn_hook(&mut self, hook: SemanticTurnHook) {
+        self.semantic_turn = Some(hook);
     }
     fn evidence(&mut self, source: &str, ns: u64, payload: serde_json::Value) -> Result<()> {
         if let Some(hook) = &mut self.evidence {
@@ -435,22 +609,90 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
             .into_iter()
             .filter_map(|(id, final_)| self.sources.remove(&id).map(|s| (id, s, final_)))
             .collect();
-        let inputs: Vec<_> = states
-            .iter()
-            .map(|(_, s, _)| (s.audio.as_slice(), s.window_ns))
-            .collect();
-        let mut transcripts = self.asr.transcribe_batch(&inputs);
-        if transcripts.len() != states.len() {
-            transcripts = states
+        let use_batch_fast_path = !self.runtime.active()
+            && self.runtime.builtin().is_none()
+            && self.cancel_check.is_none();
+        let outcomes: Vec<Result<crate::engine_pkg::TranscribeOutcome>> = if use_batch_fast_path {
+            let inputs: Vec<_> = states
                 .iter()
-                .map(|_| Err(anyhow::anyhow!("Recognizer batch result count")))
+                .map(|(_, s, _)| (s.audio.as_slice(), s.window_ns))
                 .collect();
-        }
-        for ((id, mut s, final_), result) in states.drain(..).zip(transcripts) {
+            let mut transcripts = self.asr.transcribe_batch(&inputs);
+            if transcripts.len() != states.len() {
+                transcripts = states
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("Recognizer batch result count")))
+                    .collect();
+            }
+            transcripts
+                .into_iter()
+                .map(|r| {
+                    r.map(|transcript| crate::engine_pkg::TranscribeOutcome {
+                        transcript,
+                        model_label: crate::engine_pkg::BUILTIN_TRANSCRIPTION_ID.into(),
+                        onset_snap: true,
+                    })
+                })
+                .collect()
+        } else {
+            let cancel_ref = self.cancel_check.clone();
+            let cancelled = move || cancel_ref.as_ref().is_some_and(|f| f());
+            let mut out = Vec::with_capacity(states.len());
+            for (id, s, final_) in &states {
+                let index = chunks.iter().position(|c| c.source == id.as_str()).unwrap();
+                let allow_partials = self.policy(id) != PartialPolicy::FinalOnly;
+                let mode = if final_.is_some() {
+                    crate::engine_pkg::TranscriptionMode::Final
+                } else {
+                    crate::engine_pkg::TranscriptionMode::Partial
+                };
+                let base_words = s.words.clone();
+                let window_ns = s.window_ns;
+                let stable = s.stable;
+                let source_name = id.clone();
+                let slot_res = &mut results[index];
+                let res = crate::engine_pkg::transcribe_with_runtime(
+                    self.runtime.as_ref(),
+                    &mut self.asr,
+                    &s.audio,
+                    s.window_ns,
+                    mode,
+                    allow_partials,
+                    crate::engine_pkg::DEFAULT_TIMEOUT,
+                    &cancelled,
+                    &mut |partial| {
+                        if allow_partials {
+                            if let Ok(events) = slot_res.as_mut() {
+                                let merged = reconcile(&base_words, &partial.words, window_ns);
+                                let transcript = Transcript::from_words(merged);
+                                let stable_words = stable.min(transcript.words.len());
+                                events.push(ListenEvent::PartialTranscript {
+                                    source: source_name.clone(),
+                                    text: transcript.text,
+                                    words: transcript.words,
+                                    stable_words,
+                                });
+                            }
+                        }
+                    },
+                );
+                out.push(res);
+            }
+            out
+        };
+        for ((id, mut s, final_), result) in states.drain(..).zip(outcomes) {
             let index = chunks.iter().position(|c| c.source == id).unwrap();
             let applied = match (&mut results[index], result) {
-                (Ok(events), Ok(t)) => self
-                    .apply_decode(&id, &mut s, final_.is_some(), events, t)
+                (Ok(events), Ok(outcome)) => self
+                    .apply_decode_with_meta(
+                        &id,
+                        &mut s,
+                        final_.is_some(),
+                        events,
+                        outcome.transcript,
+                        &outcome.model_label,
+                        outcome.onset_snap,
+                    )
                     .map(|()| {
                         if let Some(forced) = final_ {
                             self.complete_finish(&id, &mut s, forced, events, true);
@@ -549,26 +791,63 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
                     s.last_voice_ns = ns + 32_000_000;
                     s.silence = 0;
                     s.checks_done = 0;
+                    s.fused_checked = false;
+                    s.speculative_decode = None;
                 } else {
                     s.silence += 512;
                 }
+                // Speculative ASR decode during silence: runs once silence reaches `speculative_asr_samples`
+                // (e.g. 64 ms = 2 Silero frames) so turn commit reuses the transcript with 0 ms ASR wait.
+                if !speech
+                    && self.config.speculative_asr_samples > 0
+                    && s.silence >= self.config.speculative_asr_samples
+                    && s.speculative_decode.is_none()
+                    && s.audio.len() >= 512
+                {
+                    self.run_speculative_decode(chunk.source, s)?;
+                }
+                // Early fused semantic + acoustic SmartTurn check (Tier A 150 ms / Tier B 250 ms).
+                if let Some(fused) = self.config.fused_turn_check {
+                    if !speech && !s.fused_checked && s.silence >= fused.silence_samples {
+                        s.fused_checked = true;
+                        if s.voicing {
+                            s.voicing = false;
+                            events.push(ListenEvent::SpeechEnd {
+                                source: chunk.source.into(),
+                                host_time_ns: s.last_voice_ns,
+                            });
+                        }
+                        crate::timing::endpoint(chunk.source, s.last_voice_ns);
+                        s.probability = self.turn_probability(chunk.source, s)?;
+                        crate::timing::turn(chunk.source);
+                        let p_send = s.speculative_decode.as_ref().and_then(|d| d.p_send);
+                        let commit = s.probability > fused.acoustic_fast_threshold
+                            || (s.probability > fused.turn_threshold
+                                && p_send.is_some_and(|p| p > fused.semantic_threshold));
+                        if commit {
+                            self.finish(chunk.source, s, false, &mut events)?;
+                        }
+                    }
+                }
                 // The candidate pause, then each later check of the same pause: Smart Turn decides, the ceiling
                 // below only catches a pause it never calls finished.
-                let due = self.config.turn_check(chunk.source, s.checks_done);
-                if let Some((_, bar)) = due.filter(|&(at, _)| s.silence >= at) {
-                    if s.checks_done == 0 {
-                        s.voicing = false;
-                        events.push(ListenEvent::SpeechEnd {
-                            source: chunk.source.into(),
-                            host_time_ns: s.last_voice_ns,
-                        });
-                    }
-                    s.checks_done += 1;
-                    crate::timing::endpoint(chunk.source, s.last_voice_ns);
-                    s.probability = self.turn_probability(chunk.source, s)?;
-                    crate::timing::turn(chunk.source);
-                    if s.probability > bar {
-                        self.finish(chunk.source, s, false, &mut events)?;
+                if s.active {
+                    let due = self.config.turn_check(chunk.source, s.checks_done);
+                    if let Some((_, bar)) = due.filter(|&(at, _)| s.silence >= at) {
+                        if s.checks_done == 0 && s.voicing {
+                            s.voicing = false;
+                            events.push(ListenEvent::SpeechEnd {
+                                source: chunk.source.into(),
+                                host_time_ns: s.last_voice_ns,
+                            });
+                        }
+                        s.checks_done += 1;
+                        crate::timing::endpoint(chunk.source, s.last_voice_ns);
+                        s.probability = self.turn_probability(chunk.source, s)?;
+                        crate::timing::turn(chunk.source);
+                        if s.probability > bar {
+                            self.finish(chunk.source, s, false, &mut events)?;
+                        }
                     }
                 }
                 if s.active && s.silence >= self.config.maximum_silence_samples {
@@ -610,9 +889,52 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
     ) -> Result<()> {
         // A window never exceeds 15 seconds. Roll with two seconds of acoustic
         // context; all previous words outside the revisable tail are retained.
-        let result = self.asr.transcribe(&s.audio, s.window_ns)?;
-        self.apply_decode(source, s, final_, events, result)
+        let allow_partials = self.policy(source) != PartialPolicy::FinalOnly;
+        let mode = if final_ {
+            crate::engine_pkg::TranscriptionMode::Final
+        } else {
+            crate::engine_pkg::TranscriptionMode::Partial
+        };
+        let cancel_ref = self.cancel_check.clone();
+        let cancelled = move || cancel_ref.as_ref().is_some_and(|f| f());
+        let base_words = s.words.clone();
+        let window_ns = s.window_ns;
+        let stable = s.stable;
+        let source_name = source.to_string();
+        let outcome = crate::engine_pkg::transcribe_with_runtime(
+            self.runtime.as_ref(),
+            &mut self.asr,
+            &s.audio,
+            s.window_ns,
+            mode,
+            allow_partials,
+            crate::engine_pkg::DEFAULT_TIMEOUT,
+            &cancelled,
+            &mut |partial| {
+                if allow_partials {
+                    let merged = reconcile(&base_words, &partial.words, window_ns);
+                    let transcript = Transcript::from_words(merged);
+                    let stable_words = stable.min(transcript.words.len());
+                    events.push(ListenEvent::PartialTranscript {
+                        source: source_name.clone(),
+                        text: transcript.text,
+                        words: transcript.words,
+                        stable_words,
+                    });
+                }
+            },
+        )?;
+        self.apply_decode_with_meta(
+            source,
+            s,
+            final_,
+            events,
+            outcome.transcript,
+            &outcome.model_label,
+            outcome.onset_snap,
+        )
     }
+    #[cfg(test)]
     fn apply_decode(
         &mut self,
         source: &str,
@@ -621,9 +943,30 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
         events: &mut Vec<ListenEvent>,
         result: Transcript,
     ) -> Result<()> {
+        self.apply_decode_with_meta(
+            source,
+            s,
+            final_,
+            events,
+            result,
+            crate::engine_pkg::BUILTIN_TRANSCRIPTION_ID,
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn apply_decode_with_meta(
+        &mut self,
+        source: &str,
+        s: &mut Source,
+        final_: bool,
+        events: &mut Vec<ListenEvent>,
+        result: Transcript,
+        model_label: &str,
+        onset_snap: bool,
+    ) -> Result<()> {
         s.decode_revision = s.decode_revision.saturating_add(1);
         // Raw model output precedes reconciliation, rolling and UI coalescing.
-        self.evidence(source,s.window_ns,serde_json::json!({"model":"parakeet","is_final":final_,"revision":s.decode_revision,"generation":s.generation,"input":{"audio_id":source,"source":source,"start_ns":s.window_ns,"end_ns":s.window_ns+s.audio.len() as u64*62500,"rate":16000,"samples":s.audio.len(),"transform":"capture mono/resample 16k"},"utterance_start_ns":s.start_ns,"transcript":result}))?;
+        self.evidence(source,s.window_ns,serde_json::json!({"model":model_label,"is_final":final_,"revision":s.decode_revision,"generation":s.generation,"input":{"audio_id":source,"source":source,"start_ns":s.window_ns,"end_ns":s.window_ns+s.audio.len() as u64*62500,"rate":16000,"samples":s.audio.len(),"transform":"capture mono/resample 16k"},"utterance_start_ns":s.start_ns,"transcript":result}))?;
         ensure!(
             result.words.len() <= 2048 && result.words.iter().all(|w| w.text.len() <= 1024),
             "Recognizer exceeded transcript bounds"
@@ -631,9 +974,11 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
         // Parakeet starts a word that follows silence early; move it to speech. Partials, window rolls and finals all
         // pass here, so every decode of the same audio snaps the same way. The evidence above keeps the raw times.
         let mut result = result;
-        s.voiced.snap(&mut result.words);
-        // Then to the energy onset, which also finds speech after a pause Silero held through and under babble.
-        crate::onset::refine_with_energy(&mut result.words, &s.audio, s.window_ns);
+        if onset_snap {
+            s.voiced.snap(&mut result.words);
+            // Then to the energy onset, which also finds speech after a pause Silero held through and under babble.
+            crate::onset::refine_with_energy(&mut result.words, &s.audio, s.window_ns);
+        }
         let merged = reconcile(&s.words, &result.words, s.window_ns);
         // Confirmation is a consensus hint, not an irrevocable commit. Even
         // three agreeing decodes can be wrong (Polish kościela -> kościelna).
@@ -704,6 +1049,31 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
         }
         Ok(())
     }
+    fn run_speculative_decode(&mut self, source: &str, s: &mut Source) -> Result<()> {
+        let cancel_ref = self.cancel_check.clone();
+        let cancelled = move || cancel_ref.as_ref().is_some_and(|f| f());
+        let outcome = crate::engine_pkg::transcribe_with_runtime(
+            self.runtime.as_ref(),
+            &mut self.asr,
+            &s.audio,
+            s.window_ns,
+            crate::engine_pkg::TranscriptionMode::Final,
+            false,
+            crate::engine_pkg::DEFAULT_TIMEOUT,
+            &cancelled,
+            &mut |_| {},
+        )?;
+        let p_send = self
+            .semantic_turn
+            .as_mut()
+            .and_then(|hook| hook(source, &outcome.transcript));
+        s.speculative_decode = Some(SpeculativeDecode {
+            last_voice_ns: s.last_voice_ns,
+            outcome,
+            p_send,
+        });
+        Ok(())
+    }
     fn finish(
         &mut self,
         source: &str,
@@ -719,6 +1089,25 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
                 source: source.into(),
                 host_time_ns: s.last_voice_ns,
             });
+        }
+        // If speculative ASR already decoded this exact speech tail during the silence window,
+        // reuse its transcript with 0 ms ASR wait.
+        if let Some(spec) = s
+            .speculative_decode
+            .take()
+            .filter(|d| d.last_voice_ns == s.last_voice_ns)
+        {
+            self.apply_decode_with_meta(
+                source,
+                s,
+                true,
+                events,
+                spec.outcome.transcript,
+                &spec.outcome.model_label,
+                spec.outcome.onset_snap,
+            )?;
+            self.complete_finish(source, s, forced, events, false);
+            return Ok(());
         }
         if self.batch_partial_sources.contains(source) {
             // This source has no second frame in this tick. Retain its acoustic
@@ -777,10 +1166,74 @@ impl<R: Recognizer, V: SpeechDetector, T: TurnDetector> ListenEngine<R, V, T> {
         }
         s.silence = 0;
         s.checks_done = 0;
+        s.fused_checked = false;
+        s.speculative_decode = None;
         s.stable = 0;
         s.segmented = false;
         s.agreement.clear();
     }
+    /// Finalize a stable, non-overlapping speaker transition without an EOF
+    /// or a VAD reset. A failed prefix decode leaves the full waveform live.
+    pub fn commit_before(&mut self, source:&str, at:u64) -> Result<Vec<ListenEvent>> {
+        let Some(s)=self.sources.get(source) else {return Ok(vec![])};
+        let n=(at.saturating_sub(s.window_ns)/62500) as usize;
+        if s.faulted || !s.active || at<=s.start_ns || at>=s.last_voice_ns ||
+            n<512 || n>=s.audio.len() || s.words.iter().any(|w| w.start_ns<at && at<w.end_ns) {
+            return Ok(vec![])
+        }
+        let cut=s.window_ns+n as u64*62500;
+        let window_ns = s.window_ns;
+        let segmented = s.segmented;
+        let prefix = s.audio[..n].to_vec();
+        let cancel_ref = self.cancel_check.clone();
+        let cancelled = move || cancel_ref.as_ref().is_some_and(|f| f());
+        let outcome = crate::engine_pkg::transcribe_with_runtime(
+            self.runtime.as_ref(),
+            &mut self.asr,
+            &prefix,
+            window_ns,
+            crate::engine_pkg::TranscriptionMode::Final,
+            false,
+            crate::engine_pkg::DEFAULT_TIMEOUT,
+            &cancelled,
+            &mut |_| {},
+        )?;
+        if outcome.transcript.words.is_empty() && !segmented {return Ok(vec![])}
+        let mut s=self.sources.remove(source).unwrap();
+        let tail=s.audio.split_off(n);
+        let mut events=vec![];
+        if let Err(e)=self.apply_decode_with_meta(
+            source,
+            &mut s,
+            true,
+            &mut events,
+            outcome.transcript,
+            &outcome.model_label,
+            outcome.onset_snap,
+        ) {
+            s.audio.extend(tail);
+            self.sources.insert(source.into(),s);
+            return Err(e)
+        }
+        let text=Transcript::from_words(std::mem::take(&mut s.words));
+        events.push(ListenEvent::FinalUtterance {source:source.into(),text:text.text,words:text.words,
+            start_ns:s.start_ns,end_ns:cut,end_of_turn_probability:0.,forced:true});
+        s.turn_audio.drain(..s.turn_audio.len().saturating_sub(tail.len()));
+        s.audio=tail;
+        s.window_ns=cut;
+        s.start_ns=cut;
+        s.since_partial=s.audio.len();
+        s.partial_count=0;
+        s.stable=0;
+        s.segmented=false;
+        s.agreement.clear();
+        s.pre.clear();
+        s.checks_done=0;
+        s.probability=0.;
+        self.sources.insert(source.into(),s);
+        Ok(events)
+    }
+
     /// End-of-file/source: include the exact pending remainder, no per-callback
     /// padding. An EOF final is forced; its probability is still measured.
     pub fn flush_source(&mut self, source: &str) -> Result<Vec<ListenEvent>> {
@@ -860,6 +1313,17 @@ mod tests {
                     .collect(),
             ))
         }
+    }
+    #[test]
+    fn speaker_change_streams_once_without_silence_or_closing_the_source() {
+        let mut e=ListenEngine::new(EarlyAsr(vec![("yes",100000000,400000000),("next",1200000000,1500000000)]),FakeVad,FakeTurn(0.9),ListenConfig::default()).unwrap();
+        for i in 0..64 {
+            e.push(AudioChunk { source:"app",generation:1,host_time_ns:i*32_000_000,samples:&[1.;512] }).unwrap();
+        }
+        let events=e.commit_before("app",1000000000).unwrap();
+        assert!(matches!(events.as_slice(),[ListenEvent::FinalUtterance{text,..}] if text=="yes"));
+        assert!(e.commit_before("app",1000000000).unwrap().is_empty());
+        assert!(e.flush_source("app").unwrap().iter().any(|e|matches!(e,ListenEvent::FinalUtterance{text,..} if text=="next")));
     }
     #[test]
     fn word_onsets_snap_to_speech_identically_in_partials_window_segments_and_finals() {
@@ -1272,7 +1736,7 @@ mod tests {
             assert_eq!(e.sources[source].pending.len(), 128);
         }
     }
-    /// The user's turn timing on audio timelines (11 Nov, "we need to get rid of the delay"): Smart Turn, not a fixed
+    /// Toby's turn timing on audio timelines (11 Nov, "we need to get rid of the delay"): Smart Turn, not a fixed
     /// 1.5 s silence, closes his turn; a mid-sentence pause does not; resumed speech stays one turn.
     mod turn_timing {
         use super::*;
@@ -1289,7 +1753,7 @@ mod tests {
             }
         }
         const POLICY: &str = r#"{"threshold": 0.5, "minimum_silence_ms": 1500, "long_silence_ms": 2500}"#;
-        fn owner() -> ListenConfig {
+        fn toby() -> ListenConfig {
             let mut c = ListenConfig::default();
             c.apply_tuned_policy(&serde_json::from_str(POLICY).unwrap()).unwrap();
             c
@@ -1356,18 +1820,18 @@ mod tests {
             let said: [(bool, u64, fn(u64) -> f32); 2] = [(true, 2000, talk), (false, 3000, sure)];
             let old = play(before(), "mic:BuiltInMicrophoneDevice:1", &said).finals;
             assert!(old.len() == 1 && old[0].0 >= 1500, "before: the 1.5 s wait ({old:?})");
-            let new = play(owner(), "mic:BuiltInMicrophoneDevice:1", &said).finals;
+            let new = play(toby(), "mic:BuiltInMicrophoneDevice:1", &said).finals;
             assert!(new.len() == 1 && !new[0].1 && new[0].0 <= 350, "a sure finish ends at the 300 ms check ({new:?})");
-            let new = play(owner(), "mic:BuiltInMicrophoneDevice:1", &[(true, 2000, talk), (false, 3000, slowly_sure)]).finals;
+            let new = play(toby(), "mic:BuiltInMicrophoneDevice:1", &[(true, 2000, talk), (false, 3000, slowly_sure)]).finals;
             assert!(new.len() == 1 && !new[0].1 && (1000..1100).contains(&new[0].0), "sure from 1 s: ends there ({new:?})");
             // His phone's live microphone is his voice: the same early checks.
-            let phone = play(owner(), "phone:airpods:3", &said).finals;
+            let phone = play(toby(), "phone:airpods:3", &said).finals;
             assert!(phone.len() == 1 && !phone[0].1 && phone[0].0 <= 350, "the phone waits like an app ({phone:?})");
         }
         #[test]
         fn mid_sentence_pauses_of_half_one_and_two_seconds_stay_one_turn() {
             for (pause, p) in [(500, leaning as fn(u64) -> f32), (1000, leaning), (1400, leaning), (500, unfinished), (1000, unfinished), (2000, unfinished)] {
-                let h = play(owner(), "mic:BuiltInMicrophoneDevice:1", &[(true, 1500, talk), (false, pause, p), (true, 1500, talk), (false, 3000, sure)]);
+                let h = play(toby(), "mic:BuiltInMicrophoneDevice:1", &[(true, 1500, talk), (false, pause, p), (true, 1500, talk), (false, 3000, sure)]);
                 assert_eq!(h.finals.len(), 1, "a {pause} ms pause split the turn: {:?}", h.finals);
                 assert!(!h.finals[0].1 && h.finals[0].0 <= 350, "{pause} ms: {:?}", h.finals);
                 // Asked in the pause at each check its length reaches, then once at the end.
@@ -1379,9 +1843,36 @@ mod tests {
             }
         }
         #[test]
+        fn interrupted_pause_preserves_both_edges_and_model_attribution() {
+            let turn = Script(Rc::new(RefCell::new((unfinished, vec![]))));
+            let mut e = ListenEngine::new(FakeAsr { calls: 0 }, FakeVad, turn.clone(), toby()).unwrap();
+            let evidence = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = evidence.clone();
+            e.set_evidence_hook(Box::new(move |_, _, record| {
+                log.lock().unwrap().push(record["model"].as_str().unwrap_or("").to_owned());
+                Ok(())
+            }));
+            let mut events = Vec::new();
+            for i in 0..52 {
+                if i == 36 { turn.0.borrow_mut().0 = sure; }
+                let samples = [if i < 12 || (24..36).contains(&i) { 1.0 } else { 0.0 }; 512];
+                events.extend(e.push(AudioChunk { source: "mic:BuiltInMicrophoneDevice:1", generation: 1, host_time_ns: i * BLOCK_NS, samples: &samples }).unwrap());
+            }
+            let edges: Vec<_> = events.iter().filter_map(|ev| match ev {
+                ListenEvent::SpeechStart { host_time_ns, .. } => Some((true, *host_time_ns)),
+                ListenEvent::SpeechEnd { host_time_ns, .. } => Some((false, *host_time_ns)),
+                _ => None,
+            }).collect();
+            assert_eq!(edges, [(true, 0), (false, 12 * BLOCK_NS), (true, 24 * BLOCK_NS), (false, 36 * BLOCK_NS)]);
+            assert_eq!(events.iter().filter(|e| matches!(e, ListenEvent::FinalUtterance { forced: false, .. })).count(), 1);
+            let labels = evidence.lock().unwrap();
+            assert_eq!(labels.iter().filter(|s| *s == "silero").count(), 52);
+            assert_eq!(labels.iter().filter(|s| *s == "smart_turn").count(), 2);
+        }
+        #[test]
         fn resumed_speech_starts_the_checks_over_and_nothing_is_emitted_twice() {
             let h = play(
-                owner(),
+                toby(),
                 "mic:BuiltInMicrophoneDevice:1",
                 &[(true, 1000, talk), (false, 400, leaning), (true, 800, talk), (false, 1200, leaning), (true, 800, talk), (false, 3000, sure)],
             );
@@ -1406,7 +1897,7 @@ mod tests {
             // He talks, pauses 400 ms (the 300 ms check reports SpeechEnd), then goes on softly for 1.5 s. Before 11
             // Nov that pause was never reported, so the continue level held; it must still hold, or the soft words
             // count as silence and the 1.5 s check or the ceiling ends his turn while he talks.
-            let mut e = ListenEngine::new(FakeAsr { calls: 0 }, LevelVad, FakeTurn(0.3), owner()).unwrap();
+            let mut e = ListenEngine::new(FakeAsr { calls: 0 }, LevelVad, FakeTurn(0.3), toby()).unwrap();
             let (mut t, mut finals, mut starts) = (0u64, vec![], 0);
             for (level, ms) in [(1.0, 1000), (0.0, 400), (0.37, 1500)] {
                 for _ in 0..(ms * 1_000_000u64).div_ceil(BLOCK_NS) {
@@ -1421,22 +1912,21 @@ mod tests {
         }
         #[test]
         fn a_pause_smart_turn_never_calls_finished_ends_at_the_ceiling() {
-            let h = play(owner(), "mic:BuiltInMicrophoneDevice:1", &[(true, 2000, talk), (false, 3500, unfinished)]);
+            let h = play(toby(), "mic:BuiltInMicrophoneDevice:1", &[(true, 2000, talk), (false, 3500, unfinished)]);
             assert!(h.finals.len() == 1 && h.finals[0].1 && (2500..2600).contains(&h.finals[0].0), "{:?}", h.finals);
             assert_eq!(h.asked.iter().map(|q| q / 100).collect::<Vec<_>>(), [3, 10, 15], "then the ceiling");
         }
         #[test]
-        fn other_voices_keep_the_single_late_check() {
-            // App audio and call guests are not his voice: the tuned model's early bars are not theirs.
+        fn app_and_call_sources_finish_at_the_first_confident_local_pause() {
             for source in ["process:1234", "process:5678:discord"] {
-                let h = play(owner(), source, &[(true, 2000, talk), (false, 3000, sure)]);
-                assert!(h.finals.len() == 1 && h.finals[0].0 >= 1500, "{source}: {:?}", h.finals);
+                let h = play(toby(), source, &[(true, 2000, talk), (false, 3000, sure)]);
+                assert!(h.finals.len() == 1 && h.finals[0].0 <= 350, "{source}: {:?}", h.finals);
                 assert_eq!(h.asked.len(), 1, "{source}");
             }
         }
         #[test]
         fn the_policy_steps_are_ordered_and_bounded() {
-            let c = owner();
+            let c = toby();
             assert_eq!((c.pause_samples, c.complete_threshold, c.maximum_silence_samples), (24000, 0.5, 40000));
             assert_eq!(c.mic_turn_checks, vec![(4800, 0.95), (16000, 0.95), (24000, 0.5)]);
             // A policy whose own check comes earlier drops the steps after it.
@@ -1603,7 +2093,7 @@ mod efficiency_tests {
         let mut delivered = HashMap::<String, Vec<Word>>::new();
         let mut maximum_words = 0;
         for i in 0..9375 {
-            for source in ["mic:owner:0", "process:discord", "process:browser"] {
+            for source in ["mic:toby:0", "process:discord", "process:browser"] {
                 let events = e
                     .push(AudioChunk {
                         source,
@@ -1627,7 +2117,7 @@ mod efficiency_tests {
                 maximum_words = maximum_words.max(s.words.len());
             }
         }
-        for source in ["mic:owner:0", "process:discord", "process:browser"] {
+        for source in ["mic:toby:0", "process:discord", "process:browser"] {
             for event in e.flush_source(source).unwrap() {
                 if let ListenEvent::FinalUtterance { source, words, .. } = event {
                     delivered.entry(source).or_default().extend(words);
@@ -1700,6 +2190,31 @@ mod efficiency_tests {
             .unwrap()
             .iter()
             .any(|e| matches!(e,ListenEvent::FinalUtterance{text,..} if text=="kościelna")));
+    }
+    #[test]
+    fn discord_continuous_partials_stay_bounded_across_window_rolls() {
+        let mut e = ListenEngine::new(DenseAsr, Vad, Turn, ListenConfig::default()).unwrap();
+        let source = "process:123:789:1";
+        let mut last = 0;
+        let mut rolls = 0;
+        for i in 0..1100u64 {
+            // The first call tick can arrive mid-utterance.
+            if i == 62 {
+                e.set_source_policy(source, PartialPolicy::Responsive).unwrap();
+            }
+            for event in e.push(AudioChunk {
+                source, generation: 1, host_time_ns: i * 32_000_000, samples: &[1.; 512],
+            }).unwrap() {
+                match event {
+                    ListenEvent::PartialTranscript { .. } => last = i + 1,
+                    ListenEvent::TranscriptSegment { .. } => rolls += 1,
+                    ListenEvent::FinalUtterance { .. } => panic!("premature final"),
+                    _ => {}
+                }
+            }
+            assert!(i + 1 - last < 94, "no partial for 94 voiced frames at {i}");
+        }
+        assert!(rolls >= 2);
     }
     #[test]
     fn default_source_policy_and_overrides() {
@@ -1803,5 +2318,80 @@ mod efficiency_tests {
             })
             .is_err());
         assert_eq!(e.sources.len(), 1);
+    }
+
+    #[test]
+    fn fused_smart_turn_tier_a_and_b_reuse_speculative_asr_and_respect_mid_pause() {
+        use std::{cell::RefCell, rc::Rc};
+        struct CountingAsr {
+            calls: Rc<RefCell<usize>>,
+        }
+        impl Recognizer for CountingAsr {
+            fn transcribe(&mut self, audio: &[f32], start_ns: u64) -> Result<Transcript> {
+                *self.calls.borrow_mut() += 1;
+                Ok(Transcript::from_words(vec![Word {
+                    text: "open".into(),
+                    start_ns,
+                    end_ns: start_ns + audio.len() as u64 * 62500,
+                    confidence: 0.99,
+                }]))
+            }
+        }
+        struct ConstVad;
+        impl SpeechDetector for ConstVad {
+            fn probability(&mut self, a: &[f32; 512], _: &mut VadState) -> Result<f32> {
+                Ok(if a[0] > 0.5 { 0.95 } else { 0.05 })
+            }
+        }
+        struct FixedTurn(f32);
+        impl TurnDetector for FixedTurn {
+            fn probability(&mut self, _: &[f32]) -> Result<f32> {
+                Ok(self.0)
+            }
+        }
+        // Tier A: 150 ms fused check commits when ST=0.78 > 0.70 and p_send=0.92 > 0.85,
+        // reusing speculative ASR fired at 64 ms (total ASR calls == 1, zero re-decode at commit).
+        let calls = Rc::new(RefCell::new(0usize));
+        let mut cfg_a = ListenConfig::default();
+        cfg_a.apply_tier(TurnPolicyTier::TierA);
+        let mut eng = ListenEngine::new(CountingAsr { calls: calls.clone() }, ConstVad, FixedTurn(0.78), cfg_a).unwrap();
+        eng.set_semantic_turn_hook(Box::new(|_, _| Some(0.92)));
+        let mut t = 0u64;
+        for _ in 0..10 {
+            eng.push(AudioChunk { source: "mic:shure", generation: 1, host_time_ns: t, samples: &[1.0; 512] }).unwrap();
+            t += 32_000_000;
+        }
+        let mut committed_at_ms = None;
+        for step in 1..=10 {
+            let evs = eng.push(AudioChunk { source: "mic:shure", generation: 1, host_time_ns: t, samples: &[0.0; 512] }).unwrap();
+            t += 32_000_000;
+            if evs.iter().any(|e| matches!(e, ListenEvent::FinalUtterance { forced: false, .. })) {
+                committed_at_ms = Some(step * 32);
+                break;
+            }
+        }
+        assert_eq!(committed_at_ms, Some(160), "Tier A commits on the 5th 32 ms silent frame (160 ms >= 150 ms)");
+        assert_eq!(*calls.borrow(), 1, "speculative ASR at 64 ms must be reused on commit with zero second decode");
+
+        // Hesitant mid-sentence pause (p_send = 0.25 < 0.85, ST = 0.55 < 0.70): Tier A must NOT cut at 150 ms;
+        // when speech resumes at 256 ms, speculative decode is invalidated and the full turn finishes cleanly later.
+        let calls2 = Rc::new(RefCell::new(0usize));
+        let mut cfg_b = ListenConfig::default();
+        cfg_b.apply_tier(TurnPolicyTier::TierB);
+        let mut eng2 = ListenEngine::new(CountingAsr { calls: calls2.clone() }, ConstVad, FixedTurn(0.50), cfg_b).unwrap();
+        eng2.set_semantic_turn_hook(Box::new(|_, _| Some(0.25)));
+        let mut t2 = 0u64;
+        for _ in 0..10 {
+            eng2.push(AudioChunk { source: "mic:shure", generation: 1, host_time_ns: t2, samples: &[1.0; 512] }).unwrap();
+            t2 += 32_000_000;
+        }
+        for _ in 0..8 {
+            let evs = eng2.push(AudioChunk { source: "mic:shure", generation: 1, host_time_ns: t2, samples: &[0.0; 512] }).unwrap();
+            t2 += 32_000_000;
+            assert!(!evs.iter().any(|e| matches!(e, ListenEvent::FinalUtterance { .. })), "must not false-split hesitant pause");
+        }
+        // Speech resumes: speculative decode invalidated.
+        eng2.push(AudioChunk { source: "mic:shure", generation: 1, host_time_ns: t2, samples: &[1.0; 512] }).unwrap();
+        assert_eq!(*calls2.borrow(), 1, "only the first pause triggered speculative ASR");
     }
 }

@@ -1,4 +1,4 @@
-//! Microphone fallback (bug note 2026-11-24T13-33-01). The user, 13:30 on 24 Nov, picked the Continuity iPhone Microphone:
+//! Microphone fallback (bug note 2026-11-24T13-33-01). Toby, 13:30 on 24 Nov, picked the Continuity iPhone Microphone:
 //! it delivered nothing, the capture restart failed (Core Audio 'stop', then "HAL discovery startup failed: Timeout"),
 //! listening was left with "input: none open", and his next two picks reached no capture and were dropped without a
 //! word. Heimdall was deaf for about 55 s, until he toggled Listening.
@@ -23,7 +23,7 @@ pub(crate) struct MicFallback {
     /// Capture starts that failed in a row, and when the next try is due.
     pub(crate) failures: u32,
     pub(crate) retry_at: Option<Instant>,
-    /// The user picked a microphone that has not delivered yet (before any mic worked in this run, a failed start is only
+    /// Toby picked a microphone that has not delivered yet (before any mic worked in this run, a failed start is only
     /// retried: a launch's slow HAL is no reason to leave his saved mic).
     picked: bool,
     /// Names of the inputs seen, for the notes.
@@ -117,7 +117,7 @@ impl Pipeline {
         wanted && !running && self.mic_fallback.retry_at.is_some_and(|at| now >= at)
     }
 
-    /// The user picked a microphone, switched one on or off, or toggled Listening: his choice is what opens next. With no
+    /// Toby picked a microphone, switched one on or off, or toggled Listening: his choice is what opens next. With no
     /// capture to hand it to (`running` false), a note says it is kept and when it applies.
     pub(crate) fn microphone_picked(&mut self, running: bool) {
         self.listening_toggled();
@@ -132,7 +132,7 @@ impl Pipeline {
         }
     }
 
-    /// Listening went off or on at the user's hand: the fallback ends, so his saved pick opens.
+    /// Listening went off or on at Toby's hand: the fallback ends, so his saved pick opens.
     pub(crate) fn listening_toggled(&mut self) {
         self.mic_fallback.instead = None;
     }

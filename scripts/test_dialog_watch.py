@@ -12,8 +12,8 @@ NIGHT = d.Window("SecurityAgent", "", [
     "To allow this, enter the “login” keychain password.",
     "Password:",
 ], ["Always Allow", "Deny", "Allow"])
-BARE = (4242, "/Users/t/Work/Projects/Heimdall/target/release/heimdall")
-WORKTREE = (4243, "/Users/t/Work/Projects/Heimdall/.claude/worktrees/keychain-safe/target/test/debug/heimdall")
+BARE = (4242, "/Users/t/Projects/Heimdall/target/release/heimdall")
+WORKTREE = (4243, "/Users/t/Projects/Heimdall/.claude/worktrees/keychain-safe/target/test/debug/heimdall")
 INSTALLED = (500, "/Users/t/Applications/Heimdall.app/Contents/MacOS/Heimdall")
 OTHER = (600, "/usr/local/bin/heimdall")
 
@@ -95,7 +95,7 @@ class Watch(unittest.TestCase):
         self.assertEqual(pressed, [("SecurityAgent", "Deny")])
         lines = [l for l in text.splitlines() if "dialog ·" in l]
         self.assertEqual(len(lines), 1, text)
-        self.assertIn("requester heimdall (ours: /Users/t/Work/Projects/Heimdall/target/release/heimdall)", lines[0])
+        self.assertIn("requester heimdall (ours: /Users/t/Projects/Heimdall/target/release/heimdall)", lines[0])
         self.assertIn("item dev.heimdall.t3", lines[0])
         self.assertIn("pressed Deny", lines[0])
 

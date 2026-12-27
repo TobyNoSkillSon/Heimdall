@@ -205,7 +205,7 @@ fn run(mut args: Vec<String>) -> i32 {
         }
         "clear" => {
             let mut n = 0;
-            // The plan lists stay (Goals, Scheduled, Settled hold the user's goals and plans; `islands plan` edits them).
+            // The plan lists stay (Goals, Scheduled, Settled hold Toby's goals and plans; `islands plan` edits them).
             for (id, _) in all_islands().into_iter().filter(|(id, _)| !PlanList::ALL.contains(&id.as_str())) {
                 if remove_item(&Paths::file(&id)) {
                     n += 1;

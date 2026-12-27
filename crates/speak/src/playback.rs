@@ -35,7 +35,7 @@ fn emit_speaking(on: bool) {
     }
 }
 /// Heimdall's voice level, a factor on every sample the speaker plays (1.0 full; f32 bits). Bug note
-/// 2026-11-05T00-10-37 (00:10 on a Discord call): the voice was too loud. The app lowers it while the user is on a call
+/// 2026-11-05T00-10-37 (Toby, 00:10 on a Discord call): "you're loud". The app lowers it while he is on a call
 /// (`set_voice_gain`); read once per sample on the render thread, so a change applies at once, mid-sentence too.
 static VOICE_GAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 #[cfg(test)]
@@ -303,7 +303,6 @@ impl Timeline {
         let end = self.end.load(Ordering::Acquire);
         if end == UNKNOWN { 0. } else { self.played().saturating_sub(end) as f64 / self.rate }
     }
-    #[cfg(test)]
     fn set_latency_frames(&self, frames: u64) {
         self.latency.store(frames, Ordering::Release);
     }
@@ -324,7 +323,7 @@ fn start_if_current(
     play()?;
     Ok(true)
 }
-// voice-underrun (night 1022): the first sentence streams while Drama 3 generates it, and at the user's 160% speed the
+// voice-underrun (night 1022): the first sentence streams while Drama 3 generates it, and at Toby's 160% speed the
 // speaker consumed it faster than it arrived: a 150 ms digital-zero hole after the first word (22 Oct, 01:59:41).
 // Playback now waits for enough of the sentence before the device opens, adapting to the speed and to how fast
 // generation has been running; a stream that still runs dry pauses cleanly (5 ms fades, a short re-buffer) and the
@@ -339,6 +338,12 @@ pub(crate) const PREBUFFER_CAP: std::time::Duration = std::time::Duration::from_
 /// 0.37 s of natural speech, 0.23 s at 160%).
 const PREBUFFER_SAFETY: f64 = 1.15;
 const PREBUFFER_SLACK: f64 = 0.12;
+/// Two sped-up packets (~460 ms) can run out before a third delayed by 301 ms.
+/// Leave one normal packet interval plus that jitter, in played seconds.
+const ACCELERATED_RESERVE: f64 = 0.55;
+/// Give verification a head start on multi-sentence Jarvis lines. This is audio
+/// in hand, never an extension of PREBUFFER_CAP or a wait for a verdict.
+const CHECK_RESERVE: f64 = 2.0;
 /// How much a stream's own measured arrivals outweigh the remembered rate: seconds of observation equal to the prior.
 const RATE_PRIOR_WEIGHT: f64 = 0.4;
 /// After running dry mid-sentence, playback resumes once this much audio is queued (or the sentence ends).
@@ -459,7 +464,7 @@ fn set_generation_rate(rate: f64) {
     GENERATION_RATE.store(rate.clamp(0.2, 8.0).to_bits(), Ordering::Release);
 }
 
-/// When to start the first sentence of a stream. Seconds are of audio as played (already at the user's speed); the
+/// When to start the first sentence of a stream. Seconds are of audio as played (already at Toby's speed); the
 /// speaker consumes one per second. With generation delivering `r` played seconds per second (`r < 1`), playback of a
 /// sentence lasting `D` seconds never catches up with generation iff it starts with `D·(1−r)` buffered.
 pub(crate) struct Prebuffer {
@@ -472,8 +477,9 @@ pub(crate) struct Prebuffer {
     /// Remembered generation rate, natural seconds per second.
     prior: f64,
     pace: f64,
-    /// A later sentence or the producer's end has arrived: the first sentence is all here.
-    complete: bool,
+    /// A later label arrived. The first sentence is all here, even if the reply is still growing.
+    first_complete: bool,
+    producer_finished: bool,
 }
 impl Prebuffer {
     pub(crate) fn new(now: std::time::Instant, first_seconds: f64, label: Option<&str>, pace: f32, prior: f64) -> Self {
@@ -482,20 +488,20 @@ impl Prebuffer {
             .map(|text| text.trim().chars().count() as f64)
             .filter(|chars| *chars > 0.)
             .map(|chars| chars / (NATURAL_CHARS_PER_SECOND * pace));
-        Self { started: now, expected, buffered: first_seconds, arrived: 0., prior, pace, complete: false }
+        Self { started: now, expected, buffered: first_seconds, arrived: 0., prior, pace, first_complete: false, producer_finished: false }
     }
     /// More audio arrived. `starts_sentence`: it begins a later sentence, so the first one is complete.
     pub(crate) fn arrived(&mut self, seconds: f64, starts_sentence: bool) {
         if starts_sentence {
-            self.complete = true;
-        } else if !self.complete {
+            self.first_complete = true;
+        } else if !self.first_complete {
             self.arrived += seconds;
         }
         self.buffered += seconds;
     }
     /// The producer finished: everything there is to play has arrived.
     pub(crate) fn finished(&mut self) {
-        self.complete = true;
+        self.producer_finished = true;
     }
     /// The generation rate in played seconds per second: the remembered one, then this stream's own arrivals.
     pub(crate) fn rate(&self, now: std::time::Instant) -> f64 {
@@ -511,12 +517,20 @@ impl Prebuffer {
     pub(crate) fn needed(&self, now: std::time::Instant) -> f64 {
         let length = self.expected.unwrap_or(2.0);
         let shortfall = (1. - self.rate(now).min(1.)).max(0.);
-        PREBUFFER_SAFETY * length * shortfall + PREBUFFER_SLACK
+        let required = PREBUFFER_SAFETY * length * shortfall + PREBUFFER_SLACK;
+        if self.pace > 1.0 { required.max(ACCELERATED_RESERVE) } else { required }
     }
-    pub(crate) fn ready(&self, now: std::time::Instant) -> bool {
-        self.complete
-            || self.buffered >= self.needed(now)
+    #[cfg(test)]
+    fn ready(&self, now: std::time::Instant) -> bool {
+        self.ready_for(now, false)
+    }
+    fn ready_for(&self, now: std::time::Instant, checked_followup: bool) -> bool {
+        // The next label settles the first sentence's length, but says nothing
+        // about retries on the sentence after it. Keep counting playable audio.
+        self.producer_finished
             || now.saturating_duration_since(self.started) >= PREBUFFER_CAP
+            || ((self.first_complete || self.buffered >= self.needed(now))
+                && (!checked_followup || self.buffered >= CHECK_RESERVE))
     }
     /// This stream's measured generation rate in natural seconds per second, once it is worth remembering.
     pub(crate) fn measured(&self, now: std::time::Instant) -> Option<f64> {
@@ -634,7 +648,7 @@ fn route_label(name: &str, transport: crate::route::Transport, rate: u32, channe
     format!("{name} ({}, {rate} Hz, {channels} ch)", transport.label())
 }
 /// "voice: output is now …" when the device or its format differs from the last stream's (21 Oct: a quarter hour of
-/// replies played into a device the user could not hear, and nothing said which).
+/// replies played into a device Toby could not hear, and nothing said which).
 fn log_route(route: &str) {
     if note_route(route) {
         eprintln!("voice: output is now {route}");
@@ -1078,10 +1092,10 @@ fn gather(
             }
         }
         let now = std::time::Instant::now();
-        if policy.ready(now) {
+        if policy.ready_for(now, chunks.checked_followup) {
             // The rate is measured up to the moment the pre-buffer was full, not over a wait for the start check.
             let full = *ready_at.get_or_insert(now);
-            // Right before the first sample: the hold looks at the user again (he may have started during the pre-buffer).
+            // Right before the first sample: the hold looks at Toby again (he may have started during the pre-buffer).
             match chunks.may_start() {
                 crate::MayStart::Start => {
                     if let Some(rate) = policy.measured(full) {
@@ -1116,6 +1130,10 @@ pub(crate) trait Outputs {
     /// is built and returns what its callback renders from: the stream may call back at once (cpal 0.17 starts the
     /// unit while building it).
     fn open(&mut self, bind: &mut dyn FnMut(u32) -> Render) -> Result<Opened<Self::Stream>>;
+    /// The one device these outputs open on (`crate::OutputPin`); None: the default output, followed as it moves.
+    fn pinned(&self) -> Option<u32> {
+        None
+    }
 }
 pub(crate) trait OutputStream {
     fn play(&self) -> Result<()>;
@@ -1236,6 +1254,10 @@ fn wait_unless(cancel: &dyn Fn() -> bool, signal: &crate::Cancellation, wait: st
 /// start of the sentence the speaker was in, at most `MAX_REOPENS` times; the next loss fails the stream as before.
 /// Across a reopen the speaking claim is kept (one claim, released once), the spoken-text hook announces the
 /// replayed sentence again (at most once more), underruns keep their count, and a cancel stops everything.
+///
+/// Pinned outputs (`Outputs::pinned`, a `crate::OutputPin` job) are never reopened, retried or moved: a device that
+/// will not open, stops calling back, fails, or stops being the default output (read every 5 ms, no settle) ends the
+/// reply there, and the job's condition is turned false so it ends `Cancelled` and nothing says it elsewhere.
 pub(crate) fn play_reply<O: Outputs>(
     outputs: &mut O,
     mut chunks: crate::PlaybackStream,
@@ -1244,6 +1266,15 @@ pub(crate) fn play_reply<O: Outputs>(
     hooks: &Hooks,
     limits: &Limits,
 ) -> Result<()> {
+    // Mac reply speech routing: a pinned reply plays on its one device or not at all.
+    let pinned = outputs.pinned();
+    let pin_holds = chunks.pin().map(|p| p.holds.clone());
+    let unpin = |why: &str| {
+        if let Some(holds) = &pin_holds {
+            holds.store(false, Ordering::Release);
+        }
+        eprintln!("voice: the pinned output {why}; the line stopped there and is not moved");
+    };
     // The stream's share of the speaking flag, from the start: while the job waits for its first sample (its
     // synthesis gap), the queue's silence cap is polled here.
     let mut audibility = Audibility::new(chunks.speaking());
@@ -1350,6 +1381,10 @@ pub(crate) fn play_reply<O: Outputs>(
                 if cancel() || signal.cancelled() {
                     break Ok(None);
                 }
+                if pinned.is_some() {
+                    unpin(&format!("would not open ({error:#})"));
+                    break Ok(None);
+                }
                 if reopens >= MAX_REOPENS {
                     break Err(match &lost {
                         Some(lost) => anyhow::anyhow!("{}; reopening failed: {error:#}", lost.loss.message(&lost.route, limits)),
@@ -1393,6 +1428,13 @@ pub(crate) fn play_reply<O: Outputs>(
                 if cancel() || signal.cancelled() {
                     break 'session Ended::Cancelled;
                 }
+                // A pinned reply ends the moment its device is not the default output (no settle): the stream itself
+                // cannot move, and the line must not go on once the route it was chosen for is gone.
+                if let Some(device) = pinned {
+                    if opened.device != Some(device) || outputs.current() != Some(device) {
+                        break 'session Ended::Lost(Loss::Moved);
+                    }
+                }
                 if let Some(e) = render.error.lock().unwrap().clone() {
                     break 'session Ended::Lost(Loss::Failed(e));
                 }
@@ -1401,8 +1443,9 @@ pub(crate) fn play_reply<O: Outputs>(
                 if stall.stalled(render.timeline.rendered(), released.is_none(), now) {
                     break 'session Ended::Lost(Loss::Stalled);
                 }
-                // With no reopen left, a moved default is not followed: the old device plays on while it can.
-                let moved = reopens < MAX_REOPENS && route.moved(now, || outputs.current());
+                // With no reopen left, a moved default is not followed: the old device plays on while it can. A pinned
+                // reply never follows one (checked above).
+                let moved = pinned.is_none() && reopens < MAX_REOPENS && route.moved(now, || outputs.current());
                 match released {
                     // Stopped while idle: start again once there is audio to play (or the stream has ended), on
                     // the new default if the route moved meanwhile.
@@ -1444,7 +1487,9 @@ pub(crate) fn play_reply<O: Outputs>(
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                report(false);
+                if !cancel() && !signal.cancelled() {
+                    report(false);
+                }
             }
         };
         // This stream is done, however it ended: its callback finds no cursor from here on, then it stops.
@@ -1461,6 +1506,10 @@ pub(crate) fn play_reply<O: Outputs>(
             break Ok(None);
         }
         let message = loss.message(&opened.route, limits);
+        if pinned.is_some() {
+            unpin(&format!("was lost: {message}"));
+            break Ok(None);
+        }
         let Some(cursor) = cursor else { break Err(anyhow::anyhow!("{message}")) };
         let played = render.timeline.played();
         // Everything already passed the speaker and nothing more is coming: the reply is complete.
@@ -1544,6 +1593,100 @@ impl Outputs for CoreAudio {
         Ok(Opened { stream, device: id, route: label })
     }
 }
+/// A reply pinned to one device (`crate::OutputPin`, Mac reply speech routing): CoreAudio's HAL output unit bound to
+/// that device's ID. cpal 0.17 opens the default device through the default-output unit, which CoreAudio itself moves
+/// to the next default (AirPods gone: the speakers) inside its own IO cycle, before any poll can see it; this unit
+/// never changes device. When the device goes it stops calling back; when the default moves it keeps sounding only on
+/// its own device until `play_reply` ends it (within 5 ms). It opens only while `device` is alive and the default.
+struct PinnedCoreAudio {
+    device: u32,
+}
+/// The pinned unit. Its stop and start take `&mut`; the waiting thread is the only one that calls them.
+#[cfg(target_os = "macos")]
+struct PinnedStream(Mutex<coreaudio::audio_unit::AudioUnit>);
+#[cfg(target_os = "macos")]
+impl OutputStream for PinnedStream {
+    fn play(&self) -> Result<()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).start().map_err(Into::into)
+    }
+    fn pause(&self) -> Result<()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).stop().map_err(Into::into)
+    }
+}
+/// CoreAudio's `AudioStreamBasicDescription`, as `kAudioUnitProperty_StreamFormat` returns it.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StreamDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+#[cfg(target_os = "macos")]
+impl Outputs for PinnedCoreAudio {
+    type Stream = PinnedStream;
+    fn current(&mut self) -> Option<u32> {
+        crate::route::default_output_id()
+    }
+    fn pinned(&self) -> Option<u32> {
+        Some(self.device)
+    }
+    fn open(&mut self, bind: &mut dyn FnMut(u32) -> Render) -> Result<Opened<PinnedStream>> {
+        use coreaudio::audio_unit::audio_format::LinearPcmFlags;
+        use coreaudio::audio_unit::render_callback::{data, Args};
+        use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
+        /// `kAudioOutputUnitProperty_CurrentDevice` and `kAudioUnitProperty_StreamFormat`.
+        const CURRENT_DEVICE: u32 = 2000;
+        const STREAM_FORMAT: u32 = 8;
+        let device = self.device;
+        // Fail closed: the device it was chosen for is gone or is no longer the output.
+        anyhow::ensure!(crate::route::device_alive(device), "output device {device} is gone");
+        anyhow::ensure!(crate::route::default_output_id() == Some(device), "output device {device} is no longer the default output");
+        // The HAL unit, never the default-output unit: it plays on `device` and nowhere else.
+        let mut unit = AudioUnit::new_uninitialized(IOType::HalOutput)?;
+        unit.set_property(CURRENT_DEVICE, Scope::Global, Element::Output, Some(&device))?;
+        // The device's own side of the unit gives its rate and channels; the reply is handed over as float at both.
+        let side: StreamDescription = unit.get_property(STREAM_FORMAT, Scope::Output, Element::Output)?;
+        anyhow::ensure!(side.sample_rate.is_finite() && side.sample_rate >= 8_000., "output device {device} reports no usable sample rate");
+        let channels = side.channels_per_frame.max(1);
+        let format = StreamFormat {
+            sample_rate: side.sample_rate,
+            sample_format: SampleFormat::F32,
+            flags: LinearPcmFlags::IS_FLOAT | LinearPcmFlags::IS_PACKED,
+            channels,
+        };
+        unit.set_stream_format(format, Scope::Input, Element::Output)?;
+        let rate = side.sample_rate.round() as u32;
+        let route = crate::route::output_route(device);
+        let label = route_label(
+            route.as_ref().map(|r| r.name.as_str()).unwrap_or("pinned output"),
+            route.as_ref().map(|r| r.transport).unwrap_or(crate::route::Transport::Unknown),
+            rate,
+            channels as u16,
+        );
+        let render = bind(rate);
+        if let Some(frames) = crate::route::output_latency_frames(device) {
+            let cap = (rate as f64 * MAX_LATENCY_SECONDS) as u64;
+            render.timeline.set_latency_frames((frames as u64).min(cap));
+        }
+        let callback = render.clone();
+        unit.set_render_callback(move |args: Args<data::Interleaved<f32>>| {
+            let channels = args.data.channels;
+            callback.buffer(args.data.buffer, channels, |v| v);
+            Ok(())
+        })?;
+        unit.initialize()?;
+        // Like cpal 0.17, it calls back as soon as it is built; `play_reply` starts it again (a no-op) when it plays.
+        unit.start()?;
+        Ok(Opened { stream: PinnedStream(Mutex::new(unit)), device: Some(device), route: label })
+    }
+}
 /// CPAL uses Apple's CoreAudio backend on macOS. Constructed lazily on first output.
 pub struct CoreAudioOutput;
 impl AudioOutput for CoreAudioOutput {
@@ -1553,7 +1696,18 @@ impl AudioOutput for CoreAudioOutput {
         cancel: &dyn Fn() -> bool,
         signal: crate::Cancellation,
     ) -> Result<()> {
-        play_reply(&mut CoreAudio, chunks, cancel, signal, &Hooks::installed(), &Limits::DEVICE)
+        match chunks.pin().cloned() {
+            #[cfg(target_os = "macos")]
+            Some(pin) => play_reply(&mut PinnedCoreAudio { device: pin.device }, chunks, cancel, signal, &Hooks::installed(), &Limits::DEVICE),
+            // No device-bound output here: a pinned reply is not said at all.
+            #[cfg(not(target_os = "macos"))]
+            Some(pin) => {
+                let _ = PinnedCoreAudio { device: pin.device };
+                pin.holds.store(false, Ordering::Release);
+                Ok(())
+            }
+            None => play_reply(&mut CoreAudio, chunks, cancel, signal, &Hooks::installed(), &Limits::DEVICE),
+        }
     }
 
     fn output(&mut self, a: &Audio, cancel: &dyn Fn() -> bool) -> Result<()> {
@@ -1580,6 +1734,9 @@ impl AudioOutput for CoreAudioOutput {
     }
 }
 
+
+#[cfg(test)]
+pub(crate) use tests::assert_continuation_playback;
 
 #[cfg(test)]
 mod tests {
@@ -1774,7 +1931,6 @@ mod tests {
     /// pre-buffer says so (or at once, the old behaviour), then the device pulls 10 ms buffers through the real cursor
     /// and `fill`. Returns every frame handed to the device, the underruns, and the start delay after the first chunk.
     fn stream_sim(pace: f32, generation: f64, prebuffer: bool) -> (Vec<f32>, Vec<Underrun>, f64) {
-        use std::time::{Duration, Instant};
         let natural = 3.0;
         let label: Arc<str> = "a".repeat((natural * NATURAL_CHARS_PER_SECOND) as usize).into();
         let total = (natural / pace as f64 * SIM_RATE as f64).round() as usize;
@@ -1788,6 +1944,13 @@ mod tests {
             chunks.push((arrival, samples));
             index = end;
         }
+        scheduled_stream(chunks, label, pace, 1.0, prebuffer, &[])
+    }
+    fn scheduled_stream(
+        chunks: Vec<(f64, Vec<f32>)>, label: Arc<str>, pace: f32, prior: f64,
+        prebuffer: bool, followups: &[usize],
+    ) -> (Vec<f32>, Vec<Underrun>, f64) {
+        use std::time::{Duration, Instant};
         let base = Instant::now();
         let at = |t: f64| base + Duration::from_secs_f64(t);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1810,16 +1973,16 @@ mod tests {
                 let chunk = crate::PlaybackChunk {
                     audio: Audio { samples, sample_rate: SIM_RATE, first_audio_ms: 0., synthesis_ms: 0. },
                     generation: 0,
-                    label: (next == 0).then(|| label.clone()),
+                    label: if followups.contains(&next) { Some("Fallback.".into()) } else { (next == 0).then(|| label.clone()) },
                 };
                 match (&cursor, &mut policy) {
                     (Some(_), _) => tx.as_ref().unwrap().send(chunk).unwrap(),
                     (None, Some(policy)) => {
-                        policy.arrived(seconds, false);
+                        policy.arrived(seconds, chunk.label.is_some());
                         held.push(chunk);
                     }
                     (None, None) => {
-                        policy = Some(Prebuffer::new(at(t), seconds, Some(&label), pace, 1.0));
+                        policy = Some(Prebuffer::new(at(t), seconds, Some(&label), pace, prior));
                         held.push(chunk);
                     }
                 }
@@ -1830,7 +1993,7 @@ mod tests {
                     }
                 }
             }
-            if cursor.is_none() && policy.as_ref().is_some_and(|p| !prebuffer || p.ready(at(t))) {
+            if cursor.is_none() && policy.as_ref().is_some_and(|p| !prebuffer || p.ready_for(at(t), !followups.is_empty())) {
                 start_delay = t - chunks[0].0;
                 let mut c = PlaybackCursor::new(
                     crate::PlaybackStream::new(rx.take().unwrap(), Arc::new(AtomicU64::new(0))),
@@ -1848,6 +2011,7 @@ mod tests {
                 fill(&mut data, 1, c, &timeline, &cancel, |v| v);
                 handed.extend_from_slice(&data);
                 if c.done.load(Ordering::Acquire) {
+                    assert_eq!(c.produced as usize, chunks.iter().map(|(_, samples)| samples.len()).sum::<usize>());
                     let (incidents, lost) = c.incidents.take();
                     assert_eq!(lost, 0);
                     return (handed, incidents, start_delay);
@@ -1865,7 +2029,7 @@ mod tests {
     }
     #[test]
     fn the_old_start_left_a_hole_at_160_percent_and_logged_nothing_now_it_is_an_incident() {
-        // Generation at 1.3x natural speed: faster than real time, slower than the user's 160% playback.
+        // Generation at 1.3x natural speed: faster than real time, slower than Toby's 160% playback.
         let (frames, incidents, delay) = stream_sim(1.6, 1.3, false);
         assert!(delay < 0.011, "started at once ({delay} s)");
         assert!(zeros_inside(&frames) > (0.03 * SIM_RATE as f64) as usize, "the regression case: a hole after the first chunk");
@@ -1893,6 +2057,133 @@ mod tests {
         let (frames, incidents, delay) = stream_sim(1.6, 0.5, true);
         assert!((delay - PREBUFFER_CAP.as_secs_f64()).abs() < 0.011, "waited {delay} s");
         assert!(!incidents.is_empty() && zeros_inside(&frames) > 0, "the remaining holes are pauses, and logged");
+    }
+    pub(crate) fn assert_continuation_playback(committed: Vec<Vec<f32>>) {
+        // Simulate 100 ms remaining at the start of two 250 ms checks.
+        // Old dispatch released one packet per verdict. The corrected path
+        // delivers the very same samples while the first check is pending.
+        let run = |blocked: bool| {
+            let mut chunks = vec![(0., vec![0.1; SIM_RATE as usize / 10])];
+            for (i, samples) in committed.iter().enumerate() {
+                let t = if blocked { if i == 0 { 0.25 } else { 0.5 } } else { i as f64 * 0.01 };
+                chunks.push((t, samples.clone()));
+            }
+            chunks.push((0.55, vec![0.3; SIM_RATE as usize / 10]));
+            scheduled_stream(chunks, "First.".into(), 1., 1., false, &[7])
+        };
+        let old = zeros_inside(&run(true).0);
+        let (frames, incidents, _) = run(false);
+        assert!(old > 0);
+        assert_eq!(zeros_inside(&frames), 0);
+        assert!(incidents.is_empty());
+        assert_eq!(frames.iter().filter(|v| **v != 0.).count(), SIM_RATE as usize * 8 / 10);
+        eprintln!("synthetic continuation: {old} silent frames before, 0 after");
+    }
+
+    #[test]
+    fn short_verified_second_sentence_preserves_lead_for_third_sentence_retries() {
+        // At 160%, four streamed packets and two verified packets give
+        // 1.38 s of speech. The second label at 400 ms used to start it all.
+        // Model three failed takes followed by a whole fallback sentence.
+        let rate = SIM_RATE as usize;
+        let mut chunks = [0., 0.08, 0.16, 0.24, 0.40, 0.41].into_iter()
+            .map(|t| (t, vec![0.2; rate * 23 / 100]))
+            .collect::<Vec<_>>();
+        let fallback = 0.41 + crate::drama3::ATTEMPTS as f64 * 0.6 + 0.2;
+        chunks.push((fallback, vec![0.8; rate / 2]));
+        let (frames, incidents, delay) =
+            scheduled_stream(chunks, "First.".into(), 1.6, 4., true, &[4, 6]);
+        assert!((delay - PREBUFFER_CAP.as_secs_f64()).abs() < 0.011);
+        assert_eq!(zeros_inside(&frames), 0);
+        assert!(incidents.is_empty());
+        assert_eq!(frames.iter().filter(|v| **v != 0.).count(), rate * 188 / 100);
+    }
+
+    #[test]
+    fn checked_followups_release_at_reserve_or_end_without_waiting_for_cap() {
+        let now = std::time::Instant::now();
+        let mut policy = Prebuffer::new(now, 0.5, Some("First."), 1.6, 4.);
+        policy.arrived(0.25, true);
+        assert!(policy.ready_for(now, false));
+        assert!(!policy.ready_for(now, true));
+        policy.arrived(CHECK_RESERVE - 0.75, false);
+        assert!(policy.ready_for(now, true));
+
+        let mut short = Prebuffer::new(now, 0.5, Some("First."), 1.6, 4.);
+        short.arrived(0.25, true);
+        short.finished();
+        assert!(short.ready_for(now, true));
+    }
+
+    #[test]
+    fn retry_reserve_bridges_a_late_fallback_within_the_start_cap() {
+        // The first sentence arrives in a burst. Three failed checks leave
+        // only its 1.6 s available until fallback is ready at 2.6 s.
+        let chunks = vec![(0., vec![0.2; SIM_RATE as usize * 16 / 10]),
+                          (2.6, vec![0.8; SIM_RATE as usize / 2])];
+        let run = |buffer| scheduled_stream(chunks.clone(), "First.".into(), 1.6, 4., buffer, &[1]);
+        assert!(zeros_inside(&run(false).0) > 0);
+        let (frames, incidents, delay) = run(true);
+        assert_eq!(zeros_inside(&frames), 0);
+        assert!(incidents.is_empty());
+        assert!((delay - PREBUFFER_CAP.as_secs_f64()).abs() < 0.011);
+        assert_eq!(frames.iter().filter(|v| **v != 0.).count(), SIM_RATE as usize * 21 / 10);
+    }
+    #[test]
+    fn accelerated_reserve_covers_a_late_third_packet_without_rejection() {
+        for jitter in [0.203, 0.301] {
+            let chunks = (0..8).map(|i| {
+                let t = i as f64 * 0.22 + if i >= 2 { jitter } else { 0. };
+                (t, vec![0.3; SIM_RATE as usize * 23 / 100])
+            }).collect::<Vec<_>>();
+            let run = |buffer| scheduled_stream(chunks.clone(), "A streamed sentence.".into(), 1.6, 4., buffer, &[]);
+            assert!(zeros_inside(&run(false).0) > 0);
+            let (frames, incidents, delay) = run(true);
+            assert_eq!(zeros_inside(&frames), 0);
+            assert!(incidents.is_empty());
+            assert!(delay <= PREBUFFER_CAP.as_secs_f64());
+        }
+    }
+    #[test]
+    fn longer_producer_stalls_keep_all_speech_and_report_remaining_silence() {
+        // Diagnostic delays, not a reconstruction of actual packet arrivals.
+        // Never paper over a starvation event or wait indefinitely to start.
+        for gap in [1.405, 2.0, 5.1] {
+            let chunks = vec![(0., vec![0.2; SIM_RATE as usize * 56 / 100]),
+                              (0.56 + gap, vec![0.8; SIM_RATE as usize / 2])];
+            let run = |buffer| scheduled_stream(chunks.clone(), "Start.".into(), 1.6, 4., buffer, &[1]);
+            let (before, _, _) = run(false);
+            let (after, incidents, delay) = run(true);
+            let remaining = zeros_inside(&after) as f64 / SIM_RATE as f64;
+            assert!(zeros_inside(&after) < zeros_inside(&before));
+            assert!(delay <= PREBUFFER_CAP.as_secs_f64() + 0.011);
+            assert!((remaining - (gap - delay)).abs() < 0.012);
+            // The labelled fallback starts a new sentence. Shorter pauses
+            // are still measured in the samples, below the logging threshold.
+            assert_eq!(incidents.len(), usize::from(remaining >= BETWEEN_GAP_LOG));
+            for incident in incidents {
+                assert!(incident.between && (incident.silent - remaining).abs() < 0.012);
+            }
+            // The starvation fade reaches zero at each edge. PlaybackCursor
+            // counts every consumed sample, including both endpoints.
+            assert_eq!(after.iter().filter(|v| **v != 0.).count() + 2, SIM_RATE as usize * 106 / 100);
+            eprintln!("synthetic stall {gap:.3}s, added lead {delay:.3}s, silence {remaining:.3}s");
+        }
+    }
+
+    #[test]
+    fn fast_history_cannot_release_a_single_short_accelerated_packet() {
+        let now=std::time::Instant::now();
+        let mut p=Prebuffer::new(now,0.23,Some("Another moderately long sentence"),1.6,4.);
+        assert!(!p.ready(now));
+        assert!(!p.ready(now+std::time::Duration::from_millis(301)));
+        p.arrived(0.23,false);
+        assert!(!p.ready(now+std::time::Duration::from_millis(301)));
+        p.arrived(0.23,false);
+        assert!(p.ready(now+std::time::Duration::from_millis(510)));
+        let mut short=Prebuffer::new(now,0.1,None,1.6,4.);
+        short.finished();
+        assert!(short.ready(now));
     }
     #[test]
     fn prebuffer_estimates_and_measures_the_rate() {
@@ -2238,7 +2529,7 @@ mod tests {
         frames: Option<usize>,
         /// After this many frames, the default output becomes this device (the old one keeps playing).
         then_default: Option<(usize, u32)>,
-        /// The user interrupts as this device opens.
+        /// Toby interrupts as this device opens.
         interrupt: bool,
     }
     struct Fake {
@@ -2250,6 +2541,8 @@ mod tests {
         refused: usize,
         /// Pauses across every stream (an idle release, and each stream's stop).
         pauses: Arc<std::sync::atomic::AtomicUsize>,
+        /// Outputs pinned to this device (`Outputs::pinned`, the pinned CoreAudio unit).
+        pinned: Option<u32>,
     }
     const FAKE_BUFFER: usize = 441;
     const FAKE_LATENCY: u64 = 882;
@@ -2262,6 +2555,7 @@ mod tests {
                 opened: vec![],
                 refused: 0,
                 pauses: Default::default(),
+                pinned: None,
             }
         }
         /// The real (non-silent) samples the `n`th opened stream handed over.
@@ -2298,6 +2592,9 @@ mod tests {
         type Stream = FakeStream;
         fn current(&mut self) -> Option<u32> {
             Some(self.default.load(Ordering::Acquire))
+        }
+        fn pinned(&self) -> Option<u32> {
+            self.pinned
         }
         fn open(&mut self, bind: &mut dyn FnMut(u32) -> Render) -> Result<Opened<FakeStream>> {
             let plan = self.plans.pop_front().expect("an open beyond the script");
@@ -2433,6 +2730,64 @@ mod tests {
         for k in 1..=3 {
             assert!(spoken.contains(&Some(format!("Sentence {k}."))), "sentence {k} announced: {spoken:?}");
         }
+        held_once_then_released(&hold, &flag);
+    }
+    // Mac reply speech routing: a reply pinned to one device (`crate::OutputPin`) plays there or not at all.
+    /// The reply pinned to device 1 with its condition.
+    fn pinned_reply() -> (crate::PlaybackStream, Arc<SpeakingHold>, Arc<Mutex<Vec<bool>>>, Vec<Vec<f32>>, Arc<AtomicBool>) {
+        let (stream, hold, flag, s) = reply();
+        let holds = Arc::new(AtomicBool::new(true));
+        let stream = stream.with_pin(Some(crate::OutputPin { device: 1, holds: holds.clone() }));
+        (stream, hold, flag, s, holds)
+    }
+    fn pinned_fake(plans: Vec<Plan>) -> Fake {
+        Fake { pinned: Some(1), ..Fake::new(plans) }
+    }
+    #[test]
+    fn a_pinned_reply_stops_where_it_is_when_the_default_moves_and_is_never_reopened_elsewhere() {
+        let (stream, _hold, flag, s, holds) = pinned_reply();
+        // The AirPods (1) stop being the default 5000 frames into sentence 2; the speakers (2) take over. Unpinned, the
+        // reply moves there (`a_new_default_output_mid_reply_moves_…`); pinned, nothing opens on them.
+        let mut fake = pinned_fake(vec![Plan { then_default: Some((SENTENCE + 5_000, 2)), ..Plan::default() }, Plan::default()]);
+        let (result, spoken) = run(&mut fake, stream);
+        result.unwrap();
+        assert_eq!(fake.opened.iter().map(|(d, _)| *d).collect::<Vec<_>>(), [1], "only the pinned device ever opened");
+        assert_eq!(fake.plans.len(), 1, "no reopen was attempted");
+        assert!(!holds.load(Ordering::Acquire), "the line is cancelled, not failed, so nothing retries it");
+        // It stopped within a few callbacks of the move, all of them on its own device; the rest is never said.
+        let real = fake.real(0);
+        assert!(real.len() < SENTENCE + 5_000 + 20 * FAKE_BUFFER, "{} frames played after the move", real.len() - SENTENCE - 5_000);
+        assert_eq!(real[..], [&s[0][..], &s[1][..]].concat()[..real.len()], "what played is the reply's start, in order");
+        assert!(!spoken.contains(&Some("Sentence 3.".into())), "{spoken:?}");
+        assert_eq!(spoken.last(), Some(&None));
+        assert_eq!(*flag.lock().unwrap(), [true, false], "the speaking flag fell with the line, as for any cancel");
+    }
+    #[test]
+    fn a_pinned_reply_whose_device_dies_or_will_not_open_is_never_retried() {
+        // It stops calling back mid-reply (the AirPods went): unpinned, it is reopened on the default.
+        let (stream, _hold, _flag, _s, holds) = pinned_reply();
+        let mut fake = pinned_fake(vec![Plan { frames: Some(SENTENCE + 15_000), ..Plan::default() }, Plan::default()]);
+        let (result, _) = run(&mut fake, stream);
+        result.unwrap();
+        assert_eq!((fake.opened.len(), fake.plans.len()), (1, 1), "never reopened");
+        assert!(!holds.load(Ordering::Acquire));
+        // It will not open at all: no second try, nothing played anywhere.
+        let (stream, _hold, _flag, _s, holds) = pinned_reply();
+        let mut fake = pinned_fake(vec![Plan { refuse: true, ..Plan::default() }, Plan::default()]);
+        let (result, spoken) = run(&mut fake, stream);
+        result.unwrap();
+        assert_eq!((fake.refused, fake.opened.len(), fake.plans.len()), (1, 0, 1), "one try only");
+        assert!(!holds.load(Ordering::Acquire));
+        assert_eq!(spoken, said(&[None]));
+    }
+    #[test]
+    fn a_pinned_reply_on_a_device_that_stays_plays_in_full() {
+        let (stream, hold, flag, s, holds) = pinned_reply();
+        let mut fake = pinned_fake(vec![Plan::default()]);
+        let (result, _) = run(&mut fake, stream);
+        result.unwrap();
+        assert_eq!(fake.real(0), s.concat());
+        assert!(holds.load(Ordering::Acquire), "its condition untouched");
         held_once_then_released(&hold, &flag);
     }
     #[test]

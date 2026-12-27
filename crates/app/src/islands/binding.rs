@@ -9,7 +9,7 @@
 //! Bindings persist in `<Heimdall data>/islands-bindings.json`.
 //!
 //! Code-driven islands (30 Oct, background-jobs redesign): the live source also reads each bound thread's new activity
-//! items (only when its item count moved), its sub-agents and the ModelLab run its commands point at, into one
+//! items (only when its item count moved), its sub-agents and the TrainingLab run its commands point at, into one
 //! `stages::Reducer` per run kept in memory; `sync_patch` then writes, within the pass, what code owns on a bound
 //! island: the stage, the clock (`started`), the compact history (`steps`), counters (`kv`), the agent's latest
 //! sentence (`summary`), `progress` where it is measurable and the latest picture (copied into the islands folder,
@@ -52,7 +52,7 @@ pub struct Opt {
     pub description: Option<String>,
 }
 
-/// The user's answer to one question of a request: the labels he picked and, when the card allows it, his own words.
+/// Toby's answer to one question of a request: the labels he picked and, when the card allows it, his own words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pick {
     pub question_id: String,
@@ -69,6 +69,16 @@ pub struct Binding {
     /// The thread's run as last synced: a new one means the stage on the island is the last run's (bug 2026-10-28T18-55-56).
     #[serde(default)]
     pub run: Option<String>,
+    /// The thread's place as T3 last confirmed it (`surface`, Toby 14 Dec 18:10): `Some(true)` a worker the relay
+    /// manages directly, `Some(false)` nested under another worker (its island hidden in place), `None` never
+    /// confirmed. A thread confirmed direct stays followed through a later unknown read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
+    /// T3 proved the thread top level, no worker's child (`ThreadSource::top_level`): a thread the relay followed
+    /// explicitly (a manual binding), never nested, so it stays followed through a later unknown read. A parent link
+    /// never changes, so the proof is kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_level: bool,
 }
 
 /// Where a bound thread's open request is shown: the notch card (`UiUpdate::AgentNotice`, `DismissAgentNotice`).
@@ -108,7 +118,7 @@ pub fn card(island: &str, q: &Question) -> ui::agent_notice::AgentNotice {
 /// T3's `answers` for a request: each question's id maps to its answer. A single-select question takes one string
 /// (his label, or his own words); a multi-select question takes an array of labels, with his own words last.
 /// UNVERIFIED against T3 (24 Oct): the multi-select shape is ours until a live request confirms it.
-/// A question the user left without a pick when he sent the card (bug note 2026-11-02T16-27-21) goes as the words
+/// A question Toby left without a pick when he sent the card (bug note 2026-11-02T16-27-21) goes as the words
 /// "(unanswered)", since T3 0.1.6 refuses a respond that leaves a question out ("Answer each question before
 /// sending."); a question that takes no words of his own cannot be left, and nothing answered at all is refused.
 pub fn t3_answers(q: &Question, picks: &[Pick]) -> Result<Map<String, Value>> {
@@ -153,7 +163,7 @@ pub struct Bindings {
     map: Mutex<BTreeMap<String, Binding>>,
     /// Shows and hides a bound thread's open request on the notch (`set_card_sink`).
     cards: Mutex<Option<CardSink>>,
-    /// Requests the user answered, by card id, and when: T3 may keep listing one for a while after the respond, and a sync
+    /// Requests Toby answered, by card id, and when: T3 may keep listing one for a while after the respond, and a sync
     /// must not show it again (R6).
     answered: Mutex<BTreeMap<String, std::time::Instant>>,
     /// What code last wrote per island (`CODE_KEYS`), in memory: a key is written again only when code's value changed.
@@ -165,6 +175,84 @@ pub struct Bindings {
     /// Bug note 2026-11-13T12-27-46: when each thread's latest result reached Heimdall (epoch seconds), in memory
     /// (`told`): a done job island leaves `RESULT_GRACE` after it (`Retire`).
     told: Mutex<BTreeMap<String, f64>>,
+    /// Island Stop/Pause/Play requests this process has taken and not yet answered, by island, in memory only: after a
+    /// restart, or once the loop that took one is gone, its pending receipt is orphaned (`control_live`).
+    controls: Mutex<BTreeMap<String, Vec<InFlight>>>,
+}
+
+/// How long one island Stop, Pause or Play may wait on T3 before its receipt fails (review of bug note
+/// 2026-12-15T14-52-46: a hung call held "Stopping…" and blocked the island's sync, retry and expiry for good).
+pub const CONTROL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(40);
+/// How long a queued control may wait for the binding loop to take it before its pending receipt counts as orphaned.
+pub const CONTROL_QUEUE_GRACE_MS: u64 = 60_000;
+/// The failure a pending receipt gets when nothing in this process is still answering it.
+pub const CONTROL_ORPHANED: &str = "Heimdall restarted before T3 answered";
+
+/// One island control this process has taken and not yet answered.
+#[derive(Clone)]
+pub struct InFlight {
+    pub request: Option<String>,
+    pub action: String,
+    pub since_ms: u64,
+    /// Whether whoever took it can still answer: the binding loop's queue is open, or the loop itself still runs.
+    pub alive: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+fn now_ms() -> u64 { (super::tools::now_s() * 1000.) as u64 }
+
+/// Applies receipt `status` for `request` to an island's object; returns whether it changed. A pending receipt never
+/// replaces its own request's answer (a stale replay); an answer is written only while its own request still owns the
+/// receipt, so a late reply never overwrites a newer request or a receipt a resume removed.
+pub fn control_receipt(o: &mut Map<String, Value>, action: &str, request: Option<&str>, status: &str, error: Option<&str>, at_ms: u64) -> bool {
+    let request = request.filter(|r| !r.is_empty());
+    let cur = o.get("jobControl").and_then(Value::as_object);
+    let owns = cur.is_some_and(|c| c.get("request").and_then(Value::as_str).filter(|r| !r.is_empty()) == request
+        && c.get("action").and_then(Value::as_str) == Some(action));
+    let answered = owns && cur.is_some_and(|c| matches!(c.get("status").and_then(Value::as_str), Some("confirmed" | "failed")));
+    if status == "pending" {
+        if answered && request.is_some() { return false }
+    } else if !owns {
+        return false;
+    }
+    let mut rec = Map::new();
+    rec.insert("action".into(), json!(action));
+    if let Some(req) = request { rec.insert("request".into(), json!(req)); }
+    rec.insert("status".into(), json!(status));
+    if let Some(err) = error { rec.insert("error".into(), json!(err)); }
+    // When the request was taken (`at`), kept through its answer: the island helper gives up on a pending one that
+    // outlived every deadline even while Heimdall is not running.
+    let at = if status == "pending" { at_ms } else { cur.and_then(|c| c.get("at")).and_then(Value::as_u64).unwrap_or(at_ms) };
+    rec.insert("at".into(), json!(at));
+    if cur == Some(&rec) { return false }
+    o.insert("jobControl".into(), Value::Object(rec));
+    true
+}
+
+/// `control_receipt` on the island's file; returns whether it was written.
+pub fn write_control_receipt(root: &Root, island: &str, action: &str, request: Option<&str>, status: &str, error: Option<&str>) -> bool {
+    let mut wrote = false;
+    let _ = root.patch(island, |o| { wrote = control_receipt(o, action, request, status, error, now_ms()); });
+    wrote
+}
+
+/// Whether a control job for `request` is stale: its own request was already answered (failed as orphaned while it
+/// waited in a queue that went away, or answered by an earlier copy).
+fn control_answered(o: &Map<String, Value>, request: Option<&str>) -> bool {
+    let Some(req) = request.filter(|r| !r.is_empty()) else { return false };
+    o.get("jobControl").and_then(Value::as_object).is_some_and(|c| {
+        c.get("request").and_then(Value::as_str) == Some(req)
+            && matches!(c.get("status").and_then(Value::as_str), Some("confirmed" | "failed"))
+    })
+}
+
+/// Whether a different request's pending receipt is on the island: a newer click the loop has not reached yet, which
+/// an older job taken now must not hide.
+fn control_newer_pending(o: &Map<String, Value>, request: Option<&str>) -> bool {
+    let request = request.filter(|r| !r.is_empty());
+    o.get("jobControl").and_then(Value::as_object).is_some_and(|c| {
+        c.get("status").and_then(Value::as_str) == Some("pending")
+            && c.get("request").and_then(Value::as_str).filter(|r| !r.is_empty()) != request
+    })
 }
 
 /// The island keys code owns on a bound island while it has signals.
@@ -180,7 +268,36 @@ impl Bindings {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Bindings { path, map: Mutex::new(map), cards: Mutex::new(None), answered: Mutex::new(BTreeMap::new()),
-                   wrote: Mutex::default(), pictures: Mutex::default(), agent: Mutex::new(None), told: Mutex::default() }
+                   wrote: Mutex::default(), pictures: Mutex::default(), agent: Mutex::new(None), told: Mutex::default(), controls: Mutex::default() }
+    }
+    /// `island`'s control `request` was taken by someone who can answer it while `alive` holds.
+    pub fn control_started(&self, island: &str, action: &str, request: Option<&str>, alive: Arc<dyn Fn() -> bool + Send + Sync>) {
+        let request = request.filter(|r| !r.is_empty()).map(str::to_owned);
+        let mut c = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        let list = c.entry(island.to_owned()).or_default();
+        // The loop taking a queued request replaces the queue's entry for it; other requests in flight stay.
+        list.retain(|f| f.request != request);
+        list.push(InFlight { request, action: action.to_owned(), since_ms: now_ms(), alive });
+    }
+    /// `island`'s control `request` was answered (or dropped); a newer request in flight stays.
+    pub fn control_ended(&self, island: &str, request: Option<&str>) {
+        let request = request.filter(|r| !r.is_empty());
+        let mut c = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = c.get_mut(island) {
+            list.retain(|f| f.request.as_deref() != request);
+            if list.is_empty() { c.remove(island); }
+        }
+    }
+    /// Whether `island`'s pending `request` is still being answered: taken by this process, by a queue or loop that
+    /// still runs, and within the queue grace plus `CONTROL_DEADLINE`.
+    pub fn control_live(&self, island: &str, request: Option<&str>, now_ms: u64) -> bool {
+        let request = request.filter(|r| !r.is_empty());
+        let c = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        c.get(island).into_iter().flatten().any(|f| {
+            f.request.as_deref() == request
+                && (f.alive)()
+                && now_ms < f.since_ms + CONTROL_QUEUE_GRACE_MS + CONTROL_DEADLINE.as_millis() as u64
+        })
     }
     /// Where bound islands' signals go after each sync (`island_agent::spawn_live`).
     pub fn set_agent(&self, tx: Option<tokio::sync::mpsc::UnboundedSender<crate::island_agent::Snapshot>>) {
@@ -215,7 +332,23 @@ impl Bindings {
             true
         });
     }
-    /// Remembers that the user answered `request` on `island`: until `ANSWERED_MEMORY` passes, T3 still listing it is not a
+    /// Read-only check matching `only_new`: whether `patch` still has at least one key that would be written.
+    fn would_write(&self, island: &str, patch: &Map<String, Value>, on_disk: &Map<String, Value>) -> bool {
+        if patch.is_empty() { return false }
+        let wrote = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        let last = wrote.get(island);
+        let first_progress = if last.is_none() { on_disk.get("progress").filter(|p| !p.is_null()) } else { None };
+        let taking_back = patch.get("summaryRun").is_some_and(Value::is_null);
+        patch.iter().any(|(k, v)| {
+            if !CODE_KEYS.contains(&k.as_str()) { return true }
+            if k == "summary" && taking_back { return true }
+            let prev = last.and_then(|m| m.get(k)).or_else(|| if k == "progress" { first_progress } else { None });
+            if prev == Some(v) { return false }
+            if v.is_null() && prev.is_none_or(Value::is_null) { return false }
+            true
+        })
+    }
+    /// Remembers that Toby answered `request` on `island`: until `ANSWERED_MEMORY` passes, T3 still listing it is not a
     /// new question (R6).
     pub fn remember_answered(&self, island: &str, request: &str) {
         let mut answered = self.answered.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,7 +385,7 @@ impl Bindings {
     pub fn bind(&self, island: &str, thread: &str) {
         self.edit(|m| {
             if m.get(island).is_none_or(|b| b.thread != thread) {
-                m.insert(island.into(), Binding { thread: thread.into(), question: None, run: None });
+                m.insert(island.into(), Binding { thread: thread.into(), question: None, run: None, direct: None, top_level: false });
             }
         })
     }
@@ -283,6 +416,19 @@ impl Bindings {
     pub fn set_run(&self, island: &str, run: &str) {
         self.edit(|m| if let Some(b) = m.get_mut(island) { b.run = Some(run.into()) })
     }
+    /// Records the thread's confirmed place (`Binding::direct`); unknown never overwrites a confirmation. Returns
+    /// whether the verdict changed.
+    pub fn set_direct(&self, island: &str, direct: bool) -> bool {
+        if self.get(island).is_none_or(|b| b.direct == Some(direct)) { return false }
+        self.edit(|m| if let Some(b) = m.get_mut(island) { b.direct = Some(direct) });
+        true
+    }
+    /// Records T3's proof that the thread is top level (`Binding::top_level`). Returns whether it is new.
+    pub fn set_top_level(&self, island: &str) -> bool {
+        if self.get(island).is_none_or(|b| b.top_level) { return false }
+        self.edit(|m| if let Some(b) = m.get_mut(island) { b.top_level = true });
+        true
+    }
     pub fn get(&self, island: &str) -> Option<Binding> { self.map.lock().unwrap_or_else(|e| e.into_inner()).get(island).cloned() }
     pub fn all(&self) -> Vec<(String, Binding)> {
         self.map.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -298,9 +444,10 @@ impl Bindings {
         if let Some(old) = before.filter(|old| q.as_ref().is_none_or(|n| n.request != old.request)) {
             self.show(|s| s(ui::UiUpdate::DismissAgentNotice(card_id(island, &old.request))));
         }
-        if let Some(q) = q.filter(|q| !q.items.is_empty()) {
-            self.show(|s| s(ui::UiUpdate::AgentNotice(card(island, &q))));
-        }
+        // Bug note 2026-12-13T00-19-34 (Toby, 00:19: "He shouldn't really do that. He should be asking you, and then
+        // only you can ask me."): a worker thread's question never becomes a card of Toby's. Heimdall's T3 pass tells
+        // the relay (`t3::Workers::pending_requests`, "… asks [request …]"), which answers it or asks him with its own
+        // `ask` card. The request stays recorded here, so the island says what the job asks.
     }
 }
 
@@ -354,7 +501,7 @@ pub struct ThreadView {
     pub run_started: Option<f64>,
     /// The current run's result reached Heimdall (`Bindings::told_at` at or after `run_started`), set by `sync_one`.
     /// Bug notes 2026-12-05T13-15-12 and 18-37-42: a crewmate's island stayed "Committing" for an hour after its turn
-    /// was told, held by the "may still be working" guesses below. Told and ended is done.
+    /// was told, held by the "may still be working" guesses below. Told and ended is done (Toby, 5 Dec 18:37).
     pub told: bool,
     /// Background commands Claude killed after this run's turn ended (`t3::Workers::killed_after`: T3 restarted, the
     /// session moved to another account): the work did not finish, so with nothing else left the island says Stopped
@@ -363,6 +510,65 @@ pub struct ThreadView {
     /// When the background commands it still runs should end by past runs of the same commands
     /// (`t3::Workers::background_eta`), epoch seconds: the island's estimate when nothing better gives one (`eta`).
     pub history_eta: Option<f64>,
+    /// Heimdall's verified supervised work of this exact run (`t3::Workers::supervised_state`, bug note
+    /// 2026-12-14T16-44-43: the PubMed batch ran under its supervisor while the island said "Checking").
+    pub supervised: Supervised,
+    /// This exact run's terminal notice reached Heimdall (`t3::Workers::terminal_reported`, pending finals excluded).
+    /// Durable, unlike `told`, which a restart forgets (bug note 2026-12-14T16-44-43: "Guarded update installing" 11 h
+    /// after the task was done).
+    pub terminal: bool,
+    /// A lookup the terminal correction rests on (background record, supervised work, terminal notice) failed this
+    /// pass: unknown is never zero, so no stale guess is suppressed on it.
+    pub lookup_failed: bool,
+    /// Earlier-run background supervision on a crewmate excluded from `background` once this run genuinely ended
+    /// (bug note 2026-12-15T04-29-27).
+    pub unrelated_background: u64,
+    /// When the current run ended (T3's `completedAt`, epoch seconds): freezes `Shown::Ended` band segments.
+    pub run_ended: Option<f64>,
+}
+
+/// Supervised work of the run as Heimdall verified it (`t3::Workers::supervised_state`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Supervised {
+    /// Not read (no run, or the lookup failed): nothing is known, nothing is assumed.
+    #[default]
+    Unread,
+    /// Read: no supervised work of this run.
+    Absent,
+    Running,
+    Failed,
+    Done,
+}
+
+impl Supervised {
+    pub fn from_state(s: Option<&str>) -> Self {
+        match s {
+            None => Self::Absent,
+            Some("running") => Self::Running,
+            Some("failed") => Self::Failed,
+            Some("done") => Self::Done,
+            // A word this build does not know: not read, so neither running nor over.
+            Some(_) => Self::Unread,
+        }
+    }
+}
+
+/// The stage of verified supervised work still running: the work's own stage, else the run's last real stage, else
+/// the island's, never the fallback "Checking" (bug note 2026-12-14T16-44-43).
+pub fn supervised_stage(g: Option<&stages::Signals>, now: Option<&str>) -> String {
+    const WEAK: [&str; 6] = ["Starting", "Reading", "Editing", "Done", "Asks Heimdall", "Checking"];
+    let real = |s: &str| !s.is_empty() && !WEAK.contains(&s) && !OWN_STAGES.contains(&s);
+    g.and_then(|g| g.background_stage.clone().filter(|s| real(s)).or_else(|| Some(g.stage.clone()).filter(|s| real(s))))
+        .or_else(|| now.filter(|s| real(s)).map(str::to_owned))
+        .unwrap_or_else(|| "Working".into())
+}
+
+/// A control on the island (a button, toggle, slider, an open button or any part that acts): kept when stale agent
+/// parts are discarded.
+fn is_control(part: &Value) -> bool {
+    matches!(part["type"].as_str(), Some("button" | "openButton" | "toggle" | "slider"))
+        || part.get("action").is_some_and(|a| !a.is_null())
+        || part.get("target").is_some_and(|t| !t.is_null())
 }
 
 /// T3's secret and link cards still waiting, kept from the thread's items (an answered one changes in place).
@@ -419,6 +625,19 @@ pub fn own_work(t: &Value) -> (u64, u64) {
     (agents, tasks.len() as u64 - agents)
 }
 
+// Dec 20, 16:53 and 17:49. A standalone task can leave a watcher or a server
+// alive after delivering its final result. Keep tracking those processes for
+// cleanup, but only explicit outstanding work should hold the island open.
+fn reconcile_task_background(view: &mut ThreadView, standalone: bool, pending_work: u64) {
+    if standalone && view.status == "completed" && !view.archived && view.terminal
+        && !view.run.is_empty() && !view.lookup_failed && view.working_children == 0
+        && pending_work == 0 && matches!(view.supervised, Supervised::Absent | Supervised::Done)
+    {
+        view.unrelated_background = std::mem::take(&mut view.background);
+    }
+    view.background = view.background.max(pending_work);
+}
+
 /// The approval to show for `view`: the wait Heimdall's T3 pass recorded for this very run, while T3 still counts a
 /// live request on it (a wait the pass has not cleared yet is not shown once the prompt is gone).
 pub fn approval_for(view: &ThreadView, wait: Option<t3::ApprovalWait>) -> Option<Approval> {
@@ -441,12 +660,67 @@ pub fn children<'a>(list: &'a Value, thread: &str) -> Vec<&'a Value> {
     list["threads"].as_array().into_iter().flatten().filter(|t| t["parentThreadId"].as_str() == Some(thread)).collect()
 }
 
-/// A sub-agent not settled that changed within the last hour.
+/// A sub-agent not settled, not archived and not already ended that changed within the last hour.
 pub fn recent_child(child: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+    // A raw T3 shell may have ended its turn but still be waiting on its own background tasks.
+    let waiting = child["t3Status"] == "waiting"
+        && child["pendingBackgroundTasks"].as_array().is_some_and(|tasks| !tasks.is_empty());
     child["settled"].as_bool() != Some(true)
+        && child["archived"].as_bool() != Some(true)
+        && (waiting || !super::helpers::thread_state(child).ended())
         && child["updatedAt"].as_str()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
             .is_some_and(|t| (now - t.with_timezone(&chrono::Utc)).num_minutes() < 60)
+}
+
+/// Bug note 2026-12-15T04-29-27: the crew store's word that a crewmate's current run is over, as a fact like the run's
+/// terminal notice. Idle (not paused, held, retired, working or waiting on sub-jobs), this exact run's own crew record
+/// `completed` with nothing it still waits on (`run_completed_ms`: `t3::crew::CrewStore::run_completed_ms` for the
+/// island's run id, None when that run has no such record or the read failed) at or after the run's end (T3's
+/// `completedAt`, 1 s slack), and no direct assignment still owed. A paused review is not idle, so it never counts; an
+/// unreadable owed record counts as owed.
+/// bed-1215: the crewmate's last state and time (`Mate::last_state`, `last_ms`) were any run's: an unrelated wake's or an
+/// older run's completion recorded within a second of this run's end, or late, ended this run's island while its own
+/// outcome was unrecorded. Only the island's own run's record counts now.
+pub fn crew_run_quiet_done(idle: bool, owes: bool, run_ended_s: Option<f64>, run_completed_ms: Option<i64>) -> bool {
+    idle && !owes
+        && run_ended_s.is_some_and(|end_s| run_completed_ms.is_some_and(|ms| ms >= (end_s * 1000.0) as i64 - 1000))
+}
+
+/// Slack for a watcher started right as its run began (clock/process-start skew).
+pub const PRIOR_WATCHER_SKEW_MS: u64 = 5_000;
+
+/// Splits `t3::Workers::background_work(thread)` into work belonging to the current run (`background`)
+/// vs unrelated supervision from an earlier run on a permanent crewmate (`unrelated_background`,
+/// bug note 2026-12-15T04-29-27: V10 labeling finished while Jarvis supervision lived on TrainingLab).
+/// Standalone tasks (`!is_crew`) and uncompleted/active runs keep every background record as active work.
+pub fn split_background_work(
+    total: u64,
+    watcher_starts_ms: &[u64],
+    run_started_s: Option<f64>,
+    is_crew: bool,
+    run_started_own_bg: Option<bool>,
+    crew_idle: bool,
+    own_bg_tasks: u64,
+    run_sup_running: bool,
+    run_terminal: bool,
+) -> (u64, u64) {
+    if !is_crew || total == 0 || !run_terminal || !crew_idle || run_sup_running || own_bg_tasks > 0 {
+        return (total, 0);
+    }
+    let total_watchers = (watcher_starts_ms.len() as u64).min(total);
+    let non_watcher = total.saturating_sub(total_watchers);
+    let run_watchers = match run_started_s {
+        Some(s) if s > 0.0 => {
+            let cutoff = ((s * 1000.0) as u64).saturating_sub(PRIOR_WATCHER_SKEW_MS);
+            watcher_starts_ms.iter().filter(|&&ms| ms >= cutoff).count() as u64
+        }
+        _ => total_watchers,
+    }.min(total_watchers);
+    let prior_watchers = total_watchers.saturating_sub(run_watchers);
+    let prior_commands = if run_started_own_bg == Some(false) { non_watcher } else { 0 };
+    let unrelated = prior_watchers.saturating_add(prior_commands).min(total);
+    (total.saturating_sub(unrelated), unrelated)
 }
 
 /// A sub-agent thread at work by T3's word: running or asking (`helpers::thread_state`). An idle one is not known to work
@@ -457,11 +731,23 @@ pub fn child_working(child: &Value, _now: chrono::DateTime<chrono::Utc>) -> bool
 
 const ACTIVE: [&str; 4] = ["preparing", "queued", "starting", "running"];
 /// Stages Heimdall writes itself; anything else is the agent's and survives while the thread runs.
-const OWN_STAGES: [&str; 6] = ["Your answer", "Needs approval", "Needs you", "Done", "Failed", "Stopped"];
+/// The stage of a job waiting on Heimdall's answer to its question or approval (bug note 2026-12-13T00-19-34).
+pub const ASKS_HEIMDALL: &str = "Asks Heimdall";
+
+/// Whether a job island waits on the relay, not on Toby (bug note 2026-12-13T00-19-34): its stage says so, or, under a
+/// stage the island agent renamed, the question parts code wrote do, with no attention of Toby's (a secret or link
+/// card's "Needs you" keeps one). `state_patch` and the kept-promises list (`guarantee`) read it the same way.
+pub fn asks_heimdall(island: &Map<String, Value>) -> bool {
+    island.get("stage").and_then(Value::as_str) == Some(ASKS_HEIMDALL)
+        || (island.get("state").and_then(Value::as_str) == Some("waiting")
+            && island.get("attention").is_none_or(Value::is_null)
+            && island.get("parts").and_then(Value::as_array).is_some_and(|ps| ps.iter().any(|p| p.get("t3q") == Some(&json!(true)))))
+}
+const OWN_STAGES: [&str; 6] = ["Asks Heimdall", "Needs approval", "Needs you", "Done", "Failed", "Stopped"];
 
 /// The moment an island agent's now line belongs to: the compact stage while running, the question, or the end.
 pub fn summary_key<'a>(shown: Shown, stage: &'a str) -> &'a str {
-    match shown { Shown::Running => stages::key_stage(stage), Shown::Asking => "Your answer", Shown::Ended => "end" }
+    match shown { Shown::Running => stages::key_stage(stage), Shown::Asking => "Asks Heimdall", Shown::Ended => "end" }
 }
 
 /// A thread whose turn ended counts as quiet (its sub-agents are not listed again for ten minutes) only when none of
@@ -481,7 +767,7 @@ fn ours(part: &Value) -> bool {
 /// run was in (never "Background", never the weak Reading that only says the agent looked at files).
 pub fn background_stage(g: &stages::Signals) -> String {
     g.background_stage.clone()
-        .or_else(|| Some(g.stage.clone()).filter(|s| !["Starting", "Reading", "Editing", "Done", "Your answer"].contains(&s.as_str())))
+        .or_else(|| Some(g.stage.clone()).filter(|s| !["Starting", "Reading", "Editing", "Done", "Asks Heimdall"].contains(&s.as_str())))
         .unwrap_or_else(|| "Checking".into())
 }
 
@@ -492,12 +778,18 @@ fn parts_with(island: &Map<String, Value>, extra: Vec<Value>) -> Value {
     if parts.is_empty() { Value::Null } else { Value::Array(parts) }
 }
 
-/// A command as the island shows it: paths without the home folder ("~/…") and the Work's own prefix, so what would
-/// run fits the island's three lines (6 Nov: a 200-character `rm -rf /Users/…/Work/Assistant/…` was cut mid-word).
+/// A command as the island shows it: paths without the home folder ("~/…") and optional workspace prefix, so what would
+/// run fits the island's three lines.
 pub fn short_paths(text: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     if home.len() < 2 { return text.to_owned() }
-    text.replace(&format!("{home}/Work/"), "").replace(&format!("{home}/"), "~/")
+    let out = if let Ok(ws) = std::env::var("HEIMDALL_WORKSPACE") {
+        let ws = ws.trim_end_matches('/');
+        if !ws.is_empty() { text.replace(&format!("{ws}/"), "") } else { text.to_owned() }
+    } else {
+        text.to_owned()
+    };
+    out.replace(&format!("{home}/"), "~/")
 }
 
 /// The floating island says what is asked; the answer is on the notch's card (no buttons here, 24 Oct).
@@ -510,7 +802,7 @@ fn question_parts(q: &Question) -> Vec<Value> {
 }
 
 /// The approval the run waits on: what it asks to run (the command and Claude's reason), and the button that opens
-/// the thread in T3, where only the user can give it. Heimdall's parts, gone once the wait ends.
+/// the thread in T3, where only Toby can give it. Heimdall's parts, gone once the wait ends.
 fn approval_parts(a: &Approval) -> Vec<Value> {
     let mut parts = vec![];
     if let Some(t) = &a.text { parts.push(json!({"type": "text", "value": short_paths(t), "t3q": true})) }
@@ -522,7 +814,7 @@ fn approval_parts(a: &Approval) -> Vec<Value> {
 /// runs the thread (`provider`, `model`), written when the thread names them and they changed.
 pub fn sync_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, Value>, bool) {
     let (mut patch, settled) = state_patch(island, view);
-    // `threadLink`: the provider mark on the island opens the job's thread in T3 Code, in every state (the user, 23 Nov
+    // `threadLink`: the provider mark on the island opens the job's thread in T3 Code, in every state (Toby, 23 Nov
     // 22:21).
     for (k, v) in [("provider", &view.provider), ("model", &view.model), ("threadLink", &view.link)] {
         if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
@@ -543,8 +835,10 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
         _ => json!(fallback),
     };
     let s = view.status.as_str();
-    // The run ended on something the plan refresher marked (waiting on the user's pick, a failure it read): kept below.
-    let marked = matches!(island.get("state").and_then(Value::as_str), Some("waiting" | "failed")) && island.get("attention").is_none_or(Value::is_null);
+    // The run ended on something the plan refresher marked (waiting on Toby's pick, a failure it read): kept below.
+    // A job that asked Heimdall (no attention either, bug note 2026-12-13T00-19-34) is code's wait, never a mark.
+    let asked = asks_heimdall(island);
+    let marked = matches!(island.get("state").and_then(Value::as_str), Some("waiting" | "failed")) && island.get("attention").is_none_or(Value::is_null) && !asked;
     // Heimdall's record of the task's background commands and monitors, across all its runs (bug note
     // 2026-11-03T22-49-42: the latest run's items showed nothing open while a restore and its monitors ran).
     let background = s == "completed" && view.background > 0 && !marked;
@@ -555,47 +849,89 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
     let sig = with_record.as_ref();
     // With signals, code names the stage (the pill) while the job runs.
     let running_stage = |fallback: &str| sig.map_or_else(|| keep_stage(fallback), |g| json!(g.pill()));
-    let (state, stage, attention, extra, settled) = if view.archived && !ACTIVE.contains(&s) {
+    // Bug note 2026-12-14T16-44-43: Heimdall's own verified facts of this exact run. Supervised work it verified runs
+    // or ended; the run's terminal notice reached it (durable across restarts, unlike `told`). Neither is a guess, so
+    // each outranks the hour-long guesses below; neither outranks a question, approval, card, T3's own activity, a
+    // working helper or Heimdall's background record. Unknown (a failed lookup) is never read as nothing open.
+    let sup = if view.run.is_empty() { Supervised::Unread } else { view.supervised };
+    let terminal = view.terminal && !view.run.is_empty() && !view.lookup_failed && sup != Supervised::Unread;
+    // Its supervised work ended well, with every lookup read: a fact like the notice (Checking and the hour yield to it).
+    let sup_done = sup == Supervised::Done && !view.lookup_failed;
+    // Archived, yet Heimdall's background record proves work of the job still runs (a process still writes its output,
+    // a watcher it left): still the job, never done under it.
+    let live_archived = view.archived && view.background > 0 && !ACTIVE.contains(&s);
+    // Set by a branch that rests on those facts: the island's agent parts and line from before go when its stage changes.
+    let mut by_fact = false;
+    let (state, stage, attention, extra, settled) = if view.archived && !ACTIVE.contains(&s) && sup != Supervised::Running && !live_archived {
         // Archived and not running: the job is over now, sub-agents, the hour and any open question with it. A failure
         // the refresher read stays; anything else ends done, failed or stopped.
         match s {
             "failed" | "rolled_back" => ("failed", json!("Failed"), Value::Null, vec![], true),
+            "completed" if sup == Supervised::Failed => { by_fact = true; ("failed", json!("Failed"), Value::Null, vec![], true) }
             "completed" if island.get("state").and_then(Value::as_str) == Some("failed") && island.get("attention").is_none_or(Value::is_null) => {
                 return (Map::new(), true)
             }
-            "completed" => ("done", json!("Done"), Value::Null, vec![], true),
+            "completed" => { by_fact = terminal || sup_done; ("done", json!("Done"), Value::Null, vec![], true) }
             _ => ("failed", json!("Stopped"), Value::Null, vec![], true),
         }
-    } else if let Some(q) = view.question.as_ref().filter(|_| view.pending > 0 || s == "waiting") {
-        ("waiting", json!("Your answer"), json!("question"), question_parts(q), false)
-    } else if let Some(a) = view.approval.as_ref() {
-        // T3 says "running" while an approval prompt holds the run (bug note 2026-11-04T18-30-26).
-        ("waiting", json!("Needs approval"), json!("waiting"), approval_parts(a), false)
-    } else if view.card || (view.pending > 0 && !view.stale_count) {
+    } else if live_archived && sup != Supervised::Running {
+        // Archived with live proof: running under the work's own stage (an archived thread's open request is moot).
+        ("running", sig.map_or_else(|| keep_stage("Working"), |g| json!(background_stage(g))), Value::Null, vec![], false)
+    } else if let Some(q) = view.question.as_ref().filter(|_| !view.archived && (view.pending > 0 || s == "waiting")) {
+        // (Archived: its session is stopped, so a question, approval or card it left is moot, supervised work or not.)
+        // Bug note 2026-12-13T00-19-34: a worker's question is the relay's to answer (its notice), never Toby's: the
+        // island says what it asks, with no attention, nudge or button.
+        ("waiting", json!(ASKS_HEIMDALL), Value::Null, question_parts(q), false)
+    } else if let Some(a) = view.approval.as_ref().filter(|_| !view.archived) {
+        // T3 says "running" while an approval prompt holds the run (bug note 2026-11-04T18-30-26). Like a question,
+        // the relay's (bug note 2026-12-13T00-19-34): what it asks to run, no button to T3.
+        ("waiting", json!(ASKS_HEIMDALL), Value::Null, approval_parts(&Approval { text: a.text.clone(), link: None }), false)
+    } else if !view.archived && !view.card && view.pending > 0 && !view.stale_count {
+        // A request T3 counts and no card of ours names (a sign-in refresh, a question that did not parse, an approval
+        // before the pass recorded it): the relay's too (bug note 2026-12-13T00-19-34).
+        ("waiting", json!(ASKS_HEIMDALL), Value::Null, vec![], false)
+    } else if view.card && !view.archived {
         // A secret or link card (never counted), or a request T3 counts and no card of ours names (a sign-in refresh, a
         // question that did not parse, an approval before the pass recorded it), is a real wait, unless the count was
         // checked stale (review 22 Nov S6). Never T3's word "waiting" alone (bug note 2026-11-21T20-08-01): that is a
         // finished turn being finalised or holding background work.
         ("waiting", json!("Needs you"), json!("waiting"), approval_parts(&Approval { text: None, link: view.link.clone() }), false)
-    } else if ACTIVE.contains(&s) || s == "waiting" {
+    } else if ACTIVE.contains(&s) || (s == "waiting" && !view.archived) {
         ("running", running_stage("Working"), Value::Null, vec![], false)
+    } else if sup == Supervised::Running {
+        // Verified supervised work of this run still runs (a batch, an install under its supervisor): the job is active,
+        // under the work's stage, never "Checking", and not settled whatever was told (bug note 2026-12-14T16-44-43).
+        by_fact = true;
+        ("running", json!(supervised_stage(sig, stage_now)), Value::Null, vec![], false)
+    } else if s == "completed" && sup == Supervised::Failed && view.working_children == 0 && view.background == 0 {
+        // Its supervised work exited failing and nothing else of the job runs: Failed, never Done (told or not).
+        by_fact = true;
+        ("failed", json!("Failed"), Value::Null, vec![], true)
     } else if s == "completed" && view.killed > 0 && view.background == 0 && view.working_children == 0 && !marked {
         // Bug note 2026-12-07T14-32-33: the work it left running was killed (T3 restarted, the session moved), and
-        // nothing of it runs now: not finished, so Stopped (a failure stays for the user to see), never Done.
+        // nothing of it runs now: not finished, so Stopped (a failure stays for Toby to see), never Done.
         ("failed", json!("Stopped"), Value::Null, vec![], true)
+    } else if s == "completed" && (terminal || sup_done) && view.working_children == 0 && view.background == 0 && !marked {
+        // The run's exact terminal notice reached Heimdall, after a restart too (bug note 2026-12-14T16-44-43: "Guarded
+        // update installing" 11 h after the task was done, `told` lost with the restart). It suppresses only the guesses
+        // below (items' open background, recent helpers, the hour); real work above and the record here still hold.
+        // Supervised work proved done is the same fact for the job it ran (its "Checking" and stale graphic go).
+        by_fact = true;
+        ("done", json!("Done"), Value::Null, vec![], true)
     } else if s == "completed" && view.told && view.working_children == 0 && view.background == 0 && !marked {
-        // The turn ended and its result was told ("should have closed itself long ago"): done now,
+        // The turn ended and its result was told (Toby, 5 Dec 18:37: "should have closed itself long ago"): done now,
         // whatever the hour-long guesses below (recent sub-agents, background commands only the items suggest, the
-        // plan refresher's hour) would hold. `Retire` then takes the island off within `RESULT_GRACE`; a delivered file
-        // becomes its report island.
-        // Not while work really runs (bug note 2026-12-07T14-32-33: "completed" with `jobboard refresh --full` still
+        // plan refresher's hour) would hold. `Retire` then takes the island off within `RESULT_GRACE`, a delivered file
+        // with it (it is in Settled; bug note 2026-12-11T15-30-29).
+        // Not while work really runs (bug note 2026-12-07T14-32-33: "completed" with `jobradar refresh --full` still
         // going, and a crewmate's install mid-build, lost their islands): `background` is no guess but Heimdall's
         // record of its background commands, each checked every pass by whether a process still writes its output
         // (`t3::Workers::background_work`), with T3's own `pendingBackgroundTasks`; the task's notice says the same
         // ("It still has background work running"). The island runs on below and is done once that work ends.
+        by_fact = !view.lookup_failed && sup != Supervised::Unread;
         ("done", json!("Done"), Value::Null, vec![], true)
     } else if s == "completed" && view.working_children > 0 {
-        // Its own turn ended, its sub-agents still work: not done, and not settled (and no wait on the user: bug note
+        // Its own turn ended, its sub-agents still work: not done, and not settled (and no wait on Toby: bug note
         // 2026-11-21T20-08-01).
         ("running", running_stage("Working"), Value::Null, vec![], false)
     } else if sig.is_none() && background {
@@ -603,29 +939,29 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
         // 2026-11-03T22-49-42). Running, not settled, until they end.
         // "Background" is no stage (bug note 2026-11-06T12-02-01): the stage it held stays.
         ("running", keep_stage("Working"), Value::Null, vec![], false)
-    } else if let Some(g) = sig.filter(|g| s == "completed" && (view.recent_children > 0 || g.background_open > 0)) {
+    } else if let Some(g) = sig.filter(|g| s == "completed" && !marked && (view.recent_children > 0 || g.background_open > 0)) {
         // Code read the run: the turn ended, but sub-agents changed within the hour (one may wait on a GPU lock) or a
         // background command it started has not reported back. Still the job, running; an hour of quiet settles it.
         // What the open work is (bug note 2026-11-06T12-02-01: "Arsenal promo · Background" while judges scored a climb):
         // sub-agents, else the background command's own stage, else the stage the run ended in.
         let stage = if view.recent_children > 0 { "Sub-agents".to_owned() } else { background_stage(g) };
         ("running", json!(stage), Value::Null, vec![], false)
-    } else if sig.is_none() && s == "completed" && (view.recent_children > 0 || view.ended_recently) {
+    } else if sig.is_none() && s == "completed" && !marked && (view.recent_children > 0 || view.ended_recently) {
         // The turn ended within the hour, or sub-agents changed within it: the job may go on in sub-agents or
         // background work. Leave state and stage to the plan refresher, which reads all of it; only a question that
         // was answered goes away. An hour of quiet settles below.
         let mut patch = Map::new();
         patch.insert("attention".into(), Value::Null);
         patch.insert("parts".into(), parts_with(island, vec![]));
-        // A question or approval of ours that was answered: no longer waiting on the user (the refresher may say more).
-        if island.get("attention").is_some_and(|a| !a.is_null()) {
+        // A question or approval of ours that was answered: no longer waiting on Toby (the refresher may say more).
+        if island.get("attention").is_some_and(|a| !a.is_null()) || asked {
             patch.insert("state".into(), json!("running"));
             patch.insert("stage".into(), json!("Working"));
         }
         patch.retain(|k, v| island.get(k).unwrap_or(&Value::Null) != v);
         return (patch, false);
-    } else if s == "completed" && matches!(island.get("state").and_then(Value::as_str), Some("waiting" | "failed")) && island.get("attention").is_none_or(Value::is_null) {
-        // The run ended on something T3 cannot say: waiting on the user ("Your pick") or a failure it reported in words.
+    } else if s == "completed" && marked {
+        // The run ended on something T3 cannot say: waiting on Toby ("Your pick") or a failure it reported in words.
         // The plan refresher marked it; keep that until a new run starts (no flipping back and forth).
         return (Map::new(), true);
     } else if s == "completed" {
@@ -638,19 +974,45 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
         // Idle or unknown: nothing to say yet.
         return (Map::new(), false);
     };
+    // A lookup failed this pass (background record, supervised work, terminal notice): what it would have said is
+    // unknown, never zero. A guess resting on that gap neither ends a running job nor reopens an end shown for this run;
+    // facts still move it (T3's own state, a failure, supervised work, real helpers or background work read this pass).
+    if view.lookup_failed && s == "completed" && !by_fact {
+        let shown = island.get("state").and_then(Value::as_str);
+        if state == "done" && shown != Some("done") { return (Map::new(), false) }
+        let same_run = !view.new_run && island.get("boundRun").and_then(Value::as_str).is_none_or(|r| r == view.run);
+        let real_work = view.working_children > 0 || view.background > 0;
+        if state == "running" && matches!(shown, Some("done" | "failed")) && same_run && !real_work { return (Map::new(), true) }
+    }
+    // Moving to an end or to supervised work by fact from another stage, or from another run's binding: what the island
+    // agent drew for the earlier moment is stale (its "Guarded update installing" line and graphic). Controls stay.
+    // (`boundRun` is code's, written below with signals; without them it is not followed.)
+    let other_run = sig.is_some() && island.get("boundRun").and_then(Value::as_str).is_some_and(|r| !view.run.is_empty() && r != view.run);
+    let drop_agent = by_fact && (stage_now != stage.as_str() || island.get("state").and_then(Value::as_str) != Some(state) || other_run);
+    let base: std::borrow::Cow<Map<String, Value>> = if drop_agent {
+        let mut b = island.clone();
+        let kept: Vec<Value> = island.get("parts").and_then(Value::as_array).into_iter().flatten()
+            .filter(|p| is_control(p) || is_band(p)).cloned().collect();
+        b.insert("parts".into(), Value::Array(kept));
+        std::borrow::Cow::Owned(b)
+    } else { std::borrow::Cow::Borrowed(island) };
+    let original = island;
+    let island: &Map<String, Value> = &base;
+    let stage_word = stage.as_str().map(str::to_owned);
     let mut patch = Map::new();
-    // Lane R: a file the user opened from the last run's done island says nothing about this run's report.
+    // Lane R: a file Toby opened from the last run's done island says nothing about this run's report.
     if fresh && island.contains_key("opened") { patch.insert("opened".into(), Value::Null); }
     // Bug note 2026-12-07T14-32-33: when a running job should end, only with a basis (`eta`); none once it is not running.
     let est = (state == "running").then(|| super::eta::estimate(sig, view.history_eta, sig.map_or_else(now_epoch, |g| g.now))).flatten();
     patch.insert("eta".into(), est.map_or(Value::Null, |e| json!(e.at)));
     patch.insert("etaBasis".into(), est.map_or(Value::Null, |e| json!(e.basis.word())));
     patch.insert("state".into(), json!(state));
+    // Bug note 2026-11-20T17-56-51: a real wait carries the link that opens its thread in T3 at the question or approval.
+    // Not for what the job asks Heimdall (bug note 2026-12-13T00-19-34): nothing there is Toby's to open.
+    let link = view.link.clone().filter(|_| state == "waiting" && stage != json!(ASKS_HEIMDALL));
     patch.insert("stage".into(), stage);
     patch.insert("attention".into(), attention);
     patch.insert("parts".into(), parts_with(island, extra));
-    // Bug note 2026-11-20T17-56-51: a real wait carries the link that opens its thread in T3 at the question or approval.
-    let link = view.link.clone().filter(|_| state == "waiting");
     if link.is_some() || island.contains_key("t3link") { patch.insert("t3link".into(), link.map_or(Value::Null, Value::from)); }
     match sig {
         // Code owns the stage, clock, history, counters, line and progress of a bound island it can read.
@@ -659,9 +1021,22 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
             // The island agent's now line stands only while it was written for this run and this moment (the compact
             // stage, the question, or the end); otherwise code takes the line back (review: with Islands off or no
             // quota, a done island kept "Downloading the 9 GB voice weights").
-            let line = island.get("summaryRun").and_then(Value::as_str) == Some(g.run.as_str())
-                && island.get("summaryStage").and_then(Value::as_str) == Some(summary_key(shown, &g.stage));
-            let ours = g.run.is_empty() || !line;
+            // Supervised work running by fact is its own moment (its stage, not the run's last item).
+            let moment_stage = if by_fact && shown == Shown::Running { stage_word.clone().unwrap_or_else(|| g.stage.clone()) } else { g.stage.clone() };
+            let moment = summary_key(shown, &moment_stage);
+            if island.get("boundRun").and_then(Value::as_str) != Some(g.run.as_str()) { patch.insert("boundRun".into(), json!(g.run)); }
+            if island.get("boundMoment").and_then(Value::as_str) != Some(moment) { patch.insert("boundMoment".into(), json!(moment)); }
+            let summary_at = island.get("summaryAt").and_then(Value::as_f64);
+            let latest_activity = g.ended_at.unwrap_or(0.0);
+            let summary_stale = shown == Shown::Running
+                && summary_at.is_some_and(|at| {
+                    (g.now - at > 90.0 && latest_activity > at + 5.0)
+                        || (latest_activity > at + 30.0)
+                });
+            let line = !summary_stale
+                && island.get("summaryRun").and_then(Value::as_str) == Some(g.run.as_str())
+                && island.get("summaryStage").and_then(Value::as_str) == Some(moment);
+            let ours = g.run.is_empty() || !line || drop_agent;
             for (k, v) in g.island_keys(shown, ours) { patch.insert(k, v); }
             if ours && island.contains_key("summaryRun") {
                 patch.insert("summaryRun".into(), Value::Null);
@@ -673,19 +1048,48 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
             parts.retain(|p| !is_band(p));
             // Every helper's state as the thread says it (islands audit, 17 Nov: a stopped helper drew a tick here).
             let helpers = view.raw.as_ref().map(|r| super::helpers::read(&r.native, &r.children)).unwrap_or_default();
-            parts.push(g.band(shown, state, island.get("helpers"), &helpers));
+            // The job's helpers keep its state and stage true; their names and counts stay off Toby's island (`surface`).
+            let mut band = if shown == Shown::Ended && view.run_ended.is_some() {
+                let mut ended_g = g.clone();
+                ended_g.ended_at = view.run_ended;
+                ended_g.band(shown, state, island.get("helpers"), &helpers)
+            } else {
+                g.band(shown, state, island.get("helpers"), &helpers)
+            };
+            super::surface::parent_band(&mut band);
+            parts.push(band);
             patch.insert("parts".into(), Value::Array(parts));
-            // Lane R (bug note 2026-11-11T12-05-15): a finished job's island opens the file its final reply named when
-            // nothing else gave it one that exists, so the report outlives the island (`kept_report`).
-            if state == "done" && super::kept_report::open_free(island) {
-                if let Some(f) = g.delivered.as_deref().and_then(super::kept_report::file_of) { patch.insert("open".into(), json!(f)); }
+            // Lane R (bug note 2026-11-11T12-05-15) & late report handling: pick the newest existing deliverable
+            // (HTML pages preferred over screenshots/notes). Also exposes a late HTML report while running, and
+            // updates an earlier-run code-owned `open` (`openBy`) when a newer run delivers a new report without
+            // ever replacing a user-, brief- or agent-set `open` or web address.
+            let candidate_open = if state == "done" {
+                g.deliverables.iter().chain(g.delivered.iter()).find_map(|p| super::kept_report::file_of(p))
+            } else if state == "running" {
+                g.deliverables.iter().chain(g.delivered.iter())
+                    .filter(|p| super::kept_report::is_page(p))
+                    .find_map(|p| super::kept_report::file_of(p))
+            } else {
+                None
+            };
+            if let Some(f) = candidate_open {
+                let cur_open = island.get("open").and_then(Value::as_str).unwrap_or("");
+                let auto_owned = island.get("openBy").and_then(Value::as_object)
+                    .is_some_and(|m| m.get("file").and_then(Value::as_str) == Some(cur_open) && !cur_open.is_empty());
+                let can_set = super::kept_report::open_free(island)
+                    || (auto_owned && (cur_open != f.as_str()
+                        || island.get("openBy").and_then(|m| m.get("run")).and_then(Value::as_str) != Some(g.run.as_str())));
+                if can_set {
+                    patch.insert("open".into(), json!(f));
+                    patch.insert("openBy".into(), json!({"run": g.run, "file": f}));
+                }
             }
         }
         // Without signals the stage is written only on a change of state, as before (another writer named it).
         None => if island.get("state").and_then(Value::as_str) == Some(state) && !fresh { patch.remove("stage"); },
     }
-    // Only what differs, so an unchanged thread never rewrites the file.
-    patch.retain(|k, v| island.get(k).unwrap_or(&Value::Null) != v);
+    // Only what differs from the file as it is, so an unchanged thread never rewrites it.
+    patch.retain(|k, v| original.get(k).unwrap_or(&Value::Null) != v);
     (patch, settled)
 }
 
@@ -726,12 +1130,27 @@ pub fn keep_picture(root: &Root, bindings: &Bindings, island: &str, named: &[Str
 /// Where thread state comes from and answers go: T3's client in the app, a fake in tests.
 #[async_trait::async_trait]
 pub trait ThreadSource: Send + Sync {
+    fn held(&self, _thread: &str) -> Result<Option<(String,u64)>> { Ok(None) }
+    async fn control(&self, _thread: &str, _action: &str) -> Result<()> { anyhow::bail!("Job control unavailable") }
     async fn view(&self, thread: &str) -> Result<ThreadView>;
-    /// Sends the user's answers for every question of `q` (`t3_answers`).
+    /// Sends Toby's answers for every question of `q` (`t3_answers`).
     async fn answer(&self, thread: &str, q: &Question, picks: &[Pick]) -> Result<()>;
-    /// The user is done with `thread`'s island: archive the task once it is finished and reported (`Workers::clear_task`).
+    /// Toby is done with `thread`'s island: archive the task once it is finished and reported (`Workers::clear_task`).
     /// Returns the titles archived now.
     async fn cleared(&self, _thread: &str) -> Result<Vec<String>> { Ok(vec![]) }
+    /// The threads bound to islands now, each sync pass. Review of fa3ed5fb3: the island says "Asks Heimdall" and shows
+    /// Toby no card, so a question or approval on any of them must reach the relay (`t3::Workers::set_island_threads`).
+    fn bound(&self, _threads: &[String]) {}
+    /// Whether the thread is a worker the relay manages directly (`surface`): `Some(true)`, `Some(false)` nested under
+    /// another worker, `None` unknown. From the source's record, no call. A source that knows of no nesting (the test
+    /// fakes) has every thread direct; the live one asks T3's record of ancestry and never guesses.
+    fn surface(&self, _thread: &str) -> Option<bool> { Some(true) }
+    /// `surface`, asking T3 when its record does not know.
+    async fn check_surface(&self, thread: &str) -> Option<bool> { self.surface(thread) }
+    /// For a thread `check_surface` cannot place: `Some(true)` T3 proves it top level (no parent, not a sub-agent: a
+    /// thread the relay follows explicitly, never a worker's child), `Some(false)` it has a parent, `None` unknown (T3
+    /// unreachable, or the thread gone). One read of the thread's shell.
+    async fn top_level(&self, _thread: &str) -> Option<bool> { None }
 }
 
 /// islands1204: T3's status of a thread, read against its Claude session (`t3::session`): "completed" while the
@@ -749,7 +1168,7 @@ pub struct T3Source {
     quiet: Mutex<std::collections::HashMap<String, (u64, std::time::Instant)>>,
     /// Each bound thread's reducer and what was last read of it, in memory (a restart re-reads the latest run's tail).
     tracks: Mutex<std::collections::HashMap<String, Track>>,
-    /// ModelLab's runs folder (`train::runs_root`; none in the public edition).
+    /// TrainingLab's runs folder (`train::runs_root`; none in the public edition).
     runs: Option<std::path::PathBuf>,
 }
 
@@ -783,6 +1202,7 @@ struct Track {
     children: Vec<Value>,
     listed: Option<std::time::Instant>,
     train: Option<std::path::PathBuf>,
+    train_cache: super::train::Cache,
     /// Test commands still running when read: read again by id until they finish (their pass counts).
     tests: Vec<String>,
     /// The thread's native sub-agents: their `subagent` items as last read, kept across runs (a helper outlives the
@@ -850,6 +1270,7 @@ impl T3Source {
             }
         }
         let mut after = tr.reducer.position.or_else(|| count.checked_sub(TAIL_ITEMS + 1));
+        if after.is_none() { tr.reducer.complete_from_start = true; }
         for _ in 0..PAGES {
             let mut args = json!({"threadId": thread, "view": "activity", "limit": PAGE_ITEMS, "maxCharsPerItem": ITEM_CHARS, "runLimit": 1});
             if let Some(a) = after { args["afterPosition"] = json!(a); }
@@ -968,6 +1389,8 @@ pub fn parse_question(request: &str, q: &Value) -> Option<Question> {
 
 #[async_trait::async_trait]
 impl ThreadSource for T3Source {
+    fn held(&self, thread: &str) -> Result<Option<(String,u64)>> { self.workers.job_hold(thread) }
+    async fn control(&self, thread: &str, action: &str) -> Result<()> { self.workers.control_job(thread,action).await }
     async fn view(&self, thread: &str) -> Result<ThreadView> {
         let c = &self.workers.client;
         // Three runs, so a run T3 dropped before it started is looked past (`current_state`).
@@ -975,7 +1398,7 @@ impl ThreadSource for T3Source {
         let t = &r["thread"];
         let (run, status, pending, current) = current_state(&r);
         // islands1204: a run T3 ended while the Claude session behind it still works (`t3::session`) is still the job:
-        // its island stays running, never done and retired (seen live twice, mid-turn).
+        // its island stays running, never done and retired (the Konin island left at 17:10 and 19:07 on 4 Dec, mid-turn).
         let status = session_status(status, t["archived"] == true, || self.workers.session_live(thread));
         let mut view = ThreadView {
             status,
@@ -1003,9 +1426,14 @@ impl ThreadSource for T3Source {
             told: false,
             killed: 0,
             history_eta: None,
+            supervised: Supervised::Unread,
+            terminal: false,
+            lookup_failed: false,
+            unrelated_background: 0,
+            run_ended: current.and_then(|run| epoch(&run["completedAt"])),
         };
-        // What really waits on the user, read before the stages use it (bug note 2026-11-21T20-08-01: "waiting" alone drew
-        // "Your answer") and before the track is taken, so a failed read loses no stage history.
+        // What really waits on Toby, read before the stages use it (bug note 2026-11-21T20-08-01: "waiting" alone drew
+        // "Asks Heimdall") and before the track is taken, so a failed read loses no stage history.
         // An archived thread's open request is moot (`sync_patch` drops it), and reading it could fail the whole sync
         // and freeze the island on its last stage (bug note 2026-11-02T16-27-21: "Reading", "Drafting" stayed).
         if (!view.archived || ACTIVE.contains(&view.status.as_str())) && (view.status == "waiting" || view.pending > 0) {
@@ -1043,7 +1471,7 @@ impl ThreadSource for T3Source {
         let mut tr = taken.unwrap_or_else(|| {
             let mut reducer = stages::Reducer::new(&view.run, started);
             if let Some(b) = &brief { reducer.carry_brief(b) }
-            Track { reducer, count: 0, recent: Default::default(), children: vec![], listed: None, train: None, tests: vec![], native: carried, cards, brief_tried, plan_item: None }
+            Track { reducer, count: 0, recent: Default::default(), children: vec![], listed: None, train: None, train_cache: Default::default(), tests: vec![], native: carried, cards, brief_tried, plan_item: None }
         });
         let moved = tr.count != items;
         // No brief yet (Heimdall started while the thread ran: the read covers only the latest run's tail, whose first
@@ -1055,16 +1483,48 @@ impl ThreadSource for T3Source {
         let read_ok = if moved && !view.run.is_empty() { self.read_items(thread, items, &mut tr).await } else { true };
         if !tr.cards.is_empty() && !view.archived { self.refresh_cards(thread, &mut tr).await }
         view.card = card_waits(&tr.cards, &view.run, &view.status);
-        // Native helpers still open: read again when the thread moved, else at the list's pace.
-        let native_due = !open_native(&tr.native).is_empty() && (moved || tr.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY));
+        // Native helpers still open: read again when the thread moved or completed, else at the list's pace.
+        let native_due = !open_native(&tr.native).is_empty() && (moved || view.status == "completed" || tr.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY));
         if native_due { self.refresh_native(thread, &mut tr).await }
         let active = ACTIVE.contains(&view.status.as_str());
         let mut listed = false;
+        if view.status == "completed" {
+            // A failed read stays 0 for the guesses it always fed, but is flagged: it never counts as nothing open.
+            // Archived too: work it left running is live proof the job goes on (`state_patch`'s `live_archived`). An
+            // archived thread's record is never settled by the passes, so its old files would count for good: there
+            // only a process writing an output file, a watcher it left or its supervised work (probed in the same
+            // call) counts (`t3::Workers::archived_background_work`).
+            let count = if view.archived { self.workers.archived_background_work(thread).await } else { self.workers.background_work(thread) };
+            view.background = count.map(|n| n as u64).unwrap_or_else(|e| {
+                eprintln!("islands: background work of {thread} not read: {e:#}");
+                view.lookup_failed = true;
+                0
+            });
+        }
         if view.status == "completed" && !view.archived {
-            view.background = self.workers.background_work(thread).unwrap_or(0) as u64;
             // Killed after the turn ended (bug note 2026-12-07T14-32-33): its own stops before its final reply are no kill.
             if let Some(ended) = current.and_then(|run| epoch(&run["completedAt"])) {
                 view.killed = self.workers.killed_after(thread, (ended * 1000.0) as u64).unwrap_or(0) as u64;
+            }
+        }
+        // Bug note 2026-12-14T16-44-43: Heimdall's verified facts of this exact run: its supervised work (read archived too:
+        // a supervised job can outlive its thread's session) and, once T3 says completed, its terminal notice.
+        if !view.run.is_empty() {
+            match self.workers.supervised_state(thread, &view.run) {
+                Ok(st) => view.supervised = Supervised::from_state(st),
+                Err(e) => {
+                    eprintln!("islands: supervised work of {thread} not read: {e:#}");
+                    view.lookup_failed = true;
+                }
+            }
+            if view.status == "completed" {
+                match self.workers.terminal_reported(thread, &view.run) {
+                    Ok(t) => view.terminal = t,
+                    Err(e) => {
+                        eprintln!("islands: terminal notice of {thread} not read: {e:#}");
+                        view.lookup_failed = true;
+                    }
+                }
             }
         }
         if !view.archived {
@@ -1107,10 +1567,52 @@ impl ThreadSource for T3Source {
         // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: the work T3 itself says the finished turn still waits on
         // (`pendingBackgroundTasks`, `t3::threads::settle_own_work`) keeps the job running even when the child list
         // misses a delegated task or a background command.
+        // Bug note 2026-12-15T04-29-27: on a permanent crewmate whose current run genuinely completed and whose crew
+        // state is idle, separate earlier-run supervision (watchers started before this run, or earlier-run commands
+        // when this run started zero background commands) moves to `unrelated_background` instead of holding the island running.
         if view.status == "completed" && !view.archived {
             let (agents, other) = own_work(t);
             view.working_children = view.working_children.max(agents);
-            view.background = view.background.max(other);
+            let crew_record = self.workers.crew_record(thread);
+            let standalone = matches!(&crew_record, Ok(None));
+            let (is_crew, crew_idle, crew_quiet_done) = match crew_record {
+                Ok(Some((name, true))) => self.workers.crew().and_then(|crew| {
+                    let m = crew.store.get(&name).ok()??;
+                    let is_idle = !m.paused && m.retired_ms.is_none() && crew.state(&m) == "idle";
+                    // bed-1215: this exact run's own record (T3's run ids name their thread), never the crewmate's last.
+                    let own = crew.store.run_completed_ms(&m.name, &view.run).ok().flatten();
+                    let quiet_done = crew_run_quiet_done(is_idle, crew.store.owes(thread).unwrap_or(true), view.run_ended, own);
+                    Some((true, is_idle, quiet_done))
+                }).unwrap_or((true, false, false)),
+                _ => (false, false, false),
+            };
+            if !view.terminal && crew_quiet_done && !view.lookup_failed && view.supervised != Supervised::Unread {
+                view.terminal = true;
+            }
+            if is_crew && view.background > 0 && !view.lookup_failed && view.supervised != Supervised::Unread {
+                let watcher_starts: Vec<u64> = self.workers.watchers_of(thread).0.into_iter().map(|w| w.start_ms).collect();
+                let run_started_own_bg = if tr.reducer.background_started {
+                    Some(true)
+                } else if tr.reducer.complete_from_start && read_ok {
+                    Some(false)
+                } else {
+                    None
+                };
+                let (bg, unrelated) = split_background_work(
+                    view.background,
+                    &watcher_starts,
+                    view.run_started,
+                    true,
+                    run_started_own_bg,
+                    crew_idle,
+                    other,
+                    view.supervised == Supervised::Running,
+                    view.terminal,
+                );
+                view.background = bg;
+                view.unrelated_background = unrelated;
+            }
+            reconcile_task_background(&mut view, standalone, other);
         }
         // While it runs, its sub-agents are the Sub-agents and Reviewing stages: listed when it moved, else every 2 min.
         if active && (moved || tr.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY)) {
@@ -1128,13 +1630,13 @@ impl ThreadSource for T3Source {
             let hs = super::helpers::read(&tr.native, &tr.children);
             tr.reducer.subagents(&super::helpers::open_titles(&hs), hs.len(), now);
         }
-        // A ModelLab run its commands point at: Training while it is live, Paused while it is stopped.
+        // A TrainingLab run its commands point at: Training while it is live, Paused while it is stopped.
         if let Some(root) = &self.runs {
             if tr.train.is_none() && (!tr.reducer.runs_named.is_empty() || !tr.reducer.train_hints.is_empty()) {
                 tr.train = super::train::find(root, &tr.reducer.runs_named, &tr.reducer.train_hints);
             }
         }
-        if let Some(dir) = &tr.train { tr.reducer.training(super::train::read(dir, now, None), now); }
+        if let Some(dir) = &tr.train { tr.reducer.training(super::train::read_cached(&mut tr.train_cache, dir, now, None), now); }
         if view.question.is_some() || view.approval.is_some() || view.card { tr.reducer.asking(now); } else { tr.reducer.answered(now); }
         if read_ok || tr.reducer.items > 0 {
             view.signals = Some(tr.reducer.signals(now));
@@ -1159,21 +1661,42 @@ impl ThreadSource for T3Source {
         if !self.workers.clear_task(thread)? { return Ok(vec![]) }
         self.workers.archive_cleared().await
     }
+    fn bound(&self, threads: &[String]) {
+        if let Err(e) = self.workers.set_island_threads(threads) { eprintln!("islands: bound threads not recorded for T3: {e:#}") }
+    }
+    fn surface(&self, thread: &str) -> Option<bool> { super::surface::read(self.workers.worker_surface(thread), thread) }
+    async fn check_surface(&self, thread: &str) -> Option<bool> {
+        match self.surface(thread) {
+            Some(v) => Some(v),
+            None => super::surface::read(self.workers.check_worker_surface(thread).await, thread),
+        }
+    }
+    async fn top_level(&self, thread: &str) -> Option<bool> {
+        let args = json!({"threadId": thread, "limit": 1, "maxCharsPerItem": 1, "runLimit": 1});
+        match self.workers.client.call("t3_thread_read", args).await {
+            Ok(r) => super::surface::top_level_of(&r["thread"]),
+            Err(e) => {
+                if !thread_gone(&e, thread) { eprintln!("islands: parent link of thread {thread} unknown: {}", super::short_error(&e)) }
+                None
+            }
+        }
+    }
 }
 
 /// Work for the binding loop from other threads (the tools, the response watcher).
 #[derive(Debug)]
 pub enum Job {
+    Control { island: String, thread: String, action: String, request: Option<String> },
     /// Re-read one bound island's thread now (just bound).
     Sync(String),
-    /// The user completed the notch card of request `request` on `island`: one pick per question.
+    /// Toby completed the notch card of request `request` on `island`: one pick per question.
     Answer { island: String, request: String, picks: Vec<Pick> },
-    /// The user closed a job island bound to this thread: its task is archived once finished (never stopped).
+    /// Toby closed a job island bound to this thread: its task is archived once finished (never stopped).
     Cleared(String),
 }
 
-/// A job island of `thread` left (the user closed it, or it retired after he saw it done): unless another island still
-/// shows the thread, its task is archived once finished and reported, now or on a later pass (
+/// A job island of `thread` left (Toby closed it, or it retired after he saw it done): unless another island still
+/// shows the thread, its task is archived once finished and reported, now or on a later pass (Toby, 2 Nov 06:35:
 /// "figure out why they are not closing themself after the islands responsible for a job have been cleared").
 pub async fn island_cleared(bindings: &Bindings, src: &dyn ThreadSource, thread: &str) {
     if bindings.all().iter().any(|(_, b)| b.thread == thread) { return }
@@ -1190,12 +1713,163 @@ pub fn thread_gone(e: &anyhow::Error, thread: &str) -> bool {
     t.starts_with("T3_TOOL_FAILED") && t.contains(&format!("Thread {thread} is no longer available"))
 }
 
+/// Whether a bound island is followed this pass, by its thread's place (`surface`, Toby 14 Dec 18:10):
+/// - confirmed nested: hidden in place (`surface::hide`) and not followed, so nothing of it ends, retires, archives,
+///   reports or alerts; its file and binding stay;
+/// - confirmed direct: shown again if this module held it back, and followed;
+/// - unknown: followed when confirmed direct before or proved top level (a transient outage never freezes a parent or
+///   drops a manual binding); a thread confirmed nested before stays hidden; anything else is held back hidden
+///   (`surface::hold`) until a real verdict, never ended. T3 is asked whether the thread is top level once per pass
+///   until it can say (`ThreadSource::top_level`).
+/// A verdict that changes with no island written tells the phone's feed to look again (`remote_jobs::ownership_changed`);
+/// a written island reaches it through the watcher.
+async fn follow_surface(
+    root: &Root,
+    bindings: &Bindings,
+    src: &dyn ThreadSource,
+    island: &str,
+    b: &Binding,
+    on_disk: &mut Map<String, Value>,
+) -> Result<bool> {
+    let mut wrote = false;
+    let mut patch = |f: fn(&mut Map<String, Value>) -> bool| -> Result<()> {
+        let mut preview = on_disk.clone();
+        if !f(&mut preview) { return Ok(()) }
+        if let Some(updated) = root.patch(island, |o| wrote |= f(o))? { *on_disk = updated; }
+        Ok(())
+    };
+    let (changed, follow) = match src.check_surface(&b.thread).await {
+        Some(false) => {
+            let c = bindings.set_direct(island, false);
+            patch(super::surface::hide)?;
+            (c, false)
+        }
+        Some(true) => {
+            let c = bindings.set_direct(island, true);
+            patch(super::surface::unhide)?;
+            (c, true)
+        }
+        None if b.direct == Some(true) || b.top_level => (false, true),
+        None if b.direct == Some(false) => {
+            patch(super::surface::hide)?;
+            (false, false)
+        }
+        None => match src.top_level(&b.thread).await {
+            Some(true) => {
+                let c = bindings.set_top_level(island);
+                patch(super::surface::unhide)?;
+                (c, true)
+            }
+            _ => {
+                if super::surface::unknown_once(&b.thread) {
+                    eprintln!("islands: thread {} of '{island}' not confirmed a direct worker; its island is held back until it is", b.thread);
+                }
+                patch(super::surface::hold)?;
+                (false, false)
+            }
+        },
+    };
+    if changed && !wrote { crate::remote_jobs::ownership_changed() }
+    Ok(follow)
+}
+
 /// Bring one bound island in line with its thread. Returns whether it unbound.
 pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, island: &str) -> Result<bool> {
     let Some(b) = bindings.get(island) else { return Ok(false) };
-    if root.read(island).is_none() {
-        // The user closed it or the agent removed it.
+    let Some(mut on_disk) = root.read(island) else {
+        // Toby closed it or the agent removed it.
         return Ok(bindings.unbind(island));
+    };
+    // Only workers the relay manages directly reach Toby (Toby, 14 Dec 18:10; `surface`): the verdict first.
+    // pins1215: the crew store's word on the island's pins, every pass: a crewmate's new body was islanded before the
+    // store recorded it, or the thread changed owner since (`names::reconcile`). Title only; the stage stays.
+    match super::names::reconcile_with(root, island, &b.thread, &on_disk) {
+        Ok(Some(updated)) => on_disk = updated,
+        Ok(None) => {}
+        Err(e) => eprintln!("islands: pins of '{island}' not reconciled: {}", super::short_error(&e)),
+    }
+    if !follow_surface(root, bindings, src, island, &b, &mut on_disk).await? { return Ok(false) }
+    // Keep a pending or failed Stop/Pause receipt truthful (bug note 2026-12-15T14-52-46): the hold row is written
+    // before T3 is asked to interrupt, so while the interrupt is in flight the island neither claims Stopped nor
+    // expires; after a failed interrupt it follows the thread as it really is (still working) until a retry.
+    // A pending receipt nothing in this process still answers (Heimdall restarted, the binding loop was replaced, or the
+    // call outlived every deadline) fails here, so Toby can retry and the island follows its thread again.
+    let control = root.read(island).and_then(|o| {
+        let v = o.get("jobControl")?;
+        Some((v["action"].as_str()?.to_owned(), v["status"].as_str()?.to_owned(), v["request"].as_str().map(str::to_owned)))
+    });
+    let mut status = control.as_ref().map(|(_, s, _)| s.clone());
+    if let Some((action, "pending", request)) = control.as_ref().map(|(a, s, r)| (a.as_str(), s.as_str(), r.as_deref())) {
+        if !bindings.control_live(island, request, now_ms()) {
+            eprintln!("islands: {action} on '{island}' was never answered; its receipt fails so it can be retried");
+            write_control_receipt(root, island, action, request, "failed", Some(CONTROL_ORPHANED));
+            bindings.control_ended(island, request);
+            status = Some("failed".into());
+        }
+    }
+    let holds = control.as_ref().is_some_and(|(a, _, _)| matches!(a.as_str(), "stop" | "pause"));
+    let held = match status.as_deref() {
+        Some("pending") if holds => return Ok(false),
+        // Overlay (staged only): a failed receipt is stale once T3 itself reports the thread interrupted or cancelled
+        // (stopped elsewhere, e.g. by the relay); then it goes and the hold is followed as usual. The hold row is
+        // written before the interrupt is sent, so it alone never proves a stop; while T3 still reports the thread
+        // working the failure stays. The receipt is removed only if it is still the very one read before asking T3
+        // (same request, action, status, `at` and thread, compared under the islands lock): a retry that replaced it
+        // meanwhile is left alone and the next pass decides.
+        Some("failed") if holds => {
+            let before = root.read(island).map(|o| (o.get("jobControl").cloned(), o.get("jobThread").cloned()));
+            let ended = src.view(&b.thread).await.is_ok_and(|v| matches!(v.status.as_str(), "interrupted" | "cancelled"));
+            if !ended {
+                None
+            } else {
+                let mut cleared = false;
+                if let Some((Some(receipt), thread)) = before.filter(|(r, _)| r.as_ref().is_some_and(|r| r["status"] == "failed")) {
+                    root.patch(island, |o| {
+                        if o.get("jobControl") == Some(&receipt) && o.get("jobThread").cloned() == thread {
+                            o.remove("jobControl");
+                            cleared = true;
+                        }
+                    })?;
+                }
+                if !cleared { return Ok(false) }
+                src.held(&b.thread)?
+            }
+        }
+        _ => src.held(&b.thread)?,
+    };
+    if let Some((mode, at)) = held {
+        let stopped = matches!(mode.as_str(),"stop"|"stopped");
+        if stopped && (super::tools::now_s() * 1000.) as u64 >= at.saturating_add(90_000) {
+            root.locked(|| {
+                if root.read(island).is_some() { std::fs::remove_file(root.file(island))? }
+                Ok(())
+            })?;
+            bindings.unbind(island);
+        } else {
+            root.patch(island, |o| {
+                o.insert("jobHold".into(), json!(mode));
+                o.insert("jobThread".into(), json!(b.thread));
+                for k in ["eta","etaBasis","attention"] { o.remove(k); }
+                // Reopening a closed job by thread can start with just a title.
+                // Play needs a band even before there is a fresh worker event.
+                if let Some(parts)=o.entry("parts").or_insert_with(|| json!([])).as_array_mut() {
+                    if !parts.iter().any(|p| p["type"]=="band") {
+                        parts.push(json!({"type":"band","code":true,"segments":[],"helpers":[]}));
+                    }
+                    for band in parts.iter_mut().filter(|p|p["type"]=="band") {
+                        band["working"]=json!(false);
+                        band["state"]=json!("waiting");
+                        let label=if stopped {"Stopped"} else {"Paused"};
+                        if let Some(segs)=band["segments"].as_array_mut() {
+                            if !segs.last().is_some_and(|s|s["title"]==label) { segs.push(json!({"title":label,"secs":0})); }
+                        }
+                    }
+                }
+                o.insert("stage".into(), json!(if stopped { "Stopped" } else { "Paused" }));
+                o.insert("state".into(), json!("waiting"));
+            })?;
+        }
+        return Ok(true)
     }
     let mut view = match src.view(&b.thread).await {
         Ok(view) => view,
@@ -1210,7 +1884,7 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
         Err(e) => return Err(e),
     };
     view.new_run = b.run.as_deref().is_some_and(|r| !view.run.is_empty() && r != view.run);
-    // A request the user answered is not a question again while T3 still lists it (R6).
+    // A request Toby answered is not a question again while T3 still lists it (R6).
     if view.question.as_ref().is_some_and(|q| bindings.recently_answered(island, &q.request)) { view.question = None; }
     if b.question != view.question { bindings.set_question(island, view.question.clone()); }
     // The latest picture the run named, copied into the islands folder once (pictures in /tmp vanish); the island
@@ -1218,17 +1892,40 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
     let picture = view.signals.as_ref().and_then(|g| keep_picture(root, bindings, island, &g.pictures));
     let mut settled = false;
     let told_at = bindings.told_at(&b.thread);
-    let after = root.patch(island, |o| {
-        // Told for this run: after the run started by T3's clock, else after the island's own start.
-        view.told = told_at.is_some_and(|t| view.run_started.map_or_else(|| told_this_run(o, Some(t)), |s| t >= s));
-        let (mut patch, s) = sync_patch(o, &view);
-        settled = s;
-        if view.signals.is_some() { bindings.only_new(island, &mut patch, o); }
-        if !patch.is_empty() {
-            super::files::merge(o, &patch);
-            super::tools::stamp_now(o, &patch);
-        }
-    })?;
+    // Avoid taking the global folder `flock` and re-reading on unchanged syncs; any real change still runs inside `root.patch`.
+    let skip_patch = if !on_disk.contains_key("jobHold")
+        && on_disk.get("jobThread").and_then(Value::as_str) == Some(b.thread.as_str())
+    {
+        view.told = told_at.is_some_and(|t| view.run_started.map_or_else(|| told_this_run(&on_disk, Some(t)), |s| t >= s));
+        let (preview, s) = sync_patch(&on_disk, &view);
+        let writes = if view.signals.is_some() { bindings.would_write(island, &preview, &on_disk) } else { !preview.is_empty() };
+        if !writes { settled = s; true } else { false }
+    } else {
+        false
+    };
+    let after = if skip_patch {
+        Some(on_disk)
+    } else {
+        root.patch(island, |o| {
+            if o.remove("jobHold").is_some() {
+                o.remove("stage");
+                o.insert("state".into(), json!("running"));
+                if o.get("jobControl").and_then(|v| v["status"].as_str()) == Some("confirmed") {
+                    o.remove("jobControl");
+                }
+            }
+            o.insert("jobThread".into(),json!(b.thread));
+            // Told for this run: after the run started by T3's clock, else after the island's own start.
+            view.told = told_at.is_some_and(|t| view.run_started.map_or_else(|| told_this_run(o, Some(t)), |s| t >= s));
+            let (mut patch, s) = sync_patch(o, &view);
+            settled = s;
+            if view.signals.is_some() { bindings.only_new(island, &mut patch, o); }
+            if !patch.is_empty() {
+                super::files::merge(o, &patch);
+                super::tools::stamp_now(o, &patch);
+            }
+        })?
+    };
     // The island agent gets every bound island's signals after its sync; it decides when a call is due.
     if let (Some(g), Some(o)) = (view.signals.clone(), after) {
         bindings.to_agent(crate::island_agent::Snapshot {
@@ -1242,8 +1939,8 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
     }
     if !view.run.is_empty() && b.run.as_deref() != Some(view.run.as_str()) { bindings.set_run(island, &view.run); }
     // An archived thread that settled is over (task_cancel, or archived by hand): its island leaves the screen now
-    // (bug 25 Oct 23:26: five done islands stayed until the user closed them).
-    // A real failure stays for the user to see; done and stopped (a cancel) go. Read again and removed under the folder's
+    // (bug 25 Oct 23:26: five done islands stayed until Toby closed them).
+    // A real failure stays for Toby to see; done and stopped (a cancel) go. Read again and removed under the folder's
     // lock, so a writer between the patch and the removal is not lost.
     if view.archived && settled {
         // Lane R (bug note 2026-11-11T12-05-15): a done island that delivered a file becomes its report island instead.
@@ -1256,8 +1953,9 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
             // result was told it leaves by `Retire`'s grace instead, still bound so the retire tick sees it. An explicit
             // cancel (nothing told) still leaves at once (bug 25 Oct 23:26), a report still turns into its island.
             if state == Some("done") {
-                if super::kept_report::deliverable(&o).is_none() && told_this_run(&o, bindings.told_at(&b.thread)) { return Ok(None) }
-                return Ok(Some((super::kept_report::leave_locked(root, island, &o, &b.thread, now)?, o)));
+                // Bug note 2026-12-11T15-30-29: with a deliverable too, a told job leaves by the grace, not as a report.
+                if told_this_run(&o, bindings.told_at(&b.thread)) { return Ok(None) }
+                return Ok(Some((super::kept_report::leave_locked(root, island, &o, &b.thread, now, false)?, o)));
             }
             if state == Some("failed") && stage == Some("Stopped") { std::fs::remove_file(root.file(island))?; return Ok(Some((None, o))) }
             Ok(None)
@@ -1265,7 +1963,7 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
         if let Some((file, o)) = gone {
             bindings.unbind(island);
             eprintln!("islands: island '{island}' left or became its report: its thread is archived");
-            if let Some(f) = file { super::kept_report::settled(root, &o, &f, now) }
+            if let Some(f) = file { super::kept_report::settled(root, &o, &f, now, &b.thread) }
             return Ok(true);
         }
     }
@@ -1273,16 +1971,16 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
     Ok(settled)
 }
 
-/// How long a done job island stays on screen once the user has seen it: shown (islands not hidden) and closed, counted
+/// How long a done job island stays on screen once Toby has seen it: shown (islands not hidden) and closed, counted
 /// only while he could see it, or after he opened and closed it (bug 25 Oct 23:26: "not closing themselves"). Two
 /// minutes, not ten (bug note 2026-11-06T12-02-01: three green islands piled up beside the running ones; the relay
 /// has told him the result by then, and the task stays in T3).
 pub const DONE_SHOWN_FOR: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 pub const DONE_AFTER_OPENED: std::time::Duration = std::time::Duration::from_secs(30);
 /// Bug note 2026-11-13T12-27-46 ("the islands, I don't think you're closing fast enough": an island stayed 20 minutes
-/// after its result was told, the user on a call and not touching the Mac, so no shown time counted): once the run's
+/// after its result was told, Toby on a call and not touching the Mac, so no shown time counted): once the run's
 /// result reached Heimdall (spoken, or shown on the island when speech was held) a done island leaves this long
-/// after, present or not, hidden or not; never while the user has it open.
+/// after, present or not, hidden or not; never while Toby has it open.
 pub const RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One done island's time on screen, for `Retire`.
@@ -1290,9 +1988,9 @@ pub const RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(60)
 pub struct DoneClock {
     /// Time it was shown closed while done.
     pub shown: std::time::Duration,
-    /// The user opened it while done; time since he closed it.
+    /// Toby opened it while done; time since he closed it.
     pub since_opened: Option<std::time::Duration>,
-    /// Time since the run's result was told and the island was done, whatever the user could see (`RESULT_GRACE`).
+    /// Time since the run's result was told and the island was done, whatever Toby could see (`RESULT_GRACE`).
     pub since_told: Option<std::time::Duration>,
 }
 
@@ -1333,7 +2031,7 @@ fn is_done(o: &Map<String, Value>) -> bool {
     o.get("state").and_then(Value::as_str) == Some("done") && o.get("attention").is_none_or(Value::is_null)
 }
 
-/// The user touched the keyboard, pointer or trackpad within this long: he could be looking at the screen. A locked
+/// Toby touched the keyboard, pointer or trackpad within this long: he could be looking at the screen. A locked
 /// screen or a Mac left alone counts as unseen.
 pub const PRESENT_WITHIN_S: f64 = 60.0;
 
@@ -1350,11 +2048,11 @@ fn seconds_since_input(state: i32) -> f64 {
 #[cfg(not(target_os = "macos"))]
 fn seconds_since_input(_state: i32) -> f64 { 0.0 }
 
-/// Seconds since the user's last input in this login session (combined session state).
+/// Seconds since Toby's last input in this login session (combined session state).
 pub fn idle_seconds() -> f64 { seconds_since_input(0) }
 
 /// Seconds since the last keyboard, pointer or trackpad input from the hardware (HID system state): events other
-/// processes post (cliclick, UI drivers, computer use) do not count, so another agent's click is not the user at the Mac.
+/// processes post (cliclick, UI drivers, computer use) do not count, so another agent's click is not Toby at the Mac.
 pub fn hid_idle_seconds() -> f64 { seconds_since_input(1) }
 
 /// Done job islands leaving by themselves: each bound island's `DoneClock`, stepped from the helper's `state.json`.
@@ -1366,7 +2064,7 @@ pub struct Retire {
 impl Retire {
     /// One tick: every bound island that is done steps its clock; those due are removed and unbound. Returns them,
     /// each with its thread.
-    /// `hidden`: every island is hidden, or the user is away (no input within `PRESENT_WITHIN_S`, a locked screen); asked
+    /// `hidden`: every island is hidden, or Toby is away (no input within `PRESENT_WITHIN_S`, a locked screen); asked
     /// only when an island is bound. With none bound, neither `state.json` nor `hidden` is read (cleanup 14 Nov, ISL-17).
     pub fn tick(&mut self, root: &Root, bindings: &Bindings, hidden: impl FnOnce() -> bool, dt: std::time::Duration) -> Vec<(String, String)> {
         let bound: Vec<(String, String)> = bindings.all().into_iter().map(|(id, b)| (id, b.thread)).collect();
@@ -1378,23 +2076,29 @@ impl Retire {
         let mut gone = vec![];
         for (id, thread) in bound {
             let Some(o) = root.read(&id) else { continue };
+            // A nested worker's island hidden in place never retires: no report, no archive of its task (`surface`).
+            if super::surface::nested(&o) { continue }
             let done = is_done(&o);
             let shown_here = on_screen.and_then(|m| m.get(&id));
             // Not on screen yet (the helper has not drawn it): nothing counts.
             let shown = !hidden && shown_here.is_some();
             let open = shown_here.and_then(|s| s.get("open")).and_then(Value::as_bool).unwrap_or(false);
             let told = told_this_run(&o, bindings.told_at(&thread));
-            if self.clocks.entry(id.clone()).or_default().step(done, shown, open, told, dt) {
+            let clock = self.clocks.entry(id.clone()).or_default();
+            if clock.step(done, shown, open, told, dt) {
+                // Told while Toby could see it done: no report island is left (bug note 2026-12-11T15-30-29). Told to an
+                // empty room (a night job, Toby away the whole time), its file is kept as the report island (`linger`).
+                let heard = told && clock.shown > std::time::Duration::ZERO;
                 // Still done at the moment of removal, under the folder's lock: a rewrite meanwhile keeps it. Lane R
                 // (bug note 2026-11-11T12-05-15): one that delivered a file becomes its report island instead.
                 let now = super::tools::now_s() as i64;
                 let removed = root.locked(|| {
                     let Some(o) = root.read(&id).filter(is_done) else { return Ok(None) };
-                    Ok(Some((super::kept_report::leave_locked(root, &id, &o, &thread, now)?, o)))
+                    Ok(Some((super::kept_report::leave_locked(root, &id, &o, &thread, now, heard)?, o)))
                 });
                 if let Ok(Some((file, o))) = removed {
                     bindings.unbind(&id);
-                    if let Some(f) = file { super::kept_report::settled(root, &o, &f, now) }
+                    if let Some(f) = file { super::kept_report::settled(root, &o, &f, now, &thread) }
                     gone.push((id.clone(), thread));
                 }
                 self.clocks.remove(&id);
@@ -1412,8 +2116,11 @@ pub fn told_this_run(o: &Map<String, Value>, told: Option<f64>) -> bool {
 }
 
 /// Bind every island whose file names a thread (`"thread": {"id": …}` or a plain id) and is not bound to it yet.
+/// Skips plan lists and the Crew dock so large `settled.json`/`goals.json`/`scheduled.json` files are not parsed every pass.
 pub fn adopt(root: &Root, bindings: &Bindings) {
-    for (id, o) in root.all() {
+    for id in root.ids() {
+        if super::plan::list_of(&id, None).is_some() || id == "todo" || id == "crew" { continue }
+        let Some(o) = root.read(&id) else { continue };
         let thread = match o.get("thread") {
             Some(Value::Object(t)) => t.get("id").and_then(Value::as_str),
             Some(Value::String(t)) => Some(t.as_str()),
@@ -1426,7 +2133,7 @@ pub fn adopt(root: &Root, bindings: &Bindings) {
 }
 
 /// Small words a title never ends on: joiners (mcp_contract's JOINERS among them), and the pronouns and verbs a cut
-/// title is left dangling on (review 1111: "the user said about", "Phone its own").
+/// title is left dangling on (review 1111: "Toby said about", "Phone its own").
 const SMALL: [&str; 38] = ["a", "an", "the", "of", "for", "and", "or", "to", "in", "on", "at", "by", "with", "from", "into",
     "about", "then", "plus", "vs", "&", "-", "—", "–", "·", "+", "/", "its", "own", "his", "her", "their", "my", "your",
     "our", "said", "says", "is", "are"];
@@ -1482,7 +2189,7 @@ fn subject_words(t: &str) -> usize {
 
 /// The two sides of a task title as candidate names, best first: the head before a colon when it names the thing in
 /// two words or more ("Rebuild the office AI hardware page: people in…" → the page), else the errand after it
-/// ("Report: how to build a Heimdall benchmark", "CV: Globex.ai"); each without its generic lead words.
+/// ("Report: how to build a Heimdall benchmark", "CV: Talkie.ai"); each without its generic lead words.
 fn title_sides(task: &str) -> Vec<String> {
     let t = bare_task(task);
     let name = |x: &str| capitalized(&words_of(without_lead(x.trim())));
@@ -1543,7 +2250,13 @@ pub fn task_island(h: &super::Host, thread: &str, title: &str, brief: &str) -> O
     let taken: Vec<String> = h.root.all().into_iter().filter_map(|(_, o)| o.get("title").and_then(Value::as_str).map(str::to_owned)).collect();
     // A thread whose island the agent or the island agent named before (the island retired, a new run brought it
     // back) keeps that name (bug note 2026-11-10T18-32-39); else the task title's placeholder.
-    let kept = super::names::named(&h.root, thread).filter(|(t, _)| !taken.iter().any(|x| x.trim().eq_ignore_ascii_case(t.trim())));
+    // pins1215: a pinned name (`pin_title`) comes back whatever else shows it: the thread's own pin, else the pin of the
+    // crewmate the crew store verifies this thread belongs to (a replaced body). Dropped as "taken", the island came back
+    // under the task title and the island agent renamed it after its current work.
+    let kept = match super::names::pinned_for(&h.root, thread) {
+        Some(t) => Some((t, super::names::BY_PINNED.to_owned())),
+        None => super::names::named(&h.root, thread).filter(|(t, by)| by != super::names::BY_PINNED && !taken.iter().any(|x| x.trim().eq_ignore_ascii_case(t.trim()))),
+    };
     let (name, by) = match &kept { Some((t, by)) => (t.clone(), by.clone()), None => (unique_job_title(title, &taken), super::names::BY_TASK.to_owned()) };
     let base = format!("task-{}", super::files::safe_id(&name.to_lowercase().replace(' ', "-")));
     // Another thread's island may hold the name: the next free one.
@@ -1570,6 +2283,7 @@ pub fn task_island(h: &super::Host, thread: &str, title: &str, brief: &str) -> O
 pub async fn answer(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, island: &str, request: &str, picks: &[Pick]) -> Result<String> {
     let title = root.read(island).and_then(|o| o.get("title").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| island.to_string());
     let b = bindings.get(island).context("the island is no longer bound to a thread")?;
+    anyhow::ensure!(src.held(&b.thread)?.is_none(),"Job held by its owner. An answer cannot resume it.");
     let q = b.question.filter(|q| q.request == request).context("that question is no longer open")?;
     let said: Vec<String> = q.items.iter().map(|item| {
         let pick = picks.iter().find(|p| p.question_id == item.id);
@@ -1579,7 +2293,7 @@ pub async fn answer(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, is
         format!("'{}' to '{}'", parts.join("' and '"), item.text)
     }).collect();
     // Checked before anything is sent: a card that does not match the request is refused, not half-sent. The card
-    // already left the notch when the user answered it, so a refusal of any kind puts the request back for the next sync
+    // already left the notch when Toby answered it, so a refusal of any kind puts the request back for the next sync
     // to show again (R4).
     let sent = match t3_answers(&q, picks) {
         Ok(_) => src.answer(&b.thread, &q, picks).await,
@@ -1646,6 +2360,8 @@ pub const SYNC_AT_ONCE: usize = 4;
 /// every island, the retire tick and card answers behind it, and the last island's update waited for all the others.
 pub async fn sync_pass(host: Arc<super::Host>, src: Arc<dyn ThreadSource>) {
     adopt(&host.root, &host.bindings);
+    // A nested worker's questions are its parent's to answer, not the relay's (`surface`).
+    src.bound(&host.bindings.all().into_iter().filter(|(_, b)| b.direct != Some(false)).map(|(_, b)| b.thread).collect::<Vec<_>>());
     let gate = Arc::new(tokio::sync::Semaphore::new(SYNC_AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
     for (island, _) in host.bindings.all() {
@@ -1673,6 +2389,15 @@ pub async fn run(
     let sync_all = sync_pass;
     sync_all(host.clone(), src.clone()).await;
     let mut retire = Retire::default();
+    let mut linger = super::linger::Linger::default();
+    let mut expiry = std::collections::BTreeMap::<String,u64>::new();
+    // While this run lives, the controls it took are answered; once it ends (or panics) they are orphaned.
+    let alive = Arc::new(());
+    for (id,b) in host.bindings.all() {
+        if let Ok(Some((mode,at)))=src.held(&b.thread) {
+            if mode=="stop" {expiry.insert(id,at.saturating_add(90_000));}
+        }
+    }
     let mut tick = tokio::time::interval(RETIRE_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1681,10 +2406,21 @@ pub async fn run(
             biased;
             r = stop.changed() => { if r.is_err() || *stop.borrow() { return Ended::Stopped } }
             _ = tick.tick() => {
+                let now=(super::tools::now_s()*1000.) as u64;
+                let due:Vec<_>=expiry.iter().filter(|(_,end)| **end<=now).map(|(id,_)|id.clone()).collect();
+                for id in due {
+                    if sync_guarded(&host,&src,&id).await.is_ok() {expiry.remove(&id);}
+                }
                 let away = || super::visibility::hidden() || idle_seconds() > PRESENT_WITHIN_S;
                 for (id, thread) in retire.tick(&host.root, &host.bindings, away, RETIRE_TICK) {
-                    eprintln!("islands: done island '{id}' left after User saw it or was told its result");
+                    eprintln!("islands: done island '{id}' left after the user saw it or was told its result");
                     island_cleared(&host.bindings, src.as_ref(), &thread).await;
+                }
+                // Report islands and viewers, which no thread is bound to (bug note 2026-12-11T15-30-29).
+                // Toby's own input only (hardware): another agent's posted clicks at night do not age his pages.
+                let away = || super::visibility::hidden() || hid_idle_seconds() > PRESENT_WITHIN_S;
+                for id in linger.tick(&host.root, &host.bindings, away, RETIRE_TICK) {
+                    eprintln!("islands: unbound island '{id}' left: untouched past its time");
                 }
             }
             job = jobs.recv() => match job {
@@ -1692,6 +2428,50 @@ pub async fn run(
                 Some(Job::Sync(island)) => {
                     if let Err(e) = sync_guarded(&host, &src, &island).await {
                         eprintln!("islands: thread sync for {island}: {}", crate::islands::short_error(&e));
+                    }
+                }
+                Some(Job::Control { island, thread, action, request }) => {
+                    let req = request.as_deref();
+                    let on_disk = host.root.read(&island);
+                    if on_disk.as_ref().is_some_and(|o| control_answered(o, req)) {
+                        // Answered already (failed as orphaned, or a newer request owns the island): never act on it late.
+                        host.bindings.control_ended(&island, req);
+                        eprintln!("islands: stale {action} on '{island}' dropped");
+                    } else if host.bindings.get(&island).is_some_and(|b| b.thread == thread) {
+                        let me = Arc::downgrade(&alive);
+                        host.bindings.control_started(&island, &action, req, Arc::new(move || me.strong_count() > 0));
+                        if !on_disk.as_ref().is_some_and(|o| control_newer_pending(o, req)) {
+                            write_control_receipt(&host.root, &island, &action, req, "pending", None);
+                        }
+                        let res = match tokio::time::timeout(CONTROL_DEADLINE, src.control(&thread, &action)).await {
+                            Ok(r) => r,
+                            Err(_) => Err(anyhow::anyhow!("No answer from T3 within {} s; it may still land", CONTROL_DEADLINE.as_secs())),
+                        };
+                        let outcome = match &res {
+                            Ok(()) => {
+                                write_control_receipt(&host.root, &island, &action, req, "confirmed", None);
+                                if let Ok(Some((mode, at))) = src.held(&thread) {
+                                    if mode == "stop" { expiry.insert(island.clone(), at.saturating_add(90_000)); }
+                                } else {
+                                    expiry.remove(&island);
+                                }
+                                "accepted".to_string()
+                            }
+                            Err(e) => {
+                                let err = crate::islands::short_error(e);
+                                write_control_receipt(&host.root, &island, &action, req, "failed", Some(&err));
+                                expiry.remove(&island);
+                                format!("not confirmed: {err}")
+                            }
+                        };
+                        host.bindings.control_ended(&island, req);
+                        host.deliver(super::Class::Context, &format!("Owner chose {action} on {island} ({thread}), {outcome}. Do not restart held work."));
+                        if res.is_ok() {
+                            let _ = sync_guarded(&host, &src, &island).await;
+                        }
+                    } else {
+                        write_control_receipt(&host.root, &island, &action, req, "failed", Some("Task binding changed"));
+                        host.bindings.control_ended(&island, req);
                     }
                 }
                 Some(Job::Cleared(thread)) => island_cleared(&host.bindings, src.as_ref(), &thread).await,
@@ -1781,7 +2561,7 @@ mod tests {
         let island = obj(json!({"title": "Voices", "state": "running", "stage": "Rendering", "parts": [{"type": "stat", "value": "3"}]}));
         let (p, settled) = sync_patch(&island, &view("waiting", 1, Some(q())));
         assert!(!settled);
-        assert_eq!((p["state"].as_str(), p["stage"].as_str(), p["attention"].as_str()), (Some("waiting"), Some("Your answer"), Some("question")));
+        assert_eq!((p["state"].as_str(), p["stage"].as_str(), p.get("attention").and_then(Value::as_str)), (Some("waiting"), Some("Asks Heimdall"), None));
         let parts = p["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 2, "the answer is on the notch card, not here: no buttons");
         assert_eq!(parts[0]["type"], "stat");
@@ -1804,7 +2584,7 @@ mod tests {
         assert!(sync_patch(&island, &unknown).0.is_empty(), "an unknown provider never clears a known one");
     }
 
-    /// A click on the provider mark opens the job's thread in T3 in every state, so the island
+    /// Toby, 23 Nov 22:21: a click on the provider mark opens the job's thread in T3 in every state, so the island
     /// carries the thread's link (`threadLink`) whether or not it waits on him; once, never cleared by a pass that
     /// cannot read it.
     #[test]
@@ -1822,7 +2602,7 @@ mod tests {
 
     #[test]
     fn running_keeps_the_agents_stage_clears_the_question_and_unchanged_writes_nothing() {
-        let mut island = obj(json!({"state": "waiting", "stage": "Your answer", "attention": "question",
+        let mut island = obj(json!({"state": "waiting", "stage": "Asks Heimdall", "attention": "question",
             "parts": [{"type": "text", "value": "Which voice?", "t3q": true}, {"type": "button", "label": "Warm", "action": "t3q:r1:0"}]}));
         let (p, _) = sync_patch(&island, &view("running", 0, None));
         assert_eq!(p["stage"], "Working");
@@ -1836,7 +2616,7 @@ mod tests {
 
     #[test]
     fn the_refreshers_stage_survives_polls_and_changes_only_with_the_state() {
-        let island = obj(json!({"state": "waiting", "stage": "Voice pick", "attention": "question",
+        let island = obj(json!({"state": "waiting", "stage": "Voice pick",
             "parts": [{"type": "text", "value": "Which voice?", "t3q": true}]}));
         assert!(sync_patch(&island, &view("waiting", 1, Some(q()))).0.is_empty());
         let (p, _) = sync_patch(&island, &view("completed", 0, None));
@@ -1860,8 +2640,8 @@ mod tests {
         // Quiet for over 4 minutes but changed within the hour (a worker waiting on a GPU lock): bound, silent.
         let quiet = ThreadView { working_children: 0, recent_children: 1, ..v.clone() };
         assert_eq!(sync_patch(&island, &quiet), (Map::new(), false));
-        // …but a question the user answered meanwhile does not linger.
-        let asked = obj(json!({"state": "waiting", "stage": "Your answer", "attention": "question",
+        // …but a question Toby answered meanwhile does not linger.
+        let asked = obj(json!({"state": "waiting", "stage": "Asks Heimdall", "attention": "question",
             "parts": [{"type": "text", "value": "Which?", "t3q": true}, {"type": "button", "label": "A", "action": "t3q:r:0"}, {"type": "stat", "value": "3"}]}));
         let (p, settled) = sync_patch(&asked, &quiet);
         assert!(!settled && p["attention"].is_null() && p.contains_key("attention"));
@@ -1870,7 +2650,7 @@ mod tests {
         // An hour of silence: settled.
         let gone = ThreadView { working_children: 0, recent_children: 0, ..v };
         assert!(sync_patch(&island, &gone).1);
-        // Waiting on the user's pick (the refresher's, no T3 question): kept until a new run.
+        // Waiting on Toby's pick (the refresher's, no T3 question): kept until a new run.
         let pick = obj(json!({"state": "waiting", "stage": "Your pick"}));
         assert_eq!(sync_patch(&pick, &gone), (Map::new(), true));
         let failed = obj(json!({"state": "failed", "stage": "Build broke"}));
@@ -1890,7 +2670,7 @@ mod tests {
         assert_eq!(sync_patch(&starting, &archived("idle")).0["stage"], "Stopped", "archived before it ever ran");
         assert_eq!(sync_patch(&starting, &archived("failed")).0["stage"], "Failed");
         // A question left open on an archived thread goes with it; nobody can answer it any more.
-        let asked = obj(json!({"state": "waiting", "stage": "Your answer", "attention": "question",
+        let asked = obj(json!({"state": "waiting", "stage": "Asks Heimdall", "attention": "question",
             "parts": [{"type": "text", "value": "Which?", "t3q": true}, {"type": "button", "label": "A", "action": "t3q:r:0"}]}));
         let (p, settled) = sync_patch(&asked, &ThreadView { pending: 1, question: Some(q()), ..archived("completed") });
         assert!(settled && p["attention"].is_null() && p["parts"].is_null() && p["state"] == "done", "{p:?}");
@@ -1949,9 +2729,14 @@ mod tests {
         let v = ThreadView { status: "running".into(), signals: Some(g), raw: Some(crate::islands::digest::ThreadRaw { native, ..Default::default() }), ..Default::default() };
         let (p, _) = sync_patch(&obj(json!({"state": "running"})), &v);
         let band = p["parts"].as_array().unwrap().iter().find(|x| is_band(x)).unwrap().clone();
-        let rows: Vec<(&str, &str)> = band["helpers"].as_array().unwrap().iter().map(|r| (r["title"].as_str().unwrap(), r["state"].as_str().unwrap())).collect();
-        assert_eq!(rows, [("map of space", "now"), ("space-series ideas with", "replaced")]);
+        // Toby, 14 Dec 18:10: no helper names or counts on the parent's island; its working state stays.
+        assert_eq!(band["helpers"], json!([]));
+        assert!(band.get("counts").is_none());
         assert_eq!(band["working"], 1);
+        let now = crate::islands::helpers::epoch(&json!("2026-11-17T11:23:09Z")).unwrap();
+        let rows: Vec<(String, String)> = crate::islands::helpers::band_rows(&hs, now, 600.0, None).iter()
+            .map(|r| (r["title"].as_str().unwrap().to_owned(), r["state"].as_str().unwrap().to_owned())).collect();
+        assert_eq!(rows, [("map of space".to_owned(), "now".to_owned()), ("space-series ideas with".to_owned(), "replaced".to_owned())], "code still reads each helper's state");
     }
 
     #[test]
@@ -1967,7 +2752,7 @@ mod tests {
         assert_eq!(p["state"], "waiting");
         let (p, s) = sync_patch(&island, &view("completed", 1, None));
         assert!(!s);
-        assert_eq!(p["attention"], "waiting");
+        assert_eq!((p["stage"].as_str(), p.get("attention").and_then(Value::as_str)), (Some(ASKS_HEIMDALL), None), "the relay's (bug note 2026-12-13T00-19-34)");
         assert!(sync_patch(&island, &view("idle", 0, None)).0.is_empty());
     }
 
@@ -2016,37 +2801,36 @@ mod tests {
         assert!(t3_answers(&no_other, &[pick("q1", &[], Some("Dark"))]).is_err(), "no Other row, no words of his own");
     }
 
+    /// Bug note 2026-12-13T00-19-34 (Toby, 00:19: "He shouldn't really do that. He should be asking you, and then only
+    /// you can ask me."): a worker thread's question or approval never reaches Toby straight from its island. No notch
+    /// card, no attention (so no nudge and no "waits on you"), no button or link into T3: the island says what the job
+    /// asks Heimdall, whose T3 pass gives the relay the question as a notice.
     #[test]
-    fn a_request_is_one_card_on_the_notch_until_it_is_answered_or_its_island_unbinds() {
+    fn a_workers_question_or_approval_goes_to_the_relay_never_to_tobys_notch_or_island() {
         let sent = Arc::new(Mutex::new(Vec::<ui::UiUpdate>::new()));
         let bindings = Bindings::load(None);
         let into = sent.clone();
         bindings.set_card_sink(Arc::new(move |u| into.lock().unwrap().push(u)));
         bindings.bind("voices", "th");
         bindings.set_question("voices", Some(q()));
-        {
-            let shown = sent.lock().unwrap();
-            match shown.as_slice() {
-                [ui::UiUpdate::AgentNotice(n)] => {
-                    assert_eq!(n.id, "t3:voices:r1");
-                    match &n.action {
-                        Some(ui::agent_notice::NoticeAction::Ask { request_id, questions, .. }) => {
-                            assert_eq!(request_id, "t3:voices:r1");
-                            assert_eq!((questions.len(), questions[0].id.as_str(), questions[0].options.len()), (1, "q1", 2));
-                        }
-                        other => panic!("{other:?}"),
-                    }
-                }
-                other => panic!("{} updates", other.len()),
-            }
+        assert!(!sent.lock().unwrap().iter().any(|u| matches!(u, ui::UiUpdate::AgentNotice(_))), "no card of Toby's");
+        assert_eq!(bindings.get("voices").unwrap().question, Some(q()), "the request stays recorded");
+        let link = Some("t3code://threads/env/th".to_owned());
+        let island = obj(json!({"state": "running", "stage": "Working"}));
+        for v in [
+            ThreadView { link: link.clone(), ..view("waiting", 1, Some(q())) },
+            ThreadView { link: link.clone(), approval: Some(Approval { text: Some("rm -rf x\nscratch".into()), link: link.clone() }), ..view("running", 1, None) },
+            ThreadView { link: link.clone(), ..view("running", 1, None) },
+        ] {
+            let (p, _) = sync_patch(&island, &v);
+            assert_eq!((p.get("stage").and_then(Value::as_str), p.get("attention").and_then(Value::as_str)), (Some(ASKS_HEIMDALL), None), "{p:?}");
+            assert!(p.get("t3link").is_none_or(Value::is_null), "{p:?}");
+            let parts = p.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
+            assert!(!parts.iter().any(|x| matches!(x["type"].as_str(), Some("button" | "openButton"))), "{parts:?}");
+            let mut shown = island.clone();
+            crate::islands::files::merge(&mut shown, &p);
+            assert!(super::super::nudge::needs(&[("voices".into(), shown)]).is_empty(), "no nudge");
         }
-        bindings.set_question("voices", Some(q()));
-        assert_eq!(sent.lock().unwrap().len(), 1, "the same request again shows nothing new");
-        bindings.set_question("voices", None);
-        assert!(matches!(sent.lock().unwrap().last(), Some(ui::UiUpdate::DismissAgentNotice(id)) if id == "t3:voices:r1"));
-        bindings.set_question("voices", Some(q()));
-        assert!(bindings.unbind("voices"));
-        assert!(matches!(sent.lock().unwrap().last(), Some(ui::UiUpdate::DismissAgentNotice(id)) if id == "t3:voices:r1"), "unbinding takes the card with it");
     }
 
     #[test]
@@ -2225,15 +3009,17 @@ mod tests {
         bindings.bind("voices", "th");
         let fake = Fake { view: Mutex::new(view("waiting", 1, Some(q()))), answered: Mutex::new(vec![]) };
         sync_one(&root, &bindings, &fake, "voices").await.unwrap();
-        assert_eq!(*log.lock().unwrap(), vec!["t3:voices:r1".to_string()]);
-        // The agent turned off or restarted: the notch lost its cards, and clear forgets the open requests.
+        // Bug note 2026-12-13T00-19-34: a worker's request is the relay's; no card of Toby's, before or after a clear.
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+        // The agent turned off or restarted: clear forgets the open requests, and the next sync records it again.
         bindings.forget_questions();
         assert!(bindings.get("voices").unwrap().question.is_none());
         sync_one(&root, &bindings, &fake, "voices").await.unwrap();
-        assert_eq!(*log.lock().unwrap(), vec!["t3:voices:r1".to_string(), "t3:voices:r1".to_string()], "shown again");
+        assert_eq!(bindings.get("voices").unwrap().question, Some(q()));
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
     }
 
-    /// A refused respond puts the request back: the card left the notch when the user answered it, so the next sync shows
+    /// A refused respond puts the request back: the card left the notch when Toby answered it, so the next sync shows
     /// it again instead of leaving T3's question with no card (R4).
     #[tokio::test]
     async fn a_refused_answer_shows_the_request_again_at_the_next_sync() {
@@ -2249,11 +3035,11 @@ mod tests {
         assert!(line.contains("refused"), "{line}");
         assert!(bindings.get("voices").unwrap().question.is_none(), "the request is put back for the next sync");
         sync_one(&root, &bindings, &src, "voices").await.unwrap();
-        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("t3:voices:r1"), "{:?}", log.lock().unwrap());
-        assert_eq!(log.lock().unwrap().iter().filter(|e| *e == "t3:voices:r1").count(), 2, "shown before and again after the refusal");
+        assert_eq!(bindings.get("voices").unwrap().question, Some(q()), "recorded again");
+        assert!(!log.lock().unwrap().iter().any(|e| !e.starts_with('-')), "never a card of Toby's (bug note 2026-12-13T00-19-34): {:?}", log.lock().unwrap());
     }
 
-    /// T3 may keep listing a request after the user answered it: it does not come back as a new question during the
+    /// T3 may keep listing a request after Toby answered it: it does not come back as a new question during the
     /// memory window, and it does once the window has passed (R6).
     #[tokio::test]
     async fn an_answered_request_stays_out_of_the_notch_while_t3_still_lists_it() {
@@ -2266,16 +3052,17 @@ mod tests {
         let fake = Fake { view: Mutex::new(view("waiting", 1, Some(q()))), answered: Mutex::new(vec![]) };
         sync_one(&root, &bindings, &fake, "voices").await.unwrap();
         answer(&root, &bindings, &fake, "voices", "r1", &[pick("q1", &["Bright"], None)]).await.unwrap();
-        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("-t3:voices:r1"), "the answered card leaves the notch");
         sync_one(&root, &bindings, &fake, "voices").await.unwrap();
-        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("-t3:voices:r1"), "T3 still lists r1: not shown again");
+        assert!(bindings.get("voices").unwrap().question.is_none(), "T3 still lists r1: not a question again");
         // The key is gone, where it used to turn into a false "waiting" (bug note 2026-11-21T20-08-01).
         assert_ne!(root.read("voices").unwrap().get("attention").and_then(Value::as_str), Some("question"), "nor on the floating island");
         // Once the memory has passed, a request T3 still lists is a question again.
         let past = std::time::Instant::now().checked_sub(ANSWERED_MEMORY + std::time::Duration::from_secs(1)).unwrap();
         bindings.answered.lock().unwrap().insert(card_id("voices", "r1"), past);
         sync_one(&root, &bindings, &fake, "voices").await.unwrap();
-        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("t3:voices:r1"));
+        assert_eq!(bindings.get("voices").unwrap().question, Some(q()));
+        // Bug note 2026-12-13T00-19-34: recorded for the island, never a card of Toby's.
+        assert!(!log.lock().unwrap().iter().any(|e| !e.starts_with('-')), "{:?}", log.lock().unwrap());
     }
 
     #[tokio::test]
@@ -2287,10 +3074,12 @@ mod tests {
         bindings.bind("voices", "th");
         let fake = Fake { view: Mutex::new(view("waiting", 1, Some(q()))), answered: Mutex::new(vec![]) };
         assert!(!sync_one(&root, &bindings, &fake, "voices").await.unwrap());
-        assert_eq!(root.read("voices").unwrap()["attention"], "question");
+        // Bug note 2026-12-13T00-19-34: what it asks is Heimdall's, no attention of Toby's.
+        let o = root.read("voices").unwrap();
+        assert_eq!((o["stage"].as_str(), o.get("attention").and_then(Value::as_str)), (Some(ASKS_HEIMDALL), None));
         let bright = [pick("q1", &["Bright"], None)];
         let line = answer(&root, &bindings, &fake, "voices", "r1", &bright).await.unwrap();
-        assert_eq!(line, "The user answered 'Bright' to 'Which voice?' on the island 'Voices'; sent to T3 thread th.");
+        assert_eq!(line, "Toby answered 'Bright' to 'Which voice?' on the island 'Voices'; sent to T3 thread th.");
         assert_eq!(fake.answered.lock().unwrap()[0], ("th".into(), "r1".into(), bright.to_vec()));
         let o = root.read("voices").unwrap();
         assert_eq!((o["state"].as_str(), o.get("parts"), o.get("attention")), (Some("running"), None, None));
@@ -2300,7 +3089,7 @@ mod tests {
         assert!(sync_one(&root, &bindings, &fake, "voices").await.unwrap());
         assert_eq!(root.read("voices").unwrap()["state"], "done");
         assert!(bindings.get("voices").is_some(), "a finished thread stays followed");
-        // A steer starts a new run on the same thread (the user 15:19, "Mistral vs Heimdall"): the island follows it live.
+        // A steer starts a new run on the same thread (Toby 15:19, "Mistral vs Heimdall"): the island follows it live.
         *fake.view.lock().unwrap() = view("running", 0, None);
         assert!(!sync_one(&root, &bindings, &fake, "voices").await.unwrap());
         let o = root.read("voices").unwrap();
@@ -2322,7 +3111,7 @@ mod tests {
         // Bug 25 Oct 23:26: archived and settled, the island leaves at once and unbinds.
         assert!(h.root.read("task-ack-lines").is_none(), "an archived task's island is removed");
         assert!(h.bindings.get("task-ack-lines").is_none());
-        // A real failure stays for the user to see; a cancel (Stopped) goes.
+        // A real failure stays for Toby to see; a cancel (Stopped) goes.
         for (status, stays) in [("failed", true), ("interrupted", false)] {
             task_island(&h, "th2", "Grok CLI", "").unwrap();
             *fake.view.lock().unwrap() = ThreadView { archived: true, ..view(status, 0, None) };
@@ -2386,7 +3175,7 @@ mod tests {
         assert!(!settled);
         assert_eq!(p["stage"], "Building", "within the pass, no model");
         assert_eq!(p["started"], json!(1000.0), "the island clock is the run's");
-        assert_eq!(p["summary"], "The build is running");
+        assert_eq!(p["summary"], "Built app");
         let parts = p["parts"].as_array().unwrap();
         assert_eq!(parts[0]["islandAgent"], true, "the island agent's graphic stays, first");
         let band = parts.last().unwrap();
@@ -2399,13 +3188,13 @@ mod tests {
         agent.insert("summaryRun".into(), json!("run-1"));
         agent.insert("summaryStage".into(), json!("Preparing"));
         assert!(!sync_patch(&agent, &v).0.contains_key("summary"));
-        // A question: Your answer, and the history ends in it.
+        // A question: Asks Heimdall, and the history ends in it.
         let q = ThreadView { signals: Some(signals("Building")), ..view("waiting", 1, Some(q())) };
         let (p, _) = sync_patch(&island, &q);
-        assert_eq!((p["stage"].as_str(), p["attention"].as_str()), (Some("Your answer"), Some("question")));
+        assert_eq!((p["stage"].as_str(), p.get("attention").and_then(Value::as_str)), (Some("Asks Heimdall"), None));
         let parts = p["parts"].as_array().unwrap();
         assert_eq!(parts[parts.len() - 2]["t3q"], true, "the question text, then the band");
-        assert_eq!(parts.last().unwrap()["segments"].as_array().unwrap().last().unwrap()["title"], "Your answer");
+        assert_eq!(parts.last().unwrap()["segments"].as_array().unwrap().last().unwrap()["title"], "Asks Heimdall");
         // The turn ended with nothing open: done now, not after the hour; the history all done; no progress.
         let ended = ThreadView { ended_recently: true, signals: Some(signals("Testing")), ..view("completed", 0, None) };
         let (p, settled) = sync_patch(&island, &ended);
@@ -2437,7 +3226,7 @@ mod tests {
         let done = obj(json!({"title": "Release", "state": "done", "stage": "Done"}));
         let (p, settled) = sync_patch(&done, &ThreadView { background: 1, ..view("completed", 0, None) });
         assert_eq!((p.get("state").and_then(Value::as_str), p.get("stage").and_then(Value::as_str), settled), (Some("running"), Some("Working"), false), "{p:?}");
-        // A run the plan refresher marked waiting on the user keeps that mark while its monitor runs.
+        // A run the plan refresher marked waiting on Toby keeps that mark while its monitor runs.
         let picked = obj(json!({"title": "Release", "state": "waiting", "stage": "Your pick"}));
         assert_eq!(sync_patch(&picked, &ThreadView { background: 1, ..view("completed", 0, None) }), (Map::new(), true));
         // Once they end, the same view is done.
@@ -2454,11 +3243,11 @@ mod tests {
         let testing = ThreadView { signals: Some(signals("Testing")), ..view("running", 0, None) };
         assert!(!sync_patch(&agent_line("Testing"), &testing).0.contains_key("summary"), "its moment: the agent's line stands");
         let (p, _) = sync_patch(&agent_line("Downloading"), &testing);
-        assert_eq!(p["summary"], "The build is running", "the stage moved on: code's line");
+        assert_eq!(p["summary"], "Ran tests, 12 passed", "the stage moved on: code's line");
         assert!(p["summaryRun"].is_null() && p.contains_key("summaryRun"), "and the marker goes");
         let ended = ThreadView { signals: Some(signals("Testing")), ..view("completed", 0, None) };
         let (p, _) = sync_patch(&agent_line("Testing"), &ended);
-        assert_eq!((p["state"].as_str(), p["summary"].as_str()), (Some("done"), Some("The build is running")), "no End call yet: code's own line at the end");
+        assert_eq!((p["state"].as_str(), p["summary"].as_str()), (Some("done"), Some("Ran tests, 12 passed")), "no End call yet: code's own line at the end");
         let mut done = agent_line("end");
         done.insert("state".into(), json!("done"));
         done.insert("stage".into(), json!("Done"));
@@ -2499,7 +3288,7 @@ mod tests {
     }
 
     /// Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread whose turn ended while its own sub-agents and
-    /// background tasks run (T3 "waiting", settled to "completed" by the client) shows running, never "Your answer" or
+    /// background tasks run (T3 "waiting", settled to "completed" by the client) shows running, never "Asks Heimdall" or
     /// "Needs approval"; a real question still does.
     #[test]
     fn a_thread_waiting_on_its_own_sub_agents_runs_and_never_asks() {
@@ -2513,26 +3302,29 @@ mod tests {
         let (p, settled) = sync_patch(&island, &v);
         assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running", "{p:?}");
         assert!(p.get("attention").is_none_or(Value::is_null) && !settled, "{p:?}");
-        let was_asking = obj(json!({"state": "waiting", "stage": "Your answer", "attention": "question"}));
+        let was_asking = obj(json!({"state": "waiting", "stage": "Asks Heimdall", "attention": "question"}));
         let (p, _) = sync_patch(&was_asking, &v);
         assert_eq!((p["state"].as_str(), p["attention"].is_null()), (Some("running"), true), "a false wait clears: {p:?}");
         let (p, _) = sync_patch(&island, &view("waiting", 1, Some(q())));
-        assert_eq!((p["state"].as_str(), p["attention"].as_str()), (Some("waiting"), Some("question")), "a real question still asks");
+        assert_eq!((p["state"].as_str(), p["stage"].as_str()), (Some("waiting"), Some(ASKS_HEIMDALL)), "a real question still waits, on Heimdall");
         // Bug note 2026-11-20T17-56-51: a real wait carries the link that opens its thread in T3; it goes with the wait.
+        // Not a question for Heimdall (bug note 2026-12-13T00-19-34); a link written before goes.
         let link = Some("t3code://threads/env/mcp%3Aab".to_owned());
         let (p, _) = sync_patch(&island, &ThreadView { link: link.clone(), ..view("waiting", 1, Some(q())) });
-        assert_eq!(p["t3link"], "t3code://threads/env/mcp%3Aab");
+        assert!(!p.contains_key("t3link"), "{p:?}");
         let mut asked = island.clone();
         crate::islands::files::merge(&mut asked, &p);
+        asked.insert("t3link".into(), json!("t3code://threads/env/mcp%3Aab"));
         let (p, _) = sync_patch(&asked, &ThreadView { link, working_children: 1, ..view("completed", 0, None) });
         assert!(p["t3link"].is_null() && p.contains_key("t3link"), "{p:?}");
+        assert_eq!(p["state"], "running", "answered: no longer waiting");
         assert!(!sync_patch(&island, &v).0.contains_key("t3link"), "nothing to clear: no key");
     }
 
     /// Bug note 2026-11-21T20-08-01: T3's word "waiting" with no question or approval found is never orange, counted
     /// leftover (an approval the hook answered) or not; a found approval is.
     #[test]
-    fn the_word_waiting_alone_is_never_a_wait_on_owner() {
+    fn the_word_waiting_alone_is_never_a_wait_on_toby() {
         let island = obj(json!({"state": "waiting", "stage": "Needs approval", "attention": "waiting"}));
         for v in [view("waiting", 0, None), ThreadView { stale_count: true, ..view("waiting", 1, None) }] {
             let (p, settled) = sync_patch(&island, &v);
@@ -2547,7 +3339,7 @@ mod tests {
         let mut found = ThreadView { run, ..view(&status, pending, None) };
         found.approval = approval_for(&found, Some(t3::ApprovalWait { run: "r1".into(), text: None, link: None }));
         assert!(found.approval.is_some(), "the recorded approval of a waiting thread is shown");
-        assert_eq!(sync_patch(&obj(json!({"state": "running"})), &found).0["attention"], "waiting");
+        assert_eq!(sync_patch(&obj(json!({"state": "running"})), &found).0["stage"], ASKS_HEIMDALL);
     }
 
     /// Review 22 Nov S6: a request T3 counts that no card of ours names (a sign-in refresh, an approval the pass
@@ -2560,7 +3352,8 @@ mod tests {
             let island = obj(json!({"state": "running", "stage": "Building"}));
             let (p, settled) = sync_patch(&island, &v);
             assert!(!settled);
-            assert_eq!((p["state"].as_str(), p["stage"].as_str(), p["attention"].as_str(), p["t3link"].as_str()), (Some("waiting"), Some("Needs you"), Some("waiting"), Some(link)), "{status}: {p:?}");
+            // The relay's, with no link into T3 (bug note 2026-12-13T00-19-34).
+            assert_eq!((p["state"].as_str(), p["stage"].as_str(), p.get("attention").and_then(Value::as_str), p.get("t3link")), (Some("waiting"), Some(ASKS_HEIMDALL), None, None), "{status}: {p:?}");
             let (p, _) = sync_patch(&island, &ThreadView { stale_count: true, ..v });
             assert!(p.get("attention").is_none_or(Value::is_null) && p.get("state").is_none(), "{status}, checked stale: {p:?}");
         }
@@ -2652,7 +3445,7 @@ mod tests {
         src.view.lock().unwrap().signals = Some(signals("Testing"));
         sync_one(&root, &bindings, &src, "rel").await.unwrap();
         let o = root.read("rel").unwrap();
-        assert_eq!((o["stage"].as_str(), o["summary"].as_str()), (Some("Testing"), Some("The build is running")));
+        assert_eq!((o["stage"].as_str(), o["summary"].as_str()), (Some("Testing"), Some("Ran tests, 12 passed")));
         assert_eq!(rx.try_recv().unwrap().image.as_deref(), Some(copy.as_str()), "the copy stays while the picture does");
         assert_eq!(rx.try_recv().unwrap().image, None, "signals without a picture offer none");
         // A new picture replaces the old copy; one picture per island in the store.
@@ -2666,7 +3459,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.0.join("pictures")).unwrap().count(), 1, "the older copy went");
     }
 
-    /// islands1204 (seen live on two islands): a thread T3 calls completed while its Claude session still
+    /// islands1204 (Konin island, 4 Dec 17:10 and 19:07): a thread T3 calls completed while its Claude session still
     /// works reads running, so its island never turns done and retires mid-turn; archived or idle sessions as before.
     #[test]
     fn a_completed_thread_whose_session_still_works_reads_running() {
@@ -2681,7 +3474,7 @@ mod tests {
     }
 
     #[test]
-    fn a_done_island_leaves_after_two_shown_minutes_or_half_a_minute_after_owner_opened_it() {
+    fn a_done_island_leaves_after_two_shown_minutes_or_half_a_minute_after_toby_opened_it() {
         // Bug note 2026-11-06T12-02-01: done islands piled up beside the running ones for ten minutes.
         use std::time::Duration as D;
         let m = D::from_secs(60);
@@ -2704,10 +3497,10 @@ mod tests {
         assert!(!c.step(true, true, false, false, D::from_secs(110)));
     }
 
-    /// Bug note 2026-11-13T12-27-46: once the result was told, a done island leaves a minute later, the user present or
+    /// Bug note 2026-11-13T12-27-46: once the result was told, a done island leaves a minute later, Toby present or
     /// not (he was on a call, so no shown time counted and it stayed 20 minutes); never while he has it open.
     #[test]
-    fn a_told_result_closes_its_done_island_a_minute_later_whatever_owner_could_see() {
+    fn a_told_result_closes_its_done_island_a_minute_later_whatever_toby_could_see() {
         use std::time::Duration as D;
         let s = D::from_secs(15);
         // Away or hidden the whole time (shown false): the told grace still counts.
@@ -2735,11 +3528,11 @@ mod tests {
         assert!(!c.step(true, false, false, true, D::from_secs(9)));
     }
 
-    /// Bug note 2026-11-13T12-27-46: the fake-clock path through `Retire`: the user away (hidden), the task's result told,
+    /// Bug note 2026-11-13T12-27-46: the fake-clock path through `Retire`: Toby away (hidden), the task's result told,
     /// the island leaves after the grace; a result told before the island's run started does not count; a viewer
     /// island is never bound, so it stays.
     #[test]
-    fn retire_closes_a_told_done_island_after_the_grace_even_while_owner_is_away() {
+    fn retire_closes_a_told_done_island_after_the_grace_even_while_toby_is_away() {
         let d = tempfile::tempdir().unwrap();
         let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
         h.root.put("task-told", &obj(json!({"title": "Voice isolation", "state": "done", "started": 1000.0}))).unwrap();
@@ -2758,10 +3551,10 @@ mod tests {
         assert!(h.root.read("task-told").is_none() && h.bindings.get("task-told").is_none());
         for _ in 0..40 { assert!(r.tick(&h.root, &h.bindings, || true, tick).is_empty()) }
         assert!(h.root.read("task-old").is_some(), "an earlier run's result does not close the current run's island");
-        assert!(h.root.read("view-report.html").is_some(), "a viewer stays until User closes it");
+        assert!(h.root.read("view-report.html").is_some(), "a viewer stays until Toby closes it");
     }
 
-    /// Bug notes 2026-12-05T13-15-12 and 18-37-42 ("the island attached to the thread for the worker
+    /// Bug notes 2026-12-05T13-15-12 and 18-37-42 (Toby, 5 Dec 18:37: "the island attached to the thread for the worker
     /// ... should have closed itself long ago. The report itself should stay."): a task whose turn ended inside the hour,
     /// with recent sub-agents and Heimdall's background record still counting, is held running until its result is
     /// told; told, it is done at once and leaves within `RESULT_GRACE`. A viewer island stays.
@@ -2850,7 +3643,7 @@ mod tests {
         ThreadView { run: "r1".into(), run_started: Some(1000.0), ended_recently: true, background, ..view("completed", 0, None) }
     }
 
-    /// The job-search task (mcp:98d61e64, 7 Dec 14:31) said "completed" while `jobboard refresh --full` and a second
+    /// The job-search task (mcp:98d61e64, 7 Dec 14:31) said "completed" while `jobradar refresh --full` and a second
     /// command still ran: told, it stays running through every Retire tick while any of them runs, and is done, then
     /// gone within the grace, only once the last one ended. Several commands count as one job.
     #[tokio::test]
@@ -2880,7 +3673,7 @@ mod tests {
     }
 
     /// The work it left running was killed (T3 restarted the session, or the session moved to another account): not
-    /// finished, so Stopped, and it stays for the user to see instead of leaving as done. While another command still
+    /// finished, so Stopped, and it stays for Toby to see instead of leaving as done. While another command still
     /// runs, the job still runs.
     #[tokio::test]
     async fn killed_background_work_ends_the_island_stopped_not_done() {
@@ -2895,7 +3688,7 @@ mod tests {
         assert!(sync_one(&h.root, &h.bindings, &fake, "task-bench").await.unwrap());
         assert_eq!(state_of(&h, "task-bench"), ("failed".into(), "Stopped".into()));
         let mut r = Retire::default();
-        assert!(retire_for(&h, &mut r, 600).is_empty(), "a stopped job stays for the user");
+        assert!(retire_for(&h, &mut r, 600).is_empty(), "a stopped job stays for Toby");
         assert!(h.root.read("task-bench").is_some());
     }
 
@@ -2987,7 +3780,7 @@ mod tests {
         assert_eq!(state_of(&h, "task-moved").0, "done");
     }
 
-    /// An island the user closed by hand stays closed while the job's background work runs on: unbound, never written
+    /// An island Toby closed by hand stays closed while the job's background work runs on: unbound, never written
     /// again by the sync.
     #[tokio::test]
     async fn an_island_closed_by_hand_stays_closed_while_its_work_runs() {
@@ -3014,7 +3807,7 @@ mod tests {
         h.bindings.told("th-eta", 1500.0);
         let at = |s: f64| chrono::DateTime::from_timestamp_millis(((1000.0 + s) * 1000.0) as i64).unwrap().to_rfc3339();
         let mut r = stages::Reducer::new("r1", 1000.0);
-        r.item(&json!({"position": 1, "runId": "r1", "type": "command_execution", "text": "$ jobboard refresh --full\nCommand running in background with ID: b1", "updatedAt": at(10.0)}));
+        r.item(&json!({"position": 1, "runId": "r1", "type": "command_execution", "text": "$ jobradar refresh --full\nCommand running in background with ID: b1", "updatedAt": at(10.0)}));
         r.item(&json!({"position": 2, "runId": "r1", "type": "assistant_message", "text": "The full refresh takes about 5.5 hours; I'll report when it exits.", "updatedAt": at(20.0)}));
         let fake = Fake { view: Mutex::new(ThreadView { signals: Some(r.signals(1600.0)), ..ended_with(1) }), answered: Mutex::new(vec![]) };
         sync_one(&h.root, &h.bindings, &fake, "task-eta").await.unwrap();
@@ -3068,7 +3861,7 @@ mod tests {
     }
 
     #[test]
-    fn retire_removes_only_done_islands_owner_could_see() {
+    fn retire_removes_only_done_islands_toby_could_see() {
         let d = tempfile::tempdir().unwrap();
         let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
         for (id, state) in [("task-a", "done"), ("task-b", "failed"), ("task-c", "done"), ("task-d", "running")] {
@@ -3096,7 +3889,7 @@ mod tests {
         async fn cleared(&self, thread: &str) -> Result<Vec<String>> { self.calls.lock().unwrap().push(thread.into()); Ok(vec![]) }
     }
 
-    /// a job island the user closed hands its thread over for archiving; while another island still
+    /// Toby, 2 Nov 06:35: a job island Toby closed hands its thread over for archiving; while another island still
     /// shows the same thread, nothing is handed over.
     #[tokio::test]
     async fn a_cleared_job_island_hands_its_thread_over_unless_another_island_shows_it() {
@@ -3123,6 +3916,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reopening_a_closed_paused_job_restores_play_without_starting_work() {
+        struct Paused;
+        #[async_trait::async_trait]
+        impl ThreadSource for Paused {
+            fn held(&self, _: &str) -> Result<Option<(String,u64)>> { Ok(Some(("pause".into(), 1))) }
+            async fn view(&self, _: &str) -> Result<ThreadView> { panic!("paused job polled") }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { unreachable!() }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().to_path_buf());
+        let bindings = Bindings::load(None);
+        bindings.bind("old","th");
+        sync_one(&root,&bindings,&Paused,"old").await.unwrap();
+        assert!(bindings.get("old").is_none());
+        root.put("again", &obj(json!({"title":"Report","thread":{"id":"th"}}))).unwrap();
+        let fresh = Bindings::load(None);
+        adopt(&root,&fresh);
+        for _ in 0..2 { sync_one(&root,&fresh,&Paused,"again").await.unwrap(); }
+        let o = root.read("again").unwrap();
+        assert_eq!(o["jobThread"],"th");
+        assert_eq!(o["jobHold"],"pause");
+        assert_eq!(o["state"],"waiting");
+        assert_eq!(o["parts"].as_array().unwrap().len(),1);
+        assert!(is_band(&o["parts"][0]));
+        assert_eq!(o["parts"][0]["segments"].as_array().unwrap().len(),1);
+    }
+
+    #[tokio::test]
     async fn a_closed_island_unbinds_without_reading_the_thread() {
         let d = tempfile::tempdir().unwrap();
         let root = Root(d.path().to_path_buf());
@@ -3139,7 +3960,7 @@ mod tests {
         assert_eq!(job_title("Report: how to build a Heimdall benchmark"), "Heimdall benchmark");
         assert_eq!(job_title("Rebuild the office AI hardware page: people in, hardware and price out"), "Office AI hardware");
         // Review 1111: a cut title never ends on a joiner, pronoun or dangling verb.
-        assert_eq!(job_title("Gather everything User said about Vella"), "User");
+        assert_eq!(job_title("Gather everything Toby said about Vella"), "Toby");
         assert_eq!(job_title("Give the phone its own Goals screen"), "Phone");
         assert_eq!(job_title("Research Vella or the Arsenal app"), "Vella", "never ends on or");
         assert_eq!(job_title("Fix: islands viewer zoom"), "Islands viewer zoom");
@@ -3151,15 +3972,15 @@ mod tests {
         assert_eq!(job_title("Port of the islands"), "Port");
         assert_eq!(job_title("  "), "Task");
         assert_eq!(job_title("Report"), "Report", "a lone lead word is kept rather than nothing");
-        assert_eq!(job_title("CV: Globex.ai Prompt Engineer (prepare, don't send) [heimdall:90b5]"), "Globex.ai Prompt");
-        assert_eq!(job_title("CV climb + review page: Globex.ai [heimdall:e365]"), "CV climb", "a head that names the thing stays; never ends on a +");
+        assert_eq!(job_title("CV: Talkie.ai Prompt Engineer (prepare, don't send) [heimdall:90b5]"), "Talkie.ai Prompt");
+        assert_eq!(job_title("CV climb + review page: Talkie.ai [heimdall:e365]"), "CV climb", "a head that names the thing stays; never ends on a +");
         assert_eq!(job_title("Review: (later)"), "Review", "an errand that gives no words: the head");
     }
 
     #[test]
     fn a_question_shows_paths_without_the_home_folder() {
         let home = std::env::var("HOME").unwrap();
-        assert_eq!(short_paths(&format!("rm -rf {home}/Work/Assistant/Temp/x; ls {home}/Downloads")), "rm -rf Assistant/Temp/x; ls ~/Downloads");
+        assert_eq!(short_paths(&format!("rm -rf {home}/Workspace/Temp/x; ls {home}/Downloads")), "rm -rf ~/Workspace/Temp/x; ls ~/Downloads");
     }
 
     #[test]
@@ -3169,13 +3990,13 @@ mod tests {
         let mut add = |task: &str| { let t = unique_job_title(task, &taken); taken.push(t.clone()); t };
         assert_eq!(add("Feedback inbox: one-call endpoint for agents and users [heimdall:8e3a]"), "Feedback inbox");
         assert_eq!(add("Feedback inbox: curl-only skill, lenient intake, hardening [heimdall:a9e1]"), "Curl-only skill", "the head taken: the errand");
-        assert_eq!(add("CV: Globex.ai Prompt Engineer (prepare, don't send) [heimdall:90b5]"), "Globex.ai Prompt");
+        assert_eq!(add("CV: Talkie.ai Prompt Engineer (prepare, don't send) [heimdall:90b5]"), "Talkie.ai Prompt");
         assert_eq!(add("CV: Belvedere Gourmet Group, AI innovation (prepare, don't send)"), "Belvedere Gourmet Group");
         assert_eq!(add("CV: RTV Euro AGD AI Rapid Prototyping (prepare, don't send)"), "RTV Euro AGD");
         assert_eq!(add("Arsenal 1.0.3: fresh-VM install and first-use test"), "Arsenal 1.0.3");
         assert_eq!(add("Arsenal promo material for X (prepare, don't post)"), "Arsenal promo material");
         // Errand and head both taken: numbered. Case does not make a title new.
-        assert_eq!(unique_job_title("CV: Globex.ai", &["Globex.ai".into(), "cv".into()]), "Globex.ai 2");
+        assert_eq!(unique_job_title("CV: Talkie.ai", &["Talkie.ai".into(), "cv".into()]), "Talkie.ai 2");
         // Review: one long word, and a numbered title, stay within the limit.
         assert_eq!(job_title("Internationalization-refactoring of app"), "Internationalization-ref");
         assert!(unique_job_title("Heimdall voicepipelines", &["Heimdall voicepipelines".into()]).chars().count() <= crate::island_agent::TITLE_CHARS);
@@ -3246,10 +4067,10 @@ mod tests {
         let island = obj(json!({"title": "Beauty", "state": "running", "stage": "Rendering", "parts": [{"type": "stat", "value": "3"}]}));
         let (p, settled) = sync_patch(&island, &ThreadView { approval: Some(a), ..live.clone() });
         assert!(!settled);
-        assert_eq!((p["state"].as_str(), p["stage"].as_str(), p["attention"].as_str()), (Some("waiting"), Some("Needs approval"), Some("waiting")));
+        // The relay's (bug note 2026-12-13T00-19-34): what it asks to run, no button into T3.
+        assert_eq!((p["state"].as_str(), p["stage"].as_str(), p.get("attention").and_then(Value::as_str)), (Some("waiting"), Some(ASKS_HEIMDALL), None));
         assert_eq!(p["parts"], json!([{"type": "stat", "value": "3"},
-            {"type": "text", "value": "rm -rf build/ (clean the stale build)", "t3q": true},
-            {"type": "openButton", "target": "t3code://threads/env/beauty", "t3q": true}]));
+            {"type": "text", "value": "rm -rf build/ (clean the stale build)", "t3q": true}]));
         // Approved: the run goes on, and Heimdall's parts go with the wait.
         let mut island = island;
         crate::islands::files::merge(&mut island, &p);
@@ -3286,6 +4107,28 @@ mod tests {
         for (id, _) in bound { assert_eq!(h.root.read(&id).unwrap()["state"], "running", "{id}") }
     }
 
+    /// Review of fa3ed5fb3: the island says "Asks Heimdall" and shows Toby no card, so every bound thread goes to T3's
+    /// side each pass (`t3::Workers::set_island_threads`), whose observer then reports its questions to the relay.
+    #[tokio::test]
+    async fn a_pass_tells_the_source_every_bound_thread() {
+        struct Src(Mutex<Vec<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl ThreadSource for Src {
+            async fn view(&self, _: &str) -> Result<ThreadView> { Ok(ThreadView { status: "running".into(), title: "T".into(), ..Default::default() }) }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { Ok(()) }
+            fn bound(&self, threads: &[String]) { self.0.lock().unwrap().push(threads.to_vec()) }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(crate::islands::Host::new(Root(d.path().to_path_buf()), None));
+        task_island(&h, "mcp:a", "Job A", "").unwrap();
+        task_island(&h, "thread:sub", "Job B", "").unwrap();
+        let src = Arc::new(Src(Mutex::default()));
+        sync_pass(h.clone(), src.clone()).await;
+        let mut told = src.0.lock().unwrap().last().cloned().unwrap();
+        told.sort();
+        assert_eq!(told, ["mcp:a", "thread:sub"]);
+    }
+
     /// Bug note 2026-11-04T22-25-15: a turn T3 queued and cancelled before it started made the task read cancelled
     /// (the island: Stopped) while the earlier run worked on. The island follows the run that works.
     #[test]
@@ -3301,5 +4144,842 @@ mod tests {
         assert!(!settled && p.get("stage").is_none_or(|s| s != "Stopped"), "{p:?}");
         let (p, _) = sync_patch(&island, &view("cancelled", 0, None));
         assert_eq!(p["stage"], "Stopped", "T3's own state would have stopped it");
+    }
+
+
+    // ---- bug note 2026-12-14T16-44-43: verified supervised work and terminal notices ----
+    /// The 0.2.2 island after a restart: told forgotten, the run's items still suggest an open background command, a
+    /// helper changed within the hour, and the island agent's "Guarded update installing" line and graphic stand.
+    fn stale_install() -> (Map<String, Value>, ThreadView) {
+        let island = obj(json!({"title": "Heimdall 0.2.2", "state": "running", "stage": "Guarded update installing",
+            "boundRun": "run-1", "summary": "Guarded update installing", "summaryRun": "run-1", "summaryStage": "Testing",
+            "parts": [{"type": "text", "value": "Installing 0.2.2", "islandAgent": true},
+                      {"type": "button", "label": "Log", "action": "open:log"}]}));
+        let mut g = signals("Testing");
+        g.background_open = 1;
+        let v = ThreadView { run: "run-1".into(), ended_recently: true, recent_children: 1, signals: Some(g),
+            supervised: Supervised::Absent, terminal: true, ..view("completed", 0, None) };
+        (island, v)
+    }
+
+    #[test]
+    fn a_terminal_notice_ends_stale_guesses_after_a_restart_and_drops_the_agents_stale_parts() {
+        let (island, v) = stale_install();
+        let (p, _) = sync_patch(&island, &ThreadView { terminal: false, ..v.clone() });
+        assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running", "without the notice the guesses hold: {p:?}");
+        let (p, settled) = sync_patch(&island, &v);
+        assert_eq!((p["state"].as_str(), p["stage"].as_str(), settled), (Some("done"), Some("Done"), true), "{p:?}");
+        let parts = p["parts"].as_array().unwrap();
+        assert!(!parts.iter().any(|x| x["islandAgent"] == true), "the install graphic is gone: {parts:?}");
+        assert!(parts.iter().any(|x| x["type"] == "button" && x["action"] == "open:log"), "controls stay: {parts:?}");
+        assert!(is_band(parts.last().unwrap()));
+        assert_ne!(p.get("summary").and_then(Value::as_str), Some("Guarded update installing"), "{p:?}");
+        assert!(p.get("summaryRun").is_some_and(Value::is_null), "the agent's line is code's again: {p:?}");
+        // Without signals, the hour's guess yields too.
+        let (p, settled) = sync_patch(&island, &ThreadView { signals: None, ..v });
+        assert_eq!((p["state"].as_str(), settled), (Some("done"), true), "{p:?}");
+    }
+
+    #[test]
+    fn a_failed_lookup_is_never_read_as_nothing_open() {
+        let (island, v) = stale_install();
+        for (why, v) in [("lookup failed", ThreadView { lookup_failed: true, ..v.clone() }),
+                         ("supervised unread", ThreadView { supervised: Supervised::Unread, ..v.clone() }),
+                         ("unknown supervised word", ThreadView { supervised: Supervised::from_state(Some("paused")), ..v.clone() }),
+                         ("no run", ThreadView { run: String::new(), ..v.clone() })] {
+            let (p, settled) = sync_patch(&island, &v);
+            assert!(!settled && p.get("state").and_then(Value::as_str).unwrap_or("running") == "running", "{why}: {p:?}");
+            let parts = p.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
+            assert!(parts.is_empty() || parts.iter().any(|x| x["islandAgent"] == true), "{why}: nothing discarded: {parts:?}");
+        }
+        assert_eq!(Supervised::from_state(None), Supervised::Absent);
+    }
+
+    #[test]
+    fn dec20_glimmer_finished_tasks_stop_refreshing() {
+        for (id, ended, observed, count) in [
+            ("task-glimmer-1.5-benchmark", 1797781323_u64, 1797782075_u64, 1),
+            ("task-glimmer-int4-2", 1797782747, 1797785315, 2),
+        ] {
+            let (mut island, mut v) = stale_install();
+            island.insert("id".into(), json!(id));
+            island.insert("stage".into(), json!("Checking"));
+            v.ended_recently = observed - ended < 3600;
+            v.background = count;
+            reconcile_task_background(&mut v, true, 0);
+            assert_eq!(v.unrelated_background, count);
+            for _ in 0..2 {
+                let (patch, settled) = sync_patch(&island, &v);
+                island.extend(patch);
+                assert!(settled, "{id}");
+                assert_eq!(island["state"], "done");
+                assert_eq!(island["stage"], "Done");
+            }
+        }
+    }
+
+    #[test]
+    fn dec20_glimmer_preserves_pending_or_uncertain_work() {
+        let (_, mut v) = stale_install();
+        v.background = 1;
+        for (mut case, standalone, pending) in [
+            (v.clone(), false, 0),
+            (v.clone(), true, 2),
+            (ThreadView { terminal: false, ..v.clone() }, true, 0),
+            (ThreadView { working_children: 1, ..v.clone() }, true, 0),
+            (ThreadView { lookup_failed: true, ..v.clone() }, true, 0),
+            (ThreadView { supervised: Supervised::Running, ..v.clone() }, true, 0),
+            (ThreadView { archived: true, ..v.clone() }, true, 0),
+            (ThreadView { status: "running".into(), ..v }, true, 0),
+        ] {
+            reconcile_task_background(&mut case, standalone, pending);
+            assert_eq!(case.background, pending.max(1));
+            assert_eq!(case.unrelated_background, 0);
+        }
+    }
+
+    #[test]
+    fn a_terminal_notice_keeps_real_workers_cards_t3_activity_and_helpers() {
+        let (island, v) = stale_install();
+        let cases = [
+            ("working helper", ThreadView { working_children: 1, ..v.clone() }, "running"),
+            ("background record", ThreadView { background: 1, ..v.clone() }, "running"),
+            ("T3 running", ThreadView { status: "running".into(), ..v.clone() }, "running"),
+            ("card", ThreadView { card: true, ..v.clone() }, "waiting"),
+            ("question", ThreadView { pending: 1, question: Some(q()), status: "waiting".into(), ..v.clone() }, "waiting"),
+        ];
+        for (why, v, want) in cases {
+            let (p, settled) = sync_patch(&island, &v);
+            assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), want, "{why}: {p:?}");
+            assert!(!settled, "{why}");
+            assert!(p.get("parts").and_then(Value::as_array).is_none_or(|ps| ps.iter().any(|x| x["islandAgent"] == true)), "{why}: agent parts kept: {p:?}");
+        }
+    }
+
+    /// The PubMed index: its batch runs under Heimdall's supervisor while the turn ended; the island read "Checking".
+    #[test]
+    fn supervised_work_running_is_active_under_its_own_stage_never_checking() {
+        let island = obj(json!({"title": "PubMed index", "state": "running", "stage": "Checking", "boundRun": "run-1"}));
+        let mut g = signals("Testing");
+        g.stage = "Reading".into();
+        g.background_stage = None;
+        g.background_open = 1;
+        let v = ThreadView { run: "run-1".into(), ended_recently: true, signals: Some(g.clone()), supervised: Supervised::Absent, ..view("completed", 0, None) };
+        let (p, _) = sync_patch(&island, &v);
+        assert_eq!(p.get("stage").and_then(Value::as_str).unwrap_or("Checking"), "Checking", "the old reading: {p:?}");
+        let run = ThreadView { supervised: Supervised::Running, ..v.clone() };
+        let (p, settled) = sync_patch(&island, &run);
+        assert!(!settled);
+        assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running");
+        assert_eq!(p["stage"], "Working", "{p:?}");
+        assert_eq!(p["parts"].as_array().unwrap().last().unwrap()["state"], "running");
+        // The work's own stage when code knows it.
+        g.background_stage = Some("Indexing".into());
+        let named = ThreadView { signals: Some(g), ..run.clone() };
+        assert_eq!(sync_patch(&island, &named).0["stage"], "Indexing");
+        // Told, its notice in, or its thread archived: still the job while the work runs.
+        for (why, v) in [("told", ThreadView { told: true, terminal: true, ..named.clone() }),
+                         ("archived", ThreadView { archived: true, ..named.clone() }),
+                         ("killed", ThreadView { killed: 1, ..named.clone() }),
+                         ("refresher's failure", named.clone())] {
+            let isl = if why == "refresher's failure" { obj(json!({"state": "failed", "stage": "Indexing", "boundRun": "run-1"})) } else { island.clone() };
+            let (p, settled) = sync_patch(&isl, &v);
+            assert!(!settled, "{why}: {p:?}");
+            assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running", "{why}: {p:?}");
+        }
+        // Applied once, the next pass changes nothing.
+        let (p, _) = sync_patch(&island, &named);
+        let mut o = island.clone();
+        super::super::files::merge(&mut o, &p);
+        let (again, _) = sync_patch(&o, &named);
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn supervised_work_that_failed_ends_failed_never_done() {
+        let (island, v) = stale_install();
+        let failed = ThreadView { supervised: Supervised::Failed, told: true, ..v.clone() };
+        let (p, settled) = sync_patch(&island, &failed);
+        assert_eq!((p["state"].as_str(), p["stage"].as_str(), settled), (Some("failed"), Some("Failed"), true), "{p:?}");
+        assert!(!p["parts"].as_array().unwrap().iter().any(|x| x["islandAgent"] == true));
+        let (p, _) = sync_patch(&island, &ThreadView { archived: true, ..failed.clone() });
+        assert_eq!(p["stage"], "Failed", "archived too");
+        // A helper still at work keeps the job running.
+        let (p, settled) = sync_patch(&island, &ThreadView { working_children: 1, ..failed });
+        assert!(!settled && p.get("state").and_then(Value::as_str).unwrap_or("running") == "running", "{p:?}");
+    }
+
+    #[test]
+    fn agent_parts_of_another_run_go_when_supervised_work_takes_the_island() {
+        let island = obj(json!({"state": "running", "stage": "Indexing", "boundRun": "run-0",
+            "parts": [{"type": "stat", "label": "old", "islandAgent": true}, {"type": "toggle", "action": "x"}]}));
+        let mut g = signals("Testing");
+        g.background_stage = Some("Indexing".into());
+        let v = ThreadView { run: "run-1".into(), signals: Some(g), supervised: Supervised::Running, ..view("completed", 0, None) };
+        let (p, _) = sync_patch(&island, &v);
+        assert_eq!(p["boundRun"], "run-1");
+        let parts = p["parts"].as_array().unwrap();
+        assert!(!parts.iter().any(|x| x["type"] == "stat") && parts.iter().any(|x| x["type"] == "toggle"), "{parts:?}");
+    }
+
+    /// After a restart (no told kept in memory) the terminal notice ends the island through `sync_one`; a hold wins.
+    #[tokio::test]
+    async fn after_a_restart_the_terminal_notice_ends_the_island_and_a_hold_still_holds() {
+        struct Src { view: ThreadView, hold: Option<(String, u64)> }
+        #[async_trait::async_trait]
+        impl ThreadSource for Src {
+            fn held(&self, _: &str) -> Result<Option<(String,u64)>> { Ok(self.hold.clone()) }
+            async fn view(&self, _: &str) -> Result<ThreadView> { Ok(self.view.clone()) }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { Ok(()) }
+        }
+        let (island, v) = stale_install();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().join("fi"));
+        let bindings = Bindings::load(None);
+        root.put("job", &island).unwrap();
+        bindings.bind("job", "th");
+        let src = Src { view: v.clone(), hold: Some(("pause".into(), 1)) };
+        sync_one(&root, &bindings, &src, "job").await.unwrap();
+        assert_eq!(root.read("job").unwrap()["stage"], "Paused");
+        let src = Src { view: v, hold: None };
+        assert!(sync_one(&root, &bindings, &src, "job").await.unwrap(), "settled");
+        let o = root.read("job").unwrap();
+        assert_eq!((o["state"].as_str(), o["stage"].as_str()), (Some("done"), Some("Done")), "{o:?}");
+    }
+
+    // ---- lookup_failed gaps, archived live proof, supervised done (bug note 2026-12-14T16-44-43 follow-up) ----
+    /// A told, completed run whose background lookup failed this pass, with nothing credible running: as the island
+    /// is, with and without signals. `told` alone never ends it on an unknown.
+    fn told_unknown(sig: bool) -> ThreadView {
+        let mut g = signals("Testing");
+        g.background_open = 0;
+        ThreadView { run: "run-1".into(), told: true, lookup_failed: true, supervised: Supervised::Absent,
+            signals: sig.then_some(g), ..view("completed", 0, None) }
+    }
+
+    #[test]
+    fn a_failed_lookup_never_flips_a_told_job_from_running_to_done() {
+        let running = obj(json!({"title": "Job", "state": "running", "stage": "Testing", "boundRun": "run-1"}));
+        for sig in [true, false] {
+            let v = told_unknown(sig);
+            let (p, settled) = sync_patch(&running, &v);
+            assert!(p.get("state").is_none() && !settled, "signals {sig}: {p:?}");
+            // Read again with the lookup back: told ends it, as before.
+            let (p, settled) = sync_patch(&running, &ThreadView { lookup_failed: false, ..v.clone() });
+            assert_eq!((p["state"].as_str(), settled), (Some("done"), true), "signals {sig}: {p:?}");
+            // Its notice in does not end it on an unknown either.
+            let (p, _) = sync_patch(&running, &ThreadView { terminal: true, ..v.clone() });
+            assert!(p.get("state").is_none(), "signals {sig}: {p:?}");
+            // An archived thread on an unknown keeps its running island too.
+            let (p, settled) = sync_patch(&running, &ThreadView { archived: true, ..v.clone() });
+            assert!(p.get("state").is_none() && !settled, "archived, signals {sig}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_keeps_known_ends_and_never_hides_a_failure() {
+        // Done for this run stays done; a guess (the items' open background) does not reopen it.
+        let mut g = signals("Testing");
+        g.background_open = 1;
+        let done = obj(json!({"title": "Job", "state": "done", "stage": "Done", "boundRun": "run-1"}));
+        let guess = ThreadView { signals: Some(g.clone()), ended_recently: true, recent_children: 1, told: false, ..told_unknown(true) };
+        // Read in full, that guess would reopen it.
+        assert_eq!(sync_patch(&done, &ThreadView { lookup_failed: false, ..guess.clone() }).0["state"], "running");
+        let (p, settled) = sync_patch(&done, &guess);
+        assert!(p.get("state").is_none() && settled, "{p:?}");
+        let stopped = obj(json!({"title": "Job", "state": "failed", "stage": "Stopped", "boundRun": "run-1"}));
+        let (p, _) = sync_patch(&stopped, &ThreadView { killed: 0, ..guess.clone() });
+        assert!(p.get("state").is_none(), "{p:?}");
+        // Real work read this pass still reopens it, and a new run is not the old end.
+        let (p, _) = sync_patch(&done, &ThreadView { working_children: 1, ..guess.clone() });
+        assert_eq!(p["state"], "running", "{p:?}");
+        let (p, _) = sync_patch(&done, &ThreadView { new_run: true, ..guess.clone() });
+        assert_eq!(p["state"], "running", "{p:?}");
+        // Failures known this pass show.
+        let running = obj(json!({"title": "Job", "state": "running", "stage": "Testing", "boundRun": "run-1"}));
+        for sig in [true, false] {
+            let v = told_unknown(sig);
+            let (p, settled) = sync_patch(&running, &ThreadView { supervised: Supervised::Failed, ..v.clone() });
+            assert_eq!((p["state"].as_str(), p["stage"].as_str(), settled), (Some("failed"), Some("Failed"), true), "signals {sig}: {p:?}");
+            let (p, _) = sync_patch(&running, &ThreadView { status: "failed".into(), ..v.clone() });
+            assert_eq!(p["stage"], "Failed", "signals {sig}: {p:?}");
+            let (p, _) = sync_patch(&running, &ThreadView { killed: 1, ..v.clone() });
+            assert_eq!(p["stage"], "Stopped", "signals {sig}: {p:?}");
+            let (p, _) = sync_patch(&done, &ThreadView { supervised: Supervised::Failed, archived: true, ..v.clone() });
+            assert_eq!(p["stage"], "Failed", "archived, signals {sig}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn an_archived_job_with_live_background_work_stays_active() {
+        let island = obj(json!({"title": "Restore", "state": "running", "stage": "Restoring", "boundRun": "run-1"}));
+        for sig in [true, false] {
+            let mut g = signals("Testing");
+            g.background_stage = Some("Restoring".into());
+            let v = ThreadView { run: "run-1".into(), archived: true, background: 1, told: true, terminal: true,
+                supervised: Supervised::Absent, signals: sig.then_some(g), ..view("completed", 0, None) };
+            let (p, settled) = sync_patch(&island, &v);
+            assert!(!settled, "signals {sig}: {p:?}");
+            assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running", "signals {sig}: {p:?}");
+            assert_eq!(p.get("stage").and_then(Value::as_str).unwrap_or("Restoring"), "Restoring", "signals {sig}: {p:?}");
+            // Supervised work proved done, other work still live: still running.
+            let (p, settled) = sync_patch(&island, &ThreadView { supervised: Supervised::Done, ..v.clone() });
+            assert!(!settled && p.get("state").and_then(Value::as_str).unwrap_or("running") == "running", "signals {sig}: {p:?}");
+            // A moot card on an archived thread is no wait.
+            let (p, _) = sync_patch(&island, &ThreadView { card: true, ..v.clone() });
+            assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running", "signals {sig}: {p:?}");
+            // Once that work ends, done as before.
+            let (p, settled) = sync_patch(&island, &ThreadView { background: 0, ..v.clone() });
+            assert_eq!((p["state"].as_str(), settled), (Some("done"), true), "signals {sig}: {p:?}");
+            // T3's own failure still shows.
+            let (p, _) = sync_patch(&island, &ThreadView { status: "failed".into(), background: 0, ..v.clone() });
+            assert_eq!(p["stage"], "Failed", "signals {sig}: {p:?}");
+        }
+    }
+
+    /// The PubMed index's batch, proved done under its supervisor: the island still says "Checking" from the items'
+    /// open background guess, with the agent's graphic from the running moment.
+    fn checking_island() -> Map<String, Value> {
+        obj(json!({"title": "PubMed index", "state": "running", "stage": "Checking", "boundRun": "run-1",
+            "summary": "Batch 4 of 9 checking", "summaryRun": "run-1", "summaryStage": "Checking",
+            "parts": [{"type": "svg", "markup": "<svg><rect width='4'/></svg>", "islandAgent": true},
+                      {"type": "text", "value": "<b>Checking batch 4</b>", "islandAgent": true},
+                      {"type": "openButton", "target": "file:///tmp/log.txt"}]}))
+    }
+
+    #[test]
+    fn supervised_work_proved_done_outranks_the_guesses_and_drops_stale_parts() {
+        let island = checking_island();
+        for sig in [true, false] {
+            let mut g = signals("Testing");
+            g.background_open = 1;
+            g.background_stage = None;
+            let v = ThreadView { run: "run-1".into(), ended_recently: true, recent_children: 1, signals: sig.then_some(g),
+                supervised: Supervised::Done, ..view("completed", 0, None) };
+            let (p, settled) = sync_patch(&island, &v);
+            assert_eq!((p["state"].as_str(), p["stage"].as_str(), settled), (Some("done"), Some("Done"), true), "signals {sig}: {p:?}");
+            let parts: Vec<Value> = p.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
+            assert!(!parts.iter().any(|x| x["islandAgent"] == true), "signals {sig}: stale graphic and markup gone: {parts:?}");
+            assert!(parts.iter().any(|x| x["type"] == "openButton"), "signals {sig}: controls stay: {parts:?}");
+            if sig {
+                assert!(p.get("summaryRun").is_some_and(Value::is_null), "the line is code's again: {p:?}");
+                assert_ne!(p.get("summary").and_then(Value::as_str), Some("Batch 4 of 9 checking"), "{p:?}");
+            }
+            // Applied once, the next pass is still.
+            let mut o = island.clone();
+            super::super::files::merge(&mut o, &p);
+            let (again, settled) = sync_patch(&o, &v);
+            assert!(settled && again.get("state").is_none() && again.get("stage").is_none(), "signals {sig}: {again:?}");
+            assert!(again.get("parts").and_then(Value::as_array).is_none_or(|ps| !ps.iter().any(|x| x["islandAgent"] == true)), "{again:?}");
+            // True other work keeps the job running with its parts.
+            for (why, other) in [("helper", ThreadView { working_children: 1, ..v.clone() }),
+                                 ("background record", ThreadView { background: 1, ..v.clone() }),
+                                 ("T3 running", ThreadView { status: "running".into(), ..v.clone() }),
+                                 ("question", ThreadView { pending: 1, question: Some(q()), status: "waiting".into(), ..v.clone() })] {
+                let (p, settled) = sync_patch(&island, &other);
+                assert!(!settled && p.get("state").and_then(Value::as_str) != Some("done"), "{why}, signals {sig}: {p:?}");
+                assert!(p.get("parts").and_then(Value::as_array).is_none_or(|ps| ps.iter().any(|x| x["islandAgent"] == true)), "{why}: {p:?}");
+            }
+            // An unknown this pass: no flip, nothing discarded.
+            let (p, settled) = sync_patch(&island, &ThreadView { lookup_failed: true, ..v.clone() });
+            assert!(!settled && p.get("state").and_then(Value::as_str) != Some("done"), "unknown, signals {sig}: {p:?}");
+            assert!(p.get("parts").and_then(Value::as_array).is_none_or(|ps| ps.iter().any(|x| x["islandAgent"] == true)), "{p:?}");
+            // Archived after it, the stale parts go too.
+            let (p, _) = sync_patch(&island, &ThreadView { archived: true, ..v.clone() });
+            assert_eq!(p["stage"], "Done", "archived, signals {sig}: {p:?}");
+            assert!(!p["parts"].as_array().unwrap().iter().any(|x| x["islandAgent"] == true), "archived, signals {sig}: {p:?}");
+        }
+    }
+
+    /// Review: an archived thread's session is stopped, so a question, approval, uncarded request or card it left is
+    /// moot: its supervised work still running keeps the job running under the work's stage (no wait, no attention),
+    /// and with nothing of it running (count zero, no supervised work) the island ends instead of waiting on Toby.
+    #[test]
+    fn an_archived_thread_ignores_its_moot_questions_approvals_and_cards() {
+        let island = obj(json!({"title": "PubMed index", "state": "running", "stage": "Indexing", "boundRun": "run-1"}));
+        let mut g = signals("Testing");
+        g.background_stage = Some("Indexing".into());
+        g.background_open = 0;
+        let base = ThreadView { run: "run-1".into(), archived: true, signals: Some(g), supervised: Supervised::Running, ..view("completed", 0, None) };
+        let moot = |b: &ThreadView| [
+            ("question", ThreadView { pending: 1, question: Some(q()), ..b.clone() }),
+            ("waiting question", ThreadView { pending: 1, question: Some(q()), status: "waiting".into(), ..b.clone() }),
+            ("approval", ThreadView { approval: Some(Approval { text: Some("make install".into()), link: None }), ..b.clone() }),
+            ("uncarded request", ThreadView { pending: 1, ..b.clone() }),
+            ("link card", ThreadView { card: true, ..b.clone() }),
+        ];
+        for (why, v) in moot(&base) {
+            let (p, settled) = sync_patch(&island, &v);
+            assert!(!settled, "{why}: {p:?}");
+            assert_eq!(p.get("state").and_then(Value::as_str).unwrap_or("running"), "running", "{why}: {p:?}");
+            assert_eq!(p.get("stage").and_then(Value::as_str).unwrap_or("Indexing"), "Indexing", "{why}: {p:?}");
+            assert!(p.get("attention").is_none_or(Value::is_null), "{why}: {p:?}");
+        }
+        let idle = ThreadView { supervised: Supervised::Absent, background: 0, ..base.clone() };
+        for (why, v) in moot(&idle) {
+            let (p, settled) = sync_patch(&island, &v);
+            assert!(settled, "{why}: {p:?}");
+            assert!(matches!(p["state"].as_str(), Some("done" | "failed")), "{why}: {p:?}");
+            assert!(p.get("attention").is_none_or(Value::is_null), "{why}: {p:?}");
+        }
+        // An archived done island is not revived by a guess (the items' open background) with nothing written.
+        let done = obj(json!({"title": "PubMed index", "state": "done", "stage": "Done", "boundRun": "run-1"}));
+        let mut stale = signals("Testing");
+        stale.background_open = 1;
+        let (p, settled) = sync_patch(&done, &ThreadView { signals: Some(stale), ended_recently: true, recent_children: 1, ..idle.clone() });
+        assert!(settled && p.get("state").is_none(), "{p:?}");
+        // Not archived, the question is still the relay's.
+        let (p, _) = sync_patch(&island, &ThreadView { archived: false, pending: 1, question: Some(q()), status: "waiting".into(), ..base.clone() });
+        assert_eq!(p["stage"], ASKS_HEIMDALL, "{p:?}");
+    }
+
+    /// Bug note 2026-12-15T04-29-27 (Decider V10 island "running" 17 min after the TrainingLab crew finished its
+    /// labelling pass): supervision an earlier run left on a permanent crewmate (a Jarvis supervisor started before
+    /// this run) no longer holds a finished run's island. This run's own watchers and commands, a standalone task's,
+    /// and anything while the crewmate still works, waits, is paused or has supervised work running, still do.
+    #[test]
+    fn earlier_run_supervision_on_an_idle_crewmate_never_holds_its_finished_run() {
+        let start = 10_000.0;
+        let start_ms = (start * 1000.0) as u64;
+        let (before, during) = (start_ms - 600_000, start_ms + 60_000);
+        // Arguments: total, watcher starts, run start, crewmate, this run started background work, crew idle,
+        // T3's pending background tasks, supervised work running, run known over.
+        assert_eq!(split_background_work(1, &[before], Some(start), true, Some(false), true, 0, false, true), (0, 1), "the 04:29 case");
+        assert_eq!(split_background_work(1, &[start_ms - PRIOR_WATCHER_SKEW_MS + 1], Some(start), true, Some(false), true, 0, false, true), (1, 0),
+            "started within the skew of the run's start: this run's");
+        assert_eq!(split_background_work(2, &[before, during], Some(start), true, Some(true), true, 0, false, true), (1, 1), "this run's own watcher stays");
+        assert_eq!(split_background_work(1, &[], Some(start), true, Some(false), true, 0, false, true), (0, 1), "a run read whole that started no command");
+        assert_eq!(split_background_work(1, &[], Some(start), true, Some(true), true, 0, false, true), (1, 0), "this run started a command");
+        assert_eq!(split_background_work(1, &[], Some(start), true, None, true, 0, false, true), (1, 0), "the run's start unread: kept");
+        assert_eq!(split_background_work(1, &[before], Some(start), false, Some(false), true, 0, false, true), (1, 0), "a standalone task");
+        assert_eq!(split_background_work(1, &[before], Some(start), true, Some(false), false, 0, false, true), (1, 0), "crewmate not idle");
+        assert_eq!(split_background_work(1, &[before], Some(start), true, Some(false), true, 1, false, true), (1, 0), "T3's pending work");
+        assert_eq!(split_background_work(1, &[before], Some(start), true, Some(false), true, 0, true, true), (1, 0), "supervised work running");
+        assert_eq!(split_background_work(1, &[before], Some(start), true, Some(false), true, 0, false, false), (1, 0), "run not known over");
+        assert_eq!(split_background_work(1, &[before], None, true, Some(false), true, 0, false, true), (1, 0), "run start unknown");
+
+        // The crew store's word that the run is over: idle, this run's own record completed after its end, nothing owed.
+        let end = 20_000.0;
+        let end_ms = (end * 1000.0) as i64;
+        assert!(crew_run_quiet_done(true, false, Some(end), Some(end_ms + 5)));
+        assert!(crew_run_quiet_done(true, false, Some(end), Some(end_ms - 999)), "1 s slack");
+        assert!(!crew_run_quiet_done(false, false, Some(end), Some(end_ms + 5)), "a paused review or a crewmate at work");
+        assert!(!crew_run_quiet_done(true, true, Some(end), Some(end_ms + 5)), "a direct assignment still owed");
+        assert!(!crew_run_quiet_done(true, false, Some(end), Some(end_ms - 5_000)), "recorded before this run ended");
+        assert!(!crew_run_quiet_done(true, false, None, Some(end_ms + 5)));
+        assert!(!crew_run_quiet_done(true, false, Some(end), None), "this run has no completed record of its own");
+
+        // The island: run over by that fact, the earlier supervisor split off, recent helpers and the hour no longer
+        // hold it. Without the split the same view keeps it running, and without the fact the hour's guesses do.
+        let mut g = signals("Testing");
+        g.background_open = 0;
+        let island = obj(json!({"title": "Decider V10 report", "state": "running", "stage": "Testing", "boundRun": "run-1"}));
+        let over = ThreadView { run: "run-1".into(), terminal: true, supervised: Supervised::Absent, recent_children: 1, ended_recently: true,
+            background: 0, unrelated_background: 1, signals: Some(g.clone()), ..view("completed", 0, None) };
+        let (p, settled) = sync_patch(&island, &over);
+        assert_eq!((p["state"].as_str(), settled), (Some("done"), true), "{p:?}");
+        let (p, settled) = sync_patch(&island, &ThreadView { background: 1, unrelated_background: 0, ..over.clone() });
+        assert!(p.get("state").is_none_or(|s| s == "running") && !settled, "unsplit supervisor: {p:?}");
+        let (p, settled) = sync_patch(&island, &ThreadView { terminal: false, ..over.clone() });
+        assert!(p.get("state").is_none_or(|s| s == "running") && !settled, "no fact: {p:?}");
+    }
+
+    /// bed-1215 (bug note 2026-12-15T04-29-27): the quiet-done fact is the island's own run's crew record, by run id, in
+    /// the real crew store. Two runs of one crewmate interleaved under a second: the other run's completion recorded
+    /// within the slack of this run's end never ends this run's island (the crewmate's `last_ms` did). An older run's
+    /// completion recorded late, after this run ended, never does either. This run's own record does, once it is
+    /// `completed` with nothing it waits on; a `completed (still waiting …)` record or a failure does not.
+    #[test]
+    fn the_quiet_done_fact_is_the_islands_own_run_never_an_interleaved_or_late_older_run() {
+        let d = tempfile::tempdir().unwrap();
+        let store = t3::crew::CrewStore::open(&d.path().join("crew.sqlite")).unwrap();
+        let (r1, r2) = ("run:thread:mcp%3Abed:ordinal:376", "run:thread:mcp%3Abed:ordinal:377");
+        let done = |run: &str| -> bool {
+            let end_s = agent::now_ms() as f64 / 1000.0;
+            crew_run_quiet_done(true, false, Some(end_s), store.run_completed_ms("Trainer", run).unwrap())
+        };
+        // Interleaved under a second: R1's unrelated completion lands right as R2 ends; R2 has no record yet.
+        store.record("Trainer", "out", Some("unassigned"), Some(r1), "completed: Webhook ping handled.").unwrap();
+        assert!(!done(r2), "another run's completion within the slack");
+        // R2 completed still waiting on its sub-jobs, then failed: neither is done.
+        store.record("Trainer", "out", Some("agent"), Some(r2), "completed (It is still waiting on sub-agents 'V10 labels'.): Started.").unwrap();
+        assert!(!done(r2), "still waiting on sub-jobs");
+        store.record("Trainer", "out", Some("agent"), Some(r2), "failed: provider error").unwrap();
+        assert!(!done(r2), "failed");
+        // A late completion of the older run, recorded after R2 ended: still not R2's.
+        store.record("Trainer", "out", Some("unassigned"), Some(r1), "completed").unwrap();
+        assert!(!done(r2), "a delayed older completion");
+        // R2's own completion: done, and only R2's run id reads it.
+        store.record("Trainer", "out", Some("agent"), Some(r2), "completed: V10 labels finished.").unwrap();
+        assert!(done(r2));
+        assert!(store.run_completed_ms("trainer", r2).unwrap().is_some(), "names are matched as the crew stores them");
+        assert!(store.run_completed_ms("Trainer", "").unwrap().is_none());
+        assert!(store.run_completed_ms("Other", r2).unwrap().is_none());
+        // R2's end read later than its record by more than the slack (the record before the run's end): not done.
+        let ms = store.run_completed_ms("Trainer", r2).unwrap();
+        assert!(!crew_run_quiet_done(true, false, Some((ms.unwrap() + 5_000) as f64 / 1000.0), ms));
+    }
+
+    /// The helpers that hold a finished parent through the hour (`recent_child`): never one T3 says ended or that is
+    /// archived (bug note 2026-12-15T04-29-27 site, lines 522-528).
+    #[test]
+    fn only_an_unsettled_live_helper_changed_within_the_hour_is_recent() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T04:29:00Z").unwrap().with_timezone(&chrono::Utc);
+        let child = |extra: Value| {
+            let mut c = json!({"threadId": "c", "parentThreadId": "p", "status": "idle", "settled": false, "updatedAt": "2026-12-15T04:12:00Z"});
+            for (k, v) in extra.as_object().unwrap() { c[k] = v.clone() }
+            c
+        };
+        assert!(recent_child(&child(json!({})), now), "an idle helper changed 17 min ago may still wait on its work");
+        let mut shell = child(json!({"status": "completed", "t3Status": "waiting", "pendingBackgroundTasks": [{"kind": "subagent"}]}));
+        assert!(recent_child(&shell, now));
+        shell["archived"] = json!(true);
+        assert!(!recent_child(&shell, now));
+        shell["archived"] = json!(false);
+        shell["pendingBackgroundTasks"] = json!([]);
+        assert!(!recent_child(&shell, now));
+        for (why, extra) in [("archived", json!({"archived": true})), ("completed", json!({"status": "completed"})),
+            ("failed", json!({"status": "failed"})), ("interrupted", json!({"status": "interrupted"})), ("settled", json!({"settled": true})),
+            ("over an hour", json!({"updatedAt": "2026-12-15T03:20:00Z"}))] {
+            assert!(!recent_child(&child(extra), now), "{why}");
+        }
+    }
+
+    /// Bug note 2026-12-15T00-44-34 (a finished report waited behind unrelated work still running): a report page a
+    /// running job names is the island's to open at once, with the band still drawn; a screenshot or note named later
+    /// never displaces it; an open target another writer set stays; a newer run replaces only the target code set for
+    /// an earlier run; and an unchanged target writes nothing.
+    #[test]
+    fn a_late_report_page_opens_from_the_running_island_and_never_displaces_another_writers_target() {
+        let d = tempfile::tempdir().unwrap();
+        let file = |n: &str| { let p = d.path().join(n); std::fs::write(&p, "x").unwrap(); p.to_string_lossy().into_owned() };
+        let (page, shot, old, theirs) = (file("v10-report.html"), file("v10-shot.png"), file("v9-report.html"), file("toby.html"));
+        let with = |deliverables: Vec<&String>| {
+            let mut g = signals("Testing");
+            g.background_open = 0;
+            g.delivered = deliverables.first().map(|p| (*p).clone());
+            g.deliverables = deliverables.into_iter().cloned().collect();
+            g
+        };
+        let running = obj(json!({"title": "Jarvis replacement", "state": "running", "stage": "Testing", "boundRun": "run-1"}));
+        // Its own turn still runs, and another sub-job with it.
+        let busy = |g| ThreadView { run: "run-1".into(), working_children: 1, signals: Some(g), ..view("running", 0, None) };
+
+        let (p, settled) = sync_patch(&running, &busy(with(vec![&page, &shot])));
+        assert!(p.get("state").is_none_or(|s| s == "running") && !settled, "{p:?}");
+        assert_eq!(p["open"], json!(page), "{p:?}");
+        assert_eq!(p["openBy"], json!({"run": "run-1", "file": page}));
+        assert!(p["parts"].as_array().is_some_and(|parts| parts.iter().any(is_band)), "the band is still written: {p:?}");
+        // A screenshot alone opens nothing while it runs.
+        let (p, _) = sync_patch(&running, &busy(with(vec![&shot])));
+        assert!(p.get("open").is_none(), "{p:?}");
+        // Done, the page stays first over a screenshot named after it.
+        let done = ThreadView { run: "run-1".into(), told: true, supervised: Supervised::Absent, signals: Some(with(vec![&page, &shot])),
+            ..view("completed", 0, None) };
+        let (p, _) = sync_patch(&running, &done);
+        assert_eq!((p["state"].as_str(), p["open"].as_str()), (Some("done"), Some(page.as_str())), "{p:?}");
+        // Another writer's target stays, running or done.
+        let mut set = running.clone();
+        set.insert("open".into(), json!(theirs));
+        assert!(sync_patch(&set, &busy(with(vec![&page]))).0.get("open").is_none());
+        assert!(sync_patch(&set, &done).0.get("open").is_none());
+        // Code's target for an earlier run gives way to this run's report; this run's own, unchanged, writes nothing.
+        let mut earlier = running.clone();
+        earlier.insert("open".into(), json!(old));
+        earlier.insert("openBy".into(), json!({"run": "run-0", "file": old}));
+        let (p, _) = sync_patch(&earlier, &busy(with(vec![&page])));
+        assert_eq!((p["open"].as_str(), &p["openBy"]), (Some(page.as_str()), &json!({"run": "run-1", "file": page})));
+        let mut current = running.clone();
+        current.insert("open".into(), json!(page));
+        current.insert("openBy".into(), json!({"run": "run-1", "file": page}));
+        let (p, _) = sync_patch(&current, &busy(with(vec![&page])));
+        assert!(p.get("open").is_none() && p.get("openBy").is_none(), "{p:?}");
+    }
+
+    /// Bug note 2026-12-15T14-52-46: delayed stop stays truthfully pending until T3 confirms cancellation, never
+    /// claims Stopped on a failed interrupt even when the hold row was persisted first, and confirms cleanly on retry.
+    #[tokio::test]
+    async fn stop_control_stays_truthful_across_delay_failure_and_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DelayedControl {
+            held: Mutex<Option<(String, u64)>>,
+            fail_next: AtomicBool,
+            gate: Arc<tokio::sync::Notify>,
+            started: Arc<tokio::sync::Notify>,
+            calls: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ThreadSource for DelayedControl {
+            fn held(&self, _: &str) -> Result<Option<(String, u64)>> { Ok(self.held.lock().unwrap().clone()) }
+            async fn control(&self, _: &str, action: &str) -> Result<()> {
+                self.calls.lock().unwrap().push(action.to_owned());
+                // Match real t3::Workers::control_job: hold is persisted before awaiting T3 network call.
+                *self.held.lock().unwrap() = Some((action.to_owned(), (super::super::tools::now_s() * 1000.0) as u64));
+                self.started.notify_one();
+                self.gate.notified().await;
+                if self.fail_next.swap(false, Ordering::AcqRel) {
+                    anyhow::bail!("T3 connection timed out");
+                }
+                Ok(())
+            }
+            async fn view(&self, _: &str) -> Result<ThreadView> { Ok(view("running", 0, None)) }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { unreachable!() }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let host = Arc::new(super::super::Host::new(Root(d.path().to_path_buf()), None));
+        host.root.put("task-stop", &obj(json!({"title": "History review", "state": "running", "stage": "Reading", "jobThread": "th-s"}))).unwrap();
+        host.bindings.bind("task-stop", "th-s");
+
+        let src = Arc::new(DelayedControl {
+            held: Mutex::new(None),
+            fail_next: AtomicBool::new(true),
+            gate: Arc::new(tokio::sync::Notify::new()),
+            started: Arc::new(tokio::sync::Notify::new()),
+            calls: Mutex::new(vec![]),
+        });
+        let (_passes_tx, passes) = tokio::sync::watch::channel(0u64);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let loop_task = tokio::spawn(run(host.clone(), src.clone(), passes, stop, rx));
+
+        // Attempt 1: delayed failure. While awaiting T3, island stays pending and never claims Stopped.
+        tx.send(Job::Control { island: "task-stop".into(), thread: "th-s".into(), action: "stop".into(), request: Some("r1".into()) }).unwrap();
+        src.started.notified().await;
+        let mid = host.root.read("task-stop").unwrap();
+        assert_eq!(mid["jobControl"]["status"], "pending");
+        assert!(mid.get("jobHold").is_none(), "must not claim Stopped while interrupt is in flight: {mid:?}");
+        // Even an interleaved sync_one while hold is persisted must not prematurely claim Stopped.
+        assert!(!sync_one(&host.root, &host.bindings, src.as_ref(), "task-stop").await.unwrap());
+        assert_eq!(host.root.read("task-stop").unwrap()["jobControl"]["status"], "pending");
+
+        // Release Attempt 1 -> fails with error.
+        src.gate.notify_one();
+        until("failed receipt written", || host.root.read("task-stop").is_some_and(|o| o["jobControl"]["status"] == "failed")).await;
+        let failed = host.root.read("task-stop").unwrap();
+        assert_eq!(failed["jobControl"]["request"], "r1");
+        assert!(failed["jobControl"]["error"].as_str().unwrap_or("").contains("T3 connection timed out"));
+        assert!(failed.get("jobHold").is_none(), "failed stop must not show Stopped: {failed:?}");
+        // Subsequent sync_one still keeps the failed receipt instead of falsely marking Stopped.
+        assert!(!sync_one(&host.root, &host.bindings, src.as_ref(), "task-stop").await.unwrap());
+        assert_eq!(host.root.read("task-stop").unwrap()["jobControl"]["status"], "failed");
+
+        // Attempt 2 (retry): delayed success.
+        tx.send(Job::Control { island: "task-stop".into(), thread: "th-s".into(), action: "stop".into(), request: Some("r2".into()) }).unwrap();
+        src.started.notified().await;
+        assert_eq!(host.root.read("task-stop").unwrap()["jobControl"]["status"], "pending");
+        src.gate.notify_one();
+        until("confirmed stopped written", || host.root.read("task-stop").is_some_and(|o| o["jobControl"]["status"] == "confirmed" && o["jobHold"] == "stop")).await;
+        let stopped = host.root.read("task-stop").unwrap();
+        assert_eq!(stopped["jobControl"]["request"], "r2");
+        assert_eq!(stopped["stage"], "Stopped");
+        assert_eq!(*src.calls.lock().unwrap(), vec!["stop".to_string(), "stop".to_string()]);
+
+        stop_tx.send(true).unwrap();
+        let _ = loop_task.await;
+    }
+
+    /// Review of bug note 2026-12-15T14-52-46: a late answer never overwrites a newer click's receipt, a replayed
+    /// pending never hides its own answer, and the real answer of a request still replaces the orphan failure it got.
+    #[test]
+    fn control_receipts_reject_stale_replies_and_keep_terminal_truth() {
+        let mut o = Map::new();
+        assert!(control_receipt(&mut o, "stop", Some("r1"), "pending", None, 10));
+        assert_eq!(o["jobControl"]["at"], 10);
+        assert!(control_receipt(&mut o, "stop", Some("r2"), "pending", None, 20), "a newer click owns the receipt");
+        assert!(!control_receipt(&mut o, "stop", Some("r1"), "failed", Some("late"), 30), "r1's late answer is stale");
+        assert_eq!(o["jobControl"]["request"], "r2");
+        assert_eq!(o["jobControl"]["status"], "pending");
+        assert!(control_receipt(&mut o, "stop", Some("r2"), "confirmed", None, 40));
+        assert_eq!(o["jobControl"]["at"], 20, "taken at, kept through the answer");
+        assert!(!control_receipt(&mut o, "stop", Some("r2"), "pending", None, 50), "a replayed pending changes nothing");
+        assert_eq!(o["jobControl"]["status"], "confirmed");
+
+        let mut p = Map::new();
+        control_receipt(&mut p, "stop", Some("r3"), "pending", None, 1);
+        assert!(control_receipt(&mut p, "stop", Some("r3"), "failed", Some(CONTROL_ORPHANED), 2));
+        assert!(control_receipt(&mut p, "stop", Some("r3"), "confirmed", None, 3), "the real answer is the truth");
+        assert_eq!(p["jobControl"]["status"], "confirmed");
+
+        let mut q = Map::new();
+        assert!(!control_receipt(&mut q, "stop", Some("r4"), "confirmed", None, 1), "no receipt (a resume removed it)");
+        assert!(q.get("jobControl").is_none());
+        // Another action's receipt is not this request's either.
+        let mut r = Map::new();
+        control_receipt(&mut r, "pause", Some("r5"), "pending", None, 1);
+        assert!(!control_receipt(&mut r, "stop", Some("r5"), "failed", Some("x"), 2));
+    }
+
+    /// Review of bug note 2026-12-15T14-52-46: a pending Stop nothing answers (Heimdall restarted, the loop that took
+    /// it was replaced, or it outlived every deadline) fails on the next sync so it can be retried, and the island
+    /// follows its thread again instead of claiming Stopped; a Stop still being answered stays pending.
+    #[tokio::test]
+    async fn orphaned_pending_control_fails_and_a_live_one_stays() {
+        struct HeldLive;
+        #[async_trait::async_trait]
+        impl ThreadSource for HeldLive {
+            // The hold row is written before T3 is asked to interrupt: it is there whatever became of the call.
+            fn held(&self, _: &str) -> Result<Option<(String, u64)>> { Ok(Some(("stop".into(), now_ms()))) }
+            async fn view(&self, _: &str) -> Result<ThreadView> { Ok(view("running", 0, None)) }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { unreachable!() }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let host = super::super::Host::new(Root(d.path().to_path_buf()), None);
+        let pending = |id: &str, thread: &str, req: &str| {
+            host.root.put(id, &obj(json!({"title": "History review", "state": "running", "stage": "Reading", "jobThread": thread,
+                "jobControl": {"action": "stop", "request": req, "status": "pending", "at": 1}}))).unwrap();
+            host.bindings.bind(id, thread);
+        };
+
+        // After a restart nothing in this process took r1.
+        pending("task-restart", "th-r", "r1");
+        assert!(!sync_one(&host.root, &host.bindings, &HeldLive, "task-restart").await.unwrap());
+        let o = host.root.read("task-restart").unwrap();
+        assert_eq!(o["jobControl"]["status"], "failed", "{o:?}");
+        assert_eq!(o["jobControl"]["request"], "r1");
+        assert_eq!(o["jobControl"]["error"], CONTROL_ORPHANED);
+        assert!(o.get("jobHold").is_none(), "an unconfirmed stop never claims Stopped: {o:?}");
+        assert_eq!(o["state"], "running", "it follows its thread again");
+
+        // Still being answered: left alone.
+        pending("task-live", "th-l", "r2");
+        let loop_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe = loop_alive.clone();
+        host.bindings.control_started("task-live", "stop", Some("r2"), Arc::new(move || probe.load(std::sync::atomic::Ordering::SeqCst)));
+        assert!(!sync_one(&host.root, &host.bindings, &HeldLive, "task-live").await.unwrap());
+        assert_eq!(host.root.read("task-live").unwrap()["jobControl"]["status"], "pending");
+        assert!(host.root.read("task-live").unwrap().get("jobHold").is_none());
+        // Only that request is live, and only within its deadline.
+        assert!(!host.bindings.control_live("task-live", Some("other"), now_ms()));
+        let past = now_ms() + CONTROL_QUEUE_GRACE_MS + CONTROL_DEADLINE.as_millis() as u64 + 1;
+        assert!(!host.bindings.control_live("task-live", Some("r2"), past));
+
+        // The loop that took it was replaced: orphaned now.
+        loop_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!sync_one(&host.root, &host.bindings, &HeldLive, "task-live").await.unwrap());
+        assert_eq!(host.root.read("task-live").unwrap()["jobControl"]["status"], "failed");
+        assert!(!host.bindings.control_live("task-live", Some("r2"), now_ms()), "the registry let it go");
+    }
+
+    /// Review of bug note 2026-12-15T14-52-46: a T3 call that never returns fails its receipt at `CONTROL_DEADLINE`
+    /// instead of holding "Stopping…" and the loop; a replay of an answered request is dropped without acting; a fresh
+    /// retry goes through. On tokio's paused clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_control_fails_at_its_deadline_and_a_stale_replay_is_dropped() {
+        struct Hung { calls: Mutex<Vec<String>> }
+        #[async_trait::async_trait]
+        impl ThreadSource for Hung {
+            async fn control(&self, _: &str, action: &str) -> Result<()> {
+                self.calls.lock().unwrap().push(action.to_owned());
+                std::future::pending::<Result<()>>().await
+            }
+            async fn view(&self, _: &str) -> Result<ThreadView> { Ok(view("running", 0, None)) }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { unreachable!() }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let host = Arc::new(super::super::Host::new(Root(d.path().to_path_buf()), None));
+        host.root.put("task-hung", &obj(json!({"title": "History review", "state": "running", "stage": "Reading", "jobThread": "th-h"}))).unwrap();
+        host.bindings.bind("task-hung", "th-h");
+        let src = Arc::new(Hung { calls: Mutex::new(vec![]) });
+        let (_passes_tx, passes) = tokio::sync::watch::channel(0u64);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let loop_task = tokio::spawn(run(host.clone(), src.clone(), passes, stop, rx));
+        let control = |req: &str| Job::Control { island: "task-hung".into(), thread: "th-h".into(), action: "stop".into(), request: Some(req.into()) };
+        let receipt = || host.root.read("task-hung").unwrap()["jobControl"].clone();
+
+        tx.send(control("r1")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(receipt()["status"], "pending");
+        assert!(host.bindings.control_live("task-hung", Some("r1"), now_ms()));
+        tokio::time::sleep(CONTROL_DEADLINE).await;
+        let r = receipt();
+        assert_eq!(r["status"], "failed", "{r:?}");
+        assert!(r["error"].as_str().unwrap_or("").contains("No answer from T3"), "{r:?}");
+        assert!(!host.bindings.control_live("task-hung", Some("r1"), now_ms()));
+
+        // A replay of r1 (a queue copy that outlived its answer) never acts late.
+        tx.send(control("r1")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(src.calls.lock().unwrap().len(), 1, "stale replay dropped");
+        assert_eq!(receipt()["status"], "failed");
+
+        // A fresh retry goes through.
+        tx.send(control("r2")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(src.calls.lock().unwrap().len(), 2);
+        assert_eq!(receipt()["request"], "r2");
+        assert_eq!(receipt()["status"], "pending");
+
+        stop_tx.send(true).unwrap();
+        let _ = loop_task.await;
+    }
+    /// Overlay regression (15 Dec, stop-button README gap): a failed Stop receipt is cleared only by T3's own terminal
+    /// status for the thread. With the pre-written hold row present and T3 still reporting "running", the failure
+    /// stays and the island never claims Stopped; once T3 reports "interrupted" (stopped elsewhere), the stale failure
+    /// goes and the island follows the hold to Stopped.
+    #[tokio::test]
+    async fn a_failed_stop_clears_only_on_t3_terminal_truth_not_on_the_prewritten_hold() {
+        struct Terminal { status: Mutex<String>, held: Mutex<Option<(String, u64)>> }
+        #[async_trait::async_trait]
+        impl ThreadSource for Terminal {
+            fn held(&self, _: &str) -> Result<Option<(String, u64)>> { Ok(self.held.lock().unwrap().clone()) }
+            async fn view(&self, _: &str) -> Result<ThreadView> { Ok(view(&self.status.lock().unwrap().clone(), 0, None)) }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { unreachable!() }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().to_path_buf());
+        let bindings = Bindings::load(None);
+        root.put("task-stop", &obj(json!({"title": "History review", "state": "running", "stage": "Reading", "jobThread": "th-s",
+            "jobControl": {"action": "stop", "request": "r1", "status": "failed", "error": "T3 connection timed out"}}))).unwrap();
+        bindings.bind("task-stop", "th-s");
+        let now = (super::super::tools::now_s() * 1000.0) as u64;
+        let src = Terminal { status: Mutex::new("running".into()), held: Mutex::new(Some(("stop".into(), now))) };
+
+        // The interrupt really failed: T3 still reports the thread working, the pre-written hold is not proof.
+        sync_one(&root, &bindings, &src, "task-stop").await.unwrap();
+        let o = root.read("task-stop").unwrap();
+        assert_eq!(o["jobControl"]["status"], "failed", "{o:?}");
+        assert!(o.get("jobHold").is_none() && o["stage"] != "Stopped", "a failed interrupt must not show Stopped: {o:?}");
+
+        // Stopped elsewhere: T3's own terminal status for the thread clears the stale failure.
+        *src.status.lock().unwrap() = "interrupted".into();
+        sync_one(&root, &bindings, &src, "task-stop").await.unwrap();
+        let o = root.read("task-stop").unwrap();
+        assert!(o.get("jobControl").is_none(), "stale failed receipt must go: {o:?}");
+        assert_eq!((o["jobHold"].as_str(), o["stage"].as_str()), (Some("stop"), Some("Stopped")), "{o:?}");
+    }
+
+    /// Overlay regression: a retry (request r2, pending) that replaces failed request r1 while sync_one awaits T3's
+    /// view is never cleared, and the pass neither applies the hold nor expires the island; the stale pass is skipped.
+    #[tokio::test]
+    async fn a_retry_that_replaces_a_failed_receipt_during_the_t3_read_is_left_alone() {
+        struct Swapping { root: Root, held: Mutex<Option<(String, u64)>> }
+        #[async_trait::async_trait]
+        impl ThreadSource for Swapping {
+            fn held(&self, _: &str) -> Result<Option<(String, u64)>> { Ok(self.held.lock().unwrap().clone()) }
+            async fn view(&self, _: &str) -> Result<ThreadView> {
+                // Retry B lands while A's check waits on T3 (deterministic: inside the awaited read). Its hold is old
+                // enough that following it would expire and remove the island.
+                self.root.patch("task-stop", |o| {
+                    o.insert("jobControl".into(), json!({"action": "stop", "request": "r2", "status": "pending"}));
+                }).unwrap();
+                *self.held.lock().unwrap() = Some(("stop".into(), 0));
+                Ok(view("interrupted", 0, None))
+            }
+            async fn answer(&self, _: &str, _: &Question, _: &[Pick]) -> Result<()> { unreachable!() }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().to_path_buf());
+        let bindings = Bindings::load(None);
+        root.put("task-stop", &obj(json!({"title": "History review", "state": "running", "stage": "Reading", "jobThread": "th-s",
+            "jobControl": {"action": "stop", "request": "r1", "status": "failed", "error": "T3 connection timed out"}}))).unwrap();
+        bindings.bind("task-stop", "th-s");
+        let src = Swapping { root: Root(d.path().to_path_buf()), held: Mutex::new(None) };
+
+        assert!(!sync_one(&root, &bindings, &src, "task-stop").await.unwrap());
+        let o = root.read("task-stop").expect("the island must not expire on a stale pass");
+        assert_eq!((o["jobControl"]["request"].as_str(), o["jobControl"]["status"].as_str()), (Some("r2"), Some("pending")), "{o:?}");
+        assert!(o.get("jobHold").is_none() && o["stage"] != "Stopped", "a pending retry must not show Stopped: {o:?}");
     }
 }

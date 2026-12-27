@@ -1,7 +1,7 @@
 //! Screen and camera samples written once, to one append-only file per epoch, instead of as blobs in
 //! `packs/hot.sqlite`. A blob in a WAL database is written twice (into the WAL, then copied back by the checkpoint);
-//! a sample appended here is written once (bug notes 2026-12-07T23-44-24 and 2026-12-08T00-06-09 item 5).
-//! On by default;
+//! a sample appended here is written once (bug notes 2026-12-07T23-44-24 and 2026-12-08T00-06-09 item 5; Toby,
+//! 8 Dec 13:39: "Video recordings are still written to disk twice ... we don't want unnecessary writes"). On by default;
 //! `HEIMDALL_VIDEO_FILES=0` puts new samples back into the hot pack. Design: `docs/archive/video-files.md`.
 //!
 //! The index stays the authority. A batch of samples is appended and synced first; only then are its
@@ -79,7 +79,12 @@ pub struct Placed {
 
 /// The `pack` of a sample placed in `file`.
 pub fn location(file: &str, placed: &Placed) -> String {
-    format!("{PREFIX}{file}:{}:{}", placed.offset, placed.len)
+    location_raw(file, placed.offset, placed.len)
+}
+
+/// The `pack` of a sample placed in `file` at `(offset, len)` without requiring a re-computed hash.
+pub fn location_raw(file: &str, offset: u64, len: u64) -> String {
+    format!("{PREFIX}{file}:{offset}:{len}")
 }
 
 /// Whether a `pack` names a file location rather than a pack database.
@@ -142,22 +147,46 @@ impl Appender {
     /// Appends one batch and syncs it, before the caller commits the rows naming it: a barrier sync, so these bytes are
     /// on the disk before any later write (the index's WAL) is. Until the commit the bytes are an uncommitted tail.
     pub fn append(&mut self, samples: &[&[u8]]) -> Result<Vec<Placed>> {
-        let mut placed = Vec::with_capacity(samples.len());
-        let mut buf = Vec::with_capacity(samples.iter().map(|s| s.len()).sum());
+        let spans = self.append_raw(samples)?;
+        Ok(spans
+            .into_iter()
+            .zip(samples)
+            .map(|((offset, len), s)| {
+                crate::video::count_sample_hash();
+                Placed { offset, len, sha256: crate::hash(s) }
+            })
+            .collect())
+    }
+
+    /// Appends one batch without recomputing SHA-256 over bytes the caller already hashed (`video::Writer::append_screen`).
+    pub fn append_raw(&mut self, samples: &[&[u8]]) -> Result<Vec<(u64, u64)>> {
+        if samples.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut spans = Vec::with_capacity(samples.len());
         let mut offset = self.end;
         for s in samples {
-            placed.push(Placed { offset, len: s.len() as u64, sha256: crate::hash(s) });
-            buf.extend_from_slice(s);
-            offset += s.len() as u64;
+            let len = s.len() as u64;
+            spans.push((offset, len));
+            offset += len;
         }
-        if let Err(e) = self.file.write_all_at(&buf, self.end) {
+        let write_result = if samples.len() == 1 {
+            self.file.write_all_at(samples[0], self.end)
+        } else {
+            let mut buf = Vec::with_capacity((offset - self.end) as usize);
+            for s in samples {
+                buf.extend_from_slice(s);
+            }
+            self.file.write_all_at(&buf, self.end)
+        };
+        if let Err(e) = write_result {
             // A short write leaves a tail no row will name; the next batch starts after it, never over it.
             self.end = self.file.metadata().map_or(offset, |m| m.len().max(self.end));
             return Err(e.into());
         }
         barrier_sync(&self.file)?;
         self.end = offset;
-        Ok(placed)
+        Ok(spans)
     }
 
     pub fn end(&self) -> u64 {
@@ -199,15 +228,40 @@ fn read_header(file: &File) -> Result<Origin> {
 /// The bytes of one sample at a file location, checked against its hash; `None` when the file is gone.
 pub fn read(root: &Path, pack: &str, sha256: &str) -> Result<Option<Vec<u8>>> {
     let (file, offset, len) = parse(pack)?;
+    crate::video::count_hvs_file_open();
     let f = match File::open(path(root, &file)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    read_from(&f, pack, offset, len, sha256).map(Some)
+}
+
+/// Like `read`, reusing an already-opened `.hvs` file handle across multiple samples of the same epoch (`files`).
+pub fn read_cached(
+    files: &mut std::collections::BTreeMap<String, File>,
+    root: &Path,
+    pack: &str,
+    sha256: &str,
+) -> Result<Option<Vec<u8>>> {
+    let (file, offset, len) = parse(pack)?;
+    if !files.contains_key(&file) {
+        crate::video::count_hvs_file_open();
+        let f = match File::open(path(root, &file)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        files.insert(file.clone(), f);
+    }
+    read_from(&files[&file], pack, offset, len, sha256).map(Some)
+}
+
+fn read_from(f: &File, pack: &str, offset: u64, len: u64, sha256: &str) -> Result<Vec<u8>> {
     let mut data = vec![0u8; len as usize];
     f.read_exact_at(&mut data, offset).with_context(|| format!("archive blob {pack}/v/{sha256} missing"))?;
     ensure!(crate::hash(&data) == sha256, "archive blob {pack}/v/{sha256} checksum mismatch");
-    Ok(Some(data))
+    Ok(data)
 }
 
 /// The length a file location records, when its file is still there (0 when gone).

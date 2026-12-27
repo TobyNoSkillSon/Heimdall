@@ -23,6 +23,8 @@ extern "C" {
     fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
     fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bpc: usize, bpr: usize, space: Ref, info: u32) -> Ref;
     fn CGBitmapContextCreateImage(c: Ref) -> Ref;
+    fn CGBitmapContextGetData(c: Ref) -> *mut c_void;
+    fn CGBitmapContextGetBytesPerRow(c: Ref) -> usize;
     fn CGContextScaleCTM(c: Ref, sx: f64, sy: f64);
     fn CGContextTranslateCTM(c: Ref, tx: f64, ty: f64);
     fn CGContextSaveGState(c: Ref);
@@ -153,6 +155,18 @@ impl Bitmap {
     pub fn cg(&self) -> &CGContext {
         // SAFETY: the pointer is a live CGContext for as long as `self`.
         unsafe { &*(self.ctx.raw() as *const CGContext) }
+    }
+    /// Its pixels as RGBA rows and the bytes from one row to the next (`viewer_paint::painted`).
+    pub fn pixels(&self) -> Option<(&[u8], usize)> {
+        // SAFETY: a context made by `new` owns its buffer of `stride * h` bytes for as long as `self`.
+        unsafe {
+            let data = CGBitmapContextGetData(self.raw());
+            let stride = CGBitmapContextGetBytesPerRow(self.raw());
+            if data.is_null() || stride < self.w * 4 {
+                return None;
+            }
+            Some((std::slice::from_raw_parts(data as *const u8, stride * self.h), stride))
+        }
     }
     pub fn image(&self) -> Option<Image> {
         // SAFETY: a live context; the image is owned.
@@ -456,11 +470,23 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A fresh private (0700) folder under the system temp dir, made exclusively so an existing path is never
+    /// reused or deleted. Works on a guest where the build host's `CARGO_MANIFEST_DIR` is not writable.
     fn lab_dir(name: &str) -> std::path::PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/night/islands-lab").join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let d = base.join(format!("islands-lab-{name}-{}-{nanos:x}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+            match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                Ok(()) => return d,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("lab dir {}: {e}", d.display()),
+            }
+        }
+        panic!("no free lab dir name under {}", base.display());
     }
 
     fn sample_png(dir: &Path) -> std::path::PathBuf {

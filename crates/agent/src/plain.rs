@@ -111,7 +111,7 @@ where
         .unwrap_or_else(|_| utc.to_owned())
 }
 
-/// `time_in` this Mac's time zone (what the user and the transcript use).
+/// `time_in` this Mac's time zone (what Toby and the transcript use).
 pub fn local_time(utc: &str) -> String {
     time_in(utc, &chrono::Local)
 }
@@ -127,7 +127,7 @@ where
 }
 
 /// `timeline_search` as lines ("this needs to be a lot more token efficient"): one line per
-/// distinct moment, `26 Oct 00:55 · Mic · the user · 0.82 · [h3] By the way… (+412 chars)`. The handle goes back as
+/// distinct moment, `26 Oct 00:55 · Mic · Toby · 0.82 · [h3] By the way… (+412 chars)`. The handle goes back as
 /// `id`; `output: "full"` adds the whole text, the full id, merged and related ids under the line. A detail page
 /// (`id`) is the line's head and the text. The continuation is one line.
 pub fn timeline<Tz: TimeZone>(v: &Value, zone: &Tz) -> String
@@ -275,23 +275,23 @@ mod tests {
     #[test]
     fn timeline_golden_lines_full_detail_and_empty() {
         let lines = json!({"search_mode":"semantic","hits":[
-            {"h":"h3","start":"2026-10-25T23:55:13Z","end":"2026-10-25T23:55:40Z","label":"Mic · User","similarity":0.8213,"text":"By the way, the Iron Man 2 centre channel… catch all the Jarvis lines…","more":412},
+            {"h":"h3","start":"2026-10-25T23:55:13Z","end":"2026-10-25T23:55:40Z","label":"Mic · Toby","similarity":0.8213,"text":"By the way, the Iron Man 2 centre channel… catch all the Jarvis lines…","more":412},
             {"h":"h4","start":"2026-10-14T18:21:49Z","label":"Discord · Mohawk","similarity":0.8,"text":"Jarvis from The Iron Man."},
             {"h":"h5","start":"2026-10-26T00:15:00Z","label":"Screen · Ego Lite","similarity":0.78}
         ],"next_cursor":"c7"});
         assert_eq!(timeline(&lines, &cet()),
-            "26 Oct 01:55 · Mic · User · 0.82 · [h3] By the way, the Iron Man 2 centre channel… catch all the Jarvis lines… (+412 chars)\n14 Oct 20:21 · Discord · Mohawk · 0.80 · [h4] Jarvis from The Iron Man.\n26 Oct 02:15 · Screen · Ego Lite · 0.78 · [h5]\nMore: cursor c7");
-        let full = json!({"search_mode":"literal","hits":[{"h":"h3","id":"56:text:turn:s:241","start":"2026-10-25T23:55:13Z","label":"Mic · User","text":"one\ntwo","more":10,"merged":["56:speech_audio:turn:s:241"],"related_ids":["frame-9"]}],"next_cursor":null});
-        assert_eq!(timeline(&full, &cet()), "26 Oct 01:55 · Mic · User · [h3] 56:text:turn:s:241\n  one\n  two\n  …(+10 chars)\n  merged: 56:speech_audio:turn:s:241\n  related: frame-9");
-        let detail = json!({"search_mode":"detail","hits":[{"h":"h3","id":"x","start":"2026-10-19T10:00:00Z","label":"Mic · User","text":"rest","text_offset_bytes":3000}],"next_cursor":null});
-        assert_eq!(timeline(&detail, &cet()), "19 Oct 12:00 · Mic · User · [h3]\n…rest");
+            "26 Oct 01:55 · Mic · Toby · 0.82 · [h3] By the way, the Iron Man 2 centre channel… catch all the Jarvis lines… (+412 chars)\n14 Oct 20:21 · Discord · Mohawk · 0.80 · [h4] Jarvis from The Iron Man.\n26 Oct 02:15 · Screen · Ego Lite · 0.78 · [h5]\nMore: cursor c7");
+        let full = json!({"search_mode":"literal","hits":[{"h":"h3","id":"56:text:turn:s:241","start":"2026-10-25T23:55:13Z","label":"Mic · Toby","text":"one\ntwo","more":10,"merged":["56:speech_audio:turn:s:241"],"related_ids":["frame-9"]}],"next_cursor":null});
+        assert_eq!(timeline(&full, &cet()), "26 Oct 01:55 · Mic · Toby · [h3] 56:text:turn:s:241\n  one\n  two\n  …(+10 chars)\n  merged: 56:speech_audio:turn:s:241\n  related: frame-9");
+        let detail = json!({"search_mode":"detail","hits":[{"h":"h3","id":"x","start":"2026-10-19T10:00:00Z","label":"Mic · Toby","text":"rest","text_offset_bytes":3000}],"next_cursor":null});
+        assert_eq!(timeline(&detail, &cet()), "19 Oct 12:00 · Mic · Toby · [h3]\n…rest");
         assert_eq!(timeline(&json!({"search_mode":"literal","hits":[],"next_cursor":null}), &cet()), "No hits.");
         let paused = json!({"search_mode":"literal_fallback","notice":"Meaning search is paused.","hits":[],"next_cursor":null});
         assert_eq!(timeline(&paused, &cet()), "Meaning search is paused.\nNo hits.", "the notice comes first");
         let images = json!({"search_mode":"literal","hits":[],"images":[{"archive_id":"ab12","arrived":"2026-11-12T11:56:32Z","origin":"sent","caption":"Two monitors on a desk.","text":"MSI"},{"archive_id":"cd34","arrived":"2026-11-13T11:00:00Z","origin":"sent","text":"iiyama ProLite"}],"next_cursor":null});
         assert_eq!(timeline(&images, &cet()), "12 Nov 13:56 · Image · from sent · [archive_id ab12] Two monitors on a desk. · text: MSI\n13 Nov 13:00 · Image · from sent · [archive_id cd34] · text: iiyama ProLite", "image hits alone: no \"No hits.\"");
-        let pending = json!({"search_mode":"semantic","hits":[{"h":"h1","start":"2026-10-19T10:00:00Z","label":"Mic · User","text":"just said","pending_embedding":true}],"next_cursor":null});
-        assert_eq!(timeline(&pending, &cet()), "19 Oct 12:00 · Mic · User · recent, literal match (not yet searchable by meaning) · [h1] just said");
+        let pending = json!({"search_mode":"semantic","hits":[{"h":"h1","start":"2026-10-19T10:00:00Z","label":"Mic · Toby","text":"just said","pending_embedding":true}],"next_cursor":null});
+        assert_eq!(timeline(&pending, &cet()), "19 Oct 12:00 · Mic · Toby · recent, literal match (not yet searchable by meaning) · [h1] just said");
     }
     #[test]
     fn frame_and_result_blocks_golden() {

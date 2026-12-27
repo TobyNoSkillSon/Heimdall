@@ -149,7 +149,7 @@
         assert_eq!(rows[2].pi_definition().unwrap()["baseUrl"], "https://opencode.ai/inference/go/openai/v1");
         assert!(rows[3].pi_definition().is_err());
     }
-    /// The user's account listing on 27 Oct (trimmed; measured) and Pi 1.2.0's own entries for Sol and Luna.
+    /// Toby's account listing on 27 Oct (trimmed; measured) and Pi 1.2.0's own entries for Sol and Luna.
     fn chatgpt_rows() -> Vec<ApiModel> {
         let body: Value = serde_json::from_str(include_str!("chatgpt-listing-2026-10-27.json")).unwrap();
         let pi: Value = serde_json::from_str(include_str!("pi-1.2.0-openai-gpt6.json")).unwrap();
@@ -190,12 +190,12 @@
         assert_eq!((rows[0].context, rows[1].context), (500_000, 300_000));
     }
     /// F2: rows are captured when added, so the Terra placeholder already in settings.json is repaired on load from its
-    /// sibling, and every added row takes the listing's newer figures without shrinking the user's budget.
+    /// sibling, and every added row takes the listing's newer figures without shrinking Toby's budget.
     #[test]
     fn a_stored_terra_placeholder_is_repaired_and_rows_refresh_without_shrinking_the_budget() {
         let p = provider(CHATGPT).unwrap();
         let rows = chatgpt_rows();
-        // The user's settings.json, 27 Oct: Sol at 272K (max then), Terra the placeholder, both on high.
+        // Toby's settings.json, 27 Oct: Sol at 272K (max then), Terra the placeholder, both on high.
         let sol = ApiModel { context: 272_000, context_budget: Some(272_000), thinking: Some("high".into()), efforts: vec![], ..rows[0].clone() };
         let terra = ApiModel { provider: p.id.into(), id: "gpt-6.1-terra".into(), name: "GPT-6.1 Terra".into(), api: Api::OpenaiResponses, context: 128_000, max_output: 0,
             images: false, reasoning: true, cost: None, context_budget: None, thinking: Some("high".into()), base_url: None, efforts: vec![] };
@@ -205,7 +205,7 @@
         assert_eq!((stored[2].context, stored[2].max_output, stored[2].images, stored[2].thinking.as_deref()), (272_000, 128_000, true, Some("high")));
         assert!(stored[2].context_steps().len() > 1, "Terra's slider moves");
         assert!(!repair_placeholders(&mut stored), "once");
-        // The listing refresh: 500K for both. A refresh never changes the user's budget: 272K stays, as its own stop
+        // The listing refresh: 500K for both. A refresh never changes Toby's budget: 272K stays, as its own stop
         // between 252K and 376K, and the slider reaches 500K for him to choose.
         let sol_now = stored[1].refreshed(&rows[0]);
         assert_eq!((sol_now.context, sol_now.budget(), sol_now.thinking.as_deref(), sol_now.name.as_str()), (500_000, 272_000, Some("high"), sol.name.as_str()));
@@ -223,8 +223,8 @@
         assert_eq!(sol_now.refreshed(&terra).context, 500_000);
         assert_eq!(sol_now.refreshed(&ApiModel { max_output: 0, cost: None, efforts: vec![], ..rows[0].clone() }), sol_now);
     }
-    /// Bug note 2026-10-28T19-41-00 ("by default we should set all the models and all the providers to
-    /// the maximum level, so we always have as many tokens as possible"): every model the user has not set runs its whole
+    /// Bug note 2026-10-28T19-41-00 (Toby, 28 Oct 19:45: "by default we should set all the models and all the providers to
+    /// the maximum level, so we always have as many tokens as possible"): every model Toby has not set runs its whole
     /// window, the one a start switches to included; the budget he set himself stays his. Before: Opus, Sonnet and Haiku
     /// (1M) ran 501,714, the slider stop nearest 500K.
     #[test]
@@ -238,7 +238,7 @@
         // 28 Oct 17:27: the 334,007-token history switched to an untouched Opus fits its budget; nothing to carry or cut.
         let l = ApiModel::anthropic(OPUS).unwrap().limits().carrying(Some(334_007));
         assert_eq!((l.context, l.carry, l.threshold(), l.compact_at()), (1_000_000, 0, 900_000, 850_000));
-        // The user's own slider choice (his Opus at 252,571, his Luna at 128K) is kept exactly.
+        // Toby's own slider choice (his Opus at 252,571, his Luna at 128K) is kept exactly.
         let mut opus = ApiModel::anthropic(OPUS).unwrap();
         opus.context_budget = Some(252_571);
         assert_eq!(opus.budget(), 252_571);
@@ -384,7 +384,7 @@
         assert_eq!(rows.iter().map(|m| (m.id.as_str(), m.unsupported().is_none())).collect::<Vec<_>>(), [("claude-haiku-5-5", true), ("omen-alpha", false)]);
         task.abort();
     }
-    /// The user's key (18 Oct) belongs to no single workspace: Anthropic answers 400 "This API key is not scoped to a
+    /// Toby's key (18 Oct) belongs to no single workspace: Anthropic answers 400 "This API key is not scoped to a
     /// workspace, so this request must include the anthropic-workspace-id header". The fake reproduces that and the
     /// organisation's workspace list; the check picks the Default workspace (Research is active too, Old is
     /// archived), repeats the request naming it, and reports the id to keep. A saved workspace the key can no longer
@@ -408,8 +408,8 @@
                         (Some("sk-ant-usr-lab"), Some("wrkspc_default")) => Ok(models),
                         (Some("sk-ant-usr-lab"), Some(_)) => Err((axum::http::StatusCode::FORBIDDEN, r#"{"type":"error","error":{"type":"permission_error","message":"This API key cannot use workspace wrkspc_gone"}}"#.to_string())),
                         (Some("sk-ant-usr-lab"), None) => Err((axum::http::StatusCode::BAD_REQUEST, unscoped.to_string())),
-                        (Some("sk-ant-api03-fake-scoped"), None) => Ok(models),
-                        (Some("sk-ant-api03-fake-org-limit"), _) => Err((axum::http::StatusCode::BAD_REQUEST, r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your organization has been disabled."}}"#.to_string())),
+                        (Some("sk-ant-api03-test-scoped"), None) => Ok(models),
+                        (Some("sk-ant-api03-test-org-limit"), _) => Err((axum::http::StatusCode::BAD_REQUEST, r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your organization has been disabled."}}"#.to_string())),
                         _ => Err((axum::http::StatusCode::UNAUTHORIZED, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.to_string())),
                     }
                 }
@@ -441,9 +441,9 @@
         // A saved workspace the key can no longer use is replaced.
         assert_eq!(check_key(p, "sk-ant-usr-lab", Some("wrkspc_gone"), Some(&url)).await, default);
         seen.lock().unwrap().clear();
-        assert_eq!(check_key(p, "sk-ant-api03-fake-scoped", None, Some(&url)).await, KeyCheck::Valid { workspace: None });
+        assert_eq!(check_key(p, "sk-ant-api03-test-scoped", None, Some(&url)).await, KeyCheck::Valid { workspace: None });
         assert_eq!(*seen.lock().unwrap(), [("models".to_string(), None)], "a scoped key sends no workspace header");
-        assert_eq!(check_key(p, "sk-ant-api03-fake-org-limit", None, Some(&url)).await, KeyCheck::Refused("Anthropic: Your organization has been disabled.".into()));
+        assert_eq!(check_key(p, "sk-ant-api03-test-org-limit", None, Some(&url)).await, KeyCheck::Refused("Anthropic: Your organization has been disabled.".into()));
         assert_eq!(check_key(p, "sk-ant-bad", None, Some(&url)).await, KeyCheck::Rejected);
         // The model list (the picker) names the workspace too.
         assert!(live_models(p, Some("sk-ant-usr-lab"), Some("wrkspc_default"), Some(&url)).await.is_ok());

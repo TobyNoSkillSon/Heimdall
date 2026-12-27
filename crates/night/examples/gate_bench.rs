@@ -1,5 +1,5 @@
 //! CPU per gate poll, before (a direct power and idle read on every call) and after (power on notification, idle
-//! cached 250 ms).. `cargo run --release -p heimdall-night --example gate_bench`
+//! cached 250 ms). Toby, 8 Dec 15:47. `cargo run --release -p heimdall-night --example gate_bench`
 use std::time::{Duration, Instant};
 fn cpu() -> Duration {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };

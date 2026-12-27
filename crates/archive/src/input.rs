@@ -20,6 +20,7 @@ pub(crate) fn schema() -> &'static str {
     "
 CREATE TABLE IF NOT EXISTS input_events(id INTEGER PRIMARY KEY, session INTEGER, host_ns INTEGER NOT NULL, wall_ns INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('pointer','click','scroll','window')), data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS input_events_wall ON input_events(wall_ns);
+CREATE INDEX IF NOT EXISTS input_events_kind_wall ON input_events(kind,wall_ns,id);
 "
 }
 
@@ -101,10 +102,24 @@ fn forgotten_screen_ranges(db: &Connection, records: &[Record]) -> Result<Vec<(u
     let (Some(lo), Some(hi)) = (records.iter().map(|r| r.wall_ns).min(), records.iter().map(|r| r.wall_ns).max()) else { return Ok(vec![]) };
     forgotten_screen_ranges_between(db, lo, hi)
 }
+/// Whether the index currently holds any `screen` forget range at all (checked once per video batch).
+pub(crate) fn has_forgotten_screen_ranges(db: &Connection) -> Result<bool> {
+    let table: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='forgotten_ranges')")?
+        .query_row([], |r| r.get(0))?;
+    if !table {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM forgotten_ranges WHERE kinds LIKE '%\"screen\"%')")?
+        .query_row([], |r| r.get(0))?)
+}
 /// The `screen` forgets' ranges `[from, to)` that overlap the wall span `[lo, hi]` (none without a forget table). The
 /// gaze track drops its rows in flight by them too (`gaze.rs`).
 pub(crate) fn forgotten_screen_ranges_between(db: &Connection, lo: u64, hi: u64) -> Result<Vec<(u64, u64)>> {
-    let table: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='forgotten_ranges')", [], |r| r.get(0))?;
+    let table: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='forgotten_ranges')")?
+        .query_row([], |r| r.get(0))?;
     if !table {
         return Ok(vec![]);
     }
@@ -113,19 +128,57 @@ pub(crate) fn forgotten_screen_ranges_between(db: &Connection, lo: u64, hi: u64)
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+#[cfg(test)]
+thread_local! {
+    static RANGE_ROWS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Records whose wall time is in `[from, to)`, oldest first. `kinds` empty: every kind.
 pub fn range(db: &Connection, from_wall_ns: u64, to_wall_ns: u64, kinds: &[&str]) -> Result<Vec<Record>> {
-    let mut stmt = db.prepare_cached("SELECT host_ns,wall_ns,kind,data FROM input_events WHERE wall_ns>=?1 AND wall_ns<?2 ORDER BY wall_ns,id")?;
-    let rows = stmt.query_map(params![from_wall_ns as i64, to_wall_ns as i64], |r| {
-        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-    })?;
+    let from = from_wall_ns as i64;
+    let to = to_wall_ns as i64;
     let mut out = vec![];
-    for row in rows {
-        let (host_ns, wall_ns, kind, data) = row?;
-        if !kinds.is_empty() && !kinds.contains(&kind.as_str()) {
-            continue;
+    if kinds.is_empty() {
+        let mut stmt = db.prepare_cached("SELECT host_ns,wall_ns,data FROM input_events WHERE wall_ns>=?1 AND wall_ns<?2 ORDER BY wall_ns,id")?;
+        let mut rows = stmt.query(params![from, to])?;
+        while let Some(r) = rows.next()? {
+            #[cfg(test)]
+            RANGE_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+            let host_ns = r.get::<_, i64>(0)? as u64;
+            let wall_ns = r.get::<_, i64>(1)? as u64;
+            let data: String = r.get(2)?;
+            out.push(Record { host_ns, wall_ns, event: serde_json::from_str(&data)? });
         }
-        out.push(Record { host_ns, wall_ns, event: serde_json::from_str(&data)? });
+    } else if kinds.len() == 1 {
+        let mut stmt = db.prepare_cached("SELECT host_ns,wall_ns,data FROM input_events WHERE kind=?3 AND wall_ns>=?1 AND wall_ns<?2 ORDER BY wall_ns,id")?;
+        let mut rows = stmt.query(params![from, to, kinds[0]])?;
+        while let Some(r) = rows.next()? {
+            #[cfg(test)]
+            RANGE_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+            let host_ns = r.get::<_, i64>(0)? as u64;
+            let wall_ns = r.get::<_, i64>(1)? as u64;
+            let data: String = r.get(2)?;
+            out.push(Record { host_ns, wall_ns, event: serde_json::from_str(&data)? });
+        }
+    } else {
+        let placeholders = vec!["?"; kinds.len()].join(",");
+        let sql = format!("SELECT host_ns,wall_ns,data FROM input_events WHERE wall_ns>=?1 AND wall_ns<?2 AND kind IN ({placeholders}) ORDER BY wall_ns,id");
+        let mut stmt = db.prepare(&sql)?;
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + kinds.len());
+        args.push(from.into());
+        args.push(to.into());
+        for &k in kinds {
+            args.push(k.to_owned().into());
+        }
+        let mut rows = stmt.query(rusqlite::params_from_iter(args.iter()))?;
+        while let Some(r) = rows.next()? {
+            #[cfg(test)]
+            RANGE_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+            let host_ns = r.get::<_, i64>(0)? as u64;
+            let wall_ns = r.get::<_, i64>(1)? as u64;
+            let data: String = r.get(2)?;
+            out.push(Record { host_ns, wall_ns, event: serde_json::from_str(&data)? });
+        }
     }
     Ok(out)
 }
@@ -216,5 +269,64 @@ mod tests {
         assert!(bytes > 0);
         assert!(range(&db, 1_020, 1_050, &[]).unwrap().is_empty());
         assert_eq!(range(&db, 0, u64::MAX >> 1, &[]).unwrap().len(), 7, "the rest stays");
+    }
+
+    #[test]
+    fn kind_filtered_range_uses_index_and_skips_pointer_flood_with_exact_parity() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(schema()).unwrap();
+        let mut records = Vec::with_capacity(1010);
+        for i in 0..1000u64 {
+            records.push(Record {
+                host_ns: i * 10,
+                wall_ns: 1_000 + i * 10,
+                event: Event::Pointer { x: i as f64, y: 1.0, display: Some(1), drag: false },
+            });
+            if i % 100 == 0 {
+                records.push(Record {
+                    host_ns: i * 10 + 1,
+                    wall_ns: 1_000 + i * 10 + 1,
+                    event: Event::Window {
+                        window: Window {
+                            app: Some("com.apple.Safari".into()),
+                            window_id: Some(i as u32),
+                            title: format!("Tab {i}"),
+                            frame: Some([0., 0., 1200., 800.]),
+                        },
+                    },
+                });
+            }
+        }
+        insert(&db, Some(1), &records).unwrap();
+        // Verify SQLite uses the (kind, wall_ns, id) index directly with no temp sort.
+        let plan: Vec<String> = {
+            let mut stmt = db
+                .prepare("EXPLAIN QUERY PLAN SELECT host_ns,wall_ns,data FROM input_events WHERE kind=?3 AND wall_ns>=?1 AND wall_ns<?2 ORDER BY wall_ns,id")
+                .unwrap();
+            let rows = stmt
+                .query_map(params![1_000i64, 20_000i64, "window"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        assert!(plan.iter().any(|l| l.contains("input_events_kind_wall")), "{plan:?}");
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+
+        // Baseline: full-range scan filtering in Rust visits all 1,010 rows.
+        RANGE_ROWS_SCANNED.with(|c| c.set(0));
+        let baseline: Vec<Record> = range(&db, 1_000, 20_000, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.event.kind() == "window")
+            .collect();
+        let baseline_rows = RANGE_ROWS_SCANNED.with(|c| c.replace(0));
+
+        // Optimized: SQL kind filter visits only the 10 window rows (101x reduction) with exact parity.
+        let optimized = range(&db, 1_000, 20_000, &["window"]).unwrap();
+        let optimized_rows = RANGE_ROWS_SCANNED.with(|c| c.replace(0));
+        assert_eq!(baseline_rows, 1010);
+        assert_eq!(optimized_rows, 10, "101x fewer rows stepped/allocated");
+        assert_eq!(optimized, baseline, "exact record and ordering parity");
     }
 }

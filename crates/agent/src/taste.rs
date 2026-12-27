@@ -5,7 +5,7 @@
 //!
 //! One append-only JSON-lines file, `<data>/taste/ledger.jsonl`, one judgement per line (`Entry`). Writers:
 //! - the agent's `taste_note`, the moment it hears a verdict (`by: agent`);
-//! - `Heimdall --taste add`, which a review task runs after reading `Heimdall --taste review` (the user, 03:31: no
+//! - `Heimdall --taste add`, which a review task runs after reading `Heimdall --taste review` (Toby, 03:31: no
 //!   background pass; "from time to time, weekly, I can tell you to go through the last week and check if you missed
 //!   something"), `by: review`; the one-off offline seed wrote `by: seed`.
 //! Readers: the agent's `taste_search`, `Heimdall --taste search`, and any worker that reads the file.
@@ -439,12 +439,8 @@ pub fn transcript(db: &Path, from_ms: i64, to_ms: i64) -> Result<Vec<Line>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// What the review task is told on page 1: what to look for and how to add it.
-/// The taste ledger is personal-only: the public edition carries no review guide.
-#[cfg(not(feature = "public"))]
+/// What the review task is told on page 1: what to look for and how to add it. General text: it names no one.
 pub const REVIEW_GUIDE: &str = include_str!("../prompt/taste-review.md");
-#[cfg(feature = "public")]
-pub const REVIEW_GUIDE: &str = "";
 
 /// `--taste review`: page `page` (1-based) of the guide, the entries already in the range and the transcript.
 pub fn review(data: &Path, exe: &str, from_ms: i64, to_ms: i64, page: usize) -> Result<String> {
@@ -877,9 +873,9 @@ mod tests {
         let t0 = parse_time("2026-10-23 21:00").unwrap();
         for (i, (src, who, text)) in [
             ("process:1:2:3", "Heimdall", "Here is the new icon."),
-            ("mic:Shure:1", "User", "That icon is really terrible."),
-            ("discord:9", "Morgan", "lol it is"),
-            ("mic:Shure:1", "User", "Make it again, simpler."),
+            ("mic:Shure:1", "Toby", "That icon is really terrible."),
+            ("discord:9", "Foster", "lol it is"),
+            ("mic:Shure:1", "Toby", "Make it again, simpler."),
         ]
         .into_iter()
         .enumerate()
@@ -888,7 +884,6 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
     #[test]
     fn a_review_lists_the_users_and_heimdalls_lines_and_what_is_known() {
         let d = tempfile::tempdir().unwrap();
@@ -915,8 +910,8 @@ mod tests {
         assert!(page.contains("[page 1 of 2; next: the same command with --page 2]"));
         let page = review(&data, "H", parse_time("2026-10-23").unwrap(), parse_time("2026-10-24").unwrap(), 2).unwrap();
         assert!(page.starts_with("## session-7-ab (Fri 23 Oct 2026)\n"), "{page}");
-        assert!(page.contains("21:00:00 Heimdall :1 Here is the new icon.") && page.contains("21:00:01 User :2 That icon is really terrible."));
-        assert!(!page.contains("Morgan"), "other people's lines are left out");
+        assert!(page.contains("21:00:00 Heimdall :1 Here is the new icon.") && page.contains("21:00:01 Toby :2 That icon is really terrible."));
+        assert!(!page.contains("Foster"), "other people's lines are left out");
         assert!(page.contains("[page 2 of 2; end of the transcript]"));
         // The day before: nothing known, no lines.
         let empty = review(&data, "H", parse_time("2026-10-22").unwrap(), parse_time("2026-10-23").unwrap(), 1).unwrap();
@@ -929,7 +924,7 @@ mod tests {
     fn the_prompt_names_this_profiles_ledger_and_review_command() {
         let text = fill_prompt("read `HEIMDALL_TASTE_LEDGER`; run `HEIMDALL_TASTE_REVIEW --from 2026-10-17`; `HEIMDALL_TASTE_SEARCH icon`", Path::new("/tmp/lab data"), Path::new("/Apps/Heimdall.app/Contents/MacOS/Heimdall"));
         assert_eq!(text, "read `/tmp/lab data/taste/ledger.jsonl`; run `'/Apps/Heimdall.app/Contents/MacOS/Heimdall' --taste --data-dir '/tmp/lab data' review --from 2026-10-17`; `'/Apps/Heimdall.app/Contents/MacOS/Heimdall' --taste --data-dir '/tmp/lab data' search icon`");
-        assert_eq!(command_prefix(Path::new("/A/User's/Heimdall"), Path::new("/d")), "'/A/User'\\''s/Heimdall' --taste --data-dir '/d'");
+        assert_eq!(command_prefix(Path::new("/A/Toby's/Heimdall"), Path::new("/d")), "'/A/Toby'\\''s/Heimdall' --taste --data-dir '/d'");
         assert_eq!(command_prefix(Path::new("/A/Heimdall"), &heimdall_home::data_dir()), "'/A/Heimdall' --taste");
     }
 
@@ -943,7 +938,7 @@ mod tests {
         c.execute_batch("BEGIN").unwrap();
         for i in 0..2000 {
             // A revised line keeps its parent's id before a suffix (`:159:speech:1`).
-            c.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES(2,?1,?2,'mic:x','User',?3)", params![format!("session-8-cd:{i}:speech:1"), t0 + i * 1000, "word ".repeat(20)]).unwrap();
+            c.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES(2,?1,?2,'mic:x','Toby',?3)", params![format!("session-8-cd:{i}:speech:1"), t0 + i * 1000, "word ".repeat(20)]).unwrap();
         }
         c.execute_batch("COMMIT").unwrap();
         let from = parse_time("2026-10-23").unwrap();
@@ -958,7 +953,7 @@ mod tests {
             assert!(text.starts_with("## session-"), "page {page} starts with its session: {}", &text[..80]);
             assert!(text.len() <= PAGE_CHARS + 200, "page {page}: {}", text.len());
             assert!(!text.contains(")\n\n## ") && !text.contains(")\n\n["), "page {page}: no header without lines under it");
-            rows += text.lines().filter(|l| l.contains(" User :")).count();
+            rows += text.lines().filter(|l| l.contains(" Toby :")).count();
             if page > 2 {
                 assert!(text.starts_with("## session-8-cd (Fri 23 Oct 2026, continued)\n"));
                 assert!(text.contains(":speech:1 word"), "the line number keeps its suffix");

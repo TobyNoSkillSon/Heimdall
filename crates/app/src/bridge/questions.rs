@@ -3,7 +3,7 @@
 //! should just be overwritten by the voice". Only speech that is for Heimdall counts: fillers, asides to other people,
 //! TV and call audio neither wake the agent past the decider nor close or override a card.
 //!
-//! Which spoken lines count: the user's utterances the decider (d1) sent to Heimdall, or his name or "send it" did
+//! Which spoken lines count: Toby's utterances the decider (d1) sent to Heimdall, or his name or "send it" did
 //! (`Tools::spoke_to_heimdall`). d1 stays in the loop while a card is up; it sees the question as Heimdall's last turn
 //! (`Tools::question_asked`). For an `ANSWER_WINDOW_NS` after the card appears his speech is sent at a lower d1 score
 //! (`OPEN_CARD_SEND`, `card_verdict`): 19 Oct 18:45:00 "Yes, but let's keep it as a separate project", his answer to the
@@ -33,7 +33,7 @@ pub(crate) struct OpenCard {
     /// A guarded confirmation: only a click answers it.
     pub click_only: bool,
 }
-/// The user's click that answered a card.
+/// Toby's click that answered a card.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CardClick {
     pub id: String,
@@ -43,7 +43,7 @@ pub(crate) struct CardClick {
     /// Host clock, when the click reached the app.
     pub at_ns: u64,
 }
-/// One of the user's spoken lines in the wake (host clock).
+/// One of Toby's spoken lines in the wake (host clock).
 #[derive(Clone, Debug)]
 pub(crate) struct Spoken {
     pub end_ns: u64,
@@ -58,19 +58,19 @@ pub(crate) struct Plan {
     /// A click-only card he spoke to: it stays.
     pub kept: Option<String>,
 }
-/// How long after a card appears the user's talk is sent to the agent at the lower d1 score (`OPEN_CARD_SEND`): the next
+/// How long after a card appears Toby's talk is sent to the agent at the lower d1 score (`OPEN_CARD_SEND`): the next
 /// thing he says to an immediate question (he answered after 27 s on 19 Oct). Later talk is judged by d1 as usual,
 /// which still sees the question as Heimdall's last turn.
 pub(crate) const ANSWER_WINDOW_NS: u64 = 60_000_000_000;
-/// d1's send probability that sends the user's speech while a card is answering, instead of d1's top choice. Measured on
-/// 710 d1 decisions of 14–19 Oct: every line of the user's that d1 did not send at send ≥ 0.35 was addressed to
+/// d1's send probability that sends Toby's speech while a card is answering, instead of d1's top choice. Measured on
+/// 710 d1 decisions of 14–19 Oct: every line of Toby's that d1 did not send at send ≥ 0.35 was addressed to
 /// Heimdall (the 19 Oct card answer scored 0.41); asides and other speakers sat below.
 pub(crate) const OPEN_CARD_SEND: f32 = 0.35;
 /// Whether a mic utterance is talk while the card shown at `shown_ns` was up, inside the answer window.
 pub(crate) fn answers(shown_ns: u64, start_ns: u64, end_ns: u64) -> bool {
     end_ns > shown_ns && start_ns <= shown_ns + ANSWER_WINDOW_NS
 }
-/// The cards on screen as the user's utterance sees them.
+/// The cards on screen as Toby's utterance sees them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardState {
     /// No card is up.
@@ -100,14 +100,14 @@ pub(crate) fn filler_only(text: &str) -> bool {
     let mut words = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
     words.peek().is_some() && words.all(|w| FILLERS.contains(&w))
 }
-/// d1's verdict on the user's speech, given the cards on screen. `argmax_send`: d1's top choice was send.
+/// d1's verdict on Toby's speech, given the cards on screen. `argmax_send`: d1's top choice was send.
 pub(crate) fn card_verdict(card: CardState, text: &str, argmax_send: bool, p_send: f32) -> Option<decide::send::Trigger> {
     use decide::send::Trigger;
     if card != CardState::None && filler_only(text) { return None; }
     if argmax_send { return Some(Trigger::D1); }
     (card == CardState::Answering && p_send >= OPEN_CARD_SEND).then_some(Trigger::OpenQuestion)
 }
-/// The explicit cue for the user's speech, given the cards on screen: inside a card's answer window the 30-second
+/// The explicit cue for Toby's speech, given the cards on screen: inside a card's answer window the 30-second
 /// follow-up window does not bypass d1 (fillers and asides right after a spoken question would wake the agent and
 /// close the card). His name and "send it" stay explicit.
 pub(crate) fn card_trigger(explicit: Option<decide::send::Trigger>, card: CardState) -> Option<decide::send::Trigger> {
@@ -181,7 +181,7 @@ mod tests {
         // As the supervisor sends it (the standing instruction, then this note), the relay gets the words and the note.
         let wake = format!("Transcript:\n[18:45:00 Mic · User] Yes.\n{}{}\n{}", agent::identity::WAKE_MARKER, ui::agent_view::WAKE_INSTRUCTION, lines[0]);
         assert_eq!(
-            agent::relay_envelope::text("[For Heimdall, the user said]", "wake", &wake),
+            agent::relay_envelope::text("[For Heimdall, Toby said]", "wake", &wake),
             "[18:45:00 Mic · User] Yes.\n\nYour question \"ask-widget?\" (ask-widget) stays open."
         );
     }
@@ -193,7 +193,7 @@ mod tests {
         assert_eq!(plan(&open, &[said(92, 94, "That would be really cool actually.")]), Plan::default());
         // Still speaking when it appeared: he was talking while it was pending.
         assert!(plan(&open, &[said(98, 101, "yeah do it")]).close.is_some());
-        // A wake with no words of the user's (another speaker's line, a screenshot) closes nothing.
+        // A wake with no words of Toby's (another speaker's line, a screenshot) closes nothing.
         assert_eq!(plan(&open, &[]), Plan::default());
     }
 

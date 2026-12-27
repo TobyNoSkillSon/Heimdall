@@ -1,4 +1,4 @@
-//! What a job did lately, how much, and where it is in its plan (bug note 2026-12-07T21-30-06; 
+//! What a job did lately, how much, and where it is in its plan (bug note 2026-12-07T21-30-06; Toby, 7 Dec 21:29:
 //! "they should just have more details … what they actually sent, what tools have they used and stuff like that").
 //!
 //! Every provider's items (Claude's, Codex's, Antigravity's) become one short rolling log of actions in plain words

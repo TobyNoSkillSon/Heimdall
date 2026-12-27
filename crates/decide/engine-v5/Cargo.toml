@@ -45,3 +45,6 @@ unicode_categories = "0.1"
 
 [profile.release]
 codegen-units = 16
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("nax_only"))'] }

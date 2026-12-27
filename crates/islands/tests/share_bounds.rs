@@ -17,9 +17,9 @@ impl Lab {
         static N: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("share-bounds-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home/Work")).unwrap();
+        std::fs::create_dir_all(root.join("home/Workspace")).unwrap();
         let root = root.canonicalize().unwrap();
-        Lab { home: root.join("home"), vault: root.join("home/Work"), root }
+        Lab { home: root.join("home"), vault: root.join("home/Workspace"), root }
     }
     fn file(&self, rel: &str, data: &[u8]) -> PathBuf {
         let p = self.home.join(rel);
@@ -59,17 +59,17 @@ fn a_folder_that_is_nobodys_report_bundles_nothing() {
         "", // the home folder
         "Downloads",
         "Vault",
-        "Work/Assistant",
-        "Work/Projects",
+        "Workspace/Assistant",
+        "Workspace/Projects",
         "Library/Application Support/Heimdall T3",
         "Library/Application Support/Heimdall T3/pages/r",
         "Library/Caches/some/report",
         ".codex/report",
-        "Work/Projects/X/.hidden/report",
-        "Work/Projects/X/lab/run/data-dir/page",
+        "Workspace/Projects/X/.hidden/report",
+        "Workspace/Projects/X/lab/run/data-dir/page",
     ] {
         let at = |name: &str| if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") };
-        l.file("Work/Projects/X/lab/run/data-dir/emergency/connection.json", PRIVATE); // a lab data folder
+        l.file("Workspace/Projects/X/lab/run/data-dir/emergency/connection.json", PRIVATE); // a lab data folder
         l.file(&at("sub/data.json"), PRIVATE);
         l.file(&at("shot.png"), b"PRIVATE-SHOT");
         let page = l.file(&at("page.html"), b"<img src=\"shot.png\"><script>fetch('sub/data.json')</script><a download href=\"sub/data.json\">d</a>");
@@ -110,7 +110,7 @@ fn a_firmlinked_spelling_of_a_home_folder_bundles_nothing() {
 #[test]
 fn secret_names_and_credentials_never_go_even_inside_a_report() {
     let l = Lab::new();
-    let dir = "Work/Projects/X/lab/report";
+    let dir = "Workspace/Projects/X/lab/report";
     let hidden = [
         "secrets/a.json", "secrets/shot.png", "credentials.json", "token.json", "connection.json", "remote.json", "api_key.csv", "keys/b.png", "auth.js", "Keychain.txt",
         "profile/emergency/connection.json",
@@ -151,12 +151,12 @@ fn a_report_carries_no_key_by_another_name_and_none_from_a_secret_folder() {
     ];
     for key in keys {
         let l = Lab::new();
-        let dir = "Work/Projects/X/lab/report";
+        let dir = "Workspace/Projects/X/lab/report";
         l.file(&format!("{dir}/config.json"), key);
         let page = l.file(&format!("{dir}/report.html"), b"<script>fetch('config.json')</script>");
         assert!(!carries(&l.copy(&page).0, key), "{}", String::from_utf8_lossy(key));
     }
-    for dir in ["Work/Projects/X/secrets/report", "Work/Projects/X/lab/credentials", "code/tool/keys/report"] {
+    for dir in ["Workspace/Projects/X/secrets/report", "Workspace/Projects/X/lab/credentials", "code/tool/keys/report"] {
         let l = Lab::new();
         l.file(&format!("{dir}/data.json"), PRIVATE);
         let page = l.file(&format!("{dir}/report.html"), b"<script>fetch('data.json')</script>");
@@ -169,7 +169,7 @@ fn a_report_carries_no_key_by_another_name_and_none_from_a_secret_folder() {
 /// A folder that holds many things gives a page only its own data, scripts and documents, however it asks.
 #[test]
 fn a_shared_folder_gives_a_page_only_its_own_data() {
-    for dir in ["Work/Assistant/Research", "Work/Assistant/Temp", "Work/Projects/X", "Work/Projects/X/lab", "code/tool"] {
+    for dir in ["Workspace/Assistant/Research", "Workspace/Assistant/Temp", "Workspace/Projects/X", "Workspace/Projects/X/lab", "code/tool"] {
         let l = Lab::new();
         l.file("code/tool/.git/HEAD", b"ref: refs/heads/main\n");
         for name in ["salary.json", "notes.txt", "other/bank.csv", "taxes.pdf", "other/config.js", "clips/other.json"] {
@@ -196,9 +196,9 @@ fn a_shared_folder_gives_a_page_only_its_own_data() {
 #[test]
 fn a_symlink_out_of_the_report_carries_nothing_readable() {
     let l = Lab::new();
-    let dir = "Work/Projects/X/lab/report";
-    let beside = l.file("Work/Projects/X/lab/data/private.json", PRIVATE);
-    let code = l.file("Work/Projects/X/lab/data/private.js", b"PRIVATE-CODE");
+    let dir = "Workspace/Projects/X/lab/report";
+    let beside = l.file("Workspace/Projects/X/lab/data/private.json", PRIVATE);
+    let code = l.file("Workspace/Projects/X/lab/data/private.js", b"PRIVATE-CODE");
     l.file(&format!("{dir}/x"), b"");
     std::os::unix::fs::symlink(&beside, l.home.join(dir).join("rows.json")).unwrap();
     std::os::unix::fs::symlink(&code, l.home.join(dir).join("app.js")).unwrap();
@@ -218,7 +218,7 @@ fn a_symlink_out_of_the_report_carries_nothing_readable() {
 fn a_link_that_only_wears_a_pages_name_is_refused() {
     let l = Lab::new();
     let secret = l.file("Library/Application Support/Heimdall T3/emergency/connection.json", PRIVATE);
-    let dir = l.home.join("Work/Assistant/Research/r");
+    let dir = l.home.join("Workspace/Assistant/Research/r");
     std::fs::create_dir_all(&dir).unwrap();
     let page = dir.join("report.html");
     std::os::unix::fs::symlink(secret, &page).unwrap();
@@ -232,17 +232,17 @@ fn a_link_that_only_wears_a_pages_name_is_refused() {
 #[test]
 fn an_ordinary_report_still_copies_as_one_whole_file() {
     let shapes: [(&str, &[&str], &str); 10] = [
-        ("Work/Assistant/Research/listen-2026-11-20/listen.html", &["clips/a.m4a", "clips/b.wav", "clips/c.flac"],
+        ("Workspace/Assistant/Research/listen-2026-11-20/listen.html", &["clips/a.m4a", "clips/b.wav", "clips/c.flac"],
          "<audio src=\"clips/a.m4a\"></audio><audio src=\"clips/b.wav\"></audio><audio src=\"clips/c.flac\"></audio>"),
-        ("Work/Assistant/Research/map/index.html", &["map.js", "style.css"], "<link rel=stylesheet href=\"style.css\"><script src=\"map.js\"></script>"),
-        ("Work/Assistant/Reports/review/index.html", &["results.json", "img/a.png"], "<img src=\"img/a.png\"><script>fetch('results.json')</script>"),
-        ("Work/Assistant/Research/run/report.html", &["data/rows.csv", "key-visual.png", "css/tokens.css", "paper.pdf"],
+        ("Workspace/Assistant/Research/map/index.html", &["map.js", "style.css"], "<link rel=stylesheet href=\"style.css\"><script src=\"map.js\"></script>"),
+        ("Workspace/Assistant/Reports/review/index.html", &["results.json", "img/a.png"], "<img src=\"img/a.png\"><script>fetch('results.json')</script>"),
+        ("Workspace/Assistant/Research/run/report.html", &["data/rows.csv", "key-visual.png", "css/tokens.css", "paper.pdf"],
          "<link rel=stylesheet href=\"css/tokens.css\"><img src=\"key-visual.png\"><embed src=\"paper.pdf\"><a download href=\"data/rows.csv\">rows</a>"),
-        ("Work/Assistant/Research/clarity/compare.html", &["old.html", "old.png"], "<iframe src=\"old.html\"></iframe><img src=\"old.png\">"),
-        ("Work/Assistant/Reports/2026-10-27-audit.html", &["2026-10-27-audit-evidence.json"], "<a download href=\"2026-10-27-audit-evidence.json\">evidence</a>"),
-        ("Work/Assistant/Research/2026-10-24-questions.html", &["2026-10-24-questions-island.png"], "<img src=\"2026-10-24-questions-island.png\">"),
-        ("Work/Projects/Heimdall/lab/voices/compare.html", &["wav/a.wav", "js/app.js"], "<script src=\"js/app.js\"></script><audio src=\"wav/a.wav\"></audio>"),
-        ("Work/Projects/Heimdall/.claude/worktrees/w/lab/sheet/index.html", &["shots/1.png"], "<img src=\"shots/1.png\">"),
+        ("Workspace/Assistant/Research/clarity/compare.html", &["old.html", "old.png"], "<iframe src=\"old.html\"></iframe><img src=\"old.png\">"),
+        ("Workspace/Assistant/Reports/2026-10-27-audit.html", &["2026-10-27-audit-evidence.json"], "<a download href=\"2026-10-27-audit-evidence.json\">evidence</a>"),
+        ("Workspace/Assistant/Research/2026-10-24-questions.html", &["2026-10-24-questions-island.png"], "<img src=\"2026-10-24-questions-island.png\">"),
+        ("Workspace/Projects/Heimdall/lab/voices/compare.html", &["wav/a.wav", "js/app.js"], "<script src=\"js/app.js\"></script><audio src=\"wav/a.wav\"></audio>"),
+        ("Workspace/Projects/Heimdall/.claude/worktrees/w/lab/sheet/index.html", &["shots/1.png"], "<img src=\"shots/1.png\">"),
         ("Downloads/trip-report/report.html", &["photos/1.jpg", "data.json"], "<img src=\"photos/1.jpg\"><script>fetch('data.json')</script>"),
     ];
     for (page, files, body) in shapes {
@@ -262,7 +262,7 @@ fn an_ordinary_report_still_copies_as_one_whole_file() {
 #[test]
 fn a_big_csv_cannot_hang_the_copy() {
     let l = Lab::new();
-    let dir = "Work/Projects/X/lab/big";
+    let dir = "Workspace/Projects/X/lab/big";
     let mut csv = String::new();
     for i in 0..100_000 {
         csv += &format!("3.{i},v0.1.{i},host{i}.example.com\n");

@@ -1,4 +1,4 @@
-//! The user's live labels for the decider (29 Oct 22:32): "I don't want to call your name every time … Backslash: if you
+//! Toby's live labels for the decider (29 Oct 22:32): "I don't want to call your name every time … Backslash: if you
 //! haven't woken up, I press it and you are forced to wake up, so I decide for the decider, and that goes to the
 //! training data. Quote: … you make a suggestion from the current conversation. So I'm labelling in real time when you
 //! should have woken up or suggested."
@@ -17,11 +17,11 @@
 use super::*;
 use serde_json::{json, Value};
 
-/// In the archive store, beside the index: the Decider V6 labels the user gives with the two keys.
+/// In the archive store, beside the index: the Decider V6 labels Toby gives with the two keys.
 pub(crate) const LABELS_FILE: &str = "decider-v6-labels.jsonl";
-/// The labelled source, as the training data names it.
+/// The labelled source, as the training data names it (`toby-hotkey` in rows written before 14 Nov).
 pub(crate) const LABEL_SOURCE: &str = "user-hotkey";
-/// The island's Stop, as the training data names it.
+/// The island's Stop, as the training data names it (`toby-stop` in rows written before 14 Nov).
 pub(crate) const STOP_SOURCE: &str = "user-stop";
 /// Decided lines kept for a key press (a minute or two of talk).
 const KEPT: usize = 16;
@@ -97,7 +97,7 @@ impl Pipeline {
             self.suggest_label(d);
         }
     }
-    /// ⌃⌘\: wake the agent with everything unsent, as the user's own wake, and label the latest unsent line `send`.
+    /// ⌃⌘\: wake the agent with everything unsent, as Toby's own wake, and label the latest unsent line `send`.
     pub(super) fn force_wake(&mut self) -> Result<()> {
         let snap = self.tools.send_context.lock().unwrap().snapshot();
         let unsent: Vec<_> = snap.pending.iter().filter(|t| t.seq > self.dispatched_through).cloned().collect();
@@ -112,9 +112,11 @@ impl Pipeline {
             }
             return Ok(());
         };
-        // The line he meant: his latest unsent one, else the latest of anyone's.
-        let labelled = unsent.iter().filter(|t| t.speaker == "User").max_by_key(|t| t.seq).cloned().unwrap_or_else(|| last.clone());
+        // The line he meant: his latest unsent one, else the latest of anyone's. His line shown unverified (mic_label.rs)
+        // is still his to carry.
         let id_of = |t: &decide::send::TextTurn| t.observation.as_ref().and_then(|o| o["id"].as_str()).unwrap_or_default().to_owned();
+        let labelled = unsent.iter().filter(|t| t.speaker == "User" || self.unverified_his(&t.speaker, &id_of(t))).max_by_key(|t| t.seq).cloned().unwrap_or_else(|| last.clone());
+        let claimed = self.unverified_his(&labelled.speaker, &id_of(&labelled));
         let decided = self.hotkeys.decided.iter().find(|d| d.seq == labelled.seq).cloned();
         let source = decided.as_ref().map(|d| d.source.clone())
             .or_else(|| self.hotkeys.decided.iter().find(|d| d.seq == last.seq).map(|d| d.source.clone()))
@@ -126,14 +128,21 @@ impl Pipeline {
         // the sound to `defer_ack`'s timer, and that skipped it whenever he was still talking (he often is when he
         // presses it). No ack line either: the sound is the answer to the key.
         let ack = super::ack::AckPlan::Silent(super::ack::FORCED_WAKE);
-        self.dispatch_pending(&source, &last.text, last.seq, &id_of(&last), agent::Speaker::Owner, permit, true, ack)?;
+        self.dispatch_pending(&source, &last.text, last.seq, &id_of(&last), agent::Speaker::Toby, permit, true, ack)?;
         let woke = self.dispatched_through > before;
         // His key is his address (bug note 2026-11-05T02-32-17, night 1111): on 9 Nov 14:16:14 and 14:23:36 the replies to his
         // ⌃⌘\ wakes in a Discord call were held silent "in a call" and dropped stale; they may answer aloud, in a gap.
         if woke { self.tools.speech_policy.addressed_wake(); }
         // Bug note 2026-12-06T21-17-22 (20:53:53, a `held_not_user` line he pushed through): the line he meant reached
         // the agent, so the chat shows it as his turn, with the `wait` words just before it, like a decider's send.
-        if woke && labelled.speaker == "User" {
+        if woke && (labelled.speaker == "User" || claimed) {
+            // His key claimed his unverified line: it shows as his from now on (mic_label.rs).
+            if claimed {
+                let line_source = self.hotkeys.decided.iter().find(|d| d.seq == labelled.seq).map(|d| d.source.clone());
+                if let Some(s) = line_source {
+                    if let Err(e) = self.show_mic_line_as(&s, &id_of(&labelled), decide::names::USER_LABEL) { eprintln!("hotkey: label not written: {e:#}"); }
+                }
+            }
             if let Err(e) = self.index.carried(&id_of(&labelled), "wake_key") { eprintln!("hotkey: carried mark not written: {e:#}"); }
             crate::chat_history::voice_decided(agent::now_ms());
         }
@@ -156,7 +165,7 @@ impl Pipeline {
         Ok(())
     }
     /// The island's Stop: the voice and what is queued stop now (lines held for after a call go too) through
-    /// `Tools::stop_pressed` (the agent's turn goes on: Stop cuts speech, it does not cancel work), and
+    /// `Tools::stop_pressed` (the agent's turn goes on; Toby, 5 Nov: Stop cuts speech, it does not cancel work), and
     /// the line the decider woke the speaking run for is labelled `not_for_heimdall`, the press's only decider-v6 line.
     /// Labelled only when Heimdall was speaking at the press, only the line that woke or steered the run whose reply
     /// was cut (no label for a reply a T3 result or notice woke, a typed message, a wake key or a relaunch since), and
@@ -164,6 +173,9 @@ impl Pipeline {
     /// with nothing playing, once per press).
     pub(super) fn stop_press(&mut self) -> Result<()> {
         let press = self.tools.stop_pressed();
+        // Mac reply speech routing: a Mac line's audio already sent to the phone's AirPods stops too (one
+        // `speak_stop {reason:"mac_stop"}`; the phone's Stop never comes back through here).
+        crate::remote::speech_route::mac_stop();
         // A persona's line (persona mode): the moment says nothing about Heimdall, so no label (review 23 Nov).
         if press.persona {
             self.index.evidence.event("hotkey", "heimdall", &[], capture::host_now_ns(),
@@ -203,7 +215,6 @@ impl Pipeline {
     }
     /// ⌃⌘': a suggestion pass now, and the current line labelled `suggest`.
     pub(super) fn force_suggest(&mut self) -> Result<()> {
-        self.suggest_now();
         let latest = self.tools.send_context.lock().unwrap().snapshot().pending.iter().map(|t| t.seq)
             .chain(self.hotkeys.decided.back().map(|d| d.seq)).max();
         match (self.hotkeys.decided.back().cloned(), latest) {
@@ -249,7 +260,7 @@ impl Pipeline {
 }
 
 /// A Stop that cut a reply no decider line woke (a T3 result, a notice, a typed message, a replayed held line): task
-/// `speak`, label `not_for_heimdall`, with what was cut, whether the user was in a call, the run's waking line (an id the
+/// `speak`, label `not_for_heimdall`, with what was cut, whether Toby was in a call, the run's waking line (an id the
 /// archive knows, when one of his lines woke it without a decider `send`) and his words that woke it, if any.
 fn speak_label(spoken: &[String], in_call: bool, line: Option<String>, words: Option<String>) -> Value {
     json!({"schema":1,"task":"speak","label":"not_for_heimdall","source":STOP_SOURCE,"at_ms":agent::now_ms(),"speaking":true,

@@ -12,6 +12,7 @@ rerank_parity.py`). The Swift helper and the Python reference run one after the 
 """
 import argparse
 import json
+import os
 import random
 import subprocess
 import sys
@@ -19,14 +20,14 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LAB = Path('/Users/user/Work/Projects/Heimdall/lab/reranker-2026-11-13')
+LAB = Path(os.environ.get('HEIMDALL_RERANK_LAB', str(HERE.parents[3] / 'lab/reranker')))
 MODEL = LAB / 'models/qwen3-reranker-0.6b'
 BINARY = HERE.parents[3] / 'models/embeddinggemma2/native/heimdall-embedding-worker'  # beside mlx.metallib
 
 QUERIES = [
     ('When did we decide to cap the MLX cache for the embedder?', [
         'We capped the MLX buffer cache at 256 MB on 30 October after the embedder held 3.7 GB.',
-        'User said the embedder should give memory back after every request, so the cache is cleared now.',
+        'Toby said the embedder should give memory back after every request, so the cache is cleared now.',
         'The pizza place on Garbary closes at ten on weekdays.',
         '',
         'Ustaliliśmy, że limit pamięci podręcznej MLX dla embeddera to 256 MB.',
@@ -47,17 +48,17 @@ QUERIES = [
         'GPU buffers of finished requests stayed resident until the next request.',
     ]),
     ('Kiedy jest spotkanie z rekruterem?', [
-        'Spotkanie z rekruterką z Acme jest w czwartek o czternastej.',
+        'Spotkanie z rekruterką z Allegro jest w czwartek o czternastej.',
         'The recruiter call moved to Thursday afternoon, 2 pm.',
         'Rozmowa rekrutacyjna odbędzie się zdalnie przez Teams.',
         '',
         'Kupiłem nowe słuchawki, ale lewa nie działa.',
         'Pogoda w Warszawie: deszcz, dwanaście stopni.',
-        'User asked Heimdall to remind him about the interview an hour before.',
+        'Toby asked Heimdall to remind him about the interview an hour before.',
         'Zażółć gęślą jaźń — test polskich znaków.',
         'The reranker test showed 39 of 60 right-moment-first answers.',
         'W piątek mam wizytę u lekarza o 8:30.',
-        'Recruiter: Anna Kowalska, Acme, backend role in Poznań.',
+        'Recruiter: Anna Kowalska, Allegro, backend role in Poznań.',
         'spotkanie',
         'We fixed the bug where the phone mic stayed open after the call.',
         'Ugotowałem pierogi ruskie, wyszły świetnie.',
@@ -65,7 +66,7 @@ QUERIES = [
         'The CV in Polish needs the new project section.',
         'Nie pamiętam, czy wysłałem CV do tej firmy.',
         'Build failed because the Metal toolchain was missing.',
-        'Kalendarz: czwartek 14:00 — rozmowa, Acme.',
+        'Kalendarz: czwartek 14:00 — rozmowa, Allegro.',
         'Heimdall read the email from the recruiter aloud.',
     ]),
     ('what model does the archive search use for reranking', [
@@ -76,7 +77,7 @@ QUERIES = [
         'Reranker to model, który ponownie ocenia wyniki wyszukiwania.',
         'The archive search embeds the query with EmbeddingGemma 2 and scans the vectors.',
         'I want lasagne for dinner tonight.',
-        'User wanted the reranker to run locally on battery, cheaply.',
+        'Toby wanted the reranker to run locally on battery, cheaply.',
         'The pixel-art sprites need a darker outline.',
         'Reranking 500 hits is not better (36 of 60) and costs 1.3 seconds.',
         'Model rerankujący działa w BF16 na MLX, bez kwantyzacji.',

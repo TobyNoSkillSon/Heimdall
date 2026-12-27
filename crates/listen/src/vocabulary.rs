@@ -10,7 +10,7 @@ pub struct Vocabulary {
     pub words: Vec<String>,
     /// Additive logit bonus once a word has started. Blank is never boosted.
     pub boost: f32,
-    /// Logit penalty on pieces only other languages use: the user speaks English and Polish, and
+    /// Logit penalty on pieces only other languages use: Toby speaks English and Polish, and
     /// Parakeet v3 otherwise drifts into Dutch, Russian, Swedish… on accented or short speech.
     /// See `foreign`. Zero disables it. Blank and configured vocabulary paths are never penalized.
     #[serde(default = "default_foreign_penalty")]
@@ -35,7 +35,7 @@ impl Default for Vocabulary {
         }
     }
 }
-/// The user's words (his projects, models and city), or the public edition's few product words (docs/editions.md).
+/// Toby's words (his projects, models and city), or the public edition's few product words (docs/editions.md).
 #[cfg(not(feature = "public"))]
 const DEFAULT_WORDS: &str = include_str!("default-vocabulary.json");
 #[cfg(feature = "public")]
@@ -80,22 +80,55 @@ impl Vocabulary {
     }
 }
 
-/// The host's own names to bias toward (Personalise, 26 Oct: the assistant's name), added to the
-/// list at the next model load. Words that would not validate are skipped; the list keeps its 128-word bound.
-static EXTRA: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
-pub fn set_extra_words(words: Vec<String>) {
-    *EXTRA.write().unwrap() = words;
+
+// Each recognizer observes this revision before single and batched decodes.
+// Never serialize enrolled names with accepted words, or retain removed guests.
+#[derive(Default)]
+struct Extras {
+    identity: Vec<String>,
+    guests: Vec<String>,
+    accepted: Vec<String>,
 }
+static EXTRA: std::sync::LazyLock<std::sync::RwLock<Extras>> = std::sync::LazyLock::new(Default::default);
+static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn revision() -> u64 { REV.load(std::sync::atomic::Ordering::Acquire) }
+fn replace(slot: &mut Vec<String>, words: Vec<String>) {
+    if *slot != words {
+        *slot = words;
+        REV.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+pub fn set_extra_words(words: Vec<String>) { replace(&mut EXTRA.write().unwrap().identity, words); }
+pub fn set_guest_words(words: Vec<String>) { replace(&mut EXTRA.write().unwrap().guests, words); }
+pub fn set_accepted_words(words: Vec<String>) { replace(&mut EXTRA.write().unwrap().accepted, words); }
+const COMMANDS: &[&str] = &["stop", "pause", "resume", "send it", "listen to", "cancel", "repeat", "mute", "unmute"];
 impl Vocabulary {
-    fn add_extra(&mut self) {
-        for w in EXTRA.read().unwrap().iter() {
+    fn add_extra(&mut self) { self.merge(&EXTRA.read().unwrap()); }
+    fn merge(&mut self, extra: &Extras) {
+        for w in extra.identity.iter().map(String::as_str).chain(COMMANDS.iter().copied())
+            .chain(extra.accepted.iter().rev().chain(&extra.guests).map(String::as_str)) {
+            if self.words.len() >= 128 { break; }
             let w = w.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
-            let ok = !w.is_empty() && w.chars().count() <= 64 && w.chars().any(char::is_alphabetic);
-            if ok && self.words.len() < 128 && !self.words.iter().any(|x| x.eq_ignore_ascii_case(&w)) {
+            if w.chars().count() <= 64 && w.chars().any(char::is_alphabetic)
+                && !self.words.iter().any(|x| key(x) == key(&w)) {
                 self.words.push(w);
+                if Lexicon::new(self).is_err() { self.words.pop(); }
             }
         }
     }
+}
+
+#[test]
+fn live_words_replace_guests_and_keep_the_prefix_budget() {
+    let mut extra = Extras { identity: vec!["Ivy".into(), "Éva".into()], guests: vec!["Sam".into()], accepted: vec!["Zelda".into()] };
+    let mut first = Vocabulary::default();
+    first.merge(&extra);
+    for w in ["Ivy","Éva","Sam","Zelda","send it","stop"] { assert!(first.words.iter().any(|s| s == w)); }
+    extra.guests = (0..150).map(|i| format!("{i}{}", "x".repeat(60))).collect();
+    let mut next = Vocabulary::default();
+    next.merge(&extra);
+    assert!(!next.words.iter().any(|s| s == "Sam"));
+    assert!(Lexicon::new(&next).is_ok());
 }
 
 // Observed acoustic entries, not fuzzy transcript replacements. Each entry replaces
@@ -357,20 +390,20 @@ pub(crate) fn completed_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Editions (docs/editions.md): the public vocabulary is valid and carries none of the user's own words, and the
+    /// Editions (docs/editions.md): the public vocabulary is valid and carries none of Toby's own words, and the
     /// public build assumes no languages (no English-and-Polish penalty). Runs in both builds.
     #[test]
-    fn edition_vocabulary_public_has_none_of_owners_words() {
+    fn edition_vocabulary_public_has_none_of_tobys_words() {
         let public: Vec<String> = serde_json::from_str(include_str!("public-vocabulary.json")).unwrap();
-        let owner: Vec<String> = serde_json::from_str(include_str!("default-vocabulary.json")).unwrap();
+        let toby: Vec<String> = serde_json::from_str(include_str!("default-vocabulary.json")).unwrap();
         Vocabulary { words: public.clone(), ..Vocabulary::default() }.validate().unwrap();
         for w in ["Vella", "Mobius", "Ultron", "Astra", "Poznań", "BiRefNet", "oMLX", "Nemotron"] {
-            assert!(owner.iter().any(|t| t == w) && !public.iter().any(|p| p == w), "{w}");
+            assert!(toby.iter().any(|t| t == w) && !public.iter().any(|p| p == w), "{w}");
         }
         let v = Vocabulary::default();
         // Loki's name only in the personal edition, from its own list (re-review 24 Nov).
-        assert!(!owner.iter().chain(&public).any(|w| w == "Loki"), "Loki is in neither shared list");
-        let personal: Vec<String> = owner.iter().cloned().chain(["Loki".to_string()]).collect();
+        assert!(!toby.iter().chain(&public).any(|w| w == "Loki"), "Loki is in neither shared list");
+        let personal: Vec<String> = toby.iter().cloned().chain(["Loki".to_string()]).collect();
         assert_eq!(v.words, if cfg!(feature = "public") { public } else { personal });
         assert_eq!(v.foreign_penalty, if cfg!(feature = "public") { 0.0 } else { DEFAULT_FOREIGN_PENALTY });
     }
@@ -514,7 +547,6 @@ mod tests {
         assert!(foreign_initial().len() > 400);
         assert!(foreign_initial().iter().all(|p| p.starts_with(' ') && p[1..].chars().all(|c| c.is_ascii_alphabetic() || c == '\'')));
     }
-    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn foreign_penalty_holds_in_every_row_but_never_on_blank_or_vocabulary_paths() {
         let vocab = tokens(&[" Hi", "dall", " п", " daar", " the", " J", "äg", "er", "3"]);
@@ -565,9 +597,8 @@ mod tests {
         // "Code" alone is not the phrase.
         assert_eq!(trie.advance(0, 7), 0);
     }
-    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
-    fn phrase_and_digit_entries_validate_and_defaults_carry_owner_names() {
+    fn phrase_and_digit_entries_validate_and_defaults_carry_toby_names() {
         for words in [vec!["T3 Code"], vec!["oMLX"], vec!["Parakeet", "thread"]] {
             let config = Vocabulary { words: words.iter().map(|w| (*w).into()).collect(), ..Vocabulary::default() };
             config.validate().unwrap();

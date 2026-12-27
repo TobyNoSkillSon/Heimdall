@@ -1,4 +1,4 @@
-//! Known voices: rename in place (click the name, type, Return), forget with the trash button. Voices the user chose not to
+//! Known voices: rename in place (click the name, type, Return), forget with the trash button. Voices Toby chose not to
 //! be asked about are listed dimmed with Ask Again (the undo of the prompt's Don't Ask Again). Each named voice has a
 //! listen switch: on, Heimdall acts on their requests in calls until he turns it off; his own row
 //! is on and locked.
@@ -167,7 +167,7 @@ impl SpeakersWindow {
                     switch.setTarget(Some(target));
                     switch.setAction(Some(sel!(speakerListen:)));
                 }
-                // The user's: on, dimmed, and it does not move.
+                // Toby's: on, dimmed, and it does not move.
                 switch.setEnabled(known.listen != Listen::Always);
                 switch.setFrame(rect(WIDTH - SWITCH_RIGHT - SWITCH.width, y + ((ROW - SWITCH.height) / 2.0).round(), SWITCH.width, SWITCH.height));
                 doc.addSubview(&switch);
@@ -261,9 +261,9 @@ mod tests {
 
     #[test]
     fn same_list_or_hidden_window_is_not_rebuilt() {
-        let list = vec![voice("Dave", 3)];
+        let list = vec![voice("Kuba", 3)];
         assert!(!rebuilds(&list, &list.clone(), true));
-        assert!(!rebuilds(&list, &[voice("Dave", 4)], false));
-        assert!(rebuilds(&list, &[voice("Dave", 4)], true));
+        assert!(!rebuilds(&list, &[voice("Kuba", 4)], false));
+        assert!(rebuilds(&list, &[voice("Kuba", 4)], true));
     }
 }

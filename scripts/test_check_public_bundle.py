@@ -15,6 +15,13 @@ with tempfile.TemporaryDirectory() as t:
     note.write_text('panicked at /build/.cargo/registry/src/x.rs\n')
     problems, report = cpb.check(app, builder_home='/Users/builder')
     assert not problems and report['builder_home_files'] == 0, problems
+    binary = app / 'Contents/MacOS/Heimdall'
+    binary.parent.mkdir()
+    binary.write_bytes(b'https://github.com/TobyNoSkillSon/Heimdall/releases')
+    assert not cpb.check(app)[0]
+    binary.write_bytes(binary.read_bytes() + b'\0Toby')
+    assert 'personal owner label in Heimdall' in cpb.check(app)[0]
+    binary.unlink()
     note.write_text('panicked at /Users/builder/Projects/x/src/main.rs\n')
     problems, report = cpb.check(app, builder_home='/Users/builder')
     assert report['builder_home_files'] == 1 and any('names the build machine' in p for p in problems), problems
@@ -68,14 +75,14 @@ with tempfile.TemporaryDirectory() as t:
     assert problems and any('gaze' in p for p in problems), problems
     shutil.rmtree(app / 'Contents/Resources/models/gaze')
     # night1201 gaze-ane: the 16-bit twins (round 5 on the Neural Engine) are refused the same way.
-    twin = app / 'Contents/Resources/models/gaze/unigaze-owner5-fp16.mlmodelc/weights'
+    twin = app / 'Contents/Resources/models/gaze/unigaze-toby5-fp16.mlmodelc/weights'
     twin.mkdir(parents=True)
     (twin / 'weight.bin').write_text('x')
     problems, _ = cpb.check(app, builder_home='/Users/builder')
     assert problems and any('gaze' in p for p in problems), problems
     shutil.rmtree(app / 'Contents/Resources/models/gaze')
     # day1202 gaze-r6: round 6 (16 bits only) and its marker are refused the same way.
-    for f in ('unigaze-owner6-fp16.mlmodelc/weights/weight.bin', 'unigaze-owner6-alone.txt'):
+    for f in ('unigaze-toby6-fp16.mlmodelc/weights/weight.bin', 'unigaze-toby6-alone.txt'):
         six = app / 'Contents/Resources/models/gaze' / f
         six.parent.mkdir(parents=True, exist_ok=True)
         six.write_text('x')
@@ -102,7 +109,7 @@ with tempfile.TemporaryDirectory() as t:
     (phonon / 'x.codes.safetensors').unlink()
     problems, _ = cpb.check(app, builder_home='/Users/builder')
     assert not problems, problems
-    # Morgan item 11 (3 Dec): the speaker tests' AMI meeting and its references never ship.
+    # Foster item 11 (3 Dec): the speaker tests' AMI meeting and its references never ship.
     speakers = app / 'Contents/Resources/models/speakers'
     speakers.mkdir(parents=True)
     (speakers / 'ReDimNet2B6.onnx').write_text('x')

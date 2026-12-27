@@ -6,7 +6,7 @@ use ui::speech_voice::LocalVoice;
 #[cfg(not(feature = "public"))] // the personal edition's voices
 use ui::speech_voice::SpeechVoiceAction as A;
 
-/// The user's settings as installed builds wrote them before the menu revamp: no `speech_voice`, speed 160%, and the
+/// Toby's settings as installed builds wrote them before the menu revamp: no `speech_voice`, speed 160%, and the
 /// retired `voice` field some older files still carry.
 #[cfg(not(feature = "public"))] // personal edition defaults (Drama 3)
 #[test]
@@ -39,19 +39,19 @@ fn an_old_settings_file_keeps_drama3_at_160_after_install() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "public"))] // personal edition voices (Supertonic, Jarvis)
+#[cfg(not(feature = "public"))] // personal edition voices (Jarvis)
 #[test]
 fn menu_choices_route_local_and_api() {
     let mut c = VoiceChoice::default();
-    assert!(c.apply(&A::SetLocal(LocalVoice::Supertonic)));
-    assert_eq!(c.route(), Route::Supertonic);
+    assert!(c.apply(&A::SetLocal(LocalVoice::Phonon)));
+    assert_eq!(c.route(), Route::Phonon("Edwin".into()));
     // API before a voice is chosen keeps speaking with the local choice.
     assert!(c.apply(&A::SetApi(true)));
-    assert_eq!(c.route(), Route::Supertonic);
+    assert_eq!(c.route(), Route::Phonon("Edwin".into()));
     assert!(c.apply(&A::SetElevenLabsVoice { id: "v1".into(), name: "George".into() }));
     assert_eq!(c.route(), Route::ElevenLabs("v1".into()));
     assert!(c.apply(&A::SetApi(false)));
-    assert_eq!(c.route(), Route::Supertonic);
+    assert_eq!(c.route(), Route::Phonon("Edwin".into()));
     assert!(c.apply(&A::SetPreset("Hadley".into())));
     assert_eq!(c.route(), Route::Phonon("Hadley".into()));
     assert!(!c.apply(&A::RefreshElevenLabs));
@@ -156,7 +156,7 @@ pub(crate) fn fake_voices(said: Arc<Mutex<Vec<String>>>, loads: Arc<std::sync::a
     }), ElevenLabs::new("http://127.0.0.1:9"), Box::new(|| None))
 }
 
-#[cfg(not(feature = "public"))] // personal edition voices (Supertonic, Jarvis)
+#[cfg(not(feature = "public"))] // personal edition voices (Jarvis)
 #[test]
 fn phonon_loads_once_speaks_in_the_preset_and_leaves_memory_when_unchosen() -> Result<()> {
     let said = Arc::new(Mutex::new(vec![]));
@@ -219,7 +219,7 @@ async fn elevenlabs_client_is_safe_to_create_and_drop_inside_the_async_runtime()
 
 /// [voices] Own Engine: chosen by its voice, any other choice ends it, Disconnect brings back the voice before it, and
 /// the saved file stays readable by the previous build (no new `source` value; the fields it does not know are extra).
-#[cfg(not(feature = "public"))] // personal edition voices (Supertonic, Jarvis)
+#[cfg(not(feature = "public"))] // personal edition voices (Jarvis)
 #[test]
 fn own_engine_choice_routes_falls_back_and_stays_rollback_readable() {
     use ui::speech_voice::SpeechVoiceAction as A;
@@ -274,13 +274,18 @@ fn the_public_edition_is_phonon_only_without_any_models_or_with_an_old_drama3_ch
     let models = tempfile::tempdir().unwrap();
     let voices = Voices::with(models.path().join("phonon"), Box::new(|_| bail!("no")), ElevenLabs::new("http://127.0.0.1:9"), Box::new(|| None));
     assert!(voices.public() && !voices.drama3_installed());
-    assert_eq!(VoiceChoice::default().local, LocalModel::Phonon);
-    assert_eq!(voices.ui_state().local, LocalVoice::Phonon);
-    for old in [LocalModel::Drama3, LocalModel::Supertonic] {
-        voices.set_choice(VoiceChoice { local: old, ..VoiceChoice::default() });
+    assert_eq!(VoiceChoice::default().local, LocalModel::PokkaMini);
+    assert_eq!(voices.ui_state().local, LocalVoice::PokkaMini);
+    assert!(matches!(voices.route(), Route::PokkaMini(_)));
+    for old in ["drama3", "supertonic"] {
+        voices.set_choice(serde_json::from_value(serde_json::json!({"local":old})).unwrap());
         let state = voices.ui_state();
         assert!(state.local == LocalVoice::Phonon && !state.drama3_installed, "{old:?}");
-        assert!(matches!(voices.route(), Route::Phonon(_)), "{old:?}");
+        if old == "drama3" {
+            assert!(matches!(voices.route(), Route::PokkaMini(_)), "{old:?}");
+        } else {
+            assert!(matches!(voices.route(), Route::Phonon(_)), "{old:?}");
+        }
     }
 }
 
@@ -317,4 +322,250 @@ fn setup_voice_grid_has_no_characters_and_starts_with_edwin() {
     let all = [p("US women", "Zoey"), p("US men", "Easton"), p("UK women", "Maeve"), p("UK men", "Alfie"), p("UK men", "Edwin"), p("Characters", "Azgorath"), p("US women", "Juniper")];
     let names: Vec<String> = everyday(&all).into_iter().map(|v| v.name).collect();
     assert_eq!(names, ["Edwin", "Zoey", "Juniper", "Maeve", "Easton", "Alfie"]);
+}
+
+struct StubSpeechTransport {
+    active: std::sync::atomic::AtomicBool,
+    builtin: Mutex<Option<(String, serde_json::Value)>>,
+    chunks: Mutex<Vec<serde_json::Value>>,
+    final_frame: Mutex<Result<serde_json::Value, String>>,
+    invalidations: Mutex<Vec<String>>,
+}
+
+impl StubSpeechTransport {
+    fn external(chunks: Vec<serde_json::Value>, final_frame: Result<serde_json::Value, String>) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(true),
+            builtin: Mutex::new(None),
+            chunks: Mutex::new(chunks),
+            final_frame: Mutex::new(final_frame),
+            invalidations: Mutex::new(vec![]),
+        }
+    }
+    fn builtin(provider: &str, defaults: serde_json::Value) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(false),
+            builtin: Mutex::new(Some((provider.to_owned(), defaults))),
+            chunks: Mutex::new(vec![]),
+            final_frame: Mutex::new(Ok(serde_json::json!({}))),
+            invalidations: Mutex::new(vec![]),
+        }
+    }
+}
+
+impl speak::engine::SpeechTransport for StubSpeechTransport {
+    fn active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn builtin(&self) -> Option<(String, serde_json::Value)> {
+        self.builtin.lock().unwrap().clone()
+    }
+    fn request(
+        &self,
+        _data: serde_json::Value,
+        _timeout: std::time::Duration,
+        cancelled: &dyn Fn() -> bool,
+        chunk: &mut dyn FnMut(serde_json::Value) -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        let items = self.chunks.lock().unwrap().clone();
+        for item in items {
+            ensure!(!cancelled(), "cancelled");
+            chunk(item)?;
+        }
+        ensure!(!cancelled(), "cancelled");
+        self.final_frame.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
+    }
+    fn invalidate(&self, reason: &str) {
+        self.invalidations.lock().unwrap().push(reason.to_owned());
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn s16_b64(sample: i16, count: usize) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = std::iter::repeat(sample.to_le_bytes()).take(count).flatten().collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[test]
+fn builtin_phonon_and_drama3_profiles_route_and_validate_through_voices() -> Result<()> {
+    let said = Arc::new(Mutex::new(vec![]));
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let voices = fake_voices(said.clone(), loads);
+
+    // 1. First-party `phonon` builtin profile selects preset without altering saved VoiceChoice.
+    let phonon_t = StubSpeechTransport::builtin(
+        speak::engine::BUILTIN_PHONON,
+        serde_json::json!({"preset": "Zoey", "sample_text": "Profile sample."}),
+    );
+    assert_eq!(voices.route_with(&phonon_t), Route::Phonon("Zoey".into()));
+    assert!(!voices.bank_matches_with(&phonon_t));
+    assert_eq!(voices.sample_text_with(&phonon_t).as_deref(), Some("Profile sample."));
+    // Legacy saved choice remains untouched.
+    assert_eq!(voices.choice(), VoiceChoice::default());
+
+    // Invalid preset inside a `phonon` builtin triggers generic invalidation.
+    let bad_phonon = StubSpeechTransport::builtin(
+        speak::engine::BUILTIN_PHONON,
+        serde_json::json!({"preset": "Nobody"}),
+    );
+    assert!(voices
+        .speak_sentence_with_transport(
+            &bad_phonon,
+            &Route::Phonon("Nobody".into()),
+            "Hi.",
+            "Hi.",
+            Some("en"),
+            1.0,
+            &|| false,
+            &mut |_| Ok(()),
+        )
+        .is_err());
+    assert_eq!(*bad_phonon.invalidations.lock().unwrap(), vec![speak::engine::INVALID_PROFILE]);
+
+    // 2. First-party `drama3` builtin profile: Jarvis defaults/sample config outside app code.
+    let drama_default = StubSpeechTransport::builtin(
+        speak::engine::BUILTIN_DRAMA3,
+        serde_json::json!({
+            "voice": "jarvis",
+            "sample": {"text": "Externalized Jarvis sample."}
+        }),
+    );
+    assert_eq!(voices.sample_text_with(&drama_default).as_deref(), Some("Externalized Jarvis sample."));
+    if crate::edition::PUBLIC {
+        assert!(matches!(voices.route_with(&drama_default), Route::Phonon(_)));
+        assert!(!voices.bank_matches_with(&drama_default));
+    } else {
+        assert_eq!(voices.route_with(&drama_default), Route::Jarvis);
+        assert!(voices.bank_matches_with(&drama_default));
+    }
+
+    // Custom Drama 3 reference or `use_voice_bank: false` disables legacy Jarvis bank clips.
+    let drama_custom = StubSpeechTransport::builtin(
+        speak::engine::BUILTIN_DRAMA3,
+        serde_json::json!({"voice": "jarvis", "use_voice_bank": false}),
+    );
+    assert!(!voices.bank_matches_with(&drama_custom));
+    Ok(())
+}
+
+#[test]
+fn external_speech_streams_cancels_and_falls_back_without_duplicate_audio_in_voices() -> Result<()> {
+    let said = Arc::new(Mutex::new(vec![]));
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let voices = fake_voices(said.clone(), loads);
+    let legacy_route = Route::Phonon("Edwin".into());
+
+    // 1. Active external engine streams PCM at 24 kHz -> 44.1 kHz + WSOLA stretch; legacy Phonon is bypassed.
+    let chunk = serde_json::json!({"pcm_b64": s16_b64(8192, 2400), "sample_rate": 24_000});
+    let ext_ok = StubSpeechTransport::external(
+        vec![chunk.clone(), chunk.clone()],
+        Ok(serde_json::json!({"sample_rate": 24_000})),
+    );
+    assert!(!voices.bank_matches_with(&ext_ok), "Jarvis bank clips stay off during external speech");
+    let mut packets = vec![];
+    let audio = voices.speak_sentence_with_transport(
+        &ext_ok,
+        &legacy_route,
+        "Hello external.",
+        "Hello external.",
+        Some("en"),
+        1.25,
+        &|| false,
+        &mut |p| {
+            packets.push(p);
+            Ok(())
+        },
+    )?;
+    assert!(said.lock().unwrap().is_empty(), "legacy Phonon was not called");
+    assert!(matches!(&packets[0], speak::SpeechPacket::Sentence(s) if s == "Hello external."));
+    assert!(!audio.samples.is_empty());
+
+    // 2. Invalid output BEFORE audio invalidates generically and falls back cleanly to legacy Phonon.
+    let ext_bad_before = StubSpeechTransport::external(
+        vec![serde_json::json!({"pcm_b64": "%%%bad%%%", "sample_rate": 24_000})],
+        Ok(serde_json::json!({})),
+    );
+    let mut fb_packets = vec![];
+    let audio = voices.speak_sentence_with_transport(
+        &ext_bad_before,
+        &legacy_route,
+        "Fallback line.",
+        "Fallback line.",
+        Some("en"),
+        1.0,
+        &|| false,
+        &mut |p| {
+            fb_packets.push(p);
+            Ok(())
+        },
+    )?;
+    assert_eq!(*said.lock().unwrap(), vec!["Edwin: Fallback line."]);
+    assert_eq!(*ext_bad_before.invalidations.lock().unwrap(), vec![speak::engine::INVALID_OUTPUT]);
+    assert_eq!(
+        fb_packets.iter().filter(|p| matches!(p, speak::SpeechPacket::Sentence(_))).count(),
+        1,
+        "single announcement, no duplicate audio"
+    );
+    assert!(!audio.samples.is_empty());
+
+    // 3. Failure AFTER first audio returns Err and NEVER falls back to legacy Phonon (no duplicate audio).
+    said.lock().unwrap().clear();
+    let ext_fail_after = StubSpeechTransport::external(
+        vec![serde_json::json!({"pcm_b64": s16_b64(4096, 2400), "sample_rate": 24_000})],
+        Err("transport crashed mid-sentence".into()),
+    );
+    let mut partial_audio = 0usize;
+    let res = voices.speak_sentence_with_transport(
+        &ext_fail_after,
+        &legacy_route,
+        "Cut mid-sentence.",
+        "Cut mid-sentence.",
+        Some("en"),
+        1.0,
+        &|| false,
+        &mut |p| {
+            if matches!(p, speak::SpeechPacket::Audio(_)) {
+                partial_audio += 1;
+            }
+            Ok(())
+        },
+    );
+    assert!(res.is_err());
+    assert!(partial_audio >= 1);
+    assert!(said.lock().unwrap().is_empty(), "legacy Phonon must NOT replay after audio began");
+
+    // 4. Cancellation stops without fallback and without invalidation.
+    let ext_cancel = StubSpeechTransport::external(
+        vec![chunk.clone(), chunk],
+        Ok(serde_json::json!({"sample_rate": 24_000})),
+    );
+    let res = voices.speak_sentence_with_transport(
+        &ext_cancel,
+        &legacy_route,
+        "Cancelled line.",
+        "Cancelled line.",
+        Some("en"),
+        1.0,
+        &|| true,
+        &mut |_| Ok(()),
+    );
+    assert!(res.is_err());
+    assert!(said.lock().unwrap().is_empty(), "cancel must never fall back");
+    assert!(ext_cancel.invalidations.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "public")]
+#[test]
+fn public_upgrade_keeps_saved_stock_preference_but_uses_bundled_edwin() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("voices.json"),
+        r#"[{"name":"Edwin","group":"UK","id":"zUCxzrOrugTSis03","desc":"English"}]"#).unwrap();
+    let voices = Voices::with(dir.path().into(), Box::new(|_| bail!("no model")),
+        ElevenLabs::new("http://127.0.0.1:9"), Box::new(|| None));
+    voices.set_choice(VoiceChoice { phonon_preset: "Zoey".into(), ..VoiceChoice::default() });
+    assert_eq!(voices.choice().phonon_preset, "Zoey");
+    assert_eq!(voices.ui_state().preset, "Edwin");
+    assert_eq!(voices.route(), Route::Phonon("Edwin".into()));
 }

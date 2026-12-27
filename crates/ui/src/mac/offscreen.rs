@@ -304,7 +304,7 @@ pub(crate) fn render(dir: &Path, icns: Option<&Path>) -> Vec<String> {
         let ok = super::agent_render::capture_window(&panel.panel, &path);
         wrote(&path, ok, &mut failures);
     }
-    // A real-length key (106 characters, like the user's Anthropic key) pasted into each panel, focused with the caret at
+    // A real-length key (106 characters, like Toby's Anthropic key) pasted into each panel, focused with the caret at
     // its end and unfocused, dark and light: the dots stay on one line inside the field and scroll; then a refusal
     // in Anthropic's own words (two lines, the panel one line taller).
     let long_key = format!("sk-ant-usr01-{}", "Q7mZx2Lr9TfA4kVb8NwC1yHs6PgD3jUe5oRi0".repeat(3))[..106].to_string();
@@ -416,7 +416,7 @@ pub(crate) fn render(dir: &Path, icns: Option<&Path>) -> Vec<String> {
         let ok = capture(&path, &row, dark);
         wrote(&path, ok, &mut failures);
     }
-    // Seeing ▸ Recording on the user's 3456 × 2234 panel (default, and light), with a 4K display beside it, and with a
+    // Seeing ▸ Recording on Toby's 3456 × 2234 panel (default, and light), with a 4K display beside it, and with a
     // saved choice the menu no longer offers.
     let laptop = (3456, 2234);
     let default = crate::ScreenRecording::default();
@@ -456,7 +456,7 @@ pub(crate) fn render(dir: &Path, icns: Option<&Path>) -> Vec<String> {
         ("menu-haiku-not-connected", true, Box::new(move |s| { granted(s); s.api = demo_api_providers(ProviderAuth::Missing, false); s.engine.state = EngineState::Off; })),
         ("menu-haiku-connected", true, Box::new(move |s| { granted(s); s.api = demo_api_providers(ProviderAuth::Connected, false); s.engine.state = EngineState::Off; })),
         ("menu-haiku-rejected", true, Box::new(move |s| { granted(s); s.api = demo_api_providers(ProviderAuth::Problem("OpenCode Go: access rejected / no subscription".into()), false); s.engine.state = EngineState::Off; })),
-        // [providers] the user's live setup and every provider connected: Agent ▸ Model, no Inference Engine section.
+        // [providers] Toby's live setup and every provider connected: Agent ▸ Model, no Inference Engine section.
         ("providers/agent-section", true, Box::new(move |s| { granted(s); s.api = crate::demo_all_providers(ProviderAuth::Connected); s.engine.state = EngineState::Off; })),
         ("providers/agent-section-light", false, Box::new(move |s| { granted(s); s.api = crate::demo_all_providers(ProviderAuth::Connected); s.engine.state = EngineState::Off; })),
         // Background Tasks: every provider connected, Voice Names off.
@@ -467,7 +467,7 @@ pub(crate) fn render(dir: &Path, icns: Option<&Path>) -> Vec<String> {
         ("menu-tiles-off-light", false, Box::new(all_off)),
         ("menu-setup-needed", true, Box::new(|s| s.apply(UiUpdate::Listen(ListenState::NeedsSetup)))),
         ("menu-failed", true, Box::new(|s| s.apply(UiUpdate::Listen(ListenState::Failed("audio capture stopped".into()))))),
-        // A problem the user can act on, as the app words it: the whole sentence, wrapped (23 Oct).
+        // A problem Toby can act on, as the app words it: the whole sentence, wrapped (23 Oct).
         ("menu-problem", true, Box::new(move |s| {
             granted(s);
             s.apply(UiUpdate::Listen(ListenState::Listening));
@@ -769,7 +769,7 @@ pub(crate) fn memory(dir: &Path, mtm: MainThreadMarker) -> Vec<String> {
     failures
 }
 
-/// The user's Memory submenu on 3 Nov 18:35: Drama 3 loaded, Heimdall's own process, the search index, speakers, the
+/// Toby's Memory submenu on 3 Nov 18:35: Drama 3 loaded, Heimdall's own process, the search index, speakers, the
 /// agent's runtime and the islands.
 pub(crate) fn memory_demo() -> crate::memory::MemoryReport {
     use crate::memory::{MemoryPart, MemoryReport, CORE_LABEL};
@@ -822,40 +822,6 @@ pub(crate) fn shortcuts_submenu(path: &Path, dark: bool, mtm: MainThreadMarker) 
     stack(path, &sub, dark, mtm)
 }
 
-/// Friends (personal edition), for the renders: the Friends submenu as the menu builds it, with two friends (one
-/// revoked), and the invite panel for `qr_png` (a QR code made by `friends::invite::qr_png`). Writes
-/// `friends-submenu.png` and `friend-invite.png` into `dir`; returns the paths that failed.
-pub(crate) fn friends(dir: &Path, qr_png: &[u8], mtm: MainThreadMarker) -> Vec<String> {
-    use crate::{FriendRow, UiUpdate};
-    std::fs::create_dir_all(dir).ok();
-    let mut failures = vec![];
-    let controller = super::Controller::new(mtm);
-    // The controller as the menu's target, as `State::target` gives it.
-    let target: objc2::rc::Retained<objc2::runtime::AnyObject> =
-        objc2::rc::Retained::into_super(objc2::rc::Retained::into_super(controller.clone()));
-    let menu = objc2_app_kit::NSMenu::new(mtm);
-    let options = crate::Options { fake_permissions: true, friends: true, ..Default::default() };
-    let mut state = super::State::new(mtm, controller, options, Box::new(|_| {}), None, menu, None);
-    state.apply(UiUpdate::Friends(vec![
-        FriendRow { id: "render-foster".into(), label: "Morgan".into(), revoked: false },
-        FriendRow { id: "render-pat".into(), label: "Pat".into(), revoked: true },
-    ]));
-    let (sub, _) = super::menu::friends_menu(&state.friends, Some(&*target), mtm);
-    let submenu = dir.join("friends-submenu.png");
-    if !stack(&submenu, &sub, true, mtm) {
-        failures.push(submenu.display().to_string());
-    }
-    let invite = dir.join("friend-invite.png");
-    let mut panel = super::friend_invite::InvitePanel::default();
-    panel.hidden = true;
-    let shown = panel.show("Morgan", qr_png, &target, mtm);
-    if !(shown && panel.capture(&invite, true)) {
-        failures.push(invite.display().to_string());
-    }
-    panel.close();
-    failures
-}
-
 /// Through the real Objective-C selectors, no menu: an unavailable tile reports itself disabled to accessibility and
 /// refuses AXPress (so it never reaches the controller); an available one is enabled; the menu-bar images are
 /// template images of the glyph's size.
@@ -886,6 +852,7 @@ fn checks(mtm: MainThreadMarker) -> Vec<String> {
     failures.extend(api_switch_checks(mtm));
     failures.extend(speed_checks(mtm));
     failures.extend(health_menu_checks(mtm));
+    failures.extend(menu_open_work_checks(mtm));
     failures.extend(shortcut_checks(mtm));
     failures.extend(personalise_checks(mtm));
     failures
@@ -939,10 +906,10 @@ pub(crate) fn personalise_checks(mtm: MainThreadMarker) -> Vec<String> {
         let at = |k: usize| items.objectAtIndex(i + k);
         // Climb 2: the voice's row is Voice, its value after a tab (`menu::row_title`).
         Some((at(1).view().is_some(), super::menu::row_title(&at(2)), at(2).hasSubmenu(), at(3).view().is_some(), at(4).title().to_string(),
-            at(5).title().to_string(), at(5).hasSubmenu(), at(6).isSeparatorItem()))
+            at(5).title().to_string(), at(5).hasSubmenu(), at(6).title().to_string(), at(7).isSeparatorItem()))
     }).flatten();
-    check(&format!("Personalisation: header, caption, Voice ▸, Speed, Wake Sound, Name & Icon ▸ ({section:?})"), section == Some((true, super::speaking_menu::VOICE_ROW_TITLE.to_string(), true, true,
-        super::menu::WAKE_SOUND_TITLE.to_string(), personalise::TITLE.to_string(), true, true)));
+    check(&format!("Personalisation: header, caption, Voice ▸, Speed, Wake Sound, Name & Icon ▸, Setup ({section:?})"), section == Some((true, super::speaking_menu::VOICE_ROW_TITLE.to_string(), true, true,
+        super::menu::WAKE_SOUND_TITLE.to_string(), personalise::TITLE.to_string(), true, super::menu::SETUP_TITLE.to_string(), true)));
     let headers = super::with_state_now(|s| s.menu.itemArray().iter().filter(|i| i.isSectionHeader()).map(|i| i.title().to_string()).collect::<Vec<_>>()).unwrap();
     check(&format!("no Speaking section, no Personalise or Voice row ({headers:?})"), !headers.iter().any(|h| h == "Speaking")
         && !t.iter().any(|x| x == "Voice" || x == "Personalise" || x == "Wake Words"));
@@ -1007,7 +974,7 @@ pub(crate) fn personalise_checks(mtm: MainThreadMarker) -> Vec<String> {
 }
 
 /// Shortcuts ▸ (24 Oct): the real menu has the submenu, each item carries its shortcut's key equivalent with ⌃⌘, its
-/// id as tag and the controller's `runShortcut:`, and the switches' checks follow the state; the user's own Heimdall holds
+/// id as tag and the controller's `runShortcut:`, and the switches' checks follow the state; Toby's own Heimdall holds
 /// the four keys, so the Carbon round trip (register, take back while the menu is open, register again) runs on
 /// ⌃⌥⇧⌘F19, which nothing uses. That one key is registered globally for the check (and left unregistered); this
 /// process never installs Heimdall's own keys. No status item, nothing on screen.
@@ -1092,6 +1059,221 @@ fn health_menu_checks(mtm: MainThreadMarker) -> Vec<String> {
     check("health menu: a microphone that arrives while closed is not listed until the menu opens", !listed(&state, "USB Microphone"));
     state.health_clicked("health".into(), HealthControl::OpenMenu);
     check("health menu: Open Menu rebuilds the menu before it opens (the new microphone is listed)", listed(&state, "USB Microphone"));
+    failures
+}
+
+/// Bug note 2026-12-14T17-41-33 (opens at 00:46:20, 00:50:53, :54 and 00:51:09 each rebuilt 56 rows in 514–569 ms
+/// before their first frame), through the real delegate selectors (`menuNeedsUpdate:`, `menuDidClose:`) and the real
+/// row buttons, with no status item, so nothing opens on screen. A look and an immediate reopen only sync; value
+/// updates between warm opens (bug count, status line, an app's sound, an extra microphone, the engine's figures)
+/// leave the shut menu untouched and clean, and the next open shows them in place; a microphone or app that arrives
+/// rebuilds that open, and every row then acts on the device it shows (no stale action), also after a role change made
+/// in the open menu; a search's filter left behind marks the close.
+/// Also run alone: `heimdall-ui-demo --menu-open-work` (`crate::check_menu_open_work`).
+pub(crate) fn menu_open_work_checks(mtm: MainThreadMarker) -> Vec<String> {
+    use crate::{App, AppAudio, Microphone, Microphones, Options, UiAction, UiUpdate};
+    use objc2::msg_send;
+    use objc2_app_kit::NSControlStateValueOn;
+    let mut failures = vec![];
+    let mut check = |name: &str, ok: bool| {
+        eprintln!("check {name}: {}", if ok { "ok" } else { "FAILED" });
+        if !ok { failures.push(name.to_string()); }
+    };
+    let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<UiAction>::new()));
+    let recorded = emitted.clone();
+    let last = || emitted.borrow().last().cloned();
+    let mic = |id: &str, name: &str| Microphone { id: id.into(), name: name.into(), connected: true, built_in: id == "builtin" };
+    let app = |id: &str, name: &str, playing: bool, recorded: bool| App { id: id.into(), name: name.into(), icon_path: None, playing, recorded };
+    let mics = |extra: Option<Microphone>, primary: Option<&str>, extras: Vec<String>| {
+        let mut devices = vec![mic("builtin", "MacBook Pro Microphone"), mic("usb", "USB Microphone")];
+        devices.extend(extra);
+        Microphones { devices, primary: primary.map(Into::into), in_use: Some(primary.unwrap_or("builtin").into()), extras }
+    };
+    let controller = super::Controller::new(mtm);
+    let menu = objc2_app_kit::NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    let mut state = super::State::new(mtm, controller.clone(), Options { fake_permissions: true, ..Default::default() }, Box::new(move |a| recorded.borrow_mut().push(a)), None, menu.clone(), None);
+    let ready = engine_states().into_iter().find(|(n, _)| *n == "ready").unwrap().1;
+    state.engine = ready.clone();
+    state.microphones = mics(None, None, vec![]);
+    state.app_audio = AppAudio { apps: vec![app("com.apple.Music", "Music", false, false), app("com.hnc.Discord", "Discord", false, true)] };
+    state.rebuild_menu();
+    let previous = super::STATE.with(|s| s.replace(Some(state)));
+    let now = |f: &dyn Fn(&mut super::State) -> bool| super::with_state_now(|s| f(s)).unwrap_or(false);
+    let items = || super::with_state_now(|s| s.menu.itemArray().iter().map(|i| Retained::as_ptr(&i) as usize).collect::<Vec<_>>()).unwrap_or_default();
+    // AppKit's order for a status-menu open: menuNeedsUpdate:, then menuWillOpen: (here only its state part: the real
+    // one takes a display still for Drawing Mode).
+    let open = || {
+        unsafe { let _: () = msg_send![&*controller, menuNeedsUpdate: &*menu]; }
+        let _ = super::with_state_now(|s| { s.menu_open = true; s.open_prepared = false; });
+    };
+    let close = || unsafe { let _: () = msg_send![&*controller, menuDidClose: &*menu]; };
+    let clean = || now(&|s: &mut super::State| !s.needs_rebuild());
+
+    // A look, then a reopen at once (00:50:53 and :54): neither rebuilds, and the close schedules no build.
+    let built = items();
+    open();
+    check("open work: an open of a clean menu syncs, no rebuild", items() == built);
+    close();
+    check("open work: a close after a plain look leaves the menu clean (no build after it)", clean());
+    open();
+    check("open work: a reopen at once syncs, no rebuild", items() == built);
+    close();
+
+    // Between warm opens: values that change all day. Nothing is done while shut, nothing is marked.
+    let bug_title = || super::with_state_now(|s| s.menu.itemArray().iter().find(|i| i.action() == Some(objc2::sel!(openBugNotes:))).map(|i| i.title().to_string())).flatten();
+    let resting = bug_title();
+    let _ = super::with_state_now(|s| {
+        s.apply(UiUpdate::BugNotes(crate::demo_bug_notes()));
+        s.apply(UiUpdate::ComponentStatus { component: "archive".into(), message: Some("Archive paused".into()) });
+        s.apply(UiUpdate::AppAudio(AppAudio { apps: vec![app("com.apple.Music", "Music", true, false), app("com.hnc.Discord", "Discord", false, true)] }));
+        s.apply(UiUpdate::Microphones(mics(None, None, vec!["usb".into()])));
+        let e = EngineStatus { state: EngineState::Idle, cache_used_bytes: Some(51 << 30), ..ready.clone() };
+        s.apply(UiUpdate::Engine { state: e.state, model_id: e.model_id, model_label: e.model_label, models: e.models, port: e.port,
+            context_limit: e.context_limit, cache_used_bytes: e.cache_used_bytes, cache_limit_bytes: e.cache_limit_bytes, memory_limit_bytes: e.memory_limit_bytes });
+    });
+    check("open work: value updates to a shut menu touch no row and leave it clean", items() == built && bug_title() == resting && clean());
+    open();
+    let shown = super::with_state_now(|s| {
+        let music = s.app_buttons.iter().find(|(_, id)| id == "com.apple.Music").map(|(b, _)| b.title().to_string()).unwrap_or_default();
+        let usb = s.microphone_buttons.iter().find(|(_, extra, id)| *extra && id == "usb").is_some_and(|(b, _, _)| b.state() == NSControlStateValueOn);
+        music.contains("Playing") && usb
+    }).unwrap_or(false);
+    let bugs = cfg!(feature = "public") || bug_title() != resting;
+    check("open work: the warm open after value updates syncs them in place, no rebuild", items() == built && shown && bugs);
+    close();
+    check("open work: that close leaves the menu clean", clean());
+
+    // A microphone plugged in while shut: nothing happens at rest; the open rebuilds and its rows act on what they show.
+    let _ = super::with_state_now(|s| s.apply(UiUpdate::Microphones(mics(Some(mic("airpods", "AirPods Pro")), None, vec!["usb".into()]))));
+    check("open work: a new microphone while shut touches no row but marks the open", items() == built && !clean());
+    open();
+    let rebuilt = items();
+    check("open work: the open after a new microphone rebuilds", rebuilt != built);
+    let rows_match = |s: &mut super::State| {
+        let content = s.microphones.menu();
+        let listed: Vec<(bool, String)> = content.primary.iter().map(|r| (false, r.id.clone())).chain(content.extras.iter().map(|r| (true, r.id.clone()))).collect();
+        let tagged: Vec<(bool, String)> = s.microphone_buttons.iter().enumerate().filter(|(n, (b, _, _))| b.tag() == *n as isize).map(|(_, (_, e, id))| (*e, id.clone())).collect();
+        listed == tagged
+    };
+    check("open work: every microphone row's tag names the device it shows", now(&rows_match));
+    let airpods = super::with_state_now(|s| s.microphone_buttons.iter().find(|(_, extra, id)| !extra && id == "airpods").map(|(b, _, _)| b.clone())).flatten();
+    if let Some(b) = &airpods { unsafe { b.performClick(None) }; }
+    check("open work: the new microphone's row selects that microphone", last() == Some(UiAction::SelectMicrophone { id: "airpods".into() }));
+    // The pick moved the built-in microphone to Also Listen With while the menu was open: its close builds it again.
+    close();
+    check("open work: a role changed in the open menu marks its close", !clean());
+    open();
+    check("open work: after the role change every row's tag names its device", now(&rows_match));
+    let builtin = super::with_state_now(|s| s.microphone_buttons.iter().find(|(_, extra, id)| *extra && id == "builtin").map(|(b, _, _)| b.clone())).flatten();
+    if let Some(b) = &builtin { unsafe { b.performClick(None) }; }
+    check("open work: the built-in microphone's Also Listen With row switches that microphone", last() == Some(UiAction::SetMicrophoneOn { id: "builtin".into(), on: true }));
+    close();
+
+    // An app first heard while shut: the open rebuilds, and its new checkbox records that app.
+    let _ = super::with_state_now(|s| s.apply(UiUpdate::AppAudio(AppAudio { apps: vec![
+        app("com.apple.Music", "Music", true, false), app("com.apple.Safari", "Safari", true, false), app("com.hnc.Discord", "Discord", false, true)] })));
+    check("open work: an app first heard while shut marks the open", !clean());
+    open();
+    let safari = super::with_state_now(|s| {
+        let ids: Vec<String> = s.app_buttons.iter().map(|(_, id)| id.clone()).collect();
+        let tags = s.app_buttons.iter().enumerate().all(|(n, (b, _))| b.tag() == n as isize);
+        (ids == ["com.hnc.Discord", "com.apple.Music", "com.apple.Safari"] && tags).then(|| s.app_buttons[2].0.clone())
+    }).flatten();
+    if let Some(b) = &safari { unsafe { b.performClick(None) }; }
+    check("open work: the new app's checkbox records that app", last() == Some(UiAction::SetAppRecorded { id: "com.apple.Safari".into(), on: true }));
+    close();
+    check("open work: a checkbox flipped in the open menu leaves the close clean", clean());
+
+    // Add Model's search typed in the open menu: its filter does not outlive the close.
+    open();
+    let _ = super::with_state_now(|s| s.menu_filtered = true);
+    close();
+    check("open work: a search's filter left in the open menu marks the close", !clean());
+    open();
+    close();
+    check("open work: the open after it rebuilt, and its plain close is clean", clean());
+
+    // Review: Providers ▸ a provider ▸ Add Model is laid only as the menu is built. Its list arriving ("Loading
+    // models…" filled) while shut rebuilds that open; while open, the provider's submenu is refilled in place. Either
+    // way every checkbox sits in the live picker with its tag naming the model it shows, and a click adds that model.
+    if !crate::RELAY_ONLY {
+        let go = crate::demo_api_providers(crate::ProviderAuth::Connected, false);
+        let loading = crate::ApiProviders { catalog: vec![], ..go.clone() };
+        let picker = || super::with_state_now(|s| {
+            let Some(add) = s.api_rows.provider_items.iter().find(|(id, _)| id == "opencode-go").and_then(|(_, i)| i.submenu())
+                .and_then(|own| own.itemArray().iter().find(|i| i.title().to_string() == "Add Model")).and_then(|i| i.submenu()) else { return (0, false) };
+            let live = s.api_rows.catalog.iter().enumerate().all(|(n, (b, _, _))| b.tag() == n as isize
+                && b.enclosingMenuItem().and_then(|i| unsafe { i.menu() }).is_some_and(|m| std::ptr::eq(&*m, &*add)));
+            (s.api_rows.catalog.len(), live)
+        }).unwrap_or((0, false));
+        let adds = |id: &str| {
+            let button = super::with_state_now(|s| s.api_rows.catalog.iter().find(|(_, _, i)| i == id).map(|(b, _, _)| b.clone())).flatten();
+            if let Some(b) = &button { unsafe { b.performClick(None) }; }
+            last() == Some(UiAction::SetApiModelAdded { provider: "opencode-go".into(), id: id.into(), on: true })
+        };
+        let _ = super::with_state_now(|s| s.apply(UiUpdate::ApiProviders(loading.clone())));
+        check("open work: a provider connected while shut marks the open", !clean());
+        open();
+        check("open work: its Add Model shows Loading models… (no checkboxes)", picker() == (0, true));
+        close();
+        check("open work: that close is clean", clean());
+        let _ = super::with_state_now(|s| s.apply(UiUpdate::ApiProviders(go.clone())));
+        check("open work: a provider's models arriving while shut mark the open", !clean());
+        open();
+        check("open work: the open after the models arrived lists them, every tag its model", picker() == (go.catalog.len(), true));
+        check("open work: a listed model's checkbox adds that model", adds("deepseek-v4-pro"));
+        close();
+        check("open work: a model added from the list leaves the close clean", clean());
+        open();
+        let root = items();
+        let _ = super::with_state_now(|s| s.apply(UiUpdate::ApiProviders(loading.clone())));
+        check("open work: a list emptied in the open menu shows Loading again in place", picker() == (0, true));
+        let _ = super::with_state_now(|s| s.apply(UiUpdate::ApiProviders(go.clone())));
+        check("open work: models arriving in the open menu fill its picker in place", picker() == (go.catalog.len(), true) && items() == root);
+        check("open work: a checkbox laid in the open menu adds its own model", adds("glm-5.3"));
+        close();
+    } else {
+        eprintln!("check open work: Providers ▸ Add Model pickers: not applicable (relay-only build, no provider controls)");
+    }
+
+    // ---- t3native ---- a relay-only build has no Engine section (`menu.rs`): its quick-picks are not there to click.
+    if !crate::RELAY_ONLY {
+        // Review: an Engine quick-pick acts on the engine now, not on the row as it was laid. Q8 picked in the open menu,
+        // then Q4 (laid as the loaded one) clicked: Q4 loads. A ceiling lowered while shut leaves the menu clean, and the
+        // open greys the rows out of clicks.
+        let q = |quant: &str| crate::model::EngineQuant { quant: quant.into(), source: format!("unsloth/Qwen3.8-27B-GGUF:{quant}"), size_bytes: Some(17 << 30), ram_bytes: Some(24 << 30), downloaded: true };
+        let mut two = ready.clone();
+        two.models[0].quants = vec![q("UD-Q4_K_M"), q("Q8_0")];
+        let engine_update = |e: EngineStatus| UiUpdate::Engine { state: e.state, model_id: e.model_id, model_label: e.model_label, models: e.models, port: e.port,
+            context_limit: e.context_limit, cache_used_bytes: e.cache_used_bytes, cache_limit_bytes: e.cache_limit_bytes, memory_limit_bytes: e.memory_limit_bytes };
+        let _ = super::with_state_now(|s| s.apply(engine_update(two.clone())));
+        open();
+        let pick = |quant: &str| super::with_state_now(|s| s.engine_rows.picks.iter().position(|p| p.entry.quant == quant)).flatten();
+        let load = |quant: &str| UiAction::LoadEngineModel { id: two.models[0].id.clone(), quant: quant.into() };
+        let (q4, q8) = (pick("UD-Q4_K_M"), pick("Q8_0"));
+        if let Some(i) = q8 { let _ = super::with_state_now(|s| s.load_pick(i)); }
+        check("open work: a quick-pick loads its precision", last() == Some(load("Q8_0")));
+        if let Some(i) = q4 { let _ = super::with_state_now(|s| s.load_pick(i)); }
+        check("open work: after a switch in the open menu, the row laid as loaded loads again (no stale click)", last() == Some(load("UD-Q4_K_M")));
+        close();
+        // The app's report of the engine as it is, laid into a fresh build: the baseline for the ceiling below.
+        let _ = super::with_state_now(|s| { s.apply(engine_update(two.clone())); s.rebuild_menu(); });
+        let _ = super::with_state_now(|s| s.apply(engine_update(EngineStatus { memory_limit_bytes: Some(8 << 30), ..two.clone() })));
+        check("open work: a lower memory ceiling while shut leaves the menu clean", clean());
+        open();
+        let greyed = super::with_state_now(|s| !s.engine_rows.picks.is_empty() && s.engine_rows.picks.iter().all(|p| !p.item.isEnabled())).unwrap_or(false);
+        let sent = emitted.borrow().len();
+        if let Some(i) = q8 { let _ = super::with_state_now(|s| s.load_pick(i)); }
+        check("open work: rows over the new ceiling take no click after the open's sync", greyed && emitted.borrow().len() == sent);
+        close();
+    } else {
+        eprintln!("check open work: Engine quick-picks and memory ceiling: not applicable (relay-only build, no Engine section)");
+    }
+
+    super::STATE.with(|s| s.replace(previous));
+    // The closes gave the keys back to Carbon (`shortcuts::menu_closed`): this check holds none.
+    super::draw::hotkey::suspend();
     failures
 }
 
@@ -1295,7 +1477,7 @@ fn api_checks(mtm: MainThreadMarker) -> Vec<String> {
     let chatgpt_titles: Vec<String> = chatgpt.itemArray().iter().map(|i| i.title().to_string()).collect();
     check("ChatGPT's submenu: Add Model, Sign In Again…, Disconnect", ["Add Model", "Sign In Again…", "Disconnect"].iter().all(|t| chatgpt_titles.contains(&t.to_string())));
     check("ChatGPT's mark is a template image", super::menu::provider_image("codex").is_some_and(|i| i.isTemplate()));
-    // Add Provider: exactly the six rows in the user's order (both editions); Custom provider first asks which kind.
+    // Add Provider: exactly the six rows in Toby's order (both editions); Custom provider first asks which kind.
     let off = engine_states().into_iter().find(|(n, _)| *n == "off").map(|(_, e)| e).unwrap();
     let mut blank = crate::ApiProviders { unchosen: true, selected: None, models: vec![], catalog: vec![], ..crate::demo_all_providers(ProviderAuth::Missing) };
     for p in &mut blank.providers { p.auth = ProviderAuth::Missing; }
@@ -1353,15 +1535,16 @@ fn api_checks(mtm: MainThreadMarker) -> Vec<String> {
     state.rebuild_menu();
     let previous = super::STATE.with(|s| s.replace(Some(state)));
     let last = || emitted.borrow().last().cloned();
-    // A closed menu neither rebuilds nor syncs on a state change (no 15–40 ms rebuild on the island's thread; night
-    // 1027, no sync either): it is marked stale and rebuilt as it opens. Open, a change syncs its rows in place.
+    // A closed menu neither rebuilds nor syncs on a state change (no rebuild on the island's thread; night 1027, no
+    // sync either), and a change of values does not mark it: its next open syncs them (bug note 2026-12-14T17-41-33,
+    // `menu_open_work_checks`). Open, a change syncs its rows in place.
     let items = || super::with_state_now(|s| s.menu.itemArray().iter().map(|i| Retained::as_ptr(&i) as usize).collect::<Vec<_>>()).unwrap();
     let bug_title = || super::with_state_now(|s| s.menu.itemArray().iter().find(|i| i.action() == Some(objc2::sel!(openBugNotes:))).map(|i| i.title().to_string())).flatten();
     let before = items();
     let resting = bug_title();
     super::with_state_now(|s| s.apply(crate::UiUpdate::BugNotes(crate::demo_bug_notes())));
-    let stale = super::with_state_now(|s| s.menu_stale).unwrap();
-    check("a closed menu neither rebuilds nor syncs on a state change, and is marked for the next open", items() == before && bug_title() == resting && stale);
+    let clean = super::with_state_now(|s| !s.needs_rebuild()).unwrap();
+    check("a closed menu neither rebuilds nor syncs on a state change, and a change of values leaves it clean", items() == before && bug_title() == resting && clean);
     super::with_state_now(|s| { s.rebuild_menu(); s.menu_open = true; });
     let opened = items();
     super::with_state_now(|s| s.apply(crate::UiUpdate::BugNotes(vec![])));
@@ -1561,6 +1744,7 @@ fn api_checks(mtm: MainThreadMarker) -> Vec<String> {
     let local = rows.iter().find(|(_, p, _)| p == crate::model::LOCAL_ENGINE).map(|(b, ..)| b.clone());
     check("the built-in engine is a background model choice", local.is_some());
     if let Some(local) = local { unsafe { local.performClick(None) }; }
+    super::background_picker_render::confirm_background(&emitted);
     check("choosing it tells the app and the caption follows", matches!(last(), Some(UiAction::SetBackgroundModel { provider, .. }) if provider == crate::model::LOCAL_ENGINE)
         && super::with_state_now(|s| s.background_caption.as_ref().map(|c| c.text())).flatten().is_some_and(|t| t.ends_with("· Local")));
     super::with_state_now(|s| { s.apply(UiUpdate::ApiProviders(crate::demo_anthropic_providers(ProviderAuth::Missing))); s.rebuild_menu(); });
@@ -1684,7 +1868,7 @@ fn api_checks(mtm: MainThreadMarker) -> Vec<String> {
 }
 
 /// [F10, 27 Oct] The 26 Oct 22:07 and 22:08 flips (Luna, then Sol a second later; Terra, then Sol) came right after
-/// the user added models. A click on Agent ▸ Model must select the model its row shows, once: while the menu tracks, a
+/// Toby added models. A click on Agent ▸ Model must select the model its row shows, once: while the menu tracks, a
 /// snapshot that adds models (and reorders the list) leaves the open rows pointing at their own models; after the
 /// next open, each new row selects itself; the row's press, its button and Return on its item each send one selection;
 /// Background Tasks' Add Model… pop-up keeps its rows' clicks on their own models too.
@@ -1735,7 +1919,7 @@ fn api_switch_checks(mtm: MainThreadMarker) -> Vec<String> {
     let names = rows().iter().map(|r| r.3.clone()).collect::<Vec<_>>();
     check(&format!("each row shows its own model: {names:?}"), rows().iter().all(|(_, p, i, title)| [&haiku, &opus, &sol].iter().any(|m| &m.provider == p && &m.id == i && title.contains(&m.name))));
 
-    // The menu tracks; the user adds Terra and Luna and the app's snapshot lists ChatGPT's models first.
+    // The menu tracks; Toby adds Terra and Luna and the app's snapshot lists ChatGPT's models first.
     super::with_state_now(|s| s.menu_open = true);
     let open_rows: Vec<usize> = rows().iter().map(|r| Retained::as_ptr(&r.0) as usize).collect();
     super::with_state_now(|s| s.apply(UiUpdate::ApiProviders(snapshot(vec![luna.clone(), terra.clone(), sol.clone(), haiku.clone(), opus.clone()]))));
@@ -1849,7 +2033,7 @@ fn demo_cameras(caption: &str) -> crate::Cameras {
 #[cfg(not(feature = "public"))]
 fn demo_cameras_running(caption: &str, running: bool) -> crate::Cameras {
     let c = |id: &str, name: &str, built_in| crate::CameraChoice { id: id.into(), name: name.into(), built_in };
-    crate::Cameras { devices: vec![c("facetime", "MacBook Pro Camera", true), c("iphone", "User’s iPhone Camera", false)], caption: Some(caption.into()), can_calibrate: running }
+    crate::Cameras { devices: vec![c("facetime", "MacBook Pro Camera", true), c("iphone", "Toby’s iPhone Camera", false)], caption: Some(caption.into()), can_calibrate: running }
 }
 
 /// Camera ▸ in its states, dark and light, the whole menu with Camera below Recording, and the gaze marker at real
@@ -1871,7 +2055,7 @@ pub(crate) fn camera(dir: &Path) -> Vec<String> {
     #[allow(clippy::type_complexity)]
     let states: [(&str, bool, bool, bool, bool, Option<&str>, &str); 7] = [
         ("default", false, false, false, false, None, "Not calibrated · 2 of 6 clicks"),
-        // The camera only records, with hand gestures and no eye tracking (Show Gaze and the
+        // Toby, 22 Nov 19:41: the camera only records, with hand gestures and no eye tracking (Show Gaze and the
         // calibration items dimmed).
         ("records-only-hands", true, false, false, true, None, "Not calibrated · 2 of 6 clicks"),
         ("on-gaze-shown", true, true, true, true, None, "Calibrated from 38 clicks · 9 in 10 within 120 pt"),
@@ -1923,7 +2107,7 @@ pub(crate) fn camera(dir: &Path) -> Vec<String> {
         let path = dir.join(format!("calibration-{name}.png"));
         wrote(&path, gaze_calibration_render(&path, &dot, elapsed, look));
     }
-    // night1202 calib-screen: the adaptive dots and the correction grid. The first grid, dot 6 of
+    // night1202 calib-screen (Toby, 1 Dec 22:58): the adaptive dots and the correction grid. The first grid, dot 6 of
     // the nine, a first correction from five dots and the five measured dots' sectors read; a few adaptive dots in, dot 14 in the
     // worst sector (top right, amber) with every sector measured and the grid stretched (the model reaches only 0.8 of
     // the width and 0.7 of the height, as his 30 Nov positions did); and near the end, dot 120, every sector under

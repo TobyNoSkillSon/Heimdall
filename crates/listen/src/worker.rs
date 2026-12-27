@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
 };
@@ -77,11 +77,21 @@ struct Slot {
     input_gap: Option<(u64, u64)>,
     events: VecDeque<WorkerEvent>,
     flush: bool,
+    boundaries: BTreeSet<u64>,
+    request_partials: bool,
     closing: bool,
     closed: bool,
     discard: bool,
     output_gap: Option<(u64, u64)>,
     last_ns: u64,
+}
+impl Slot {
+    // The diarizer allows a 300 ms gap. Wait for 400 ms of PCM so even
+    // after that gap the engine can see whole voiced 32 ms frames.
+    // Future cuts must neither wake an idle worker nor be lost to queued PCM.
+    fn boundary_ready(&self) -> bool {
+        self.boundaries.first().is_some_and(|at| self.last_ns.saturating_sub(*at) >= 400_000_000)
+    }
 }
 fn process_cpu_seconds()->f64 {
     let mut usage=unsafe {std::mem::zeroed::<libc::rusage>()};
@@ -138,7 +148,7 @@ struct ExternalJob {
 }
 /// Live work queued for the inference owner: what a live batch would take next.
 fn live_pending(slot: &Slot) -> bool {
-    slot.discard || slot.input_gap.is_some() || !slot.audio.is_empty() || slot.flush
+    slot.discard || slot.input_gap.is_some() || !slot.audio.is_empty() || slot.flush || slot.boundary_ready()
 }
 /// Live batches it takes to drain what is queued now (one chunk per source per batch).
 fn live_backlog(s: &State) -> usize {
@@ -163,6 +173,8 @@ struct State {
     slots: HashMap<String, Slot>,
     order: VecDeque<String>,
     stopping: bool,
+    /// Shutdown exceeded its drain budget. No reader remains for another batch.
+    retired: bool,
     finished: bool,
     ready: bool,
     fatal: Option<String>,
@@ -249,6 +261,7 @@ impl ListenWorker {
                 slots: HashMap::new(),
                 order: VecDeque::new(),
                 stopping: false,
+                retired: false,
                 finished: false,
                 ready: false,
                 fatal: None,
@@ -284,6 +297,7 @@ impl ListenWorker {
                 loop {
                     let reload = {
                         let mut s = owner.lock();
+                        if s.retired { break; }
                         std::mem::take(&mut s.reload) && !s.stopping
                     };
                     if reload {
@@ -300,9 +314,9 @@ impl ListenWorker {
                     let side = {
                         let mut s = owner.lock();
                         // Commands win; corrections run only between fully drained live batches.
+                        if s.retired { break; }
                         if let Some(command) = s.side.pop_front() { Some((command, false)) }
-                        else if !s.stopping && !s.reload && s.external.is_empty() && s.slots.values().all(|slot|
-                            slot.audio.is_empty() && slot.input_gap.is_none() && !slot.flush && !slot.discard) {
+                        else if !s.stopping && !s.reload && s.external.is_empty() && !s.slots.values().any(live_pending) {
                             s.correction.pop_front().map(|r| {
                                 // Keep execution visible atomically with removing queued ownership.
                                 s.correction_started = Some(std::time::Instant::now());
@@ -392,6 +406,7 @@ impl ListenWorker {
                     let work = {
                         let mut s = owner.lock();
                         loop {
+                            if s.retired { break None; }
                             if s.reload && !s.stopping { break Some(vec![]); }
                             if !s.side.is_empty() { break Some(vec![]); }
                             let mut found = vec![];
@@ -399,19 +414,26 @@ impl ListenWorker {
                                 let id = s.order.pop_front().unwrap();
                                 s.order.push_back(id.clone());
                                 let slot = s.slots.get_mut(&id).unwrap();
-                                if slot.discard
-                                    || slot.input_gap.is_some()
-                                    || !slot.audio.is_empty()
-                                    || slot.flush
-                                {
+                                if live_pending(slot) {
                                     let discard = std::mem::take(&mut slot.discard);
                                     let gap = slot.input_gap.take();
+                                    let boundary = if discard || gap.is_some() {
+                                        slot.boundaries.clear();
+                                        None
+                                    } else if slot.boundary_ready() {
+                                        slot.boundaries.pop_first()
+                                    } else {
+                                        None
+                                    };
                                     let chunk = slot.audio.pop_front();
-                                    let flush = slot.flush && slot.audio.is_empty();
+                                    // Let the last chunk advance the clock before deciding
+                                    // whether to flush a source with pending switches.
+                                    let flush = slot.flush && slot.audio.is_empty() && !slot.boundary_ready()
+                                        && (chunk.is_none() || slot.boundaries.is_empty());
                                     if flush {
                                         slot.flush = false;
                                     }
-                                    found.push((id, discard, gap, chunk, flush));
+                                    found.push((id, discard, gap, chunk, flush, boundary, std::mem::take(&mut slot.request_partials)));
                                 }
                             }
                             if !found.is_empty() {
@@ -433,7 +455,12 @@ impl ListenWorker {
                         live_owed = live_owed.saturating_sub(1);
                     }
                     let mut batched_events = vec![vec![]; works.len()];
-                    for (i, (source, discard, gap, chunk, _)) in works.iter().enumerate() {
+                    for (i, (source, discard, gap, chunk, _, _, partials)) in works.iter().enumerate() {
+                        if *partials {
+                            if let Err(e) = engine.set_source_policy(source, crate::PartialPolicy::Responsive) {
+                                batched_events[i].push(WorkerEvent::Error { source: Some(source.clone()), message: e.to_string() });
+                            }
+                        }
                         if *discard {
                             engine.discard_source(source);
                         }
@@ -464,7 +491,7 @@ impl ListenWorker {
                     let chunks: Vec<_> = positions
                         .iter()
                         .map(|i| {
-                            let (source, _, _, chunk, _) = &works[*i];
+                            let (source, _, _, chunk, _, _, _) = &works[*i];
                             let c = chunk.as_ref().unwrap();
                             AudioChunk {
                                 source,
@@ -485,12 +512,18 @@ impl ListenWorker {
                             }),
                         }
                     }
-                    for ((source, _, _, chunk, flush), mut events) in
+                    for ((source, _, _, chunk, flush, boundary, _), mut events) in
                         works.into_iter().zip(batched_events)
                     {
                         let processed_ns = chunk
                             .as_ref()
                             .map(|c| c.ns + c.samples.len() as u64 * 62500);
+                        if let Some(at) = boundary {
+                            match engine.commit_before(&source, at) {
+                                Ok(es) => events.extend(es.into_iter().map(WorkerEvent::Listen)),
+                                Err(e) => events.push(WorkerEvent::Error { source:Some(source.clone()), message:e.to_string() }),
+                            }
+                        }
                         if flush {
                             match engine.remove_source(&source) {
                                 Ok(es) => events.extend(es.into_iter().map(WorkerEvent::Listen)),
@@ -508,6 +541,7 @@ impl ListenWorker {
                             slot.last_ns = ns;
                         }
                         if flush {
+                            slot.boundaries.clear();
                             events.push(WorkerEvent::SourceClosed {
                                 source: source.clone(),
                             });
@@ -689,12 +723,32 @@ impl ListenWorker {
         let mut state = self.shared.lock();
         let slot = self.slot(&mut state, source)?;
         slot.audio.clear();
+        slot.boundaries.clear();
         slot.events.clear();
         slot.input_gap = None;
         slot.output_gap = None;
         slot.discard = true;
         self.shared.signal.notify_one();
         Ok(())
+    }
+    /// Apply on the inference thread before the next batch. Never create a
+    /// slot for a vanished process or wake an idle worker just for policy.
+    pub fn enable_partials(&self, source: &str) {
+        if let Some(slot) = self.shared.lock().slots.get_mut(source).filter(|s| !s.closing && !s.closed) {
+            slot.request_partials = true;
+        }
+    }
+    /// Deduplicate repeated snapshots but preserve rapid switches in time order.
+    /// Bound pending hints even if the recognizer falls behind the entire window.
+    pub fn commit_before(&self, source: &str, at: u64) {
+        let mut state = self.shared.lock();
+        if let Some(slot) = state.slots.get_mut(source).filter(|s| !s.closing && !s.closed) {
+            slot.boundaries.insert(at);
+            if slot.boundaries.len() > 32 {
+                slot.boundaries.pop_first();
+            }
+            self.shared.signal.notify_one();
+        }
     }
     pub fn flush_source(&self, source: &str) -> Result<()> {
         let mut s = self.shared.lock();
@@ -706,7 +760,9 @@ impl ListenWorker {
     }
     /// Nonblocking, round-robin event drain. Gaps precede retained events.
     pub fn pop_event(&self) -> Option<WorkerEvent> {
-        let mut s = self.shared.lock();
+        Self::pop_locked(&mut self.shared.lock())
+    }
+    fn pop_locked(s: &mut State) -> Option<WorkerEvent> {
         if let Some(event) = s.controls.pop_front() { return Some(event); }
         if let Some(message) = s.fatal.take() {
             return Some(WorkerEvent::Error {
@@ -738,33 +794,43 @@ impl ListenWorker {
         }
         None
     }
-    /// Block on the existing output signal, without polling. A closed worker
-    /// returns None only after retained events have been drained.
+    /// Wait outside the forwarder's retirement fence. The sole consumer can
+    /// then take the next event under that fence without waiting for inference.
+    pub fn wait_for_output(&self) {
+        drop(self.wait_locked());
+    }
+    fn wait_locked(&self) -> MutexGuard<'_, State> {
+        let mut state = self.shared.lock();
+        while !state.finished && !state.retired && state.controls.is_empty() && state.fatal.is_none()
+            && state.slots.values().all(|slot| slot.events.is_empty() && slot.output_gap.is_none())
+        {
+            state = self.shared.event_signal.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state
+    }
     pub fn recv_event(&self) -> Option<WorkerEvent> {
-        loop {
-            if let Some(event) = self.pop_event() {
-                return Some(event);
-            }
-            let mut state = self.shared.lock();
-            if state.finished {
-                return None;
-            }
-            while !state.finished
-                && state.controls.is_empty()
-                && state.fatal.is_none()
-                && state
-                    .slots
-                    .values()
-                    .all(|slot| slot.events.is_empty() && slot.output_gap.is_none())
-            {
-                state = self.shared.event_signal.wait(state).unwrap_or_else(PoisonError::into_inner);
+        Self::pop_locked(&mut self.wait_locked())
+    }
+    /// Retire after a drain timeout. Snapshot the bounded queues in delivery order.
+    /// Never chase newly produced events past the shutdown deadline.
+    pub fn retire_with_finals(&self) -> Vec<ListenEvent> {
+        let mut state = self.shared.lock();
+        state.stopping = true;
+        state.retired = true;
+        self.shared.event_signal.notify_all();
+        self.shared.signal.notify_all();
+        let mut finals = Vec::new();
+        while let Some(event) = Self::pop_locked(&mut state) {
+            if let WorkerEvent::Listen(line @ ListenEvent::FinalUtterance { .. }) = event {
+                finals.push(line);
             }
         }
+        finals
     }
     /// Preparation barrier for offline real-time replay; live admission need not wait.
     pub fn wait_ready(&self) -> Result<()> {
         let mut state = self.shared.lock();
-        while !state.ready && !state.finished {
+        while !state.ready && !state.finished && !state.retired {
             state = self.shared.event_signal.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         ensure!(
@@ -844,6 +910,12 @@ fn stop_admission(s: &mut State) {
 }
 impl Drop for ListenWorker {
     fn drop(&mut self) {
+        // The last Arc can belong to the live loop after the forwarder exits.
+        // Never turn a bounded drain into a join on a stuck native call. The
+        // owner keeps Shared alive and exits at the next batch boundary.
+        if self.shared.lock().retired && self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
         self.shutdown();
     }
 }
@@ -907,6 +979,30 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn retired_worker_drop_does_not_join_a_blocked_owner() {
+        use std::time::Duration;
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker = ListenWorker::spawn(Default::default(), move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5))?;
+            engine()
+        }).unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let shared = worker.shared.clone();
+        worker.request_shutdown();
+        assert!(worker.retire_with_finals().is_empty());
+        drop(worker);
+        // A blocking Drop would only have returned after the factory timed
+        // out, leaving no receiver for this release.
+        release.send(()).unwrap();
+        let (state, _) = shared.event_signal.wait_timeout_while(
+            shared.lock(), Duration::from_secs(2), |s| !s.finished,
+        ).unwrap();
+        assert!(state.finished && state.fatal.is_none());
+    }
+
     /// What the inference owner did, in order: `V` an external window, `L` a live VAD block.
     #[derive(Clone, Default)]
     struct Order(Arc<Mutex<Vec<char>>>);
@@ -1152,6 +1248,68 @@ mod tests {
         assert!(calls.iter().all(|n| *n <= CORRECTION_SLICE_SAMPLES + 2*CORRECTION_CONTEXT_SAMPLES));
     }
     #[test]
+    fn discord_partials_reach_the_worker_before_silence_only_for_the_selected_process() {
+        let (go, wait) = mpsc::channel();
+        let mut worker = ListenWorker::spawn(QueueConfig { chunks_per_source: 128, ..Default::default() }, move || {
+            wait.recv().unwrap();
+            ListenEngine::new(Asr, Vad, Turn, ListenConfig::default())
+        }).unwrap();
+        let call = "process:123:789:1";
+        for i in 0..100u64 {
+            for source in [call, "process:456:789:1", "mic:built-in:1"] {
+                worker.push(AudioChunk {
+                    source, generation: 1, host_time_ns: i * 32_000_000, samples: &[1.; 512],
+                }).unwrap();
+            }
+        }
+        worker.enable_partials(call);
+        go.send(()).unwrap();
+        worker.shutdown();
+        let mut partial = false;
+        let mut finals = 0;
+        while let Some(event) = worker.pop_event() {
+            match event {
+                WorkerEvent::Listen(ListenEvent::PartialTranscript { source, words, .. }) => {
+                    assert_eq!(source, call);
+                    assert!(words.last().unwrap().end_ns < 3_200_000_000);
+                    partial = true;
+                }
+                WorkerEvent::Listen(ListenEvent::FinalUtterance { source, end_ns, .. }) if source == call => {
+                    assert!(partial);
+                    assert_eq!(end_ns, 3_200_000_000);
+                    finals += 1;
+                }
+                WorkerEvent::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(finals, 1);
+    }
+    #[test]
+    fn rapid_discord_switches_wait_for_queued_pcm_and_commit_once() {
+        let (go, wait) = mpsc::channel();
+        let mut worker = ListenWorker::spawn(QueueConfig { chunks_per_source: 64, ..Default::default() }, move || {
+            wait.recv().unwrap();
+            engine()
+        }).unwrap();
+        for i in 0..48u64 {
+            worker.push(AudioChunk {
+                source: "discord", generation: 1, host_time_ns: i * 32_000_000, samples: &[1.; 512],
+            }).unwrap();
+        }
+        for at in [1_024_000_000, 512_000_000, 512_000_000] {
+            worker.commit_before("discord", at);
+        }
+        go.send(()).unwrap();
+        worker.shutdown();
+        let finals: Vec<_> = std::iter::from_fn(|| worker.pop_event()).filter_map(|event| match event {
+            WorkerEvent::Listen(ListenEvent::FinalUtterance { start_ns, end_ns, .. }) => Some((start_ns, end_ns)),
+            WorkerEvent::Error { message, .. } => panic!("{message}"),
+            _ => None,
+        }).collect();
+        assert_eq!(finals, [(0, 512_000_000), (512_000_000, 1_024_000_000), (1_024_000_000, 1_536_000_000)]);
+    }
+    #[test]
     fn capture_boundary_finishes_queued_pcm_before_gap_and_keeps_other_sources() {
         for boundary_ns in [128_000_000, 1_000_000_000] {
             let (go, wait) = mpsc::channel();
@@ -1395,7 +1553,7 @@ mod tests {
         })
         .unwrap();
         for i in 0..9375 {
-            for source in ["mic:owner", "process:discord", "process:browser"] {
+            for source in ["mic:toby", "process:discord", "process:browser"] {
                 worker
                     .push(AudioChunk {
                         source,

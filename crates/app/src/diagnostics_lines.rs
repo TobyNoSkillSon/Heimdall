@@ -178,6 +178,12 @@ pub(crate) fn evidence(r: &Record) -> Option<(String, Repeats)> {
         }
         "agent_state" => ("agent", agent_state(&r.source, p)?, Kept),
         "send_decision" => ("decider", decision(r)?, Kept),
+        "mic_echo" => {
+            let verdict = plain(&p["verdict"]).unwrap_or_else(|| "unknown".into());
+            let corr = p["correlation"].as_f64().map(|c| format!(" corr={c:.2}")).unwrap_or_default();
+            let app = plain(&p["app"]).map(|a| format!(" ({a})")).unwrap_or_default();
+            ("capture", format!("mic_echo: {verdict}{corr}{app}"), Folded)
+        }
         "settings_applied" | "timeline_settings" => ("settings", switches(p)?, Kept),
         "barge_in" => ("speech", barge_in(p)?, Kept),
         // A held or skipped line is an event of its own (bug note 2026-11-13T13-55-33): never folded into a count.
@@ -210,7 +216,7 @@ pub(crate) fn evidence(r: &Record) -> Option<(String, Repeats)> {
     Some((format(area, &text), repeats))
 }
 // ---- every event (bug note 2026-11-13T13-55-33) ----
-// "on the Mac we should be also logging every single event or whatever is happening so that
+// Toby, 13 Nov 13:55: "on the Mac we should be also logging every single event or whatever is happening so that
 // debugging is easier". Every record kind now gets one line unless it is listed here: streams and per-frame telemetry
 // (hundreds to millions a day) and records whose payload is message text (transcripts, the agent's wire traffic and
 // context). Each of these has an event line elsewhere (an utterance's decision, the agent's state, a delivery) or is
@@ -295,7 +301,7 @@ fn event(r: &Record) -> Option<Option<(&'static str, String)>> {
             (None, o) => format!("voice reply: {}{}", o.unwrap_or_else(|| "?".into()), why(&p["reason"])),
         }),
         "echo_guard" => line("listen", format!("echo guard: {}", plain(&p["outcome"]).unwrap_or_else(|| "?".into()))),
-        // The user's keys and the island.
+        // Toby's keys and the island.
         "hotkey" => line("hotkey", match p["key"].as_str() {
             Some("wake") if yes(&p["woke"]) => format!("wake pressed: woke the agent with {} line(s)", n(&p["lines"])),
             Some("wake") => "wake pressed: nothing sent (the agent is off or stopped)".into(),
@@ -376,8 +382,8 @@ fn brief(r: &Record) -> String {
     let source = (!r.source.is_empty() && r.source != "heimdall").then(|| format!(" ({})", bounded(&r.source, 60))).unwrap_or_default();
     format!("{}{source}{}", r.kind, if parts.is_empty() { String::new() } else { format!(": {}", parts.join("; ")) })
 }
-/// One line per action the user takes, with where it came from: `menu` (the Mac's menu, island and windows), `phone`
-/// (the phone's settings and cards), `agent tool` (the agent's `settings` tool). Typed text, secrets,
+/// One line per action Toby takes, with where it came from: `menu` (the Mac's menu, island and windows), `phone`
+/// (HeimdallRemote through its settings and cards), `agent tool` (the agent's `settings` tool). Typed text, secrets,
 /// paths and names are left out: a variant with a string or a list in it is named only by its variant path.
 pub(crate) fn action(source: &str, debug: &str) -> Option<String> {
     Some(format("action", &format!("{source}: {}", action_name(debug)?)))
@@ -621,7 +627,7 @@ fn drama3(p: &Value) -> Option<(String, Repeats)> {
             let held = plain(&p["held"]).map(|h| format!("; held for memory until it is back: {h}")).unwrap_or_else(|| "; loading".into());
             (format!("Jarvis wanted: {reason}{}{held}", in_use(p)), Kept)
         }
-        // night1208 voice (bug note 2026-12-07T23-06-34): the user chose Jarvis while he was held for memory.
+        // night1208 voice (bug note 2026-12-07T23-06-34): Toby chose Jarvis while he was held for memory.
         "memory_pick" if p["outcome"] == "released" => (format!("Jarvis chosen: memory has room for him now ({} GB in use); loading without waiting out the hold",
             speak::memory_line::gb(p["used_bytes"].as_u64().unwrap_or(0))), Kept),
         "memory_pick" => (format!("Jarvis chosen but still held for memory: {reason}"), Kept),
@@ -633,7 +639,7 @@ fn drama3(p: &Value) -> Option<(String, Repeats)> {
         _ => return None,
     })
 }
-/// " [needed by Vella Nemotron (robin-nemotron-wer.json)]" from a memory event's declared needs.
+/// " [needed by Vella Nemotron (angel-nemotron-wer.json)]" from a memory event's declared needs.
 fn needed_by(p: &Value) -> String {
     let by = p["needed_by"].as_array().map(|w| w.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     if by.is_empty() { String::new() } else { format!(" [needed by {by}]") }
@@ -685,7 +691,7 @@ fn decision(r: &Record) -> Option<String> {
         return None;
     }
     let trigger = plain(&p["trigger"]).unwrap_or_else(|| "d1".into());
-    // Night 8 Nov log sweep, finding 9: the triggers in words. "trigger dropped" (a file the user dropped on the notch
+    // Night 8 Nov log sweep, finding 9: the triggers in words. "trigger dropped" (a file Toby dropped on the notch
     // with his words, decide::send::Trigger::Dropped) read as if the wake had been lost, though the agent woke.
     let trigger = match trigger.as_str() {
         "dropped" => "a drop on the notch".to_string(),
@@ -707,7 +713,9 @@ fn switches(p: &Value) -> Option<String> {
     let flag = |key: &str| s[key].as_bool().unwrap_or(false);
     // Relay mode names itself (28 Oct 17:26: "Agent on (gpt-6-luna)" while Claude via T3 was the agent, and a relay
     // switch with the model unchanged printed no line at all).
-    let model = if flag("agent_relay") {
+    let model = if let (Some(provider), Some(model)) = (plain(&p["live_relay"][1]), plain(&p["live_relay"][2])) {
+        format!(" ({provider} via T3 · {model})")
+    } else if flag("agent_relay") {
         // Bug note 2026-12-03T18-42-25: the relay's real harness, not "Claude via T3" for every one.
         let order: Vec<String> = s["relay_order"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect()).unwrap_or_default();
         let via = crate::setup_wizard::relay_via(plain(&s["agent_relay_account"]).as_deref(), &order);
@@ -846,10 +854,10 @@ mod tests {
     #[test]
     fn give_way_hold_return_and_switch_unloads_each_say_why() {
         let gib = 1u64 << 30;
-        let reason = "Memory would pass 105 GB (46.0 GB in use plus 62.0 GB needed for Vella Nemotron (robin-nemotron-wer.json)). Jarvis unloaded to free memory; Phonon S speaks.";
+        let reason = "Memory would pass 105 GB (46.0 GB in use plus 62.0 GB needed for Vella Nemotron (angel-nemotron-wer.json)). Jarvis unloaded to free memory; Phonon S speaks.";
         let l = line_of("drama3", json!({"event":"memory_give_way","reason":reason,"used_bytes":46 * gib,"need_bytes":62 * gib,
-            "needed_by":["Vella Nemotron (robin-nemotron-wer.json)"],"hold_s":120.0}));
-        assert_eq!(l, format!("voice: Jarvis gives way to Phonon S: {reason} [needed by Vella Nemotron (robin-nemotron-wer.json)]; he returns once memory stays back for 2 min"));
+            "needed_by":["Vella Nemotron (angel-nemotron-wer.json)"],"hold_s":120.0}));
+        assert_eq!(l, format!("voice: Jarvis gives way to Phonon S: {reason} [needed by Vella Nemotron (angel-nemotron-wer.json)]; he returns once memory stays back for 2 min"));
         let l = line_of("drama3", json!({"event":"memory_hold","reason":"Not enough room under 105 GB for Jarvis (90.0 GB in use). Phonon S speaks.","used_bytes":90 * gib,"hold_s":60.0}));
         assert_eq!(l, "voice: Jarvis held out for memory: Not enough room under 105 GB for Jarvis (90.0 GB in use). Phonon S speaks.; he returns once memory stays back for 1 min");
         let l = line_of("drama3", json!({"event":"memory_return","used_bytes":48 * gib,"hold_s":60.0,"out_s":372.4,"released":true}));
@@ -901,6 +909,9 @@ mod tests {
         let l = line_of("settings_applied", relay.clone());
         assert!(l.starts_with("settings: Listening on, Seeing on, Speaking on, Agent on (Claude Code via T3 · claude-sonnet-5-5), Engine off"), "relay mode names itself: {l}");
         // Bug note 2026-12-03T18-42-25 (3 Dec 18:00:12): "Agent on (Claude via T3 · gemini-4-neon)" on Antigravity.
+        let mut live = relay.clone();
+        live["live_relay"] = json!(["antigravity", "Antigravity", "gemini-4-neon-high"]);
+        assert!(line_of("settings_applied", live).contains("Antigravity via T3 · gemini-4-neon-high"));
         let mut neon = relay.clone();
         neon["settings"]["agent_relay_account"] = json!("antigravity");
         neon["settings"]["agent_relay_model"] = json!("gemini-4-neon");
@@ -943,16 +954,16 @@ mod tests {
             ("agent_delivery_resolved", json!({"id":"d-2","outcome":"Completed","reason":null}), "agent: delivery d-2 resolved: Completed"),
             ("agent_wake", json!({"urgent":true,"image_ids":["a","b"]}), "agent: woke (urgent), 2 images"),
             ("agent_steer", json!({"image_ids":[],"delivered":true}), "agent: steered the running turn (delivered)"),
-            ("notch_drop", json!({"label":"shot.png","kind":"image","items":1,"owner_speaking":false}), "notch: drop received: 1 image (shot.png)"),
+            ("notch_drop", json!({"label":"shot.png","kind":"image","items":1,"toby_speaking":false}), "notch: drop received: 1 image (shot.png)"),
             ("notch_drop_delivery", json!({"label":"shot.png","lines":2,"images":1,"joined":true}), "notch: drop delivered to the agent (shot.png, 1 image, joined to an utterance)"),
             ("speak_back", json!({"text":"The build is green and pushed.","language":"en","enabled":true}), "speech: the agent asked to speak 6 words (en)"),
             ("voice_ack", json!({"outcome":"playing","decider_line":"ok-3"}), "speech: acknowledgement playing (line ok-3)"),
             ("voice_ack", json!({"reason":"agent_off"}), "speech: no acknowledgement (agent_off)"),
             ("voice_ack_playback", json!({"clip_id":"c9","outcome":"played","reason":null,"error":null,"elapsed_ms":412.3}), "speech: acknowledgement c9 played after 412 ms"),
             ("voice_reply_playback", json!({"clip_id":"r1","outcome":"failed","error":"device gone","elapsed_ms":3.0}), "speech: voice-bank reply r1 failed: device gone after 3 ms"),
-            ("speech_line", json!({"schema":1,"line":"ack","via":"typed","outcome":"skipped","reason":"owner_talking"}), "speech: acknowledgement (typed message) skipped (owner_talking)"),
+            ("speech_line", json!({"schema":1,"line":"ack","via":"typed","outcome":"skipped","reason":"toby_talking"}), "speech: acknowledgement (typed message) skipped (toby_talking)"),
             ("speech_line", json!({"schema":1,"line":"final","outcome":"played","reason":null}), "speech: final line played"),
-            ("speech_stopped", json!({"reason":"guest_voice","speaker":"Dave"}), "speech: stopped (guest_voice) by Dave"),
+            ("speech_stopped", json!({"reason":"guest_voice","speaker":"Kuba"}), "speech: stopped (guest_voice) by Kuba"),
             ("speech_held", json!({"reason":"in a call"}), "speech: speech_held (heimdall:voice): reason: in a call"),
             ("echo_guard", json!({"outcome":"echo_words_left_out","heard":"private words","kept":"words"}), "listen: echo guard: echo_words_left_out"),
             ("hotkey", json!({"key":"wake","woke":true,"lines":3}), "hotkey: wake pressed: woke the agent with 3 line(s)"),
@@ -965,7 +976,7 @@ mod tests {
             ("command_execution", json!({"cue_id":4,"command":"pause"}), "command: voice command #4 ran: pause"),
             ("screen_command", json!({"screen_off":true}), "command: screen command: Seeing is off, nothing captured"),
             ("heimdall_off", json!({"reason":"menu"}), "listen: Listening off (menu)"),
-            ("listening_changed", json!({"speaker":"Dave","on":true,"by":"phone"}), "listen: listening to Dave on (by phone)"),
+            ("listening_changed", json!({"speaker":"Kuba","on":true,"by":"phone"}), "listen: listening to Kuba on (by phone)"),
             ("source", json!({"id":"mic:x","label":"Shure MV7i","kind":"Microphone","generation":2}), "capture: source added: Microphone \"Shure MV7i\" (generation 2)"),
             // The live shapes (13 Nov 09:08, a phone turn through the relay).
             ("source", json!({"format":{"channels":2,"sample_rate":48000},"generation":1,"id":"mic:Shure","kind":{"InputDevice":{"uid":"x"}},"label":"Shure MV7i [AppleUSBAudioEngine]"}),
@@ -980,7 +991,7 @@ mod tests {
             ("agent_look", json!({"display":1,"width":3456,"height":2234}), "agent: looked at display 1 (3456×2234)"),
             // No line of its own: the catch-all names the kind and its state fields, folded when it loops.
             ("agent_catchup", json!({"state":"added","lines":12,"bytes":4000,"reason":"start"}), "agent: agent_catchup (heimdall:voice): state: added; reason: start"),
-            ("speaker_name", json!({"name":"Dave","track":"t1"}), "speakers: speaker_name (heimdall:voice)"),
+            ("speaker_name", json!({"name":"Kuba","track":"t1"}), "speakers: speaker_name (heimdall:voice)"),
             ("screenshot", json!({"image_id":"i1"}), "heimdall: screenshot (heimdall:voice)"),
             ("source_removed", json!({"reason":"device gone"}), "capture: source_removed (heimdall:voice): reason: device gone"),
         ];
@@ -1028,7 +1039,7 @@ mod tests {
     /// The new lines carry no secret, no typed secret, no spoken or heard words and no message body.
     #[test]
     fn event_lines_never_carry_secrets_or_bodies() {
-        let body = "Tell Dave the password is hunter22";
+        let body = "Tell Kuba the password is hunter22";
         for (kind, payload) in [
             ("speak_back", json!({"text":body,"language":"en","enabled":true})),
             ("echo_guard", json!({"outcome":"heimdalls_own_voice","heard":body,"kept":body,"reference":body})),
@@ -1037,7 +1048,7 @@ mod tests {
             ("agent_delivery", json!({"message_id":"m","transport_accepted":true,"text":body})),
         ] {
             let l = line_of(kind, payload);
-            assert!(!l.is_empty() && !l.contains("hunter22") && !l.contains("Dave"), "{kind}: {l}");
+            assert!(!l.is_empty() && !l.contains("hunter22") && !l.contains("Kuba"), "{kind}: {l}");
         }
         // Settings: every changed setting is named; a credential's value, a list or a long text never shown.
         let before = json!({"speak_replies":true,"paused":true,"anthropic_api_key":"sk-ant-api03-AAAAAAAAAAAAAAAAAA","voice_speed_percent":100,"api_models":[1]});
@@ -1080,6 +1091,15 @@ mod tests {
         assert!(format("x", &"long ".repeat(400)).len() <= LINE_LIMIT + 10);
         assert_eq!(redact("short token: abc"), "short token: abc");
         assert_eq!(redact("a sk-ant-api03-abcdefgh1234 b"), "a sk-… b");
+    }
+    #[test]
+    fn mic_echo_line_shows_verdict_and_correlation() {
+        let near = Record { kind: "mic_echo".into(), source: "mic:shure".into(), utterance_ids: vec![], host_ns: 1, wall_ns: 1,
+            payload: json!({"verdict":"near","correlation":-0.12,"app":null,"own":false}) };
+        assert_eq!(evidence(&near).unwrap().0, "capture: mic_echo: near corr=-0.12");
+        let pb = Record { kind: "mic_echo".into(), source: "mic:shure".into(), utterance_ids: vec![], host_ns: 1, wall_ns: 1,
+            payload: json!({"verdict":"playback","correlation":0.91,"app":"ego lite","own":false}) };
+        assert_eq!(evidence(&pb).unwrap().0, "capture: mic_echo: playback corr=0.91 (ego lite)");
     }
     #[test]
     fn repeats_are_written_once_per_window_with_their_count() {

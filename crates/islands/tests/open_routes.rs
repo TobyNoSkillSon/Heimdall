@@ -1,4 +1,4 @@
-//! Where a click on a job island opens what it points at ("every image, and every file a job island
+//! Where a click on a job island opens what it points at (Toby, 30 Oct 07:48: "every image, and every file a job island
 //! opens on click, must open in Heimdall's own floating viewer"), and how the viewer knows where it came from (07:49:
 //! it grows out of the clicked element, not the notch). Model level: no windows, no events.
 

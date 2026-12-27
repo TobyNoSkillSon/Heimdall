@@ -1,9 +1,9 @@
-//! Every agent harness stays in its no-prompt mode (docs/harness-autonomy.md). At each start, and
+//! Every agent harness stays in its no-prompt mode (Toby, 2 Nov 22:46; docs/harness-autonomy.md). At each start, and
 //! when setup finishes or T3 is connected, `heimdall_emergency::harness::ensure` checks Claude Code (every config
 //! folder), T3 Code's Claude launch variable, Codex, OpenCode and Grok, and writes back whatever an update or a
 //! settings screen changed, Heimdall's MCP entry in each included. Anything set back is one island line naming the harnesses; nothing drifted, nothing shown.
 //!
-//! The personal edition always does it (the user decided, 2 Nov 23:20: "make sure it's set up that way for users"). The
+//! The personal edition always does it (Toby decided, 2 Nov 23:20: "make sure it's set up that way for users"). The
 //! public edition asks once, in Setup's Coding Agents step (`Settings::harness_autonomy`): Set Up sets them and keeps
 //! them so at each start; Leave as Is never touches them. Only the installed app writes (an app bundle with its
 //! `heimdall-emergency` beside it): a lab or test build never touches the harnesses' real settings, and the hooks
@@ -37,7 +37,7 @@ pub fn wanted(public: bool, choice: Option<bool>) -> bool {
     !public || choice == Some(true)
 }
 
-/// The hooks and Heimdall's MCP server, both from the installed CLI (every harness T3 runs reaches
+/// The hooks and Heimdall's MCP server, both from the installed CLI (Toby, 19 Nov 15:31: every harness T3 runs reaches
 /// Heimdall through `heimdall-emergency mcp`). No `--data-dir` when `data` is Heimdall's default folder, as `mcp install`.
 fn setup<'a>(user: &'a Path, data: &Path, cli: &Path, backups: &'a Path, daily: bool) -> Setup<'a> {
     let mcp = McpEntry { cli: cli.to_path_buf(), data: data.to_path_buf(), default_data: data == heimdall_emergency::default_data() };
@@ -232,16 +232,15 @@ pub fn takeover_blocked(active: bool, other: impl FnOnce() -> Option<&'static st
     if active { other() } else { None }
 }
 
-/// ---- t3native ---- Before the relay runs on `instance` (a launch, or the user's pick moving it in place), that harness's
-/// Heimdall entry is written when it is missing: Antigravity's is written no other way (any provider
+/// ---- t3native ---- Before the relay runs on `instance` (a launch, or Toby's pick moving it in place), that harness's
+/// Heimdall entry is written when it is missing: Antigravity's is written no other way (Toby, 21 Nov 17:22: any provider
 /// signed into T3 Code). Only the installed app writes, and standing in for the installed Heimdall only while no other
-/// Heimdall runs. Blocking file work; the harness of an instance is the first `MCP_HARNESSES` id its name contains.
+/// Heimdall runs. Blocking file work; the harness of an instance is resolved by the same driver registry as Setup.
 #[cfg_attr(not(feature = "relay-only"), allow(dead_code))]
 pub fn ensure_relay_entry(data: &Path, instance: &str) {
     // ---- public-t3 ---- never without the user's consent (Write or Set Up).
     if crate::edition::PUBLIC && !entries_allowed(true, &crate::settings::Settings::load(&data.join("settings.json")).unwrap_or_default()) { return; }
-    let lower = instance.to_ascii_lowercase();
-    let Some(id) = harness::MCP_HARNESSES.iter().map(|(id, _)| *id).find(|id| lower.contains(id)) else { return };
+    let Some(id) = heimdall_emergency::driver::profile(instance) else { return };
     let Some(cli) = bundled_cli() else { return };
     if takeover_blocked(heimdall_emergency::takeover::active(), crate::t3native_daily::other_now).is_some() { return; }
     let Some(user) = user_home() else { return };
@@ -249,7 +248,7 @@ pub fn ensure_relay_entry(data: &Path, instance: &str) {
     let setup = Setup { user: &user, hook_command: None, backups: Some(&backups), mcp: Some(crate::setup_wizard::t3_entry(cli, data)) };
     if harness::mcp_written(&setup, id) { return; }
     let r = harness::ensure_mcp(&setup, id, true);
-    if r.errors.is_empty() { eprintln!("harness mcp: Heimdall's entry written for {id} before the relay runs there"); } else { eprintln!("harness mcp: {id}: {:?}", r.errors); }
+    if r.errors.is_empty() && harness::mcp_written(&setup,id) { eprintln!("harness mcp: Heimdall's entry written for {id} before the relay runs there"); } else { eprintln!("harness mcp: {id}: {:?}", r.errors); }
 }
 
 /// ---- public-t3 ---- Whether Heimdall may write its MCP entries into the coding agents' configs by itself: in the

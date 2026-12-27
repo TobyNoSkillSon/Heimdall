@@ -1,4 +1,4 @@
-//! Spoken choices for an `ask` card's options (25 Oct, the user: "ABC is useless": the options are numbered 1 to 4). One
+//! Spoken choices for an `ask` card's options (25 Oct, Toby: "ABC is useless": the options are numbered 1 to 4). One
 //! utterance, read against the card's current item: a number ("2", "two", "the first one"), a list for multi-select
 //! ("1 and 3", "one and three", "both", "all"), an ordinal ("the second one") or the option's exact label. A letter
 //! ("B", "option B") is still taken silently for older habits. It returns the option indices it names, or nothing.
@@ -17,7 +17,7 @@ const TAIL: [&str; 4] = ["one", "option", "choice", "answer"];
 /// A choice is short: a long sentence is talk even when it contains letters.
 const MAX_TOKENS: usize = 8;
 
-/// The option indices the user's utterance `text` picks from `labels`, in option order, without repeats. `multi` is
+/// The option indices Toby's utterance `text` picks from `labels`, in option order, without repeats. `multi` is
 /// whether the item is multi-select. `None` when the utterance is not a choice.
 pub(crate) fn parse(text: &str, labels: &[String], multi: bool) -> Option<Vec<usize>> {
     let said = clean(text);

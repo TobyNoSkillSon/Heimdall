@@ -1,6 +1,6 @@
 //! Arsenal yields to Jarvis: the red/green compute flag and the RAM-yield status (bug note 2026-11-09T12-43-19).
 //!
-//! "whenever Heimdall asks for room to generate speech, Arsenal's generation is halted (red flag).
+//! Toby, 9 Nov 12:42: "whenever Heimdall asks for room to generate speech, Arsenal's generation is halted (red flag).
 //! When Heimdall finishes it raises a green flag, and only then does Arsenal continue." And for a massive Arsenal load,
 //! Heimdall unloads Drama and gives that RAM to Arsenal; the listener (VAD), smart-turn, Parakeet and the decider are
 //! never unloaded; embeddings and search may catch up later.
@@ -39,7 +39,7 @@ pub const MAX_RED: Duration = Duration::from_secs(180);
 /// renews while sentences still come. The next audio raises it again (a new `seq`).
 pub const STALL: Duration = Duration::from_secs(60);
 
-/// What Heimdall lets go when a job asks for room, and what it never lets go.
+/// What Heimdall lets go when a job asks for room, and what it never lets go (Toby, 9 Nov 12:42).
 pub const YIELDS: [&str; 2] = ["Jarvis (Drama 3)", "embeddings (memory search indexing)"];
 pub const KEEPS: [&str; 4] = ["listener (voice activity)", "smart-turn", "Parakeet (transcription)", "decider"];
 

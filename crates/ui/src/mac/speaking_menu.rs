@@ -1,14 +1,14 @@
-//! Speaking ▸ the voice (night 1022 menu; reshaped by the menu lane after the user's 13:41 review: "Speaking must use
-//! exactly the same design as the Agent section"). A caption names the voice and where it runs, then Model ▸ (the user,
+//! Speaking ▸ the voice (night 1022 menu; reshaped by the menu lane after Toby's 13:41 review: "Speaking must use
+//! exactly the same design as the Agent section"). A caption names the voice and where it runs, then Model ▸ (Toby,
 //! 26 Oct: "When it comes to speaking we cannot choose a model; it's hidden under Voice. It should be a model too": the
 //! Agent's and Background Tasks' Model row, title and icon) opens
 //! the Agent picker's design: On This Mac (Phonon S, the one built-in voice, opening with a
 //! disclosure to its presets, grouped as `voices.json` groups them, Gradium's description as each preset's tooltip;
-//! Drama 3 shows where its model is installed (the user's Mac, 23 Oct 22:30) and a saved Supertonic keeps its row until another voice is chosen; Own Engine, the user's own
+//! Drama 3 shows where its model is installed (Toby's Mac, 23 Oct 22:30); Own Engine, Toby's own
 //! OpenAI-compatible speech server, opening to its voices), Cloud (ElevenLabs once connected, opening to the account's
 //! voices), Providers (Own Engine: Refresh Voices, Change URL…, Disconnect; ElevenLabs: Refresh Voices, Replace Key…,
 //! Disconnect) and the collapsible Add Provider (On This Mac: Own Voice Engine…, the URL panel as provider `own-voice`
-//! with one line of help; ElevenLabs is no longer offered, the user 22:40). Phonon S lists only its suggested voices
+//! with one line of help; ElevenLabs is no longer offered, Toby 22:40). Phonon S lists only its suggested voices
 //! (`SUGGESTED_PRESETS`). Every voice, presets and listed voices included, is a radio row: a click keeps the whole menu
 //! open, moves the check in place and sends its `SpeechVoiceAction` (a re-click sends it again: the app previews it).
 //!
@@ -23,7 +23,7 @@ use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{NSButton, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem};
 use objc2_foundation::MainThreadMarker;
 
-use super::menu::{add_disclosure, add_provider_open, add_provider_section, control_row, label_item, model_title, set_provider_image, submenu_item, AddEntry, Picker, ADD_API_KEY, CLOUD, MIN_SUBMENU, ON_THIS_MAC};
+use super::menu::{add_disclosure, control_row, label_item, model_title, set_provider_image, submenu_item, CLOUD, MIN_SUBMENU, ON_THIS_MAC};
 use super::util::*;
 use super::{with_state, State};
 use crate::speech_voice::{LocalVoice, SpeechVoiceAction, SpeechVoiceState, ELEVENLABS, ELEVENLABS_KEYS_URL, ELEVENLABS_NAME, OWN_VOICE, OWN_VOICE_NAME};
@@ -83,7 +83,7 @@ pub(crate) struct VoiceRows {
 }
 
 thread_local! {
-    /// Which voice rows the user opened, kept for this run (collapsed by default, like the Agent picker's).
+    /// Which voice rows Toby opened, kept for this run (collapsed by default, like the Agent picker's).
     static EXPANDED: Cell<[bool; 3]> = const { Cell::new([false, false, false]) };
 }
 
@@ -169,6 +169,10 @@ define_class!(
         fn speech_own_connect(&self, _sender: &AnyObject) {
             with_state(show_url_panel);
         }
+        #[unsafe(method(speechAddCloudProvider:))]
+        fn speech_add_cloud_provider(&self, _sender: &AnyObject) {
+            with_state(prompt_add_cloud_tts);
+        }
         #[unsafe(method(speechOwnRefresh:))]
         fn speech_own_refresh(&self, _sender: &AnyObject) {
             with_state(|s| choose(s, SpeechVoiceAction::RefreshOwnEngine));
@@ -232,6 +236,12 @@ pub(crate) fn apply_local(v: &mut SpeechVoiceState, action: &SpeechVoiceAction) 
             v.local = LocalVoice::Phonon;
             v.preset = name.clone();
         }
+        SpeechVoiceAction::SetPokkaVoice { full, id } => {
+            v.own = false;
+            v.api = false;
+            v.local = if *full { LocalVoice::PokkaFull } else { LocalVoice::PokkaMini };
+            v.pokka_voice = id.clone();
+        }
         SpeechVoiceAction::SetElevenLabsVoice { id, name } => {
             v.own = false;
             v.api = true;
@@ -275,6 +285,18 @@ fn show_key_panel(s: &mut State) {
     s.open_url(ELEVENLABS_KEYS_URL);
 }
 
+/// Personalisation ▸ Voice ▸ Add cloud TTS provider…: closes the menu and asks Heimdall to help configure a cloud TTS provider.
+pub const ADD_CLOUD_TTS_TITLE: &str = "Add cloud TTS provider\u{2026}";
+pub const ADD_CLOUD_TTS_PROMPT: &str = "I want to connect a cloud TTS voice provider. Please ask me which provider I want to use and help me configure it.";
+
+fn prompt_add_cloud_tts(s: &mut State) {
+    s.menu.cancelTracking();
+    s.emit(UiAction::AgentWindow(crate::model::AgentWindowAction::Send {
+        text: ADD_CLOUD_TTS_PROMPT.into(),
+        steer: false,
+    }));
+}
+
 /// [voices] Own Engine… / Change URL…: the providers' URL panel (key optional), the saved URL to change; Connect
 /// sends `ConnectProviderEndpoint { provider: "own-voice" }`.
 fn show_url_panel(s: &mut State) {
@@ -303,7 +325,7 @@ pub(crate) fn presets_menu(v: &SpeechVoiceState, mtm: MainThreadMarker) -> (Reta
     let width = radio_width(v.presets.iter().map(|p| p.name.as_str()));
     let mut first = true;
     for (group, presets) in v.groups() {
-        // [voices] The suggested voices come as one flat list (no group): no header, no separator.
+        // [voices] The suggested voices come as one flat list (no group): no header, no separator (Toby, 22:40).
         if !group.is_empty() {
             if !first { menu.addItem(&NSMenuItem::separatorItem(mtm)); }
             menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(group), mtm));
@@ -436,6 +458,10 @@ pub(crate) fn caption(v: &SpeechVoiceState) -> String {
     }
     match v.local {
         LocalVoice::Phonon if !v.preset.is_empty() => format!("{} · {} · Local", v.local.title(), v.preset),
+        LocalVoice::PokkaMini | LocalVoice::PokkaFull if !v.pokka_voice.is_empty() => {
+            format!("{} · {} · Local", v.local.title(), v.pokka_voice)
+        }
+        LocalVoice::None => "None · Silent".into(),
         local => format!("{} · Local", local.title()),
     }
 }
@@ -459,7 +485,7 @@ fn detail_title(value: Option<&str>) -> Retained<objc2_foundation::NSAttributedS
 }
 
 /// Speaking ▸ Voice: the picker (see the module docs), with its rows for `sync`.
-pub(crate) fn voice_menu(v: &SpeechVoiceState, add_open: Option<bool>, mtm: MainThreadMarker) -> (Retained<NSMenu>, Rows) {
+pub(crate) fn voice_menu(v: &SpeechVoiceState, _add_open: Option<bool>, mtm: MainThreadMarker) -> (Retained<NSMenu>, Rows) {
     let target = target(mtm);
     let target = Some(&*target);
     let sub = NSMenu::new(mtm);
@@ -471,10 +497,19 @@ pub(crate) fn voice_menu(v: &SpeechVoiceState, add_open: Option<bool>, mtm: Main
     let o = &v.own_engine;
     let own_connected = o.endpoint.is_some();
     // [voices] and 22:30: Phonon S is the one built-in voice; Drama 3 shows only where its model is
-    // installed (his Mac). A saved Supertonic keeps its row, checked, until another voice is chosen.
+    // installed (his Mac).
     let locals: Vec<LocalVoice> = LocalVoice::ALL.into_iter()
-        // The public edition lists Phonon S only, whatever a settings file says (docs/editions.md, VM finding P-02).
-        .filter(|l| *l == LocalVoice::Phonon || (!cfg!(feature = "public") && ((*l == LocalVoice::Drama3 && v.drama3_installed) || (!v.own && !v.api && v.local == *l)))).collect();
+        // Public edition lists Pokka Mini/Full (when installed or selected) and Phonon S (compatible fallback);
+        // Drama 3 and Jarvis Mini never appear in public builds (docs/editions.md, VM finding P-02).
+        .filter(|l| match l {
+            LocalVoice::Phonon => true,
+            LocalVoice::PokkaMini => v.pokka_mini_installed || (!v.own && !v.api && v.local == LocalVoice::PokkaMini),
+            LocalVoice::PokkaFull => v.pokka_full_installed || (!v.own && !v.api && v.local == LocalVoice::PokkaFull),
+            LocalVoice::Mini => !cfg!(feature = "public") && (v.mini_installed || (!v.own && !v.api && v.local == LocalVoice::Mini)),
+            LocalVoice::Drama3 => !cfg!(feature = "public") && (v.drama3_installed || (!v.own && !v.api && v.local == LocalVoice::Drama3)),
+            LocalVoice::None => !v.own && !v.api && v.local == LocalVoice::None,
+        })
+        .collect();
     // [providers] Native width: the voices' own rows (a mark, the name, its reason, the disclosure).
     let eleven = (e.connected || v.api).then(|| if e.connected { ELEVENLABS_NAME.to_string() } else { format!("{ELEVENLABS_NAME} — Not Connected") });
     let own = (own_connected || v.own).then(|| if own_connected { OWN_VOICE_NAME.to_string() } else { format!("{OWN_VOICE_NAME} — Not Connected") });
@@ -492,7 +527,7 @@ pub(crate) fn voice_menu(v: &SpeechVoiceState, add_open: Option<bool>, mtm: Main
         let index = LocalVoice::ALL.iter().position(|l| l == local).unwrap_or(0);
         let on = !v.own && !v.api && v.local == *local;
         let (item, button) = control_row(local.title(), sel!(speechLocal:), on, false, width, index as isize, target, mtm);
-        button.setAttributedTitle(&model_title(local.title(), Some("local"), None));
+        button.setAttributedTitle(&model_title(local.title(), Some("local"), local.language_badge()));
         sub.addItem(&item);
         if *local == LocalVoice::Phonon && !v.presets.is_empty() {
             let (presets, preset_rows) = presets_menu(v, mtm);
@@ -503,7 +538,7 @@ pub(crate) fn voice_menu(v: &SpeechVoiceState, add_open: Option<bool>, mtm: Main
         }
         rows.local.push((*local, button));
     }
-    // [voices] Own Engine: the user's own speech server, once connected (or while it is the choice, saying what it needs).
+    // [voices] Own Engine: Toby's own speech server, once connected (or while it is the choice, saying what it needs).
     if own_connected || v.own {
         let (item, button) = control_row(OWN_VOICE_NAME, sel!(speechOwn:), v.own, false, width, 0, target, mtm);
         button.setAttributedTitle(&model_title(OWN_VOICE_NAME, Some(OWN_ICON), (!own_connected).then_some("Not Connected")));
@@ -553,19 +588,8 @@ pub(crate) fn voice_menu(v: &SpeechVoiceState, add_open: Option<bool>, mtm: Main
         }
         sub.addItem(&NSMenuItem::separatorItem(mtm));
     }
-    let mac = if own_connected { vec![] } else {
-        vec![AddEntry { title: format!("{OWN_VOICE_NAME}\u{2026}"), icon: OWN_ICON.into(), action: sel!(speechOwnConnect:), tag: 0, target, notice: o.problem.clone(), submenu: None, enabled: true }]
-    };
-    // [voices] the user, 22:40: "We are not going to allow anything else, unless you want to provide your own voice model".
-    // ElevenLabs is no longer offered; a connection made before keeps its rows above.
-    let online: Vec<AddEntry> = vec![];
-    let open = add_provider_open(add_open, e.connected || own_connected) || (!e.connected && e.problem.is_some());
     super::menu::hide_group_headers(&sub);
-    rows.add_provider = add_provider_section(&sub, Picker::Speaking, open, vec![(ON_THIS_MAC, mac), (ADD_API_KEY, online)], mtm);
-    // The last separator stays only when something follows it.
-    if rows.add_provider.is_none() {
-        if let Some(last) = sub.itemArray().lastObject().filter(|i| i.isSeparatorItem()) { sub.removeItem(&last); }
-    }
+    sub.addItem(&menu_item(ADD_CLOUD_TTS_TITLE, Some("cloud"), Some(sel!(speechAddCloudProvider:)), "", target, mtm));
     show_menu_images(&sub);
     (sub, rows)
 }
@@ -693,7 +717,7 @@ pub(crate) fn sync(s: &mut State) {
 }
 
 /// Offscreen renders of the Speaking section for `heimdall-ui-demo --speaking <dir>`: the whole menu with Local
-/// (Drama 3, the user's default; Phonon S with its Voice row) and API (connected, not connected), dark and light, then
+/// (Drama 3, Toby's default; Phonon S with its Voice row) and API (connected, not connected), dark and light, then
 /// the presets submenu and the ElevenLabs submenu in each state. Returns what failed.
 #[cfg(feature = "lab")]
 pub(crate) fn render(dir: &Path, mtm: MainThreadMarker) -> Vec<String> {
@@ -742,13 +766,13 @@ pub(crate) fn render(dir: &Path, mtm: MainThreadMarker) -> Vec<String> {
     loading.elevenlabs.loading = true;
     let mut refused = states[3].1.clone();
     refused.elevenlabs.problem = Some("ElevenLabs: invalid API key".into());
-    // [menu lane] Speaking ▸ Model, the picker: each state, with the rows the user can open shown both ways.
+    // [menu lane] Speaking ▸ Model, the picker: each state, with the rows Toby can open shown both ways.
     // [voices] Phonon S the one built-in voice; a saved Drama 3 keeps its row; Own Engine's voices.
     let mut own_chosen = states[1].1.clone();
     own_chosen.own = true;
     let mut no_own = states[3].1.clone();
     no_own.own_engine = Default::default();
-    // [voices] The public build: Phonon S and its suggested voices, Own Voice Engine… to add; no Drama 3,
+    // [voices] The public build (Toby, 22:40): Phonon S and its suggested voices, Own Voice Engine… to add; no Drama 3,
     // no ElevenLabs.
     let mut public = states[1].1.clone();
     public.drama3_installed = false;
@@ -803,9 +827,9 @@ mod tests {
         apply_local(&mut v, &SpeechVoiceAction::SetElevenLabsVoice { id: "a".into(), name: "Adam".into() });
         assert!(v.api);
         assert_eq!(v.elevenlabs.selected, Some(("a".into(), "Adam".into())));
-        apply_local(&mut v, &SpeechVoiceAction::SetLocal(LocalVoice::Supertonic));
+        apply_local(&mut v, &SpeechVoiceAction::SetLocal(LocalVoice::Drama3));
         assert!(!v.api);
-        assert_eq!(v.local, LocalVoice::Supertonic);
+        assert_eq!(v.local, LocalVoice::Drama3);
         apply_local(&mut v, &SpeechVoiceAction::DisconnectElevenLabs);
         assert!(!v.elevenlabs.connected && v.elevenlabs.voices.is_empty());
     }

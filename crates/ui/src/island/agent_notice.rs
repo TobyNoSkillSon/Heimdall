@@ -51,7 +51,7 @@ pub enum Detail {
     Image { archive_id: String },
 }
 
-/// One option of an `ask` question: its label (the answer text), an optional one-line description, and what the user's
+/// One option of an `ask` question: its label (the answer text), an optional one-line description, and what Toby's
 /// click on it approves for the deny-list hook (`grant`, drawn in full under the option; empty for most options).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskOption {
@@ -80,10 +80,13 @@ pub enum GrantItem {
     /// Removing one of the user's own launch agents (bug note 2026-11-30T15-01-46): its label, and its plist (`~/` for
     /// the home folder).
     LaunchAgent { label: String, plist: String },
-    /// Pruning the transcripts an archive holds byte-exact (bug note 2026-11-30T13-19-30): what the card says,
+    /// Pruning the transcripts the Vault archive holds byte-exact (bug note 2026-11-30T13-19-30): what the card says,
     /// a line each.
     Prune(Vec<String>),
     // ---- end night1201 system ----
+    /// Resetting one app's entry under one privacy service (bug note 2026-12-12T19-52-07): the service as tccutil
+    /// names it and the app's bundle id.
+    TccReset { service: String, bundle: String },
 }
 
 /// One question of an `ask` card. `id` is the agent's question id ("q1".."q4"), the key of its answer.
@@ -95,9 +98,9 @@ pub struct AskQuestion {
     pub text: String,
     /// One quiet line under the question: what it decides (bug note 2026-11-23T21-16-48).
     pub context: Option<String>,
-    /// The user may pick several options (a box per option) rather than one (a dot).
+    /// Toby may pick several options (a box per option) rather than one (a dot).
     pub multi_select: bool,
-    /// The Other row: the user may type his own answer.
+    /// The Other row: Toby may type his own answer.
     pub allow_other: bool,
     /// The Other row as a field of its own (the voice cards' name field), when `allow_other`.
     pub field: Option<OtherField>,
@@ -105,10 +108,10 @@ pub struct AskQuestion {
 }
 
 /// An Other row with its own placeholder. `focus_until_ms` (Unix ms, 0 for never): it takes the keyboard once, when it
-/// first shows before then; only for a card that answers the user's own click a moment ago, never one he did not ask for
+/// first shows before then; only for a card that answers Toby's own click a moment ago, never one he did not ask for
 /// or one that waited (behind another card, tucked away), as it would take his typing in another app. The voice cards
 /// always come on their own and send 0.
-/// A question with such a field is a naming card: its options before the field are one-click
+/// A question with such a field is a naming card (Toby, 3 Nov 19:22): its options before the field are one-click
 /// chips in one row, the field follows, and the last `after` options come after it as quiet buttons ("Not important").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtherField {
@@ -145,10 +148,10 @@ pub fn countdown_text(left_ms: u64) -> String {
 }
 
 /// The longest Other answer the island keeps. The agent refuses more (crates/agent/src/actions.rs `OTHER_CHARS`), and a
-/// refused answer drops the card, so the text is cut here and the user's card still answers.
+/// refused answer drops the card, so the text is cut here and Toby's card still answers.
 pub const OTHER_CHARS: usize = 500;
 
-/// The user's answer to one question: the option labels he picked (one unless multi-select), and his typed Other text.
+/// Toby's answer to one question: the option labels he picked (one unless multi-select), and his typed Other text.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct QuestionAnswer {
     pub question_id: String,
@@ -161,7 +164,7 @@ pub enum NoticeAction {
     /// A card of one to four questions (`AskQuestion`), each with two to four options. Silence is never an answer.
     /// `countdown`: the card shows the time left until `expires_ms` (m:ss and a ring that empties, once a second while
     /// it is on screen). Such a card is the controller's to close or replace: at `expires_ms` it shows `0:00` and stays
-    /// open rather than expiring on its own (the quota recovery card).
+    /// open rather than expiring on its own (Toby, 30 Oct 06:30: the quota recovery card).
     Ask { request_id: String, questions: Vec<AskQuestion>, expires_ms: u64, countdown: bool },
     /// Only a click may open the T3 OAuth approval page.
     ConnectT3,
@@ -183,11 +186,11 @@ pub struct AgentNotice {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentNoticeAction {
-    /// The user's card is complete: one answer per question (a click on a single-question card, or Send). The app commits it.
+    /// Toby's card is complete: one answer per question (a click on a single-question card, or Send). The app commits it.
     /// `by_hand`: of those picks, the options his own pointer clicked (`click_source`), when the answer itself was sent by
     /// such a click (the pick that answers a one-question card, or Send); empty otherwise. Only these write a grant.
     Answer { request_id: String, answers: Vec<QuestionAnswer>, by_hand: Vec<QuestionAnswer> },
-    /// The user dismissed an open question (the x or Esc): the card closes and the agent is told it was dismissed.
+    /// Toby dismissed an open question (the x or Esc): the card closes and the agent is told it was dismissed.
     Dismiss { request_id: String },
     /// One question's pick changed while the card is still incomplete (the app keeps it for a voice answer).
     Pick { request_id: String, answer: QuestionAnswer },
@@ -222,7 +225,7 @@ pub const ACTIONS_RENDERED: bool = true;
 pub const T3_CARD_PREFIX: &str = "t3:";
 // ---- night1206 secret ----
 /// Heimdall's secret card (`ask_secret`, bug note 2026-12-06T23-47-01): its request id starts so. Its one question is
-/// drawn as a secure field with OK and Cancel; what the user types never enters the card's state, only the native field,
+/// drawn as a secure field with OK and Cancel; what Toby types never enters the card's state, only the native field,
 /// and leaves it once as `UiAction::AskSecret` (never `AgentNoticeAction::Answer`).
 pub const SECRET_CARD_PREFIX: &str = "secret:";
 pub fn is_secret_card(id: &str) -> bool { id.starts_with(SECRET_CARD_PREFIX) }
@@ -252,11 +255,11 @@ pub const T3_NEEDS_AGENT: &str = "Turn Agent on to connect T3";
 /// Where an actionable notice is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// Waiting for the user.
+    /// Waiting for Toby.
     Open,
     /// The card is complete and its answers are on their way. Every control is off, so a second send cannot answer again.
     Answered,
-    /// The agent closed it after the user answered by voice: the card shows `answer`, then closes.
+    /// The agent closed it after Toby answered by voice: the card shows `answer`, then closes.
     Closed { answer: String },
     /// Connect T3 clicked; the approval page is opening.
     Connecting,
@@ -272,7 +275,7 @@ pub struct Item {
     pub phase: Phase,
     /// The question tab on screen: an index into the card's questions.
     pub tab: usize,
-    /// The user's picks so far, one entry per question (empty until he picks).
+    /// Toby's picks so far, one entry per question (empty until he picks).
     pub picks: Vec<QuestionAnswer>,
     /// When the card arrived, or its expiry last changed (wall-clock ms): a countdown's full span starts here.
     pub since_ms: u64,
@@ -389,7 +392,7 @@ impl Item {
             (!labels.is_empty()).then(|| QuestionAnswer { question_id: p.question_id.clone(), labels, other: None })
         }).collect()
     }
-    /// The user's picks across the card (options and Other texts): the count on Send.
+    /// Toby's picks across the card (options and Other texts): the count on Send.
     pub fn pick_count(&self) -> usize {
         self.picks.iter().map(|p| p.labels.len() + usize::from(p.other.is_some())).sum()
     }
@@ -403,7 +406,7 @@ pub struct Notices {
 
 impl Notices {
     /// Replace by id, or add. Only notices with an action are kept; plain ones are the health pill's and the Agent
-    /// window's. A card re-sent with the same questions keeps the user's picks and tab. Returns whether the card changed.
+    /// window's. A card re-sent with the same questions keeps Toby's picks and tab. Returns whether the card changed.
     pub fn upsert(&mut self, notice: AgentNotice, now_ms: u64) -> bool {
         if notice.action.is_none() {
             return false;
@@ -446,7 +449,7 @@ impl Notices {
         had
     }
 
-    /// The user picked option `option` of question `q` on card `id`. A card of one single-select question answers at once:
+    /// Toby picked option `option` of question `q` on card `id`. A card of one single-select question answers at once:
     /// the returned action is the answer, sent once. Otherwise the pick is kept (a single-select pick moves to the next
     /// open question; a multi-select pick toggles its option) and the returned action is the pick, for the app.
     /// `None` for an unknown, expired or answered card, or an option it does not offer.
@@ -454,7 +457,7 @@ impl Notices {
         self.pick_by(id, q, option, now_ms, false)
     }
 
-    /// `pick`, saying whether the user's own pointer made it (`by_hand`, `Event::HardwareClick`). An option with a grant
+    /// `pick`, saying whether Toby's own pointer made it (`by_hand`, `Event::HardwareClick`). An option with a grant
     /// takes only such a pick (review 4 Nov evening): a key, an in-process tap or a posted event picks nothing there, so
     /// the card never answers yes to a grant that was not clicked.
     pub fn pick_by(&mut self, id: &str, q: usize, option: usize, now_ms: u64, by_hand: bool) -> Option<AgentNoticeAction> {
@@ -504,7 +507,7 @@ impl Notices {
         Some(AgentNoticeAction::Pick { request_id, answer: item.picks[q].clone() })
     }
 
-    /// The user typed `text` as question `q`'s Other answer (empty clears it). Single-select questions drop their option
+    /// Toby typed `text` as question `q`'s Other answer (empty clears it). Single-select questions drop their option
     /// pick; the returned action is the pick, for the app. `None` when nothing changed or Other is not offered.
     pub fn other(&mut self, id: &str, q: usize, text: &str, now_ms: u64) -> Option<AgentNoticeAction> {
         self.expire(now_ms);
@@ -550,7 +553,7 @@ impl Notices {
         self.send_by(id, now_ms, false)
     }
 
-    /// `send`, saying whether the user's own pointer clicked Send (`by_hand`): only then do the options he clicked go as
+    /// `send`, saying whether Toby's own pointer clicked Send (`by_hand`): only then do the options he clicked go as
     /// `by_hand` (Return, or a key, sends them as plain picks that grant nothing).
     pub fn send_by(&mut self, id: &str, now_ms: u64, by_hand: bool) -> Option<AgentNoticeAction> {
         self.expire(now_ms);
@@ -608,7 +611,7 @@ impl Notices {
         true
     }
 
-    /// The agent closed question `id` with the user's spoken `answer`. Whether it changed (an open question only).
+    /// The agent closed question `id` with Toby's spoken `answer`. Whether it changed (an open question only).
     pub fn close_spoken(&mut self, id: &str, answer: &str) -> bool {
         let Some(item) = self.items.iter_mut().find(|i| i.notice.id == id || i.request_id() == Some(id)) else { return false };
         if !matches!(item.phase, Phase::Open | Phase::Expired) {
@@ -636,7 +639,7 @@ impl Notices {
         Some(AgentNoticeAction::ConnectT3)
     }
 
-    /// The user dismissed an open question (the x or Esc): it leaves the island and the app tells the agent "dismissed",
+    /// Toby dismissed an open question (the x or Esc): it leaves the island and the app tells the agent "dismissed",
     /// as it would an answer. Silence is still never an answer; only his dismiss closes it early.
     pub fn dismiss_open(&mut self, id: &str) -> Option<AgentNoticeAction> {
         let item = self.items.iter().find(|i| i.notice.id == id && i.phase == Phase::Open)?;
@@ -645,7 +648,7 @@ impl Notices {
         Some(AgentNoticeAction::Dismiss { request_id })
     }
 
-    /// The user's own Dismiss (an expired or unavailable question) or Later (a connection notice).
+    /// Toby's own Dismiss (an expired or unavailable question) or Later (a connection notice).
     pub fn close(&mut self, id: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|i| !(i.notice.id == id && (i.is_connect() || matches!(i.phase, Phase::Expired | Phase::Unavailable))));
@@ -855,7 +858,7 @@ mod tests {
         n.pick("t", 1, 0, 1);
         n.pick("t", 0, 1, 2);
         assert_eq!(n.items[0].phase, Phase::Open, "a complete card waits for Send");
-        assert!(n.tab("t", 1), "a complete card still lets User look at its tabs");
+        assert!(n.tab("t", 1), "a complete card still lets Toby look at its tabs");
     }
 
     #[test]

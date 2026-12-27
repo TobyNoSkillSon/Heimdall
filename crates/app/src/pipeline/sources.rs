@@ -5,11 +5,49 @@ use super::*;
 /// Transcription stopped on its own three times in ten minutes: Heimdall relaunches (`worker_ended`).
 pub(super) const TRANSCRIPTION_GAVE_UP: &str = "Listen failed: transcription stopped 3 times in 10 minutes";
 
-/// Speech on `source` holds Heimdall's speech from the listen worker's own thread, before the pipeline sees it: the user's
+/// Speech on `source` holds Heimdall's speech from the listen worker's own thread, before the pipeline sees it: Toby's
 /// Mac microphones and his phone's live microphone (phone_mic.rs). The primary Mac microphone and the open phone source
 /// barge in (`barge_speech_start`, `talk_mic`), each through the speaker check.
 pub(super) fn holds_heimdall_early(source: &str) -> bool {
     source.starts_with("mic:") || crate::phone_mic::is_phone_source(source)
+}
+
+/// A final belongs to exactly one recovery location while the channel is
+/// backpressured. Both transfers use the same fence as incomplete_drain.
+pub(super) fn forward_output(
+    output: &listen::ListenWorker,
+    tx: &crossbeam_channel::Sender<Option<listen::WorkerEvent>>,
+    stopped: &std::sync::atomic::AtomicBool,
+    gate: &std::sync::Mutex<Option<ListenEvent>>,
+    mut observe: impl FnMut(&listen::WorkerEvent),
+) {
+    loop {
+        output.wait_for_output();
+        let mut event = {
+            let mut pending = gate.lock().unwrap();
+            if stopped.load(Ordering::Acquire) { return; }
+            let event = output.pop_event();
+            if let Some(listen::WorkerEvent::Listen(line @ ListenEvent::FinalUtterance { .. })) = &event {
+                *pending = Some(line.clone());
+            }
+            event
+        };
+        if let Some(e) = &event { observe(e); }
+        let marker = event.is_none();
+        loop {
+            {
+                let mut pending = gate.lock().unwrap();
+                if stopped.load(Ordering::Acquire) { return; }
+                match tx.try_send(event) {
+                    Ok(()) => { *pending = None; break; }
+                    Err(crossbeam_channel::TrySendError::Full(e)) => event = e,
+                    Err(_) => return,
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if marker { return; }
+    }
 }
 
 impl Pipeline {
@@ -86,7 +124,7 @@ impl Pipeline {
         )?.with_floor_source(self.tools.archive_floor.clone())))
     }
     pub fn source(&mut self, i: capture::SourceInfo) {
-        // Capture taps only what the user chose (App Audio) plus his mics and Heimdall itself: every source is on.
+        // Capture taps only what Toby chose (App Audio) plus his mics and Heimdall itself: every source is on.
         self.enabled.lock().unwrap().insert(i.id.0.clone(), true);
         if let Err(e) = self.index.evidence.event(
             "source",
@@ -104,7 +142,7 @@ impl Pipeline {
         self.sources_ui();
     }
     /// The status line's sources: one per mic and per recorded app (its helpers fold into it), by app name.
-    /// Heimdall's own output is archived but not listed: it is not something the user chose to hear.
+    /// Heimdall's own output is archived but not listed: it is not something Toby chose to hear.
     pub(super) fn sources_ui(&self) {
         let mut out: Vec<ui::Source> = vec![];
         for i in self.sources.values() {
@@ -126,7 +164,7 @@ impl Pipeline {
         out.sort_by(|a, b| (a.kind != ui::SourceKind::Mic, &a.name).cmp(&(b.kind != ui::SourceKind::Mic, &b.name)));
         self.ui(ui::UiUpdate::Sources(out));
     }
-    /// The user's own microphone: every Mac input, and his phone's live microphone (phone_mic.rs: his phone, his toggle).
+    /// Toby's own microphone: every Mac input, and his phone's live microphone (phone_mic.rs: his phone, his toggle).
     /// The Mac-only checks (capture health, permissions, the primary microphone, the voice print) look at
     /// `InputDevice` alone and never at the phone.
     /// A phone source that already closed (the stream stopped between its last final and the decider's answer) is
@@ -228,17 +266,19 @@ impl Pipeline {
         let tools = self.tools.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
+        self.live_send_gate = Default::default();
+        let gate = self.live_send_gate.clone();
         let night_activity = self.night.as_ref().map(|n| n.activity());
         std::thread::spawn(move || {
-            while let Some(event) = output.recv_event() {
+            forward_output(&output, &tx, &stopped, &gate, |event| {
                 if let Some(night) = &night_activity {
-                    match &event {
+                    match event {
                         listen::WorkerEvent::Listen(ListenEvent::SpeechStart { source, .. }) => night.speech(source, true),
                         listen::WorkerEvent::Listen(ListenEvent::SpeechEnd { source, .. }) | listen::WorkerEvent::Gap { source, .. } | listen::WorkerEvent::SourceClosed { source } => night.speech(source, false),
                         _ => {}
                     }
                 }
-                match &event {
+                match event {
                     listen::WorkerEvent::Listen(ListenEvent::SpeechStart { source, .. })
                         if holds_heimdall_early(source) =>
                     {
@@ -250,25 +290,8 @@ impl Pipeline {
                     | listen::WorkerEvent::SourceClosed { source } => tools.voice(source, false),
                     _ => {}
                 }
-                // An abandoned (hung) worker that moves again talks to nobody.
-                if stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                let mut e = Some(event);
-                loop {
-                    match tx.send_timeout(e, std::time::Duration::from_millis(100)) {
-                        Ok(()) => break,
-                        Err(crossbeam_channel::SendTimeoutError::Timeout(event)) => {
-                            if stopped.load(Ordering::Acquire) {
-                                return;
-                            }
-                            e = event;
-                        }
-                        Err(_) => return,
-                    }
-                }
-            }
-            let _ = tx.send(None);
+            });
+            stopped.store(true, Ordering::Release);
         });
         self.correction_worker_ended();
         self.live_worker = Some(worker);
@@ -291,32 +314,46 @@ impl Pipeline {
             self.drain_worker_events(rx, Some(&worker));
         }
         if let Some(stop) = self.live_stop.take() {
+            let _gate = self.live_send_gate.lock().unwrap();
             stop.store(true, Ordering::Release);
         }
         self.live_worker.take();
         Ok(())
     }
     /// Drains until the forwarder's end marker. Bounded: if the worker already ended and its marker
-    /// was consumed by the live loop, waiting for a second one hung Heimdall's loop for good (the user,
+    /// was consumed by the live loop, waiting for a second one hung Heimdall's loop for good (Toby,
     /// 13 Oct 11:16: Listening off froze every later click and Quit).
     pub(super) fn drain_worker_events(&mut self, rx: &crossbeam_channel::Receiver<Option<listen::WorkerEvent>>, worker: Option<&listen::ListenWorker>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // A finished inference thread can still have a live forwarder with
+        // retained output. Only a worker without a forwarder can end on idle.
+        let stop = self.live_stop.clone();
+        self.drain_with(rx, || stop.as_ref().is_none_or(|s| s.load(Ordering::Acquire)) && worker.is_none_or(|w| w.is_finished()), Instant::now,
+            |wait| rx.recv_timeout(wait), crate::watchdog::progress);
+    }
+
+    pub(super) fn drain_with(
+        &mut self, rx: &crossbeam_channel::Receiver<Option<listen::WorkerEvent>>,
+        finished: impl Fn() -> bool, now: impl Fn() -> Instant,
+        mut receive: impl FnMut(std::time::Duration) -> Result<Option<listen::WorkerEvent>, crossbeam_channel::RecvTimeoutError>,
+        mut progress: impl FnMut(),
+    ) {
+        use std::time::Duration;
+        let deadline = now() + Duration::from_secs(20);
         loop {
-            // Bounded by its own deadline: Quit's watchdog lets it finish the last finals.
-            crate::watchdog::progress();
-            let next = match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            let remaining = deadline.saturating_duration_since(now());
+            if remaining.is_zero() {
+                self.incomplete_drain(rx, None);
+                break;
+            }
+            progress();
+            let next = match receive(remaining.min(Duration::from_millis(250))) {
+                Ok(Some(event)) if now() >= deadline => {
+                    self.incomplete_drain(rx, Some(event));
+                    break;
+                }
                 Ok(next) => Ok(next),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    let finished = worker.is_none_or(|w| w.is_finished());
-                    if (finished && rx.is_empty()) || std::time::Instant::now() >= deadline {
-                        if !finished {
-                            self.errors += 1;
-                            let error = "Listen worker did not finish within 20 s of shutdown";
-                            self.record_teardown_error(error);
-                            eprintln!("{error}; continuing");
-                        }
-                        break;
-                    }
+                    if finished() && rx.is_empty() { break; }
                     continue;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(crossbeam_channel::RecvError),
@@ -333,6 +370,34 @@ impl Pipeline {
             }
         }
     }
+    fn incomplete_drain(&mut self, rx: &crossbeam_channel::Receiver<Option<listen::WorkerEvent>>, last: Option<listen::WorkerEvent>) {
+        // Fence the producer before taking the bounded backlog. A successor
+        // reusing this channel must never see this worker's events or marker.
+        let (blocked, retained) = {
+            let mut pending = self.live_send_gate.lock().unwrap();
+            if let Some(stop) = &self.live_stop { stop.store(true, Ordering::Release); }
+            (pending.take(), self.live_worker.as_ref().map(|w| w.retire_with_finals()).unwrap_or_default())
+        };
+        let finals: Vec<_> = last.into_iter().chain(rx.try_iter().take(rx.len()).flatten())
+            .filter_map(|event| match event {
+                listen::WorkerEvent::Listen(line @ ListenEvent::FinalUtterance { .. }) => Some(line),
+                _ => None,
+            }).chain(blocked).chain(retained).collect();
+        let mut error = "Listen worker did not finish within 20 s of shutdown".to_string();
+        if !finals.is_empty() {
+            let path = self.session.join(format!("pending-finals-{}.json", uuid::Uuid::new_v4()));
+            let saved = serde_json::to_vec(&finals).map_err(anyhow::Error::from)
+                .and_then(|bytes| agent::runtime::atomic_write(&path, &bytes));
+            match saved {
+                Ok(()) => error.push_str(&format!("; {} finals saved at {}", finals.len(), path.display())),
+                Err(e) => error.push_str(&format!("; could not save {} finals: {e:#}", finals.len())),
+            }
+        }
+        self.errors += 1;
+        self.record_teardown_error(&error);
+        eprintln!("{error}; continuing");
+    }
+
     pub(super) fn inference(&mut self) -> Result<&send_worker::InferenceOwner> {
         if self.send_worker.is_none() {
             self.send_worker = Some(send_worker::InferenceOwner::start(
@@ -754,13 +819,38 @@ impl Pipeline {
             let origin=d.origin;let segments=d.segments.clone();
             self.update_call_attribution(source,origin,segments);
         }
+        let strict = self.sources.get(source).is_some_and(speech_split::discord_audio);
         let d = self.discord.get_mut(source).unwrap();
         let earliest = d.origin + (d.segments.first().map_or(0., |s| s.start_time) * 1e9) as u64;
-        d.unlabelled.retain(|(_, _, end, _, _)| *end > earliest);
+        // The mutable snapshot can start after a finalized prefix.
+        if !strict { d.unlabelled.retain(|(_, _, end, _, _)| *end > earliest); }
         let pending = std::mem::take(&mut d.unlabelled);
         let attributed=self.call_final_ids();
         for (id, start, end, text, old) in pending {
-            if let Some(track) = self.track_for(source, start, end)? {
+            let track = if strict {
+                let words = self.awaiting_speaker.get(&id).map_or(&[][..], |f| f.words.as_slice());
+                match self.discord_handoff(source, words, Some(id))? {
+                    speech_split::Handoff::Pending if end <= earliest => continue,
+                    speech_split::Handoff::Pending => None,
+                    speech_split::Handoff::Owned(track) => Some(track),
+                    speech_split::Handoff::Neutral { named } => {
+                        // Admission projects strict runs into agent context. Keep the
+                        // unsplit decider turn anonymous and out of the rename map.
+                        if let Some(mut final_) = self.awaiting_speaker.remove(&id) {
+                            if named && self.tools.speech_policy.call_line(final_.end, true) {
+                                self.persona_call_started();
+                            }
+                            final_.observation.speaker = "Unknown".into();
+                            final_.turn.role = decide::Role::Other("Unknown".into());
+                            self.give_to_agent(final_)?;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                self.track_for(source, start, end)?
+            };
+            if let Some(track) = track {
                 let name = self
                     .speaker_names
                     .get(&track)
@@ -784,7 +874,7 @@ impl Pipeline {
                     &name,
                 )?;
                 }
-                if !self.discord[source].closed {
+                if !strict && !self.discord[source].closed {
                     self.discord.get(source).unwrap().actor.send(crate::speakers_runtime::Work::Observe(track, text.clone()))?;
                 }
                 if let Some(mut final_) = self.awaiting_speaker.remove(&id) {
@@ -815,6 +905,7 @@ impl Pipeline {
         self.enabled.lock().unwrap().remove(source);
         self.source_cutoffs.remove(source);
         self.active.remove(source);
+        self.mic_voice_roll_end(source);
         self.quiet_since.remove(source);
         self.tools.speech_policy.other_voice(source, None);
         self.reset_commands(source);
@@ -927,13 +1018,17 @@ impl Pipeline {
                 if discontinuity {
                     self.index.note("capture_discontinuity", id, c.host_ns, &serde_json::json!({"capture_flag":c.discontinuity,"clock_gap":clock_gap}))?;
                 }
+                // The microphones his print judges keep more (mod.rs `VOICE_RING_SAMPLES`).
+                let keep = if self.voice_judged(id) { VOICE_RING_SAMPLES } else { RING_SAMPLES };
                 self.audio
                     .entry(id.clone())
                     .or_insert_with(|| AudioRing {
                         start: c.host_ns,
                         samples: VecDeque::new(),
                     })
-                    .push(c.host_ns, &c.samples);
+                    .push_with_limit(c.host_ns, &c.samples, keep);
+                // A long line's rolling checks: answers taken as its audio arrives, never waited for (mic_voice.rs).
+                self.mic_voice_roll_poll(id);
                 self.barge_audio(id)?;
                 if self
                     .discord
@@ -999,6 +1094,9 @@ impl Pipeline {
         self.component_status_reason("decide-gpu", gpu.map(|_| "Decisions using CPU fallback".into()), gpu);
         let gpu = speak::gpu_recovery::gpu_status();
         self.component_status_reason("speak-gpu", gpu.map(|_| "Speech using CPU fallback".into()), gpu);
+        if !cfg!(test) && !self.replay {
+            self.tools.speech_voices.configure_mini(self.settings.speak_replies && !self.settings.dry_run);
+        }
         let drama_wanted=!cfg!(test) && !self.replay &&
             jarvis_wanted(self.settings.speak_replies, self.settings.dry_run, &self.settings.drama3_residency, self.tools.speech_voices.route());
         // The Speed slider's sample is spoken by Jarvis only: he stays resident for it whatever Speaking says
@@ -1006,7 +1104,7 @@ impl Pipeline {
         let sample = !cfg!(test) && !self.replay && self.tools.sample_holds_jarvis();
         let why = jarvis_why(drama_wanted, sample, self.settings.speak_replies, self.settings.dry_run, &self.settings.drama3_residency);
         // ---- night1126 persona-voice ----
-        // Bug 2026-11-24T00-36-41 (the user, 00:36): with another voice chosen (Phonon S to free memory), persona mode
+        // Bug 2026-11-24T00-36-41 (Toby, 00:36): with another voice chosen (Phonon S to free memory), persona mode
         // loads the one Drama 3 worker for his voice and it unloads when the mode ends; the persona's voice is that
         // worker's reference switch, never a second engine.
         let persona = !cfg!(test) && !self.replay && persona_drama_wanted(self.settings.speak_replies, self.settings.dry_run, crate::persona::live());
@@ -1083,6 +1181,7 @@ impl Pipeline {
             self.discord.remove(id);
             self.reset_commands(id);
             self.archive_waiting_calls(id,"capture_gap_before_diarization");
+            self.mic_voice_roll_end(id);
             if let Some(u) = self.active.remove(id) {
                 let mut segments = vec![ui::Segment::Words(
                     listen::Transcript::from_words(u.prefix).text,
@@ -1099,7 +1198,7 @@ impl Pipeline {
         self.surface_gap_notice(id, why);
     }
     pub(super) fn surface_gap_notice(&mut self, id: &str, why: &str) {
-        // The archive keeps every gap with its exact reason. The transcript shows only a failure the user should act
+        // The archive keeps every gap with its exact reason. The transcript shows only a failure Toby should act
         // on, once per source and kind, in words: "MacBook Pro Microphone disconnected · 14:02".
         if let Some(what) = gap_notice(why) {
             let name = self.sources.get(id).map_or_else(|| display_name_from_id(id), display_name);
@@ -1153,12 +1252,23 @@ pub(super) fn device_key(id: &str) -> &str {
 
 /// Whether Jarvis should be resident: Speaking on (or residency "always") with Jarvis the chosen voice. Listening,
 /// Seeing and pausing have no say (bug note 2026-10-30T18-42-08: "Speaking on must load him regardless of Listening").
-/// `settings.paused` is Listening off (it never enters here: 1 Nov, gating on it kept Jarvis out exactly in the user's
+/// `settings.paused` is Listening off (it never enters here: 1 Nov, gating on it kept Jarvis out exactly in Toby's
 /// setup). With the Agent off (`dry_run`) nothing speaks, so Speaking alone does not keep 27 GB resident.
 pub(crate) fn jarvis_wanted(speak_replies: bool, dry_run: bool, residency: &str, route: crate::speech_voice::Route) -> bool {
-    ((speak_replies && !dry_run) || residency == "always") &&
+    jarvis_wanted_with(speak_replies, dry_run, residency, route, speak::engine::active())
+}
+/// `jarvis_wanted` with explicit external-speech-engine state (so tests stay isolated from global engine state).
+pub(crate) fn jarvis_wanted_with(
+    speak_replies: bool,
+    dry_run: bool,
+    residency: &str,
+    route: crate::speech_voice::Route,
+    external_speech_active: bool,
+) -> bool {
+    !external_speech_active
+        && ((speak_replies && !dry_run) || residency == "always")
         // Speaking ▸ the voice: Jarvis (29 GB) stays out of memory while another voice is chosen (night 1022 menu).
-        route == crate::speech_voice::Route::Jarvis
+        && route == crate::speech_voice::Route::Jarvis
 }
 /// Whether persona mode keeps Drama 3 resident whatever voice is chosen: his lines are said in his cloned voice,
 /// which only Drama 3 has (night1126 persona-voice). Never in the public edition, which has no Drama 3: a persona
@@ -1179,7 +1289,7 @@ pub(crate) fn jarvis_why(wanted: bool, sample: bool, speak_replies: bool, dry_ru
     }
 }
 // ---- night1126 persona-voice ----
-/// Bug 2026-11-24T00-36-41 (the user, 00:36): persona voices reuse the one loaded Drama 3 worker by switching the
+/// Bug 2026-11-24T00-36-41 (Toby, 00:36): persona voices reuse the one loaded Drama 3 worker by switching the
 /// reference, never a second engine; with another voice chosen, persona mode loads it once and the mode's end unloads
 /// it. A fake worker (no model) counts its starts.
 #[cfg(test)]
@@ -1189,7 +1299,6 @@ mod persona_drama3_tests {
     use crate::speech_voice::Route;
     use std::time::{Duration, Instant};
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
     #[test]
     fn persona_mode_holds_the_one_drama3_worker_and_routes_only_his_lines_to_it() -> anyhow::Result<()> {
         assert_eq!(persona_drama_wanted(true, false, true), !crate::edition::PUBLIC, "persona mode wants Drama 3 whatever voice is chosen, where there is one");
@@ -1232,16 +1341,16 @@ mod jarvis_residency_tests {
         assert!(jarvis_wanted(true, false, "speaking", Route::Jarvis));
         assert!(jarvis_wanted(false, false, "always", Route::Jarvis));
         assert!(!jarvis_wanted(false, false, "speaking", Route::Jarvis));
-        assert!(!jarvis_wanted(true, false, "speaking", Route::Supertonic));
+        assert!(!jarvis_wanted(true, false, "speaking", Route::Phonon("Edwin".into())));
         assert!(!jarvis_wanted(true, true, "speaking", Route::Jarvis), "Agent off: nothing speaks");
-        // The user's 1 Nov settings (Listening off is `paused: true`): the tick's call takes no paused input at all.
+        // Toby's 1 Nov settings (Listening off is `paused: true`): the tick's call takes no paused input at all.
         let src = include_str!("sources.rs");
         let call = &src[src.find("let drama_wanted=").unwrap()..];
         let call = &call[..call.find(';').unwrap()];
         assert!(!call.contains("paused"), "Listening off (paused) must not keep Jarvis out: {call}");
         let src = include_str!("../live_loop.rs");
         let tick = src.find("recv(settings_tick)").expect("the settings tick");
-        let body = &src[tick..tick + 1500];
+        let (body, _) = src[tick..].split_once("\n            recv(").expect("next select arm");
         assert!(body.contains("app.component_tick()"), "the settings tick runs the residency check");
     }
 
@@ -1256,6 +1365,18 @@ mod jarvis_residency_tests {
         assert_eq!(jarvis_why(false, true, false, false, "speaking"), "the Speed slider's sample");
         assert_eq!(jarvis_why(true, false, false, false, "always"), "kept resident (Drama 3 residency: always)");
         let src = include_str!("sources.rs");
-        assert!(src.contains("self.tools.drama3.configure_for(drama_wanted || sample, why)"), "the tick passes the reason");
+        // Persona mode (bug 2026-11-24T00-36-41) also claims the one worker; the reason still reaches it. Split with
+        // `concat!` so this test's own text never satisfies the search.
+        let call = concat!("self.tools.drama3.configure_for(", "drama_wanted || sample || persona, why)");
+        assert!(src.contains(call), "the tick passes the reason");
+    }
+
+    #[test]
+    fn external_speech_engine_keeps_jarvis_unloaded() {
+        use super::jarvis_wanted_with;
+        assert!(jarvis_wanted_with(true, false, "speaking", Route::Jarvis, false));
+        assert!(jarvis_wanted_with(false, false, "always", Route::Jarvis, false));
+        assert!(!jarvis_wanted_with(true, false, "speaking", Route::Jarvis, true));
+        assert!(!jarvis_wanted_with(false, false, "always", Route::Jarvis, true));
     }
 }

@@ -509,7 +509,7 @@ fn attribution_only(p: &mut Pipeline, rows: &[Value], output: &std::path::Path) 
     std::fs::write(
         output,
         serde_json::to_vec_pretty(
-            &json!({"cases":cases,"finals":rows.len(),"split_finals":split,"total_lines":lines,"mean_lines_per_final":lines as f64/rows.len() as f64,"mean_lines_per_split_final":if split==0 {0.}else{(lines-(rows.len()-split)) as f64/split as f64},"minimum_owned_words":MIN_RUN_WORDS,"minimum_exclusive_seconds":MIN_RUN_EXCLUSIVE_SECONDS}),
+            &json!({"cases":cases,"finals":rows.len(),"split_finals":split,"total_lines":lines,"mean_lines_per_final":lines as f64/rows.len() as f64,"mean_lines_per_split_final":if split==0 {0.}else{(lines-(rows.len()-split)) as f64/split as f64},"minimum_owned_words":1,"minimum_exclusive_seconds":0.0}),
         )?,
     )?;
     Ok(())

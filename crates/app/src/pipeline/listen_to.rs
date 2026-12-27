@@ -3,19 +3,19 @@
 //! now, or don't listen to him").
 //!
 //! - Each named voice has a listen flag in `speakers.json` (`Enrollment::listening`), off by default. It stays on until
-//!   The user turns it off, by the Speakers window's switch or the agent's `listen_to`: the switch always shows the truth,
-//!   with no expiry hidden behind it. The user is always listened to (his microphone) and Heimdall never.
+//!   Toby turns it off, by the Speakers window's switch or the agent's `listen_to`: the switch always shows the truth,
+//!   with no expiry hidden behind it. Toby is always listened to (his microphone) and Heimdall never.
 //! - A listened guest's call line that addresses Heimdall by name (`decide::send::addressed_by_name`) wakes the agent
-//!   at once (`Trigger::Guest`), as the user's own address does. The rule is the host's, not d1's: d1 learned only the user's
+//!   at once (`Trigger::Guest`), as Toby's own address does. The rule is the host's, not d1's: d1 learned only Toby's
 //!   wakes, and its own send on a guest's line stays held (`d1_gate`'s `not_user`). A guest's line Heimdall itself
 //!   was playing through speakers at that moment is its echo, never a wake.
 //! - The agent sees every line of a listened guest marked `(listened to)`; other guests stay plain context.
-//! - `listen_to` changes a flag only in a run the user's own words woke (his microphone lines, by source, or a typed
+//! - `listen_to` changes a flag only in a run Toby's own words woke (his microphone lines, by source, or a typed
 //!   message), never one a guest woke or steered, and turns it on only when those words ask to listen to that guest
 //!   (`SpeechPolicy::listen_change`), so a guest cannot grant themselves listening. `name_voice` joining a voice to a
 //!   listened guest needs the same run.
 //! - While any guest is listened to, only a listened guest's or an unlabelled call voice stops Heimdall's speech
-//!   (`judge_call_voice` below feeds bridge/call_interrupt.rs); other guests and noise only delay a reply.
+//!   (Toby, 13 Nov; `judge_call_voice` below feeds bridge/call_interrupt.rs); other guests and noise only delay a reply.
 use super::*;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -39,6 +39,24 @@ fn lines(observation: &agent::protocol::Observation) -> Vec<(&str, &str)> {
 }
 
 impl Pipeline {
+    /// Room labels can wait behind phone arbitration. Recheck the switch at admission
+    /// and on a preempted retry rather than trusting a previously granted label.
+    pub(super) fn decider_eligible(&self, source: &str, id: &str) -> bool {
+        if !self.like_toby(source, id) { return false; }
+        match self.line_voice(id) {
+            Some(mic_voice::Line::Guest(name)) => self.listened.lock().unwrap().contains(name)
+                && !speakers::identity::NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(name)),
+            _ => true,
+        }
+    }
+
+    pub(super) fn call_echo(&self, words: &[listen::Word]) -> Option<echo_guard::Verdict> {
+        let (first, last) = (words.first()?, words.last()?);
+        let played = self.tools.speech_policy.played_around(first.start_ns, last.end_ns);
+        if played.is_empty() { return None; }
+        echo_guard::judge(words, &played).filter(|v| v.any())
+    }
+
     // ---- night1203 persona-listen ---- (bug note 2026-12-02T14-16-47)
     /// The speaker labels on the open, active calls' tracks now, against which `listen_to`'s spoken name is matched
     /// (`SpeechPolicy::listen_change_among`); with no call open, the named voices in `speakers.json` (a guest in the
@@ -93,7 +111,7 @@ impl Pipeline {
         })
     }
     /// The agent's `name_voice` from `voice` to `name`: joining a voice to a listened guest, or renaming a listened
-    /// guest (its flag moves with it), only in a run the user's own words woke (listen_to would be granted otherwise).
+    /// guest (its flag moves with it), only in a run Toby's own words woke (listen_to would be granted otherwise).
     pub(crate) fn agent_may_name(&self, voice: &str, name: &str) -> Result<()> {
         let listened = self.listened.lock().unwrap().iter().any(|n| n.eq_ignore_ascii_case(name.trim()) || n.eq_ignore_ascii_case(voice.trim()));
         if listened {
@@ -101,18 +119,18 @@ impl Pipeline {
         }
         Ok(())
     }
-    /// The user's microphone line `text` (the conversation's turn `seq`) was admitted: if a wake carries it, his words
-    /// count for `listen_to` (`owner_wake`).
-    pub(super) fn owner_heard(&mut self, seq: u64, text: &str) {
-        self.owner_words.push_back((seq, capture::host_now_ns(), text.to_owned()));
-        while self.owner_words.len() > 32 {
-            self.owner_words.pop_front();
+    /// Toby's microphone line `text` (the conversation's turn `seq`) was admitted: if a wake carries it, his words
+    /// count for `listen_to` (`toby_wake`).
+    pub(super) fn toby_heard(&mut self, seq: u64, text: &str) {
+        self.toby_words.push_back((seq, capture::host_now_ns(), text.to_owned()));
+        while self.toby_words.len() > 32 {
+            self.toby_words.pop_front();
         }
     }
-    /// A wake of the user's through `through` went out: his microphone lines it carries (or `fallback`) authorise this run.
+    /// A wake of Toby's through `through` went out: his microphone lines it carries (or `fallback`) authorise this run.
     /// `source`: the line that woke. One heard on the phone's live microphone (phone_mic.rs) is a phone turn: its
     /// reply and speech go to the phone under an id Heimdall mints (`remote::phone_mic_wake`).
-    pub(super) fn owner_wake(&mut self, source: &str, through: u64, fallback: &str, observation: &str) {
+    pub(super) fn toby_wake(&mut self, source: &str, through: u64, fallback: &str, observation: &str) {
         if self.phone_source(source) {
             crate::remote::phone_mic_wake(Some(observation));
         } else {
@@ -121,14 +139,14 @@ impl Pipeline {
         }
         let now = capture::host_now_ns();
         let mut his = vec![];
-        while self.owner_words.front().is_some_and(|(seq, _, _)| *seq <= through) {
-            let (_, at, text) = self.owner_words.pop_front().unwrap();
+        while self.toby_words.front().is_some_and(|(seq, _, _)| *seq <= through) {
+            let (_, at, text) = self.toby_words.pop_front().unwrap();
             // Lines that waited longer than the authority lasts never count (`LISTEN_WORDS_NS`).
             if now.saturating_sub(at) <= crate::bridge::speech_policy::LISTEN_WORDS_NS { his.push(text); }
         }
-        self.tools.speech_policy.owner_woke(&if his.is_empty() { fallback.to_owned() } else { his.join(" ") }, capture::host_now_ns());
+        self.tools.speech_policy.toby_woke(&if his.is_empty() { fallback.to_owned() } else { his.join(" ") }, capture::host_now_ns());
     }
-    /// The listened guest whose line in this call final addresses Heimdall by name, if any. Never the user's microphone,
+    /// The listened guest whose line in this call final addresses Heimdall by name, if any. Never Toby's microphone,
     /// Heimdall's own audio, or a line whose words Heimdall was playing through speakers then (its echo).
     pub(super) fn guest_address(&mut self, source: &str, observation: &agent::protocol::Observation, words: &[listen::Word]) -> Option<String> {
         if self.user_source(source) || self.own_audio(source) || !self.is_call(source) {
@@ -138,9 +156,8 @@ impl Pipeline {
         let guest = lines(observation).into_iter()
             .find(|(name, text)| listened.contains(*name) && !speakers::identity::NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(name)) && decide::send::addressed_by_name(text))
             .map(|(name, _)| name.to_owned())?;
-        let (first, last) = (words.first()?, words.last()?);
-        let played = self.tools.speech_policy.played_around(first.start_ns, last.end_ns);
-        if let Some(v) = (!played.is_empty()).then(|| echo_guard::judge(words, &played)).flatten().filter(|v| v.any()) {
+        let last = words.last()?;
+        if let Some(v) = self.call_echo(words) {
             let _ = self.index.evidence.event("guest_wake_held", source, std::slice::from_ref(&observation.id), last.end_ns,
                 serde_json::json!({"speaker": guest, "reason": "heimdalls_echo", "reference": v.reference}));
             return None;
@@ -148,7 +165,7 @@ impl Pipeline {
         Some(guest)
     }
     /// The listened guest who said this whole call final, if any (a mixed final's runs never count; only
-    /// `guest_address` reads them). Never the user's microphone, Heimdall's own audio, or Heimdall's echo.
+    /// `guest_address` reads them). Never Toby's microphone, Heimdall's own audio, or Heimdall's echo.
     pub(super) fn listened_line(&self, source: &str, observation: &agent::protocol::Observation, words: &[listen::Word]) -> Option<String> {
         if self.user_source(source) || self.own_audio(source) || !self.is_call(source) {
             return None;
@@ -157,9 +174,7 @@ impl Pipeline {
         if !self.listened.lock().unwrap().contains(name) || speakers::identity::NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(name)) {
             return None;
         }
-        let (first, last) = (words.first()?, words.last()?);
-        let played = self.tools.speech_policy.played_around(first.start_ns, last.end_ns);
-        if (!played.is_empty()).then(|| echo_guard::judge(words, &played)).flatten().is_some_and(|v| v.any()) {
+        if words.is_empty() || self.call_echo(words).is_some() {
             return None;
         }
         Some(name.to_owned())

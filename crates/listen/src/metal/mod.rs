@@ -1,5 +1,5 @@
-//! Owned FP16 Metal executor for the pinned Ultra graph. No Vella runtime dependency.
-//! Constants retain the Core ML asset's affine dequantization and FP16 boundaries.
+//! Owned Metal executor for the pinned Ultra graph (M5 NAX W8A8, M3/M4 W8A16, FP16).
+//! Streams weights directly from weight.bin into Metal buffers without host dequant bloat.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use half::f16;
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -7,9 +7,140 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, path::Path, ptr::NonNull, rc::Rc};
-type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::c_void,
+    fs::File,
+    os::unix::fs::FileExt,
+    path::Path,
+    ptr::NonNull,
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+};
+pub(crate) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// Hardware capability tier for Parakeet and SmartTurn Metal runners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HardwareTier {
+    /// Apple10 (M5+): Neural Accelerator fast path.
+    M5Nax,
+    /// Apple9 (M3/M4): Metal compatibility path.
+    M3M4Metal,
+    /// Apple7/Apple8 (M1/M2) or non-Apple9: CoreML/CPU compatibility fallback (no Metal retry loop).
+    M1M2CoreMl,
+}
+
+/// Detect the active Apple Silicon tier for SmartTurn, honoring `HEIMDALL_SMART_TURN_HARDWARE_TIER` for testing.
+pub fn detect_turn_hardware_tier() -> HardwareTier {
+    if let Ok(raw) = std::env::var("HEIMDALL_SMART_TURN_HARDWARE_TIER") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "m5" | "m5nax" | "apple10" | "nax" => return HardwareTier::M5Nax,
+            "m3m4" | "m3" | "m4" | "apple9" => return HardwareTier::M3M4Metal,
+            "m1m2" | "m1" | "m2" | "cpu" | "fallback" | "coreml" | "ane" => {
+                return HardwareTier::M1M2CoreMl;
+            }
+            _ => {}
+        }
+    }
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return HardwareTier::M1M2CoreMl;
+    };
+    if device.supportsFamily(MTLGPUFamily::Apple10) {
+        HardwareTier::M5Nax
+    } else if device.supportsFamily(MTLGPUFamily::Apple9) {
+        HardwareTier::M3M4Metal
+    } else {
+        HardwareTier::M1M2CoreMl
+    }
+}
+
+/// Active GEMM weight/activation precision in the Metal graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetalPrecision {
+    /// M5 NAX W8A8 (int8 weights + dynamic per-row int8 activations -> int32 NAX matmul).
+    Int8Nax,
+    /// Apple9+ weight-only INT8 (int8 weights + fp16 activations -> float matmul).
+    Int8WeightOnly,
+    /// Reference FP16 weights + FP16 activations.
+    Fp16,
+}
+
+impl MetalPrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Int8Nax => "metal-nax-w8a8",
+            Self::Int8WeightOnly => "metal-w8a16",
+            Self::Fp16 => "metal-fp16",
+        }
+    }
+}
+
+/// Detect the active Apple Silicon tier, honoring `HEIMDALL_PARAKEET_HARDWARE_TIER` for testing.
+pub fn detect_hardware_tier() -> HardwareTier {
+    if let Ok(raw) = std::env::var("HEIMDALL_PARAKEET_HARDWARE_TIER") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "m5" | "m5nax" | "apple10" | "nax" => return HardwareTier::M5Nax,
+            "m3m4" | "m3" | "m4" | "apple9" => return HardwareTier::M3M4Metal,
+            "m1m2" | "m1" | "m2" | "coreml" | "ane" => return HardwareTier::M1M2CoreMl,
+            _ => {}
+        }
+    }
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return HardwareTier::M1M2CoreMl;
+    };
+    if device.supportsFamily(MTLGPUFamily::Apple10) {
+        HardwareTier::M5Nax
+    } else if device.supportsFamily(MTLGPUFamily::Apple9) {
+        HardwareTier::M3M4Metal
+    } else {
+        HardwareTier::M1M2CoreMl
+    }
+}
+
+/// Select the target Metal precision for a hardware tier, honoring `HEIMDALL_METAL_PRECISION`.
+pub fn select_precision(tier: HardwareTier) -> MetalPrecision {
+    if let Ok(raw) = std::env::var("HEIMDALL_METAL_PRECISION") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "w8a8" | "i8i8" | "nax" | "int8" => return MetalPrecision::Int8Nax,
+            "w8a16" | "i8" | "weight_only" => return MetalPrecision::Int8WeightOnly,
+            "fp16" | "f16" => return MetalPrecision::Fp16,
+            _ => {}
+        }
+    }
+    match tier {
+        HardwareTier::M5Nax => MetalPrecision::Int8Nax,
+        HardwareTier::M3M4Metal => MetalPrecision::Int8WeightOnly,
+        HardwareTier::M1M2CoreMl => MetalPrecision::Fp16,
+    }
+}
+
+enum WeightSource {
+    File(File),
+    Bytes(Vec<u8>),
+}
+impl WeightSource {
+    fn open(path: &Path) -> Result<Self> {
+        Ok(Self::File(
+            File::open(path).with_context(|| format!("open {}", path.display()))?,
+        ))
+    }
+    fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::File(file) => file
+                .read_exact_at(dst, offset as u64)
+                .context("weight file read bounds"),
+            Self::Bytes(bytes) => {
+                let slice = bytes
+                    .get(offset..offset + dst.len())
+                    .context("blob data bounds")?;
+                dst.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+    }
+}
 #[derive(Deserialize)]
 struct Literal {
     dtype: String,
@@ -49,6 +180,11 @@ struct Slot {
     buffer: Buffer,
     id: usize,
     zero: bool,
+}
+#[derive(Clone)]
+struct QuantSlot {
+    weight: Buffer,
+    scale: Buffer,
 }
 struct Step {
     kernel: String,
@@ -104,7 +240,20 @@ fn numeric(v: &serde_json::Value) -> Result<f32> {
         v.as_f64().context("numeric literal")? as f32
     })
 }
-fn decode(l: &Literal, blob: &[u8]) -> Result<Vec<f32>> {
+fn literal_data_offset(l: &Literal, blob: &WeightSource) -> Result<usize> {
+    let off = l.offset.context("literal storage")?;
+    if l.raw {
+        return Ok(off);
+    }
+    let mut header = [0u8; 64];
+    blob.read_at(off, &mut header)?;
+    ensure!(
+        u32::from_le_bytes(header[0..4].try_into()?) == 0xdeadbeef,
+        "blob sentinel"
+    );
+    Ok(u64::from_le_bytes(header[16..24].try_into()?) as usize)
+}
+fn decode(l: &Literal, blob: &WeightSource) -> Result<Vec<f32>> {
     let count = product(&l.shape);
     if let Some(d) = &l.dequant {
         let q = decode(&d["quantized_data"], blob)?;
@@ -130,26 +279,15 @@ fn decode(l: &Literal, blob: &[u8]) -> Result<Vec<f32>> {
         ensure!(v.len() == count, "literal count");
         return v.iter().map(numeric).collect();
     }
-    let off = l.offset.context("literal storage")?;
-    let start = if l.raw {
-        off
-    } else {
-        let header = blob.get(off..off + 64).context("blob header range")?;
-        ensure!(
-            u32::from_le_bytes(header[0..4].try_into()?) == 0xdeadbeef,
-            "blob sentinel"
-        );
-        u64::from_le_bytes(header[16..24].try_into()?) as usize
-    };
+    let start = literal_data_offset(l, blob)?;
     let width = match l.dtype.as_str() {
         "fp16" | "int16" | "uint16" => 2,
         "fp32" | "int32" => 4,
         "int8" | "uint8" | "bool" => 1,
         _ => bail!("Unsupported blob dtype {}", l.dtype),
     };
-    let bytes = blob
-        .get(start..start + count * width)
-        .context("blob data bounds")?;
+    let mut bytes = vec![0u8; count * width];
+    blob.read_at(start, &mut bytes)?;
     bytes
         .chunks_exact(width)
         .map(|b| {
@@ -165,6 +303,79 @@ fn decode(l: &Literal, blob: &[u8]) -> Result<Vec<f32>> {
         })
         .collect()
 }
+/// Stream a constant directly into an FP16 Metal buffer without allocating large host Vec<f32>/Vec<u16> temporaries.
+fn stream_fp16_buffer(
+    device: &ProtocolObject<dyn MTLDevice>,
+    l: &Literal,
+    blob: &WeightSource,
+) -> Result<(Buffer, bool)> {
+    let count = product(&l.shape);
+    let buffer = device
+        .newBufferWithLength_options((count * 2).max(2), MTLResourceOptions::StorageModeShared)
+        .ok_or_else(|| crate::gpu_recovery::record("constant buffer allocation unavailable"))?;
+    // Fast path 1: raw fp16 stored directly in weight.bin -> pread straight into MTLBuffer.
+    if l.dequant.is_none() && l.values.is_none() && l.dtype == "fp16" {
+        let start = literal_data_offset(l, blob)?;
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u8>(), count * 2)
+        };
+        blob.read_at(start, dst)?;
+        let words = unsafe {
+            std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u16>(), count)
+        };
+        let zero = words.iter().all(|&w| w == 0 || w == 0x8000);
+        return Ok((buffer, zero));
+    }
+    // Fast path 2: affine-quantized int8/uint8 -> stream in 64 KB stack chunks directly into MTLBuffer.
+    if let Some(d) = &l.dequant {
+        let qd = &d["quantized_data"];
+        if qd.values.is_none() && matches!(qd.dtype.as_str(), "int8" | "uint8") {
+            let sc = decode(&d["scale"], blob)?;
+            let z = decode(&d["zero_point"], blob)?;
+            let axis = l.axis.context("affine axis")?;
+            ensure!(axis < l.shape.len(), "affine axis bounds");
+            let stride = product(&l.shape[axis + 1..]);
+            ensure!(
+                sc.len() == l.shape[axis] && z.len() == sc.len(),
+                "affine schema"
+            );
+            let start = literal_data_offset(qd, blob)?;
+            let signed = qd.dtype == "int8";
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u16>(), count)
+            };
+            let mut chunk = [0u8; 65536];
+            let mut offset = 0usize;
+            let mut zero = true;
+            while offset < count {
+                let n = (count - offset).min(chunk.len());
+                blob.read_at(start + offset, &mut chunk[..n])?;
+                for (k, &byte) in chunk[..n].iter().enumerate() {
+                    let i = offset + k;
+                    let j = (i / stride) % sc.len();
+                    let qv = if signed { (byte as i8) as f32 } else { byte as f32 };
+                    let val = f16::from_f32((qv - z[j]) * sc[j]);
+                    if val.to_f32() != 0.0 {
+                        zero = false;
+                    }
+                    out[i] = val.to_bits();
+                }
+                offset += n;
+            }
+            return Ok((buffer, zero));
+        }
+    }
+    // Small literals / non-fp16 raw constants.
+    let raw = decode(l, blob)?;
+    let zero = raw.iter().all(|v| *v == 0.0);
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u16>(), count)
+    };
+    for (dst, v) in out.iter_mut().zip(raw) {
+        *dst = f16::from_f32(v).to_bits();
+    }
+    Ok((buffer, zero))
+}
 struct Builder {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     pipelines: HashMap<String, Pipeline>,
@@ -173,8 +384,12 @@ struct Builder {
     next: usize,
     steps: Vec<Step>,
     plan: Plan,
-    blob: Vec<u8>,
+    blob: WeightSource,
     constant_bank: Rc<RefCell<HashMap<String, Slot>>>,
+    quant_bank: Rc<RefCell<HashMap<String, QuantSlot>>>,
+    precision: MetalPrecision,
+    quant_x: Option<Buffer>,
+    quant_rs: Option<Buffer>,
 }
 impl Builder {
     fn alloc(&mut self, n: usize) -> Result<Slot> {
@@ -217,37 +432,86 @@ impl Builder {
             .constants
             .get(name)
             .with_context(|| format!("Unknown graph tensor {name}"))?;
-        let raw = decode(l, &self.blob)?;
-        let zero = raw.iter().all(|v| *v == 0.);
-        let a: Vec<u16> = raw
-            .into_iter()
-            .map(|x| f16::from_f32(x).to_bits())
-            .collect();
-        let buffer = self
-            .device
-            .newBufferWithLength_options(
-                (a.len() * 2).max(2),
-                MTLResourceOptions::StorageModeShared,
-            )
-            .ok_or_else(|| crate::gpu_recovery::record("constant buffer allocation unavailable"))?;
+        let (buffer, zero) = stream_fp16_buffer(&self.device, l, &self.blob)?;
         let s = Slot {
             buffer,
             id: self.next,
             zero,
         };
         self.next += 1;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                a.as_ptr(),
-                s.buffer.contents().as_ptr().cast::<u16>(),
-                a.len(),
-            );
-        }
         self.slots.insert(name.into(), s.clone());
         self.constant_bank
             .borrow_mut()
             .insert(name.into(), s.clone());
         Ok(s)
+    }
+    /// Load a symmetric per-output-channel (axis=0) INT8 constant directly into Metal without FP16 dequantization.
+    fn get_quant_i8(&mut self, name: &str) -> Result<Option<QuantSlot>> {
+        if self.precision == MetalPrecision::Fp16 {
+            return Ok(None);
+        }
+        if let Some(q) = self.quant_bank.borrow().get(name).cloned() {
+            return Ok(Some(q));
+        }
+        let Some(l) = self.plan.constants.get(name) else {
+            return Ok(None);
+        };
+        let Some(d) = &l.dequant else {
+            return Ok(None);
+        };
+        if l.axis != Some(0) {
+            return Ok(None);
+        }
+        let qd = &d["quantized_data"];
+        if qd.dtype != "int8" {
+            return Ok(None);
+        }
+        let z = decode(&d["zero_point"], &self.blob)?;
+        if !z.iter().all(|&v| v == 0.0) {
+            return Ok(None);
+        }
+        let sc = decode(&d["scale"], &self.blob)?;
+        let n_out = l.shape[0];
+        if sc.len() != n_out {
+            return Ok(None);
+        }
+        let count = product(&l.shape);
+        let weight = self
+            .device
+            .newBufferWithLength_options(count.max(1), MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| crate::gpu_recovery::record("int8 weight buffer allocation unavailable"))?;
+        if let Some(vals) = &qd.values {
+            ensure!(vals.len() == count, "int8 literal count");
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(weight.contents().as_ptr().cast::<i8>(), count)
+            };
+            for (d_slot, v) in dst.iter_mut().zip(vals) {
+                *d_slot = numeric(v)?.round().clamp(-128.0, 127.0) as i8;
+            }
+        } else {
+            let start = literal_data_offset(qd, &self.blob)?;
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(weight.contents().as_ptr().cast::<u8>(), count)
+            };
+            self.blob.read_at(start, dst)?;
+        }
+        let scale = self
+            .device
+            .newBufferWithLength_options(
+                (n_out * 4).max(4),
+                MTLResourceOptions::StorageModeShared,
+            )
+            .ok_or_else(|| crate::gpu_recovery::record("int8 scale buffer allocation unavailable"))?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                sc.as_ptr(),
+                scale.contents().as_ptr().cast::<f32>(),
+                n_out,
+            );
+        }
+        let q = QuantSlot { weight, scale };
+        self.quant_bank.borrow_mut().insert(name.into(), q.clone());
+        Ok(Some(q))
     }
     fn value(&self, n: &Node, key: &str) -> Result<Vec<f32>> {
         let l = &self.plan.constants[n
@@ -437,6 +701,115 @@ impl Builder {
             size(if big { 256 } else { 128 }, 1, 1),
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_quant_epilogue(
+        &mut self,
+        x: &Slot,
+        qw: &QuantSlot,
+        out: &Slot,
+        m: usize,
+        k: usize,
+        n: usize,
+        batch: usize,
+        bias: Option<&Slot>,
+        flags: i32,
+        spatial: usize,
+        nchw_input: bool,
+    ) -> Result<()> {
+        ensure!(
+            k.is_multiple_of(32),
+            "tensor GEMM K {k} must be padded to 32"
+        );
+        let big =
+            m >= 64 && !(m <= 256 && std::env::var("HEIMDALL_METAL_GEMM").as_deref() == Ok("tile"));
+        let use_kt64 = big && k.is_multiple_of(64);
+        let use_64x64 = use_kt64 && n <= 1024 && m <= 256;
+        let (name, x_buf, rs_buf, scale_flags) = match self.precision {
+            MetalPrecision::Int8Nax => {
+                let qx = self
+                    .quant_x
+                    .clone()
+                    .context("missing W8A8 activation scratch buffer")?;
+                let rs = self
+                    .quant_rs
+                    .clone()
+                    .context("missing W8A8 row-scale scratch buffer")?;
+                if nchw_input {
+                    self.emit(
+                        "nchw_to_nhwc_quant_i8",
+                        vec![(0, x.buffer.clone()), (1, qx.clone()), (2, rs.clone())],
+                        vec![m as i32, k as i32, spatial as i32],
+                        3,
+                        size(m, 1, 1),
+                        size(256, 1, 1),
+                    )?;
+                } else {
+                    self.emit(
+                        "quant_rows_i8",
+                        vec![(0, x.buffer.clone()), (1, qx.clone()), (2, rs.clone())],
+                        vec![m as i32, k as i32],
+                        3,
+                        size(m, 1, 1),
+                        size(256, 1, 1),
+                    )?;
+                }
+                let kname = if use_64x64 {
+                    "bigd_i8i8"
+                } else if use_kt64 {
+                    "bigb_i8i8"
+                } else if big {
+                    "biga_i8i8"
+                } else {
+                    "tile4_i8i8"
+                };
+                (kname, qx, rs, 1 | 2)
+            }
+            MetalPrecision::Int8WeightOnly => {
+                let kname = if use_64x64 {
+                    "bigd_i8"
+                } else if use_kt64 {
+                    "bigb_i8"
+                } else if big {
+                    "biga_i8"
+                } else {
+                    "tile4_i8"
+                };
+                (kname, x.buffer.clone(), qw.scale.clone(), 2)
+            }
+            MetalPrecision::Fp16 => bail!("gemm_quant_epilogue called in FP16 mode"),
+        };
+        let bs = vec![
+            (0, x_buf.clone()),
+            (1, qw.weight.clone()),
+            (2, x_buf.clone()),
+            (3, qw.weight.clone()),
+            (4, rs_buf),
+            (5, qw.scale.clone()),
+            (6, out.buffer.clone()),
+            (8, bias.map(|b| b.buffer.clone()).unwrap_or(x_buf)),
+        ];
+        self.emit(
+            name,
+            bs,
+            vec![
+                m as i32,
+                k as i32,
+                n as i32,
+                flags | scale_flags | if bias.is_some() { 8 } else { 0 },
+                spatial as i32,
+                batch as i32,
+            ],
+            7,
+            if use_64x64 {
+                size(n.div_ceil(64), m.div_ceil(64), batch)
+            } else if big {
+                size(n.div_ceil(128), m.div_ceil(64), batch)
+            } else {
+                size(m.div_ceil(32), n.div_ceil(32), batch)
+            },
+            size(if use_64x64 { 128 } else if big { 256 } else { 128 }, 1, 1),
+        )
+    }
     fn linear(
         &mut self,
         x: &Slot,
@@ -620,21 +993,33 @@ impl Builder {
             }
             "linear" => {
                 let x = self.arg(n, "x")?;
-                let w = self.arg(n, "weight")?;
+                let xsh = self.shape(n, "x");
                 let b = n
                     .args
                     .get("bias")
                     .map(|s| s.to_owned())
                     .map(|s| self.get(&s))
                     .transpose()?;
-                self.linear(
-                    &x,
-                    &self.shape(n, "x"),
-                    &w,
-                    b.as_ref(),
-                    &y,
-                    *sh.last().context("linear rank")?,
-                )?;
+                let n_out = *sh.last().context("linear rank")?;
+                let k = *xsh.last().context("linear rank")?;
+                let m = product(&xsh) / k;
+                let w_name = n
+                    .args
+                    .get("weight")
+                    .with_context(|| format!("{} lacks weight", n.op))?
+                    .clone();
+                if m > 1 && k.is_multiple_of(32) {
+                    if let Some(qw) = self.get_quant_i8(&w_name)? {
+                        let bias = b.as_ref().filter(|b| !b.zero);
+                        self.gemm_quant_epilogue(
+                            &x, &qw, &y, m, k, n_out, 1, bias, 0, 0, false,
+                        )?;
+                        self.slots.insert(o.name.clone(), y);
+                        return Ok(());
+                    }
+                }
+                let w = self.get(&w_name)?;
+                self.linear(&x, &xsh, &w, b.as_ref(), &y, n_out)?;
             }
             "gather" => {
                 ensure!(self.value(n, "axis")? == [0.0], "embedding axis");
@@ -793,7 +1178,6 @@ impl Builder {
     }
     fn conv(&mut self, n: &Node, y: &Slot) -> Result<()> {
         let x = self.arg(n, "x")?;
-        let w = self.arg(n, "weight")?;
         let ish = self.shape(n, "x");
         let wsh = self.shape(n, "weight");
         let osh = &n.outputs[0].shape;
@@ -833,8 +1217,61 @@ impl Builder {
         let wo = osh[rank - 1];
         let kh = if rank == 4 { wsh[2] } else { 1 };
         let kw = wsh[rank - 1];
+        let w_name = n
+            .args
+            .get("weight")
+            .with_context(|| format!("{} lacks weight", n.op))?
+            .clone();
         if groups == 1 && kh == 1 && kw == 1 {
             let spatial = hi * wi;
+            let epilogue_flags = 32 | if n.op == "conv_relu" { 16 } else { 0 };
+            if ci.is_multiple_of(32) {
+                if let Some(qw) = self.get_quant_i8(&w_name)? {
+                    if self.precision == MetalPrecision::Int8Nax {
+                        // Fused NCHW -> NHWC transpose + INT8 activation quantization directly into scratch.
+                        self.gemm_quant_epilogue(
+                            &x,
+                            &qw,
+                            y,
+                            ish[0] * spatial,
+                            ci,
+                            co,
+                            1,
+                            (!b.zero).then_some(&b),
+                            epilogue_flags,
+                            spatial,
+                            true,
+                        )?;
+                        return Ok(());
+                    }
+                    let xp = self.alloc(ish[0] * spatial * ci)?;
+                    self.layout(
+                        &x,
+                        &xp,
+                        &[ish[0], spatial, ci],
+                        &[ish[0], spatial, ci],
+                        &[ci * spatial, 1, spatial],
+                        &[0; 3],
+                        false,
+                    )?;
+                    self.gemm_quant_epilogue(
+                        &xp,
+                        &qw,
+                        y,
+                        ish[0] * spatial,
+                        ci,
+                        co,
+                        1,
+                        (!b.zero).then_some(&b),
+                        epilogue_flags,
+                        spatial,
+                        false,
+                    )?;
+                    self.spare.push(xp);
+                    return Ok(());
+                }
+            }
+            let w = self.get(&w_name)?;
             let xp = self.alloc(ish[0] * spatial * ci)?;
             self.layout(
                 &x,
@@ -854,12 +1291,13 @@ impl Builder {
                 co,
                 1,
                 (!b.zero).then_some(&b),
-                32 | if n.op == "conv_relu" { 16 } else { 0 },
+                epilogue_flags,
                 spatial,
             )?;
             self.spare.push(xp);
             return Ok(());
         }
+        let w = self.get(&w_name)?;
         let stride = self.value(n, "strides")?;
         let pad = self.value(n, "pad")?;
         let sh = if rank == 4 { stride[0] as i32 } else { 1 };
@@ -965,10 +1403,52 @@ pub struct MetalEncoder {
     shapes: HashMap<String, Vec<usize>>,
     pipelines: HashMap<String, Pipeline>,
     constant_bank: Rc<RefCell<HashMap<String, Slot>>>,
+    quant_bank: Rc<RefCell<HashMap<String, QuantSlot>>>,
+    precision: MetalPrecision,
     batch_models: HashMap<usize, Box<MetalEncoder>>,
 }
+
+static SELF_TEST_CACHE: OnceLock<Mutex<HashMap<MetalPrecision, std::result::Result<(), String>>>> =
+    OnceLock::new();
+
 impl MetalEncoder {
+    pub fn precision(&self) -> MetalPrecision {
+        self.precision
+    }
     pub fn load(path: &Path) -> Result<Self> {
+        let tier = detect_hardware_tier();
+        if tier == HardwareTier::M1M2CoreMl {
+            return Err(crate::gpu_recovery::GpuUnsupported(
+                "Parakeet Metal requires Apple9+ (M3/M4/M5); using CoreML ANE on M1/M2".into(),
+            )
+            .into());
+        }
+        let requested = select_precision(tier);
+        let candidates: Vec<MetalPrecision> =
+            if std::env::var_os("HEIMDALL_METAL_PRECISION").is_some() {
+                vec![requested]
+            } else {
+                match requested {
+                    MetalPrecision::Int8Nax => {
+                        vec![MetalPrecision::Int8Nax, MetalPrecision::Int8WeightOnly]
+                    }
+                    other => vec![other],
+                }
+            };
+        let mut last_err = None;
+        for precision in candidates {
+            match Self::load_with_precision(path, precision) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            crate::gpu_recovery::GpuUnsupported("no Metal precision passed self-test".into()).into()
+        }))
+    }
+    pub fn load_with_precision(path: &Path, precision: MetalPrecision) -> Result<Self> {
         let mut plan: Plan = serde_json::from_str(include_str!("plans/Encoder.json"))?;
         if let Ok(tensor) = std::env::var("HEIMDALL_METAL_CAPTURE_TENSOR") {
             ensure!(plan.shapes.contains_key(&tensor), "Unknown capture tensor");
@@ -979,17 +1459,176 @@ impl MetalEncoder {
             format!("{:x}", Sha256::digest(&mil)) == plan.mil_sha256,
             "Pinned Metal encoder graph does not match weights"
         );
-        let blob = std::fs::read(path.join("Encoder.mlmodelc/weights/weight.bin"))?;
-        Self::build(plan, blob, &["mel", "mel_length"])
+        let blob = WeightSource::open(&path.join("Encoder.mlmodelc/weights/weight.bin"))?;
+        let enc = Self::build_internal(plan, blob, &["mel", "mel_length"], None, precision, true)?;
+        Ok(enc)
     }
     fn build(plan: Plan, blob: Vec<u8>, input_names: &[&str]) -> Result<Self> {
-        Self::build_shared(plan, blob, input_names, None)
+        Self::build_internal(
+            plan,
+            WeightSource::Bytes(blob),
+            input_names,
+            None,
+            MetalPrecision::Fp16,
+            false,
+        )
     }
-    fn build_shared(
+    fn run_startup_self_test(
+        device: &Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        pipelines: &HashMap<String, Pipeline>,
+        precision: MetalPrecision,
+    ) -> Result<()> {
+        let mode = std::env::var("HEIMDALL_PARAKEET_SELFTEST").unwrap_or_default();
+        if mode.eq_ignore_ascii_case("fail") {
+            return Err(crate::gpu_recovery::GpuUnsupported(format!(
+                "Parakeet Metal {} startup self-test failed (forced)",
+                precision.as_str()
+            ))
+            .into());
+        }
+        let force = mode.eq_ignore_ascii_case("force");
+        let cache = SELF_TEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if !force {
+            if let Some(prev) = cache.lock().unwrap().get(&precision).cloned() {
+                return prev.map_err(|msg| crate::gpu_recovery::GpuUnsupported(msg).into());
+            }
+        }
+        let outcome = Self::execute_self_test(device, queue, pipelines, precision);
+        let result = match outcome {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!(
+                "Parakeet Metal {} startup self-test failed: {e:#}",
+                precision.as_str()
+            )),
+        };
+        if !force {
+            cache.lock().unwrap().insert(precision, result.clone());
+        }
+        result.map_err(|msg| crate::gpu_recovery::GpuUnsupported(msg).into())
+    }
+    fn execute_self_test(
+        device: &Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        pipelines: &HashMap<String, Pipeline>,
+        precision: MetalPrecision,
+    ) -> Result<()> {
+        let (m, k, n) = (64usize, 64usize, 64usize);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| f16::from_f32(((i * 17 % 97) as f32 - 48.0) / 64.0).to_f32())
+            .collect();
+        let qw: Vec<i8> = (0..n * k)
+            .map(|i| (((i * 29 + 7) % 127) as i32 - 63) as i8)
+            .collect();
+        let sc: Vec<f32> = (0..n).map(|j| 0.01 + (j % 7) as f32 * 0.002).collect();
+        let bias: Vec<f32> = (0..n)
+            .map(|j| f16::from_f32(((j * 13 % 31) as f32 - 15.0) / 32.0).to_f32())
+            .collect();
+        let q_vals: Vec<serde_json::Value> = qw.iter().map(|&v| serde_json::json!(v)).collect();
+        let sc_vals: Vec<serde_json::Value> = sc.iter().map(|&v| serde_json::json!(v)).collect();
+        let zp_vals: Vec<serde_json::Value> = vec![serde_json::json!(0); n];
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "mil_sha256": "",
+            "shapes": {"x": [m, k], "w": [n, k], "b": [n], "out": [m, n]},
+            "constants": {
+                "x": {"dtype": "fp16", "shape": [m, k], "values": x},
+                "w": {
+                    "dtype": "fp16",
+                    "shape": [n, k],
+                    "axis": 0,
+                    "dequant": {
+                        "quantized_data": {"dtype": "int8", "shape": [n, k], "values": q_vals},
+                        "scale": {"dtype": "fp32", "shape": [n], "values": sc_vals},
+                        "zero_point": {"dtype": "int8", "shape": [n], "values": zp_vals}
+                    }
+                },
+                "b": {"dtype": "fp16", "shape": [n], "values": bias}
+            },
+            "nodes": [{
+                "op": "linear",
+                "args": {"x": "x", "weight": "w", "bias": "b"},
+                "outputs": [{"name": "out", "shape": [m, n], "dtype": "fp16"}]
+            }],
+            "outputs": ["out"]
+        }))?;
+        let dummy = Self {
+            queue: queue.clone(),
+            steps: vec![],
+            inputs: HashMap::new(),
+            outputs: HashMap::new(),
+            _buffers: vec![],
+            shapes: HashMap::new(),
+            pipelines: pipelines.clone(),
+            constant_bank: Rc::new(RefCell::new(HashMap::new())),
+            quant_bank: Rc::new(RefCell::new(HashMap::new())),
+            precision,
+            batch_models: HashMap::new(),
+        };
+        let _ = device;
+        let g = Self::build_internal(
+            plan,
+            WeightSource::Bytes(vec![]),
+            &[],
+            Some(&dummy),
+            precision,
+            false,
+        )?;
+        g.run()?;
+        let y = g.read("out")?;
+        ensure!(y.len() == m * n, "self-test output shape");
+        ensure!(y.iter().all(|v| v.is_finite()), "self-test non-finite output");
+        let mut max_err = 0.0f32;
+        for row in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f64;
+                for kk in 0..k {
+                    acc += f64::from(x[row * k + kk])
+                        * (f64::from(qw[col * k + kk]) * f64::from(sc[col]));
+                }
+                let expected = f16::from_f32(f16::from_f32(acc as f32).to_f32() + bias[col]).to_f32();
+                max_err = max_err.max((y[row * n + col] - expected).abs());
+            }
+        }
+        let tol = match precision {
+            MetalPrecision::Fp16 => 0.02,
+            MetalPrecision::Int8WeightOnly => 0.05,
+            MetalPrecision::Int8Nax => 0.15,
+        };
+        ensure!(
+            max_err <= tol,
+            "self-test max abs error {max_err:.4} > {tol}"
+        );
+        Ok(())
+    }
+    fn build_shared_context(
+        plan: Plan,
+        blob: WeightSource,
+        input_names: &[&str],
+        context: &Self,
+        precision: MetalPrecision,
+    ) -> Result<Self> {
+        let dummy = Self {
+            queue: context.queue.clone(),
+            steps: vec![],
+            inputs: HashMap::new(),
+            outputs: HashMap::new(),
+            _buffers: vec![],
+            shapes: HashMap::new(),
+            pipelines: context.pipelines.clone(),
+            constant_bank: Rc::new(RefCell::new(HashMap::new())),
+            quant_bank: Rc::new(RefCell::new(HashMap::new())),
+            precision,
+            batch_models: HashMap::new(),
+        };
+        Self::build_internal(plan, blob, input_names, Some(&dummy), precision, false)
+    }
+    fn build_internal(
         mut plan: Plan,
-        blob: Vec<u8>,
+        blob: WeightSource,
         input_names: &[&str],
         shared: Option<&Self>,
+        precision: MetalPrecision,
+        run_self_test: bool,
     ) -> Result<Self> {
         // Remove only materializations whose exact FP16 boundaries the epilogue
         // retains. Diagnostic captures keep the requested intermediate alive.
@@ -1021,12 +1660,16 @@ impl MetalEncoder {
         let device = if let Some(g) = shared {
             g.queue.device()
         } else {
-            MTLCreateSystemDefaultDevice().context("Metal GPU unavailable")?
+            MTLCreateSystemDefaultDevice().ok_or_else(|| {
+                crate::gpu_recovery::GpuUnsupported("Metal GPU unavailable".into())
+            })?
         };
-        ensure!(
-            device.supportsFamily(MTLGPUFamily::Apple9),
-            "Ultra tensor shaders require an Apple9 GPU or newer"
-        );
+        if !device.supportsFamily(MTLGPUFamily::Apple9) {
+            return Err(crate::gpu_recovery::GpuUnsupported(
+                "Ultra tensor shaders require an Apple9 GPU or newer".into(),
+            )
+            .into());
+        }
         let pipelines = if let Some(g) = shared {
             g.pipelines.clone()
         } else {
@@ -1054,12 +1697,22 @@ impl MetalEncoder {
                 "tdt_gather",
                 "tdt_decision",
                 "tdt_commit",
+                "quant_rows_i8",
+                "nchw_to_nhwc_quant_i8",
                 "biga_f16",
                 "tile4_f16",
+                "biga_i8",
+                "bigb_i8",
+                "bigd_i8",
+                "tile4_i8",
+                "biga_i8i8",
+                "bigb_i8i8",
+                "bigd_i8i8",
+                "tile4_i8i8",
             ] {
                 let f = lib
                     .newFunctionWithName(&NSString::from_str(name))
-                    .context("Missing shader function")?;
+                    .with_context(|| format!("Missing shader function {name}"))?;
                 let pipe = device
                     .newComputePipelineStateWithFunction_error(&f)
                     .map_err(|e| anyhow!("Metal pipeline {name}: {e}"))?;
@@ -1074,7 +1727,60 @@ impl MetalEncoder {
                 .newCommandQueue()
                 .ok_or_else(|| crate::gpu_recovery::record("Metal queue unavailable"))?
         };
+        if run_self_test {
+            Self::run_startup_self_test(&device, &queue, &pipelines, precision)?;
+        }
+        // Pre-size single shared W8A8 activation scratch buffers so no per-layer scratch is allocated.
+        let (quant_x, quant_rs) = if precision == MetalPrecision::Int8Nax {
+            let mut max_mk = 0usize;
+            let mut max_m = 0usize;
+            for n in &plan.nodes {
+                match n.op.as_str() {
+                    "linear" => {
+                        if let Some(xsh) = plan.shapes.get(&n.args["x"]) {
+                            let k = *xsh.last().unwrap_or(&0);
+                            if k > 0 {
+                                let m = product(xsh) / k;
+                                if m > 1 {
+                                    max_mk = max_mk.max(m * k);
+                                    max_m = max_m.max(m);
+                                }
+                            }
+                        }
+                    }
+                    "conv" | "conv_relu" | "conv_silu" => {
+                        if let Some(xsh) = plan.shapes.get(&n.args["x"]) {
+                            if xsh.len() == 3 || xsh.len() == 4 {
+                                let ci = xsh[1];
+                                let spatial = product(&xsh[2..]);
+                                let m = xsh[0] * spatial;
+                                max_mk = max_mk.max(m * ci);
+                                max_m = max_m.max(m);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if max_mk > 0 {
+                let qx = device
+                    .newBufferWithLength_options(max_mk, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| crate::gpu_recovery::record("W8A8 scratch buffer unavailable"))?;
+                let rs = device
+                    .newBufferWithLength_options(
+                        (max_m * 4).max(4),
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                    .ok_or_else(|| crate::gpu_recovery::record("W8A8 scale scratch unavailable"))?;
+                (Some(qx), Some(rs))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let constant_bank = shared.map(|g| g.constant_bank.clone()).unwrap_or_default();
+        let quant_bank = shared.map(|g| g.quant_bank.clone()).unwrap_or_default();
         let mut b = Builder {
             device,
             pipelines: pipelines.clone(),
@@ -1085,6 +1791,10 @@ impl MetalEncoder {
             plan,
             blob,
             constant_bank: constant_bank.clone(),
+            quant_bank: quant_bank.clone(),
+            precision,
+            quant_x: quant_x.clone(),
+            quant_rs: quant_rs.clone(),
         };
         let mut inputs = HashMap::new();
         for &name in input_names {
@@ -1141,12 +1851,18 @@ impl MetalEncoder {
             .iter()
             .map(|n| Ok((n.clone(), b.get(n)?)))
             .collect::<Result<HashMap<_, _>>>()?;
-        let buffers = b
+        let mut buffers: Vec<Buffer> = b
             .slots
             .values()
             .chain(b.spare.iter())
             .map(|s| s.buffer.clone())
             .collect();
+        if let Some(qx) = quant_x {
+            buffers.push(qx);
+        }
+        if let Some(rs) = quant_rs {
+            buffers.push(rs);
+        }
         Ok(Self {
             queue,
             steps: b.steps,
@@ -1156,10 +1872,13 @@ impl MetalEncoder {
             shapes: b.plan.shapes,
             pipelines,
             constant_bank,
+            quant_bank,
+            precision,
             batch_models: HashMap::new(),
         })
     }
-    pub fn encode(&mut self, mel: &[f32], length: usize) -> Result<(Vec<f32>, usize)> {
+    /// Run the encoder and return the GPU output buffer directly (zero-copy handoff to `MetalDecode::decode_device`).
+    pub fn encode_device(&mut self, mel: &[f32], length: usize) -> Result<(Buffer, usize)> {
         ensure!(
             mel.len() == 128 * 1501 && length <= 1501,
             "Metal encoder input schema"
@@ -1168,12 +1887,30 @@ impl MetalEncoder {
             self.write(name, v)?;
         }
         self.run()?;
+        let buf = self.outputs["encoder"].buffer.clone();
+        // Verify fp16 finiteness directly in shared memory (exponent bits 0x7c00 == all 1s is Inf/NaN).
+        let bits = unsafe {
+            std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u16>(), 1024 * 188)
+        };
+        ensure!(
+            bits.iter().all(|&b| (b & 0x7c00) != 0x7c00),
+            "Non-finite Metal encoder output"
+        );
+        let len_f = self.read("encoder_length")?[0];
+        ensure!(
+            len_f.is_finite() && (0.0..=188.0).contains(&len_f),
+            "Invalid Metal encoder length"
+        );
+        Ok((buf, len_f as usize))
+    }
+    pub fn encode(&mut self, mel: &[f32], length: usize) -> Result<(Vec<f32>, usize)> {
+        let (_, len) = self.encode_device(mel, length)?;
         let output = self.read("encoder")?;
         ensure!(
             output.iter().all(|x| x.is_finite()),
             "Non-finite Metal encoder output"
         );
-        Ok((output, self.read("encoder_length")?[0] as usize))
+        Ok((output, len))
     }
     /// Already-ready streams share all weights/pipelines, one command buffer
     /// and one wait. No admission delay. Activation plans are cached by size.
@@ -1206,10 +1943,17 @@ impl MetalEncoder {
                     o.shape = p.shapes[&o.name].clone();
                 }
             }
-            // All weight tensors are in the shared constant bank. Shape, axis
+            // All weight tensors are in the shared constant/quant banks. Shape, axis
             // and convolution metadata are inline in the pinned plan, so a
             // new activation shape needs no second weight-file read/upload.
-            let g = Self::build_shared(p, vec![], &["mel", "mel_length"], Some(self))?;
+            let g = Self::build_internal(
+                p,
+                WeightSource::Bytes(vec![]),
+                &["mel", "mel_length"],
+                Some(self),
+                self.precision,
+                false,
+            )?;
             self.batch_models.insert(count, Box::new(g));
         }
         let g = &self.batch_models[&count];
@@ -1762,12 +2506,23 @@ pub fn compare_encoder_batch(path: &Path, receipt: &Path) -> Result<serde_json::
     Ok(serde_json::json!(rows))
 }
 
+static TURN_SELF_TEST_CACHE: OnceLock<Mutex<Option<std::result::Result<(), String>>>> =
+    OnceLock::new();
+
 /// One shared tuned turn model; per-stream features/state remain outside its weights.
 pub struct MetalTurn {
     graph: MetalEncoder,
 }
 impl MetalTurn {
     pub fn load(path: &Path) -> Result<Self> {
+        let tier = detect_turn_hardware_tier();
+        if tier == HardwareTier::M1M2CoreMl {
+            return Err(crate::gpu_recovery::GpuUnsupported(
+                "SmartTurn Metal requires Apple9+ (M3/M4/M5); using 4-thread ORT CPU on M1/M2"
+                    .into(),
+            )
+            .into());
+        }
         let plan: Plan =
             serde_json::from_slice(&std::fs::read(path.with_extension("metal.json"))?)?;
         ensure!(
@@ -1779,8 +2534,101 @@ impl MetalTurn {
             plan.weights_sha256.as_deref() == Some(&format!("{:x}", Sha256::digest(&weights))),
             "Tuned turn derived weight checksum"
         );
-        let graph = MetalEncoder::build(plan, weights, &["input_features"])?;
+        let mut graph = MetalEncoder::build(plan, weights, &["input_features"])?;
+        Self::run_startup_self_test(&mut graph)?;
         Ok(Self { graph })
+    }
+    fn run_startup_self_test(graph: &mut MetalEncoder) -> Result<()> {
+        let mode = std::env::var("HEIMDALL_SMART_TURN_SELFTEST").unwrap_or_default();
+        if mode.eq_ignore_ascii_case("fail") {
+            return Err(crate::gpu_recovery::GpuUnsupported(
+                "SmartTurn Metal startup self-test failed (forced)".into(),
+            )
+            .into());
+        }
+        let force = mode.eq_ignore_ascii_case("force");
+        let cache = TURN_SELF_TEST_CACHE.get_or_init(|| Mutex::new(None));
+        if !force {
+            if let Some(prev) = cache.lock().unwrap().clone() {
+                return prev.map_err(|msg| crate::gpu_recovery::GpuUnsupported(msg).into());
+            }
+        }
+        let outcome = Self::execute_self_test(graph);
+        let result = match outcome {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!("SmartTurn Metal startup self-test failed: {e:#}")),
+        };
+        if !force {
+            *cache.lock().unwrap() = Some(result.clone());
+        }
+        result.map_err(|msg| crate::gpu_recovery::GpuUnsupported(msg).into())
+    }
+    fn execute_self_test(graph: &mut MetalEncoder) -> Result<()> {
+        // 1. Verify Metal 4 FP16 GEMM (biga_f16) numerical parity against a CPU f32 reference.
+        let (m, k, n) = (64usize, 64usize, 64usize);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| f16::from_f32(((i * 17 % 97) as f32 - 48.0) / 64.0).to_f32())
+            .collect();
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| f16::from_f32(((i * 29 + 7) % 89) as f32 / 128.0 - 0.35).to_f32())
+            .collect();
+        let bias: Vec<f32> = (0..n)
+            .map(|j| f16::from_f32(((j * 13 % 31) as f32 - 15.0) / 32.0).to_f32())
+            .collect();
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "mil_sha256": "",
+            "shapes": {"x": [m, k], "w": [n, k], "b": [n], "out": [m, n]},
+            "constants": {
+                "x": {"dtype": "fp16", "shape": [m, k], "values": x},
+                "w": {"dtype": "fp16", "shape": [n, k], "values": w},
+                "b": {"dtype": "fp16", "shape": [n], "values": bias}
+            },
+            "nodes": [{
+                "op": "linear",
+                "args": {"x": "x", "weight": "w", "bias": "b"},
+                "outputs": [{"name": "out", "shape": [m, n], "dtype": "fp16"}]
+            }],
+            "outputs": ["out"]
+        }))?;
+        let probe = MetalEncoder::build_shared_context(
+            plan,
+            WeightSource::Bytes(vec![]),
+            &[],
+            graph,
+            MetalPrecision::Fp16,
+        )?;
+        probe.run()?;
+        let got = probe.read("out")?;
+        ensure!(got.len() == m * n, "self-test output length mismatch");
+        let mut max_err = 0.0_f32;
+        for row in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0_f32;
+                for kk in 0..k {
+                    acc += x[row * k + kk] * w[col * k + kk];
+                }
+                let expected = acc + bias[col];
+                let actual = got[row * n + col];
+                ensure!(actual.is_finite(), "non-finite Metal GEMM self-test output");
+                max_err = max_err.max((actual - expected).abs());
+            }
+        }
+        ensure!(
+            max_err < 0.05,
+            "Metal GEMM self-test max_abs {max_err} exceeded 0.05"
+        );
+        // 2. Smoke-test the loaded SmartTurn graph on deterministic synthetic mel features.
+        let synthetic: Vec<f32> = (0..80 * 800)
+            .map(|i| (((i * 31) % 200) as f32 - 100.0) / 100.0)
+            .collect();
+        graph.write("input_features", &synthetic)?;
+        graph.run()?;
+        let p = graph.read("probability")?[0];
+        ensure!(
+            p.is_finite() && (0.0..=1.0).contains(&p),
+            "SmartTurn self-test returned invalid probability {p}"
+        );
+        Ok(())
     }
     pub fn probability(&mut self, features: &[f32]) -> Result<f32> {
         self.graph.write("input_features", features)?;
@@ -1896,6 +2744,12 @@ struct TdtBuffers {
 }
 impl MetalDecode {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_inner(path, None)
+    }
+    pub(crate) fn load_shared(path: &Path, context: &MetalEncoder) -> Result<Self> {
+        Self::load_inner(path, Some(context))
+    }
+    fn load_inner(path: &Path, context: Option<&MetalEncoder>) -> Result<Self> {
         let mut plan: Plan = serde_json::from_str(include_str!("plans/Decoder.json"))?;
         let mil = std::fs::read(path.join("Decoder.mlmodelc/model.mil"))?;
         ensure!(
@@ -1933,11 +2787,25 @@ impl MetalDecode {
             })
             .collect();
         plan.nodes.reverse();
-        let prediction = MetalEncoder::build(
-            plan,
-            std::fs::read(path.join("Decoder.mlmodelc/weights/weight.bin"))?,
-            &["targets", "h_in", "c_in"],
-        )?;
+        let dec_blob = WeightSource::open(&path.join("Decoder.mlmodelc/weights/weight.bin"))?;
+        let prediction = if let Some(ctx) = context {
+            MetalEncoder::build_shared_context(
+                plan,
+                dec_blob,
+                &["targets", "h_in", "c_in"],
+                ctx,
+                MetalPrecision::Fp16,
+            )?
+        } else {
+            MetalEncoder::build_internal(
+                plan,
+                dec_blob,
+                &["targets", "h_in", "c_in"],
+                None,
+                MetalPrecision::Fp16,
+                false,
+            )?
+        };
         let mut plan: Plan = serde_json::from_str(include_str!("plans/JointDecisionv3.json"))?;
         let mil = std::fs::read(path.join("JointDecisionv3.mlmodelc/model.mil"))?;
         ensure!(
@@ -1952,10 +2820,14 @@ impl MetalDecode {
             .context("joint logits node")?;
         plan.nodes.truncate(index + 1);
         plan.outputs = vec!["linear_2_cast_fp16".into()];
-        let joint = MetalEncoder::build(
+        let joint_blob =
+            WeightSource::open(&path.join("JointDecisionv3.mlmodelc/weights/weight.bin"))?;
+        let joint = MetalEncoder::build_shared_context(
             plan,
-            std::fs::read(path.join("JointDecisionv3.mlmodelc/weights/weight.bin"))?,
+            joint_blob,
             &["encoder_step", "decoder_step"],
+            &prediction,
+            MetalPrecision::Fp16,
         )?;
         Ok(Self {
             prediction,
@@ -2015,6 +2887,20 @@ impl MetalDecode {
             encoded.len() == 1024 * 188 && frames <= 188,
             "TDT encoder schema"
         );
+        self.ensure_tdt_buffers()?;
+        let encoded_buf = {
+            let b = self.tdt.as_ref().unwrap();
+            unsafe {
+                let p = b.encoded.contents().as_ptr().cast::<u16>();
+                for (i, v) in encoded.iter().enumerate() {
+                    *p.add(i) = f16::from_f32(*v).to_bits();
+                }
+            }
+            b.encoded.clone()
+        };
+        self.decode_device(&encoded_buf, frames)
+    }
+    fn ensure_tdt_buffers(&mut self) -> Result<()> {
         if self.tdt.is_none() {
             let device = self.prediction.queue.device();
             let alloc = |bytes| {
@@ -2028,7 +2914,6 @@ impl MetalDecode {
                 records: alloc(32 * 16)?,
             });
         }
-        // Decoder probes without a configured vocabulary use a zero root row.
         if self.vocabulary.is_none() {
             self.set_vocabulary(
                 &crate::vocabulary::Vocabulary {
@@ -2039,15 +2924,21 @@ impl MetalDecode {
                 &vec![String::new(); 8192],
             )?;
         }
+        Ok(())
+    }
+    /// Zero-copy GPU TDT decode directly from `MetalEncoder`'s device output buffer.
+    pub(crate) fn decode_device(
+        &mut self,
+        encoded_buf: &Buffer,
+        frames: usize,
+    ) -> Result<Vec<crate::asr::Token>> {
+        ensure!(frames <= 188, "TDT encoder frame bounds");
+        self.ensure_tdt_buffers()?;
         let b = self.tdt.as_ref().unwrap();
         let bias = self.vocabulary.as_ref().unwrap();
         unsafe {
             *bias.state.contents().as_ptr().cast::<u32>() = 0;
             *bias.state.contents().as_ptr().cast::<u32>().add(1) = 0;
-            let p = b.encoded.contents().as_ptr().cast::<u16>();
-            for (i, v) in encoded.iter().enumerate() {
-                *p.add(i) = f16::from_f32(*v).to_bits();
-            }
             std::ptr::write_bytes(b.state.contents().as_ptr(), 0, 32);
             let state = b.state.contents().as_ptr().cast::<u32>();
             *state.add(1) = frames as u32;
@@ -2066,7 +2957,7 @@ impl MetalDecode {
                 .cast::<u32>() = 8192;
         }
         let gather = vec![
-            (0, b.encoded.clone()),
+            (0, encoded_buf.clone()),
             (1, b.state.clone()),
             (3, self.joint.inputs["encoder_step"].buffer.clone()),
         ];
@@ -2699,6 +3590,172 @@ mod tests {
                 })
                 .collect();
             close(&y, &expected, 0.004);
+        }
+    }
+    #[test]
+    fn int8_w8a8_and_w8a16_linear_and_1x1_conv_match_reference() {
+        for precision in [MetalPrecision::Int8Nax, MetalPrecision::Int8WeightOnly] {
+            for (m, k, n) in [(5, 32, 64), (67, 64, 96), (128, 64, 128)] {
+                let x = fixed(m * k);
+                let qw: Vec<i8> = (0..n * k)
+                    .map(|i| (((i * 29 + 7) % 127) as i32 - 63) as i8)
+                    .collect();
+                let sc: Vec<f32> = (0..n).map(|j| 0.01 + (j % 7) as f32 * 0.002).collect();
+                let bias = fixed(n);
+                let plan: Plan = serde_json::from_value(serde_json::json!({
+                    "mil_sha256": "",
+                    "shapes": {"x": [m, k], "w": [n, k], "b": [n], "out": [m, n]},
+                    "constants": {
+                        "x": literal(x.clone(), &[m, k]),
+                        "w": {
+                            "dtype": "fp16",
+                            "shape": [n, k],
+                            "axis": 0,
+                            "dequant": {
+                                "quantized_data": {"dtype": "int8", "shape": [n, k], "values": qw},
+                                "scale": {"dtype": "fp32", "shape": [n], "values": sc},
+                                "zero_point": {"dtype": "int8", "shape": [n], "values": vec![0; n]}
+                            }
+                        },
+                        "b": literal(bias.clone(), &[n])
+                    },
+                    "nodes": [{
+                        "op": "linear",
+                        "args": {"x": "x", "weight": "w", "bias": "b"},
+                        "outputs": [{"name": "out", "shape": [m, n], "dtype": "fp16"}]
+                    }],
+                    "outputs": ["out"]
+                }))
+                .unwrap();
+                let g = MetalEncoder::build_internal(
+                    plan,
+                    WeightSource::Bytes(vec![]),
+                    &[],
+                    None,
+                    precision,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(g.precision(), precision);
+                assert_eq!(g.quant_bank.borrow().len(), 1, "weight must stay INT8");
+                g.run().unwrap();
+                let y = g.read("out").unwrap();
+                let expected: Vec<f32> = (0..m * n)
+                    .map(|i| {
+                        let row = i / n;
+                        let col = i % n;
+                        let s = (0..k)
+                            .map(|kk| {
+                                f64::from(x[row * k + kk])
+                                    * (f64::from(qw[col * k + kk]) * f64::from(sc[col]))
+                            })
+                            .sum::<f64>() as f32;
+                        f16::from_f32(f16::from_f32(s).to_f32() + bias[col]).to_f32()
+                    })
+                    .collect();
+                let tol = if precision == MetalPrecision::Int8Nax {
+                    0.15
+                } else {
+                    0.05
+                };
+                close(&y, &expected, tol);
+            }
+            // Fused 1x1 conv (NCHW -> NHWC quant + INT8 GEMM + NCHW out)
+            let (ci, co, t) = (64usize, 64usize, 70usize);
+            let x = fixed(ci * t);
+            let qw: Vec<i8> = (0..co * ci)
+                .map(|i| (((i * 19 + 3) % 127) as i32 - 63) as i8)
+                .collect();
+            let sc: Vec<f32> = (0..co).map(|j| 0.01 + (j % 5) as f32 * 0.002).collect();
+            let bias = fixed(co);
+            let plan: Plan = serde_json::from_value(serde_json::json!({
+                "mil_sha256": "",
+                "shapes": {"x": [1, ci, t], "w": [co, ci, 1], "b": [co], "g": [], "s": [1], "p": [2], "d": [1], "out": [1, co, t]},
+                "constants": {
+                    "x": literal(x.clone(), &[1, ci, t]),
+                    "w": {
+                        "dtype": "fp16",
+                        "shape": [co, ci, 1],
+                        "axis": 0,
+                        "dequant": {
+                            "quantized_data": {"dtype": "int8", "shape": [co, ci, 1], "values": qw},
+                            "scale": {"dtype": "fp32", "shape": [co], "values": sc},
+                            "zero_point": {"dtype": "int8", "shape": [co], "values": vec![0; co]}
+                        }
+                    },
+                    "b": literal(bias.clone(), &[co]),
+                    "g": literal(vec![1.0], &[]),
+                    "s": literal(vec![1.0], &[1]),
+                    "p": literal(vec![0.0, 0.0], &[2]),
+                    "d": literal(vec![1.0], &[1])
+                },
+                "nodes": [{
+                    "op": "conv",
+                    "args": {"x": "x", "weight": "w", "bias": "b", "groups": "g", "strides": "s", "pad": "p", "dilations": "d"},
+                    "outputs": [{"name": "out", "shape": [1, co, t], "dtype": "fp16"}]
+                }],
+                "outputs": ["out"]
+            }))
+            .unwrap();
+            let g = MetalEncoder::build_internal(
+                plan,
+                WeightSource::Bytes(vec![]),
+                &[],
+                None,
+                precision,
+                false,
+            )
+            .unwrap();
+            g.run().unwrap();
+            let y = g.read("out").unwrap();
+            let expected: Vec<f32> = (0..co * t)
+                .map(|i| {
+                    let oc = i / t;
+                    let tt = i % t;
+                    let s = (0..ci)
+                        .map(|ic| {
+                            f64::from(x[ic * t + tt])
+                                * (f64::from(qw[oc * ci + ic]) * f64::from(sc[oc]))
+                        })
+                        .sum::<f64>() as f32;
+                    f16::from_f32(f16::from_f32(s).to_f32() + bias[oc]).to_f32()
+                })
+                .collect();
+            let tol = if precision == MetalPrecision::Int8Nax {
+                0.15
+            } else {
+                0.05
+            };
+            close(&y, &expected, tol);
+        }
+    }
+    #[test]
+    fn startup_self_test_verifies_all_precisions() {
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "mil_sha256": "",
+            "shapes": {"x": [4]},
+            "constants": {"x": literal(vec![1., 2., 3., 4.], &[4])},
+            "nodes": [],
+            "outputs": ["x"]
+        }))
+        .unwrap();
+        let g = MetalEncoder::build_internal(
+            plan,
+            WeightSource::Bytes(vec![]),
+            &[],
+            None,
+            MetalPrecision::Fp16,
+            false,
+        )
+        .unwrap();
+        let device = g.queue.device();
+        for precision in [
+            MetalPrecision::Int8Nax,
+            MetalPrecision::Int8WeightOnly,
+            MetalPrecision::Fp16,
+        ] {
+            MetalEncoder::execute_self_test(&device, &g.queue, &g.pipelines, precision)
+                .unwrap_or_else(|e| panic!("self-test failed for {precision:?}: {e:#}"));
         }
     }
 }

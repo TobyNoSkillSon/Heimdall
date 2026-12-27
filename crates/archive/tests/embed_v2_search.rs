@@ -6,6 +6,8 @@ use heimdall_archive::{store, vector_index as vi};
 use rusqlite::{params, Connection};
 use serde_json::json;
 
+mod support { pub mod fixtures; }
+
 const S: u64 = 1_000_000_000;
 const WALL: u64 = 1_900_000_000_000_000_000;
 const HOUR: u64 = 3_600 * S;
@@ -23,10 +25,7 @@ fn at(q: &[f32], s: f32, seed: &str) -> Vec<f32> {
     v
 }
 fn put_vector(db: &Connection, values: &[f32]) -> Result<String> {
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let id = heimdall_archive::hash(&bytes);
-    db.execute("INSERT OR IGNORE INTO vectors VALUES(?1,?2,?3)", params![id, values.len() as i64, zstd::bulk::compress(&bytes, 3)?])?;
-    Ok(id)
+    support::fixtures::put_vector(db, values, 3)
 }
 fn embed(db: &Connection, item: &str, values: &[f32]) -> Result<String> {
     let m = heimdall_archive::embedding::model();
@@ -65,7 +64,7 @@ fn line(db: &Connection, id: &str, words: &str, start_wall: u64, len: u64) -> Re
     }).collect();
     let utt = format!("u-{id}");
     db.execute(
-        "INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,?1,?2,'mic','mic','User',?3,?4,?5,?6)",
+        "INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,?1,?2,'mic','mic','Toby',?3,?4,?5,?6)",
         params![utt, ((start_wall + len) / 1_000_000) as i64, (start_wall - WALL) as i64, (start_wall - WALL + len) as i64, words, json!(w).to_string()],
     )?;
     let anchor = json!({"session":1,"utterance":utt,"first_word":0,"end_word":n}).to_string();
@@ -87,9 +86,7 @@ fn chunk(db: &Connection, id: &str, source: &str, start: u64, end: u64, lines: &
     Ok(it)
 }
 fn archive() -> Result<(tempfile::TempDir, Connection)> {
-    let t = tempfile::tempdir()?;
-    let db = store::open(t.path())?;
-    Ok((t, db))
+    support::fixtures::open_store()
 }
 fn q(limit: usize) -> search::Query { search::Query { vector: query_vector(), text: None, limit, ..Default::default() } }
 fn ids(hits: &[search::Hit], list: &str) -> Vec<String> { hits.iter().filter(|h| h.list == list).map(|h| h.item_id.clone()).collect() }
@@ -121,7 +118,7 @@ fn a_one_hour_range_with_speech_throughout_returns_its_best_screen() -> Result<(
     let screens: Vec<_> = hits.iter().filter(|h| h.list == "screen").collect();
     assert_eq!(screens.len(), 1, "only the best screen, under its floor: {screens:?}");
     assert_eq!((screens[0].item_id.as_str(), screens[0].weak), ("span:1:a", true));
-    assert!(!screens[0].lines.is_empty() && screens[0].line_texts[0].starts_with("User: we talked"), "names its lines: {:?}", screens[0].line_texts);
+    assert!(!screens[0].lines.is_empty() && screens[0].line_texts[0].starts_with("Toby: we talked"), "names its lines: {:?}", screens[0].line_texts);
     // Lists come worded first, then screens.
     let order: Vec<&str> = hits.iter().map(|h| h.list).collect();
     assert!(order.windows(2).all(|w| !(w[0] == "screen" && w[1] == "worded")));
@@ -136,7 +133,7 @@ fn a_one_hour_range_with_speech_throughout_returns_its_best_screen() -> Result<(
     let all = search::search(&db, &q(100), &p, now)?;
     assert_eq!(ids(&all, "screen"), ["span:1:far"]);
     assert!(!all.iter().any(|h| h.weak));
-    // No range and no kinds, every screen under the floor: the best one still comes back, marked weak (the user's chapel
+    // No range and no kinds, every screen under the floor: the best one still comes back, marked weak (Toby's chapel
     // search found its answer under the night's floor).
     let high = search::search(&db, &q(100), &Params { screen_floor: 0.99, ..p.clone() }, now)?;
     let weak: Vec<_> = high.iter().filter(|h| h.list == "screen").collect();
@@ -275,7 +272,7 @@ fn chunks_merge_to_their_line_and_kinds_map_to_lists() -> Result<()> {
     assert_eq!(ids(&search::search(&db, &later, &p, now)?, "screen"), ["span:1:s"]);
     // The described row the page shows.
     let d = search::describe(&db, "line:1:b", now)?.unwrap();
-    assert_eq!((d.kind, d.speaker.as_deref(), d.text.as_str()), ("text", Some("User"), "the part about the budget for next year"));
+    assert_eq!((d.kind, d.speaker.as_deref(), d.text.as_str()), ("text", Some("Toby"), "the part about the budget for next year"));
     assert_eq!(search::describe(&db, "chunk:1:snd", now)?.unwrap().kind, "other_audio");
     assert!(search::describe(&db, "56:text:utterance:x", now)?.is_none());
     Ok(())
@@ -334,5 +331,36 @@ fn the_v2_copy_follows_embed_changes_and_old_key_files_are_unchanged() -> Result
     })?;
     assert_eq!((rows.len(), stats.path), (1, "memory"));
     assert!(t.path().join("vector-cache").join(&today).is_file(), "the old copy keeps today's file name");
+    Ok(())
+}
+
+#[test]
+fn shared_archive_vector_and_store_fixtures_match_legacy_parity() -> Result<()> {
+    let (_d_legacy, db_legacy) = {
+        let t = tempfile::tempdir()?;
+        let db = store::open(t.path())?;
+        (t, db)
+    };
+    let (_d_shared, db_shared) = support::fixtures::open_store()?;
+    let samples = [
+        embed_v2::unit_from_seed(b"parity-a"),
+        embed_v2::unit_from_seed(b"parity-b"),
+        embed_v2::unit_from_seed(b"parity-a"), // duplicate tests INSERT OR IGNORE idempotency
+    ];
+    let mut checked = 0usize;
+    for v in &samples {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let legacy_id = heimdall_archive::hash(&bytes);
+        db_legacy.execute("INSERT OR IGNORE INTO vectors VALUES(?1,?2,?3)", params![legacy_id, v.len() as i64, zstd::bulk::compress(&bytes, 3)?])?;
+        let shared_id = support::fixtures::put_vector(&db_shared, v, 3)?;
+        assert_eq!(shared_id, legacy_id);
+        checked += 1;
+    }
+    assert_eq!(checked, samples.len());
+    assert_eq!(
+        support::fixtures::count(&db_shared, "SELECT count(*) FROM vectors"),
+        db_legacy.query_row("SELECT count(*) FROM vectors", [], |r| r.get::<_, i64>(0))?
+    );
+    assert_eq!(support::fixtures::count(&db_shared, "SELECT count(*) FROM vectors"), 2);
     Ok(())
 }

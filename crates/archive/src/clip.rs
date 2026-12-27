@@ -430,7 +430,7 @@ pub fn describe_source(id: &str, metadata: &str) -> (String, String) {
     if let Some(device) = kind.get("InputDevice") {
         return ("mic".into(), format!("Mic: {}", device["name"].as_str().unwrap_or("input")));
     }
-    // The user's phone's live microphone (the app's phone_mic.rs), with the phone's input that heard it.
+    // Toby's phone's live microphone (the app's phone_mic.rs), with the phone's input that heard it.
     if let Some(phone) = kind.get("Phone") {
         return ("mic".into(), format!("Phone: {}", phone["name"].as_str().unwrap_or("iPhone")));
     }
@@ -593,6 +593,10 @@ impl Placer {
         let n = p.samples.len() / pc;
         ensure!(n > 0 && ((b.offset + b.frames) * p.rate as u64).div_ceil(b.rate as u64) <= n as u64, "callback exceeds its audio object");
         let oc = self.channels as usize;
+        if p.rate == self.rate && pc == oc && b.gain == 1. {
+            ensure!(j1 <= n as u64, "native callback exceeds its audio object");
+            return Ok((Some(p.samples[j0 as usize * pc..j1 as usize * pc].to_vec()), tier.clone()));
+        }
         // Frame `i` of the whole object (clamped), so interpolation runs on across callback edges.
         let frame = |i: usize, c: usize| -> f32 {
             let i = i.min(n - 1);
@@ -617,7 +621,7 @@ impl Placer {
                     out.push(frame(j as usize, c));
                 }
             } else {
-                // Linear interpolation in object coordinates: cold tiers are 16 kHz mono, some sources 44.1 kHz.
+                // Linear interpolation in object coordinates: legacy cold tiers may be 16 kHz mono, some sources 44.1 kHz.
                 let x = j as f64 * p.rate as f64 / self.rate as f64;
                 let i = x as usize;
                 let w = (x - i as f64) as f32;
@@ -903,7 +907,7 @@ impl Report {
                 t.track,
                 t.label,
                 t.rate,
-                if t.channels == 1 { "mono" } else { "stereo" },
+                match t.channels { 1 => "mono".to_owned(), 2 => "stereo".to_owned(), n => format!("{n} channels") },
                 clock(t.audio_ns),
                 stored.join(", "),
                 t.max_offset_us as f64 / 1000.
@@ -974,10 +978,21 @@ pub struct Plan {
     duration: u64,
     _lock: compact::ReaderLock,
 }
+fn split_formats(blocks: Vec<Block>) -> BTreeMap<(u32, u16), Vec<Block>> {
+    let mut groups = BTreeMap::new();
+    for block in blocks {
+        groups.entry((block.rate, block.channels)).or_insert_with(Vec::new).push(block);
+    }
+    groups
+}
+
 impl Plan {
     /// Reads everything the clip needs from one consistent snapshot of the index. Holds the shared lifetime lock
     /// until the plan is dropped, so referenced blobs stay put while the clip is written.
     pub fn new(root: &Path, options: &Options) -> Result<Self> {
+        Self::for_output(root, options, true)
+    }
+    fn for_output(root: &Path, options: &Options, native: bool) -> Result<Self> {
         ensure!(options.to_ns > options.from_ns, "the end of the window must be after its start");
         let duration = options.to_ns - options.from_ns;
         ensure!(duration <= MAX_CLIP_NS, "a clip is at most two hours; split the window");
@@ -1002,7 +1017,22 @@ impl Plan {
         let mut tracks = vec![];
         let mut silent = vec![];
         let mut labels = HashMap::<String, usize>::new();
+        // A MOV track has a fixed format. Split at format changes instead of
+        // downmixing channels or choosing a single rate for a whole source.
+        let mut streams = vec![];
         for (source, (metadata, blocks)) in sources {
+            if native {
+                for (_, group) in split_formats(blocks) {
+                    streams.push((source.clone(), (metadata.clone(), group)));
+                }
+            } else {
+                streams.push((source, (metadata, blocks)));
+            }
+        }
+        if !native && !streams.is_empty() {
+            notes.push("MP4/M4V is an AAC playback copy. Use MOV for uncompressed audio at each recorded format.".into());
+        }
+        for (source, (metadata, blocks)) in streams {
             let (kind, mut label) = describe_source(&source, &metadata);
             let n = labels.entry(label.clone()).or_default();
             *n += 1;
@@ -1014,7 +1044,12 @@ impl Plan {
                 silent.push(label);
                 continue;
             }
-            // The rate most of the window was captured at; at most two channels.
+            let (rate, channels) = if native {
+                let b = &blocks[0];
+                ensure!(b.rate > 0 && b.channels > 0, "invalid source audio format");
+                (b.rate, b.channels)
+            } else {
+            // Compatibility playback copy only.
             let mut rates = BTreeMap::<u32, u64>::new();
             for b in &sound {
                 *rates.entry(b.rate).or_default() += b.frames;
@@ -1023,6 +1058,8 @@ impl Plan {
             // AAC takes these rates; anything else (96 kHz interfaces) is resampled to 48 kHz.
             let rate = if [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000].contains(&rate) { rate } else { 48_000 };
             let channels = blocks.iter().map(|b| b.channels).max().unwrap_or(1).clamp(1, 2);
+            (rate, channels)
+            };
             tracks.push(Track {
                 report: TrackReport { track: 0, source, label, kind, rate, channels, audio_ns: 0, stored: BTreeMap::new(), max_offset_us: 0 },
                 blocks,
@@ -1342,7 +1379,8 @@ pub fn taken(out: &Path) -> bool {
 #[cfg(target_os = "macos")]
 pub fn build(root: &Path, options: &Options, out: &Path, more: &mut dyn FnMut() -> bool) -> Result<Report> {
     let _claim = Claim::take(out)?;
-    let mut plan = Plan::new(root, options)?;
+    let native = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
+    let mut plan = Plan::for_output(root, options, native)?;
     let layout = plan.layout();
     let mut sink = writer::Writer::create(out, &layout)?;
     let mut report = match plan.write(&mut sink, more) {
@@ -1483,7 +1521,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
-/// Where a clip goes when the caller names no file: `<data>/clips/heimdall-2026-10-24-0040-0047.mp4`, with a
+/// Where a clip goes when the caller names no file: `<data>/clips/heimdall-2026-10-24-0040-0047.mov`, with a
 /// counter when that name is taken.
 pub fn default_out(data: &Path, from_ns: u64, to_ns: u64) -> Result<PathBuf> {
     let dir = data.join("clips");
@@ -1491,7 +1529,7 @@ pub fn default_out(data: &Path, from_ns: u64, to_ns: u64) -> Result<PathBuf> {
     let (a, b) = (local_label(from_ns), local_label(to_ns));
     let stem = format!("heimdall-{}-{}{}", &a[..10], a[11..16].replace(':', ""), format!("-{}", b[11..16].replace(':', "")));
     for n in 1.. {
-        let name = if n == 1 { format!("{stem}.mp4") } else { format!("{stem}-{n}.mp4") };
+        let name = if n == 1 { format!("{stem}.mov") } else { format!("{stem}-{n}.mov") };
         let path = dir.join(name);
         if !taken(&path) {
             return Ok(path);
@@ -1541,14 +1579,14 @@ mod tests {
     fn cues_split_long_speech_and_merge_overlaps() {
         let words: Vec<(String, u64, u64)> = (0..40).map(|i| (format!("w{i}"), 1000 * NS + i * 400_000_000, 1000 * NS + i * 400_000_000 + 300_000_000)).collect();
         let clip = |h: u64| h as i64 - 1000 * NS as i64;
-        let cues = utterance_cues("User", "", &words, 1000 * NS, 1016 * NS, &clip);
+        let cues = utterance_cues("Toby", "", &words, 1000 * NS, 1016 * NS, &clip);
         assert!(cues.len() >= 3, "{cues:?}");
-        assert!(cues.iter().all(|c| c.end_ns - c.start_ns <= CUE_NS + CUE_HOLD_NS && c.text.starts_with("User: ")));
+        assert!(cues.iter().all(|c| c.end_ns - c.start_ns <= CUE_NS + CUE_HOLD_NS && c.text.starts_with("Toby: ")));
         assert!(cues.windows(2).all(|w| w[0].end_ns <= w[1].start_ns), "one speaker's lines never overlap: {cues:?}");
         let other = Cue { start_ns: 2 * NS, end_ns: 4 * NS, text: "Vim: hi".into() };
         let merged = merge_cues(cues.iter().cloned().chain([other]).collect(), 20 * NS);
         assert!(merged.windows(2).all(|w| w[0].end_ns <= w[1].start_ns));
-        assert!(merged.iter().any(|c| c.text.contains("User: ") && c.text.contains("\nVim: hi")), "{merged:?}");
+        assert!(merged.iter().any(|c| c.text.contains("Toby: ") && c.text.contains("\nVim: hi")), "{merged:?}");
         let text = srt(&merged);
         assert!(text.starts_with("1\n00:00:00,000 --> "), "{text}");
         // Untimed text is spread over the utterance, never dropped.
@@ -1559,7 +1597,7 @@ mod tests {
     #[test]
     fn labels_name_people_and_sources() {
         assert_eq!(speaker_label(Some("audio"), Some("ego lite")), "ego lite");
-        assert_eq!(speaker_label(Some("User"), Some("Shure MV7i")), "User");
+        assert_eq!(speaker_label(Some("Toby"), Some("Shure MV7i")), "Toby");
         let mic = r#"{"kind":{"InputDevice":{"name":"Shure MV7i","uid":"x"}}}"#;
         assert_eq!(describe_source("mic:x", mic), ("mic".into(), "Mic: Shure MV7i".into()));
         let phone = r#"{"kind":{"Phone":{"kind":"airpods","name":"AirPods Pro","capture":"headset","voice_processing":true}}}"#;
@@ -1618,6 +1656,16 @@ mod tests {
     }
     /// 44.1 kHz callbacks on a 48 kHz track (and 16 kHz cold audio on a 44.1 kHz one) abut exactly: no frame is
     /// lost per callback, so the cursor never drifts into a re-anchor click.
+    #[test]
+    fn default_movie_keeps_native_formats_separate_and_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = default_out(dir.path(), 0, NS).unwrap();
+        assert_eq!(file.extension().unwrap(), "mov");
+        let block = |host_ns, rate, channels| Block { piece:0, host_ns, rate, channels, frames:1, codec:Arc::from("f32-zstd"), object:None, offset:0, gain:1. };
+        let groups = split_formats(vec![block(0,96000,6), block(1,44100,1),block(2,96000,6),block(3,96000,2)]);
+        assert_eq!(groups.len(),3);
+        assert_eq!(groups[&(96000,6)].iter().map(|b| b.host_ns).collect::<Vec<_>>(),[0,2]);
+    }
     #[test]
     fn callback_spans_abut_at_any_pair_of_rates() {
         for (track, block) in [(48_000, 44_100), (44_100, 44_100), (44_100, 16_000)] {

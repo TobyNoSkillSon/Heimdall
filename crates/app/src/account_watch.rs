@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// `<data>/agent/account-ends.json`: when an account's subscription ends, by T3 instance, as RFC 3339
-/// (`{"claudeAgent_2": "2026-11-30T02:00:00+01:00"}`). The CLI does not report it. Read afresh each time.
+/// (`{"claudeAgent_claude_code_2": "2026-11-30T02:00:00+01:00"}`). The CLI does not report it. Read afresh each time.
 pub const ENDS: &str = "agent/account-ends.json";
 pub const AHEAD_MS: u64 = 24 * 60 * 60_000;
 /// How often the ends file is read, and each account's login status.
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn a_login_and_a_subscription_warn_within_a_day_and_never_after() {
         let login = |at| vec![("claudeAgent".to_owned(), Login { logged_in: true, expires_ms: Some(at) })];
-        let ends = |at| BTreeMap::from([("claudeAgent_2".to_owned(), at)]);
+        let ends = |at| BTreeMap::from([("claudeAgent_claude_code_2".to_owned(), at)]);
         let hour = 3_600_000;
         let both = due(&login(NOW + 2 * hour), &ends(NOW + 23 * hour), NOW);
         assert_eq!(both.len(), 2);
@@ -184,8 +184,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert!(ends(d.path()).is_empty());
         std::fs::create_dir_all(d.path().join("agent")).unwrap();
-        std::fs::write(d.path().join(ENDS), r#"{"claudeAgent_2":"2026-11-30T02:00:00+01:00","codex":"tomorrow"}"#).unwrap();
-        assert_eq!(ends(d.path()), BTreeMap::from([("claudeAgent_2".to_owned(), time("2026-11-30T01:00:00Z").unwrap())]));
+        std::fs::write(d.path().join(ENDS), r#"{"claudeAgent_claude_code_2":"2026-11-30T02:00:00+01:00","codex":"tomorrow"}"#).unwrap();
+        assert_eq!(ends(d.path()), BTreeMap::from([("claudeAgent_claude_code_2".to_owned(), time("2026-11-30T01:00:00Z").unwrap())]));
         std::fs::write(d.path().join(ENDS), "{}").unwrap();
         assert!(ends(d.path()).is_empty());
     }

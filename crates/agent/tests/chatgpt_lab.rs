@@ -5,7 +5,7 @@
 //!
 //! Run (offline): HEIMDALL_CHATGPT_LAB=<abs path containing /target/chatgpt-lab/> cargo nextest run -p agent \
 //!      --test chatgpt_lab --run-ignored only -E 'not test(live)'
-//! Live (one tiny request on the user's plan, after his browser consent; opens the browser only with
+//! Live (one tiny request on Toby's plan, after his browser consent; opens the browser only with
 //! HEIMDALL_CHATGPT_OPEN=1, else prints the link): HEIMDALL_CHATGPT_LIVE=1 plus the line above with -E 'test(live)'.
 use agent::{
     harness::{Harness, Pi, PiConfig},
@@ -18,30 +18,14 @@ use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 /// A ChatGPT-style access token (a JWT, never `sk-`): what Pi's per-request command prints in the installed app.
+mod lab_support;
+use lab_support::{serve, Host, Lab, Search};
+
 const LAB_TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJsYWIiOnRydWV9.lab";
 
-struct Host;
-#[async_trait::async_trait]
-impl agent::mcp::ToolHost for Host {
-    fn speak(&self, _: &str, _: &str, _: &agent::delivery::DeliveryPermit) -> Result<u64> {
-        anyhow::bail!("speech unavailable in lab")
-    }
-}
-struct Search;
-#[async_trait::async_trait]
-impl agent::mcp::TranscriptSearch for Search {
-    async fn timeline(&self, _: Value, _: &agent::delivery::DeliveryPermit) -> Result<Value> {
-        Ok(json!({"hits":[]}))
-    }
-}
-
 fn lab_base() -> Result<PathBuf> {
-    let base = PathBuf::from(std::env::var("HEIMDALL_CHATGPT_LAB").context("HEIMDALL_CHATGPT_LAB")?);
-    ensure!(base.is_absolute() && base.to_string_lossy().contains("/target/chatgpt-lab"), "isolated lab path required");
-    Ok(base)
+    lab_support::lab_base("HEIMDALL_CHATGPT_LAB", "/target/chatgpt-lab")
 }
-
-struct Lab { config: PiConfig, server: agent::mcp::McpServer, gate: Arc<agent::delivery::DeliveryGate> }
 
 /// One lab session on `model`: Pi's key is `api_key` (a command or an environment reference), and with `fake` every
 /// request for api.openai.com goes to it instead.
@@ -69,7 +53,7 @@ async fn lab_tools(base: &Path, case: &str, model: &ApiModel, api_key: String, f
     // The command stand-in prints the lab token itself; otherwise no token may reach Pi's config.
     ensure!(stand_in || !written.contains(LAB_TOKEN), "the token must not be written to Pi's config");
     let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
-    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search), gate.clone()).await?;
+    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search::empty()), gate.clone()).await?;
     let mut config = PiConfig::owned(&runtime, &data, dir, server.url.clone(), server.token.clone());
     config.api_model = Some(model.clone());
     config.engine = None;
@@ -133,12 +117,6 @@ fn responses_sse(model: &str, text: &str) -> Response {
     ([("content-type", "text/event-stream")], out).into_response()
 }
 
-async fn serve(app: Router) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    Ok((addr, tokio::spawn(async move { let _ = axum::serve(listener, app).await; })))
-}
-
 /// The default model from Pi's pinned catalog, as Add Model keeps it.
 fn default_model() -> Result<ApiModel> {
     let rt = agent::runtime::Runtime::verified()?;
@@ -151,7 +129,7 @@ fn default_model() -> Result<ApiModel> {
 
 /// The plan-usage request shape: Pi's per-request command hands over the token (the installed app's path), Pi sends
 /// it as `Authorization: Bearer` to `/v1/responses` with `store: false` and `stream: true` and without the fields this
-/// route rejects, and the streamed answer completes the turn. Then a usage limit is named in the user's words.
+/// route rejects, and the streamed answer completes the turn. Then a usage limit is named in Toby's words.
 #[tokio::test]
 #[ignore = "explicit pinned-runtime lab: HEIMDALL_CHATGPT_LAB"]
 async fn plan_requests_reach_the_responses_api_and_limits_are_named() -> Result<()> {
@@ -200,7 +178,7 @@ async fn plan_requests_reach_the_responses_api_and_limits_are_named() -> Result<
     Ok(())
 }
 
-/// One real round trip on the user's plan: Heimdall's own sign-in (his consent in the browser), the eligibility probe,
+/// One real round trip on Toby's plan: Heimdall's own sign-in (his consent in the browser), the eligibility probe,
 /// then one Pi turn to api.openai.com. Nothing is saved: the session lives in this process only.
 #[tokio::test]
 #[ignore = "live: one tiny request on the ChatGPT plan after a browser consent; HEIMDALL_CHATGPT_LIVE=1"]

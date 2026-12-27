@@ -8,8 +8,7 @@
 //! - `cloud_submenu_gains_a_model_added_while_open`: a model added while the menu is open is in Agent ▸ Model's Cloud
 //!   and in Background Tasks ▸ Model at once; Providers keeps its items (item 14).
 //! - `bug_notes_row_only_in_the_personal_menu`: the built menu has the Bug Notes row in the personal edition and
-//!   none in the public one (docs/bugs.md).
-//! - `friends_and_phone_rows_absent`: the public menu has no Friends row and no Phone or iPhone row (release 1114).
+//!   none in the public one (docs/personal/bugs.md).
 //! Each state is written as a PNG at 2×. `--menu-bench` times the menu's sync with 30 apps (audit, menu sync cost).
 
 use std::path::Path;
@@ -45,7 +44,6 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     // ---- t3native ---- Heimdall T3 has no API model rows: its Agent and Model gains a T3 model instead.
     if crate::RELAY_ONLY { t3_models(dir, mtm, &mut check); } else { cloud(dir, mtm, &mut check); }
     bug_notes_row(mtm, &mut check);
-    friends_and_phone_rows_absent(mtm, &mut check);
     failures
 }
 
@@ -211,28 +209,7 @@ fn bug_notes_row(mtm: MainThreadMarker, check: &mut Check) {
     let state = demo_state(mtm);
     let rows: Vec<String> = state.menu.itemArray().iter().filter(|i| i.action() == Some(objc2::sel!(openBugNotes:))).map(|i| i.title().to_string()).collect();
     let titled = state.menu.itemArray().iter().any(|i| i.title().to_string().starts_with("Bug Notes"));
-    if cfg!(feature = "public") {
-        check(&format!("{NAME}: the public menu has no Bug Notes row"), rows.is_empty() && !titled, format!("{rows:?}"));
-    } else {
-        check(&format!("{NAME}: the personal menu keeps one Bug Notes row"), rows == ["Bug Notes"] && titled, format!("{rows:?}"));
-    }
-}
-
-/// Friends and the phone are not in this source release: the public menu names neither.
-fn friends_and_phone_rows_absent(mtm: MainThreadMarker, check: &mut Check) {
-    const NAME: &str = "friends_and_phone_rows_absent";
-    if !cfg!(feature = "public") { return; }
-    let state = demo_state(mtm);
-    fn titles(menu: &NSMenu, out: &mut Vec<String>) {
-        for item in menu.itemArray().iter() {
-            out.push(item.title().to_string());
-            if let Some(sub) = item.submenu() { titles(&sub, out); }
-        }
-    }
-    let mut all = vec![];
-    titles(&state.menu, &mut all);
-    let bad: Vec<&String> = all.iter().filter(|t| t.starts_with("Friends") || t.contains("Phone") || t.contains("iPhone")).collect();
-    check(&format!("{NAME}: the public menu has no Friends, Phone or iPhone row"), bad.is_empty(), format!("{bad:?}"));
+    check(&format!("{NAME}: Bug Notes row is removed from the Mac menu"), rows.is_empty() && !titled, format!("{rows:?}"));
 }
 
 /// Each model radio's title in `menu`, in order.

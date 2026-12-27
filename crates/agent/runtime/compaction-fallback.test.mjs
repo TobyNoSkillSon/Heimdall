@@ -14,7 +14,7 @@ function rig(clock = { t: 0 }) {
   return { hook: (e) => handlers.session_before_compact({ reason: 'manual', ...e }), command: (n, a) => commands[n](a), clock };
 }
 const msg = (id, role, text) => ({ type: 'message', id, message: { role, content: text } });
-// A history of three turns: the user asks, Heimdall reads a file (call and result), Heimdall answers.
+// A history of three turns: Toby asks, Heimdall reads a file (call and result), Heimdall answers.
 const branch = () => [
   msg('u1', 'user', 'a'.repeat(400)), msg('a1', 'assistant', [{ type: 'toolCall', id: 't1' }]), msg('r1', 'toolResult', 'b'.repeat(400)), msg('f1', 'assistant', 'c'.repeat(40)),
   msg('u2', 'user', 'd'.repeat(400)), msg('a2', 'assistant', 'e'.repeat(400)),

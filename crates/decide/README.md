@@ -17,7 +17,7 @@ Code: `crates/decide/src/`, `crates/decide/questions/`, `crates/decide/engine-v5
 | `src/send.rs` | `Conversation`, `Snapshot`, `WINDOW` (2,000 tokens), `WINDOW_V9` (3,584, V9's state alone), `Window` (how the loaded decider's requests are fitted), `Trigger`, `explicit_trigger`, `addressed_by_name`, the call rules (`CALL_ACTIVE_NS`, `CALL_NOT_FOR`, `farewell`, `off_call`, `says_back`), `d1_gate` and `NEAR_TIE` |
 | `src/send_v3.rs` | the wake question (`questions/dispatch-v5.json`), its fit (`fit_v5`) and parse (`parse_v5`), `Generation` |
 | `src/suggest.rs` | the suggest question (`questions/suggest-v5.json`) |
-| `src/tabs.rs` | the `tab_switch` question over Ego Lite's open tabs, its parse and the switch (`switch_to`); asked only of a decider whose `DeciderModel::reads_tabs` is true (none shipped). |
+| `src/tabs.rs` | the `tab_switch` question over Ego Lite's open tabs, its parse and the switch (`switch_to`); asked only of a decider whose `DeciderModel::reads_tabs` is true (none shipped). Data: `lab/decider-tabs` |
 | `src/command.rs` | `CommandCandidate`, `CommandIntent`, `CommandSelection`, `command_chain_at`, `COMMAND_POLICY` |
 | `src/precision.rs` | `DeciderModel` (V9 mmBERT default since 7 Dec 2026, one 16-bit folder; V8 the rollback, 4-bit only; V7, V6 and V5 older), `Precision` (16-bit, 8-bit, 4-bit default), `Pick` (V9 default), `resolve` (missing-folder fallback; V9 falls back to V8) |
 | `src/names.rs` | the configured assistant and user names in the context header and the wake spotter |

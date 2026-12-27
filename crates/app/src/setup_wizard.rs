@@ -36,18 +36,19 @@ pub fn agent_keeps_home(s: &crate::settings::Settings, env: &heimdall_home::Env,
     }
 }
 
-/// Whether Setup's recorded step is past the listening page, whose Continue starts the model downloads.
-pub(crate) fn past_listening(step: Option<&str>) -> bool {
+/// Whether Setup's recorded step is past the model consent page, whose Continue starts the model downloads.
+pub(crate) fn past_model_consent(step: Option<&str>) -> bool {
     // ---- public-t3 ---- this edition's own order (Connect T3 Code comes before the listening page there).
     let order: &[ui::SetupStep] = if crate::edition::PUBLIC { ui::SetupStep::steps() } else { &ui::SetupStep::ALL };
     let at = |s: ui::SetupStep| order.iter().position(|x| *x == s);
-    step.and_then(ui::SetupStep::from_key).is_some_and(|s| at(s) > at(ui::SetupStep::Decider))
+    step.and_then(ui::SetupStep::from_key).is_some_and(|s| at(s) > at(if crate::edition::PUBLIC { ui::SetupStep::Voice } else { ui::SetupStep::Decider }))
 }
 
 /// Whether the model downloads are wanted at launch (public edition): after Setup's Allow All, or once Setup passed
-/// the listening page (review 5 Nov: quit on Voice or Allow, relaunch, and nothing downloaded; Start never enabled).
+/// the Voice page. Restoring Voice itself must still wait for Continue.
 pub(crate) fn downloads_wanted(settings: &crate::settings::Settings) -> bool {
-    settings.setup_requested || past_listening(settings.setup_step.as_deref())
+    settings.setup_requested || (past_model_consent(settings.setup_step.as_deref())
+        && !(crate::edition::PUBLIC && settings.speech_voice.route() == crate::speech_voice::Route::None))
 }
 
 /// The first Setup has not been finished: never greeted and its Done not pressed yet.
@@ -60,12 +61,12 @@ pub fn resume_step(s: &crate::settings::Settings) -> Option<ui::SetupStep> {
     s.setup_step.as_deref().filter(|_| setup_unfinished(s)).and_then(ui::SetupStep::from_key)
 }
 
-/// The one wake Setup's Done sends, once per profile ("we just send it as a prompt"). Only the public
+/// The one wake Setup's Done sends, once per profile (Toby, 28 Oct: "we just send it as a prompt"). Only the public
 /// edition ships the `onboarding` skill. `check`: the installed CLI and Heimdall's data folder, when Setup set the
 /// coding agents to work without asking (`harness_autonomy::wanted`); the agent verifies that once and reports it in a
 /// sentence.
 pub fn greeting(public: bool, check: Option<(&Path, &Path)>) -> String {
-    // The spoken greeting is the user's only sign that Heimdall started, so it is short and spoken.
+    // Toby, 5 Nov 04:11: the spoken greeting is the user's only sign that Heimdall started, so it is short and spoken.
     let mut text = String::from(GREETING);
     if public {
         // The tour waits until they ask for it (the `onboarding` skill's "First run").
@@ -74,7 +75,7 @@ pub fn greeting(public: bool, check: Option<(&Path, &Path)>) -> String {
     with_check(text, check)
 }
 
-/// The first message to the agent after Setup: the user ended Setup by saying "…, show me what
+/// The first message to the agent after Setup (Toby, 5 Nov 09:44): the user ended Setup by saying "…, show me what
 /// you can do" (`pipeline::setup_phrase`), so the agent answers those words with a short spoken demo; without them
 /// (Setup started without speaking, the personal edition) it is the greeting.
 pub fn first_message(said: Option<&str>, public: bool, check: Option<(&Path, &Path)>) -> String {
@@ -103,7 +104,7 @@ fn with_check(mut text: String, check: Option<(&Path, &Path)>) -> String {
     text
 }
 
-/// The first-run message's intent, then what the reply is: the spoken greeting is the confirmation
+/// The first-run message's intent (Toby, 5 Nov 04:11), then what the reply is: the spoken greeting is the confirmation
 /// that Heimdall started; nothing on screen says so.
 pub const GREETING: &str = "The user just finished setting you up. Greet them and talk to them. Your first reply is a short \
      spoken welcome: a sentence or two with `speak`, no list of what you can do.";
@@ -240,13 +241,12 @@ pub fn t3_state(detection: &t3::install::Detection, connect_allowed: bool, insta
         note: None,
         no_account: None,
         custom: None,
+        ..Default::default()
     }
 }
 
 // ---- t3native ----
-/// Heimdall T3's MCP entry for `cli` serving `data`: `--data-dir` unless `data` is the folder the CLI finds on its own
-/// (review 20 Nov, F13: compared with this edition's own folder, not with this run's `--data-dir`, which never reaches
-/// a harness).
+/// Relay-only MCP entries always carry the app profile across isolated homes.
 pub(crate) fn t3_entry(cli: std::path::PathBuf, data: &Path) -> heimdall_emergency::harness::McpEntry {
     heimdall_emergency::harness::McpEntry { cli, data: data.to_path_buf(), default_data: data == edition_default_data(Env::current()) }
 }
@@ -285,16 +285,6 @@ pub(crate) fn harness_mcp_rows(user: &Path, data: &Path) -> Vec<ui::HarnessMcpRo
     }).collect()
 }
 
-/// T3 Code's driver for each `harness::MCP_HARNESSES` id, and the command its instance runs when it names none
-/// (Antigravity: T3's own downloaded runtime).
-const T3_DRIVERS: [(&str, &str, &str); 5] = [
-    ("claude", "claudeAgent", "claude"),
-    ("codex", "codex", "codex"),
-    ("grok", "grok", "grok"),
-    ("antigravity", "antigravity", ""),
-    ("opencode", "opencode", "opencode"),
-];
-
 /// The coding agents T3 Code finds on this Mac, as `harness::MCP_HARNESSES` ids, found the way T3 Code finds them (its
 /// server, read 4 Dec 2026): every built-in driver has a default instance (settings `providers.<driver>`) beside the
 /// ones in `providerInstances`; an instance counts unless `enabled` is false, and it is there when its `binaryPath`
@@ -324,9 +314,10 @@ pub(crate) fn t3_harnesses(user: &Path, path: Option<&std::ffi::OsStr>) -> Vec<&
         dirs.iter().any(|d| runs(&d.join(command)))
     };
     let instances = settings["providerInstances"].as_object();
-    T3_DRIVERS.iter().filter(|(_, driver, default)| {
+    let mut found: Vec<_> = heimdall_emergency::driver::DRIVERS.iter().map(|d| (d.id, d.t3, d.command)).filter(|(_, driver, default)| {
+        if *driver == "muse" && heimdall_emergency::harness::profiles::file(user,"muse").is_none() { return false; }
         let mut configs: Vec<(bool, &Value)> = instances.into_iter().flatten()
-            .filter(|(_, inst)| inst["driver"] == *driver)
+            .filter(|(id, inst)| id.as_str() != "opencode_ultra" && inst["driver"] == *driver)
             .map(|(_, inst)| (inst["enabled"] != false, &inst["config"]))
             .collect();
         if !instances.is_some_and(|m| m.contains_key(*driver)) {
@@ -341,7 +332,9 @@ pub(crate) fn t3_harnesses(user: &Path, path: Option<&std::ffi::OsStr>) -> Vec<&
                 None => resolves(default),
             }
         })
-    }).map(|(id, _, _)| *id).collect()
+    }).map(|(id, _, _)| id).collect();
+    if heimdall_emergency::harness::profiles::file(user,"opencode_ultra").is_some() { found.push("opencode_ultra"); }
+    found
 }
 
 /// This process's PATH, then Homebrew's folders (an app opened from the Finder has a short PATH): `t3_harnesses`'s.
@@ -374,7 +367,7 @@ pub(crate) fn write_harness_mcp(user: &Path, data: &Path, id: &str) -> Result<()
 }
 
 /// Connect is the consent (VM run A of 0.2.0, 2 Dec: Setup said there was no agent while the entry was one page away;
-/// Offload almost everything to the agent): each harness on the page whose entry is missing is written
+/// Toby, 4 Dec: offload almost everything to the agent): each harness on the page whose entry is missing is written
 /// once, without a Write click. `tried` keeps the ones already tried, so a failure is shown once and not retried every
 /// poll. Returns the last failure as (harness id, the page's line).
 pub(crate) fn write_missing(rows: &[ui::HarnessMcpRow], tried: &mut Vec<String>, mut write: impl FnMut(&str) -> Result<(), String>) -> Option<(String, String)> {
@@ -454,7 +447,13 @@ pub(crate) fn current_t3(install: ui::T3Install) -> ui::T3Setup {
     if crate::edition::RELAY_ONLY {
         state.harness_mcp = harness_mcp_rows(&Env::current().user_home, &heimdall_home::data_dir());
         let relay = RELAY.lock().unwrap().clone();
-        let accounts: Vec<String> = relay.as_ref().map(|r| r.catalog.lists().1.into_iter().map(|a| a.id).collect()).unwrap_or_default();
+        let mut accounts: Vec<String> = relay.as_ref().map(|r| r.catalog.lists().1.into_iter().map(|a| a.id).collect()).unwrap_or_default();
+        if crate::edition::PUBLIC {
+            if let Some(r) = relay.as_ref() {
+                onboarding::populate(&mut state, r);
+                accounts = state.onboarding.routes.iter().map(|(a,_,_)| a.clone()).collect();
+            }
+        }
         state.relay_harness = relay.as_ref().and_then(|r| relay_harness(r.account.as_deref(), &r.order, &accounts)).map(str::to_owned);
         // A lab run never asks T3 (`McpActions::lab`): nothing to wait for.
         state.unanswered = relay.as_ref().is_some_and(|r| !r.lab) && accounts.is_empty() && state.connected();
@@ -483,14 +482,14 @@ pub(crate) fn current_t3(install: ui::T3Install) -> ui::T3Setup {
 /// this is a lab run. Set at each Setup action (`note_relay`), read by `current_t3` (also on the install and poll
 /// threads).
 #[derive(Clone)]
-struct RelaySource { account: Option<String>, order: Vec<String>, catalog: Arc<crate::relay_catalog::RelayCatalog>, lab: bool }
+struct RelaySource { model: Option<String>, background: (String,String), account: Option<String>, order: Vec<String>, catalog: Arc<crate::relay_catalog::RelayCatalog>, lab: bool }
 static RELAY: Mutex<Option<RelaySource>> = Mutex::new(None);
 /// The last failed Write: (harness id, the line Setup shows), until that harness is written.
 static WRITE_ERROR: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-fn note_relay(p: &Pipeline) {
+pub(crate) fn note_relay(p: &Pipeline) {
     let order = if p.settings.relay_order.is_empty() { agent::emergency::default_order() } else { p.settings.relay_order.clone() };
-    *RELAY.lock().unwrap() = Some(RelaySource { account: p.settings.agent_relay_account.clone(), order, catalog: p.tools.relay_catalog.clone(), lab: p.tools.mcp_actions.lab() });
+    *RELAY.lock().unwrap() = Some(RelaySource { model:p.settings.agent_relay_model.clone(), background:(p.settings.background_model.provider.clone(),p.settings.background_model.id.clone()), account: p.settings.agent_relay_account.clone(), order, catalog: p.tools.relay_catalog.clone(), lab: p.tools.mcp_actions.lab() });
 }
 
 /// The harness Heimdall T3's relay runs on, as a `harness::MCP_HARNESSES` id (review 20 Nov, F10), as
@@ -499,10 +498,7 @@ fn note_relay(p: &Pipeline) {
 /// yet: the first named). A driver is known by its instance id ("claudeAgent_2" is Claude Code). None: a harness
 /// Setup has no row for (Cursor), so any written one will do.
 pub(crate) fn relay_harness(account: Option<&str>, order: &[String], accounts: &[String]) -> Option<&'static str> {
-    let harness_of = |name: &str| {
-        let n = name.to_ascii_lowercase();
-        heimdall_emergency::harness::MCP_HARNESSES.iter().map(|(id, _)| *id).find(|id| n.contains(id))
-    };
+    let harness_of = |name: &str| heimdall_emergency::driver::profile(name);
     if let Some(a) = account.filter(|a| accounts.is_empty() || accounts.iter().any(|x| x.as_str() == *a)) { return harness_of(a); }
     let excluded = |a: &str| order.iter().filter_map(|o| o.strip_prefix('-')).any(|x| a.to_ascii_lowercase().contains(&x.to_ascii_lowercase()));
     let listed: Vec<&String> = accounts.iter().filter(|a| !excluded(a.as_str())).collect();
@@ -579,7 +575,7 @@ pub(crate) fn update_setup_due(relay_public: bool, s: &crate::settings::Settings
 }
 // ---- end public-t3 ----
 
-/// Heimdall T3's Setup ends with its agent on (review F09): the relay is its only agent. Only the Done
+/// Heimdall T3's Setup ends with its agent on (Toby, 20 Nov; review F09): the relay is its only agent. Only the Done
 /// that finishes the first Setup turns it on, so an Off chosen since is never undone by a later Done.
 pub(crate) fn t3_agent_on_at_done(t3: bool, first_finish: bool, dry_run: bool) -> bool {
     t3 && first_finish && dry_run
@@ -588,6 +584,7 @@ pub(crate) fn t3_agent_on_at_done(t3: bool, first_finish: bool, dry_run: bool) -
 /// Connect T3 Code is on screen (`UiAction::SetupAt`). While it shows, its rows are read again every few seconds, so a
 /// by-hand command, an edit elsewhere or T3 Code's first answer turns Continue on without a click (review 20 Nov,
 /// F15); T3's catalog is asked again while T3 Code is silent.
+mod onboarding;
 static T3_SHOWN: AtomicBool = AtomicBool::new(false);
 static T3_POLLING: AtomicBool = AtomicBool::new(false);
 const T3_POLL: std::time::Duration = std::time::Duration::from_secs(3);
@@ -607,7 +604,7 @@ fn poll_t3(tools: Arc<crate::bridge::Tools>) {
                 write_missing_now(&heimdall_home::data_dir());
                 let state = current_t3(ui::T3Install::Idle);
                 // (`no_account`, public-t3: T3 is asked again, so signing in shows without a click.)
-                if (state.unanswered || state.no_account.is_some()) && ticks % 4 == 0 { t3native_catalog(&tools); tools.refresh_relay_catalog(); }
+                if (state.unanswered || state.no_account.is_some() || (crate::edition::PUBLIC && state.connected() && !tools.mcp_actions.lab())) && ticks % 4 == 0 { t3native_catalog(&tools); tools.refresh_relay_catalog(); }
                 if last.as_ref() != Some(&state) {
                     ui::Ui::handle().send(ui::UiUpdate::T3Setup(state.clone()));
                     last = Some(state);
@@ -682,7 +679,7 @@ pub fn set_arsenal(settings: &mut crate::settings::Settings, on: bool, found: Op
     true
 }
 
-/// ---- Morgan item 8 (3 Dec): Homebrew's progress shown while it installs ----
+/// ---- Foster item 8 (3 Dec): Homebrew's progress shown while it installs ----
 /// What a line of `brew install` output means for the person waiting: Homebrew updating itself, the download (with its
 /// share when curl prints one), the install, the move into Applications. Other lines change nothing shown.
 pub fn brew_stage(line: &str, app: &str) -> Option<String> {
@@ -759,7 +756,7 @@ pub fn run_brew(mut command: std::process::Command, app: &str, stage: impl Fn(St
     let stderr = err.and_then(|e| e.join().ok()).unwrap_or_default();
     Ok((status, stderr))
 }
-/// ---- end Morgan item 8 ----
+/// ---- end Foster item 8 ----
 
 /// Homebrew, where its installer puts it (Apple silicon first).
 pub fn find_brew(candidates: &[&Path]) -> Option<std::path::PathBuf> {
@@ -839,20 +836,23 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
             Ok(()) => vec![ui::UiUpdate::Home(home_state(loc, false, None, None))],
             Err(e) => vec![ui::UiUpdate::Home(home_state(loc, loc.needs_choice(), None, Some(e)))],
         },
-        // The step on screen, kept only while the first Setup is not done. A step past the listening page with no
+        // The step on screen, kept only while the first Setup is not done. A step past the model consent page with no
         // download begun (a relaunch, the CLI) starts them, so Getting ready lists every model.
         ui::UiAction::SetupAt(step) => {
             if setup_unfinished(&p.settings) && p.settings.setup_step.as_deref() != Some(step.key().as_str()) {
                 p.settings.setup_step = Some(step.key());
                 p.save_or_note();
             }
-            if past_listening(Some(&step.key())) && crate::model_store::global().is_some_and(|d| d.rows().is_empty()) {
+            if past_model_consent(Some(&step.key())) && downloads_wanted(&p.settings) && crate::model_store::global().is_some_and(|d| d.rows().is_empty()) {
                 p.start_model_downloads();
             }
             // ---- t3native ---- Connect T3 Code re-reads its rows while it shows.
             if crate::edition::RELAY_ONLY {
                 T3_SHOWN.store(step == ui::SetupStep::T3, Ordering::Release);
-                if step == ui::SetupStep::T3 { poll_t3(p.tools.clone()); }
+                if step == ui::SetupStep::T3 {
+                    if crate::edition::PUBLIC && !cfg!(test) && !p.tools.mcp_actions.lab() { onboarding::check_update(); }
+                    poll_t3(p.tools.clone());
+                } else { onboarding::reset(); }
             }
             vec![]
         }
@@ -860,6 +860,7 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
             // ---- t3native ---- whether this Done finishes the first Setup (read before the greeting is marked due).
             let first_finish = setup_unfinished(&p.settings);
             T3_SHOWN.store(false, Ordering::Release);
+            onboarding::reset();
             if p.settings.setup_step.take().is_some() { p.save_or_note(); }
             // Start: the agent was checked on Getting ready; it starts now, so its first-run greeting can go.
             if crate::edition::PUBLIC && p.settings.dry_run && matches!(p.agent_check, crate::pipeline::setup_ready::AgentCheck::Passed(_)) {
@@ -938,6 +939,20 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
             crate::harness_autonomy::start(&p.data, Some(on), false);
             vec![]
         }
+        ui::UiAction::SetupT3Help(..) | ui::UiAction::SetupT3Retry | ui::UiAction::SetupT3Login(_) => {
+            if !crate::edition::PUBLIC || !crate::edition::RELAY_ONLY || cfg!(test) || p.tools.mcp_actions.lab() { return vec![]; }
+            let state = current_t3(ui::T3Install::Idle);
+            if !state.connected() { return vec![]; }
+            match a {
+                ui::UiAction::SetupT3Help(account,model) => onboarding::help(&state, &p.tools.relay_catalog, account, model),
+                ui::UiAction::SetupT3Login(id) => onboarding::login(&id, &state),
+                _ => { onboarding::retry(&p.tools.relay_catalog); write_missing_now(&heimdall_home::data_dir()); }
+            }
+            t3native_catalog(&p.tools);
+            p.tools.refresh_relay_catalog();
+            poll_t3(p.tools.clone());
+            vec![ui::UiUpdate::T3Setup(current_t3(ui::T3Install::Idle))]
+        }
         ui::UiAction::InstallT3 => {
             if INSTALLING.swap(true, Ordering::AcqRel) {
                 return vec![];
@@ -986,7 +1001,7 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
             std::thread::Builder::new()
                 .name("arsenal-install".into())
                 .spawn(move || {
-                    // Homebrew's steps show under the card as they come (Morgan item 8).
+                    // Homebrew's steps show under the card as they come (Foster item 8).
                     let (stage_ui, stage_settings) = (ui_handle, settings.clone());
                     let result = install_from_tap(&brew, arsenal_install_command(&brew), "Arsenal", move |stage| {
                         if let Some(h) = &stage_ui { h.send(ui::UiUpdate::ArsenalSetup(current_arsenal(ui::T3Install::Working(stage), &stage_settings))) }

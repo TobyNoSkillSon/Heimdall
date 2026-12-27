@@ -99,7 +99,7 @@ pub struct Display {
 }
 
 impl Display {
-    /// The user's built-in display: 1728 × 1117 pt at 2×, notch 185 × 32.
+    /// Toby's built-in display: 1728 × 1117 pt at 2×, notch 185 × 32.
     pub const MBP16: Display = Display { width: 1728.0, height: 1117.0, scale: 2.0, notch: Some((185.0, 32.0)) };
     /// An external display without a notch: the same template under a 185 × 32 band that only exists while the
     /// island shows.
@@ -111,7 +111,7 @@ impl Display {
     }
 
     /// Shorter than the shortest default scaling (`DEFAULT_H`, a 14" at its default): only here do the window-bound
-    /// rules of Morgan item 3 (the overshoot reserve, a shorter grant list, the simulator's window check) apply, so
+    /// rules of Foster item 3 (the overshoot reserve, a shorter grant list, the simulator's window check) apply, so
     /// every default and taller scaling lays out exactly as it did before.
     pub fn below_default(&self) -> bool {
         self.height < DEFAULT_H
@@ -119,7 +119,7 @@ impl Display {
 
     /// The deepest a laid-out shape may be on this display: the window's height less the height spring's overshoot
     /// (about 1 %: random-962 peaked at 524.8 for a 519.5 target), so the shape is never cut off by its window
-    /// (Morgan item 3, 3 Dec: on scaled displays the bound used to be `height / 2 + 120`, 40 pt deeper than the window,
+    /// (Foster item 3, 3 Dec: on scaled displays the bound used to be `height / 2 + 120`, 40 pt deeper than the window,
     /// and a question under his words ran past it on a "Larger Text" 14" and 16").
     pub fn shape_max_h(&self) -> f64 {
         self.island_max_h() * SHAPE_FIT

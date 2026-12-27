@@ -20,7 +20,7 @@ use crate::model::geometry::Rect;
 use crate::model::provider::Provider;
 
 // The badge's size comes from its caller (`island::JOB_BADGE`); it was bigger than a plain island's icon on the
-// two-line header ("bigger") and is now the one-line pill's (night1130 islands-viewer).
+// two-line header (Toby, 22 Nov 18:54: "bigger") and is now the one-line pill's (night1130 islands-viewer).
 const DISC_K: f64 = 0.86;
 const MARK_K: f64 = 0.56;
 const ARC_W: f64 = 1.8;
@@ -76,7 +76,7 @@ pub enum Badge {
 
 /// The badge layer (`size` square): the disc, the mark, and per `badge` the working arc, or a full ring in the
 /// state's colour with a status badge on the corner (amber waiting or asking, green done, red failed: colour carries
-/// the state). Returns the layer, the arc (spinner or progress ring) and the badge's halo.
+/// the state, Toby 22 Nov 18:54). Returns the layer, the arc (spinner or progress ring) and the badge's halo.
 pub fn badge(p: Provider, badge: Badge, size: f64, scale: f64) -> (Retained<CALayer>, Option<Retained<CAShapeLayer>>, Option<Retained<CALayer>>) {
     let c = layer();
     c.setBounds(cgr(Rect::new(0.0, 0.0, size, size)));

@@ -1,7 +1,7 @@
 //! One utterance heard on two microphones is one utterance (bug note 21 Oct 00:10:14). With the AirPods as the primary
 //! and the Shure switched on beside it, both turned "Okay, I have both enabled right now…" into a final (00:10:05.132
 //! and .305, spans overlapping by 94%), each final went to the decider, and each woke the agent: two deliveries, the
-//! second restarting the turn with the line twice. Every microphone is the user's (`Pipeline::owner`), so the first final
+//! second restarting the turn with the line twice. Every microphone is Toby's (`Pipeline::toby`), so the first final
 //! wins and a later final from another microphone that covers the same time with the same words is archived with the
 //! first one's id and never reaches the decider or the agent.
 use super::*;
@@ -16,6 +16,10 @@ struct MicFinal {
     /// Archived by the phone turn's microphone gate (`phone_holds_mic`): another Mac microphone's copy still matches
     /// it, the phone's own line never does (it must reach the agent).
     gated: bool,
+    /// Heard on the Mac's primary microphone when it came in (`Pipeline::primary_mic`): the only microphone whose voice
+    /// verdict another microphone's copy may take (review 14 Dec). A phone's final, of this stream or one before a
+    /// reconnect, never is.
+    mac_primary: bool,
     id: String,
     start: u64,
     end: u64,
@@ -55,7 +59,13 @@ impl HeardTwice {
     }
     /// `check`, for a final the phone turn's gate archives (`gated`). One that is not gated (the phone's own line, a
     /// dictated one, a Mac final after the gate opened) never matches a gated one.
+    #[cfg(test)]
     pub(crate) fn check_gated(&mut self, source: &str, id: &str, start: u64, end: u64, text: &str, gated: bool) -> Option<String> {
+        self.check_from(source, id, start, end, text, gated, false)
+    }
+    /// `check_gated`, remembering whether the final came from the Mac's primary microphone (`mac_primary`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_from(&mut self, source: &str, id: &str, start: u64, end: u64, text: &str, gated: bool, mac_primary: bool) -> Option<String> {
         while self.recent.front().is_some_and(|f| f.end.saturating_add(KEEP_NS) < start) || self.recent.len() >= KEEP {
             self.recent.pop_front();
         }
@@ -68,7 +78,7 @@ impl HeardTwice {
             self.copies.insert(id.to_owned());
             return Some(first.id.clone());
         }
-        self.recent.push_back(MicFinal { source: source.into(), gated, id: id.into(), start, end, words: heard });
+        self.recent.push_back(MicFinal { source: source.into(), gated, mac_primary, id: id.into(), start, end, words: heard });
         None
     }
     // ---- night 1128 phone mic wins (lane E, pipeline/phone_wins.rs) ----
@@ -79,10 +89,13 @@ impl HeardTwice {
         self.recent.iter().find(|f| f.source != source && !f.gated && same_speech(f, start, end, &heard)).map(|f| f.id.clone())
     }
     // ---- night 1128 review fixes (phone copy keeps the Mac's voice verdict, pipeline/phone_wins.rs) ----
-    /// Every earlier final from another microphone (gated or not) that is the same speech, newest last.
-    pub(crate) fn same_speech_ids(&self, source: &str, start: u64, end: u64, text: &str) -> Vec<String> {
+    /// Every earlier final from the Mac's primary microphone (gated or not) that is the same speech, newest last.
+    /// Review 14 Dec: only these carry a voice verdict a phone line may take, or make a phone line's wait for the Mac's
+    /// copy pointless. Before, any other source counted, so after a reconnect the previous phone stream's final (a new
+    /// source id) passed for the Mac's copy, and its verification authorised the new stream's line.
+    pub(crate) fn mac_primary_ids(&self, source: &str, start: u64, end: u64, text: &str) -> Vec<String> {
         let heard = words(text);
-        self.recent.iter().filter(|f| f.source != source && same_speech(f, start, end, &heard)).map(|f| f.id.clone()).collect()
+        self.recent.iter().filter(|f| f.mac_primary && f.source != source && same_speech(f, start, end, &heard)).map(|f| f.id.clone()).collect()
     }
     // ---- end night 1128 review fixes ----
     // ---- end night 1128 phone mic wins ----
@@ -90,7 +103,7 @@ impl HeardTwice {
 
 /// Same speech between two finals' spans and texts (`same_speech`, for `phone_wins`).
 pub(super) fn same_line(a: (u64, u64, &str), b: (u64, u64, &str)) -> bool {
-    let first = MicFinal { source: String::new(), gated: false, id: String::new(), start: a.0, end: a.1, words: words(a.2) };
+    let first = MicFinal { source: String::new(), gated: false, mac_primary: false, id: String::new(), start: a.0, end: a.1, words: words(a.2) };
     same_speech(&first, b.0, b.1, &words(b.2))
 }
 
@@ -101,7 +114,8 @@ impl Pipeline {
         if !self.user_source(&final_.source) {
             return Ok(false);
         }
-        let Some(first) = self.heard_twice.check_gated(&final_.source, &final_.observation.id, final_.start, final_.end, &final_.observation.text, gated) else {
+        let primary = self.primary_mic(&final_.source);
+        let Some(first) = self.heard_twice.check_from(&final_.source, &final_.observation.id, final_.start, final_.end, &final_.observation.text, gated, primary) else {
             return Ok(false);
         };
         let mut record = serde_json::json!({"status":"heard_on_another_microphone","same_as":first,"given_to_agent":false,"would_wake":false});
@@ -142,7 +156,7 @@ mod tests {
         assert_eq!(h.check("mic:b", "2", 10 * S, 16 * S, "Heimdall, can you check the log for me?").as_deref(), Some("1"));
     }
 
-    /// Worst cases that must stay two utterances: the same microphone (the user repeating himself), different words at
+    /// Worst cases that must stay two utterances: the same microphone (Toby repeating himself), different words at
     /// the same time, the same words at different times, and empty text.
     #[test]
     fn repeats_on_one_microphone_and_different_speech_stay_separate() {
@@ -167,7 +181,7 @@ mod tests {
         assert_eq!(h.check_gated("phone:iphone:1", "3", 10 * S, 12 * S, "and the weekend", false), None, "the phone goes on");
         assert_eq!(h.check_gated("mic:shure:1", "4", 10 * S, 12 * S, "and the weekend", true).as_deref(), Some("3"), "a later Mac copy of the phone's line");
     }
-    /// night1113 follow-up (build 12 review): during a phone turn the gate archives the Shure's copy of a line the user
+    /// night1113 follow-up (build 12 review): during a phone turn the gate archives the Shure's copy of a line Toby
     /// dictates to Vella at the Mac; the dictated line itself (ungated, from the AirPods) still goes on, and so does a
     /// Mac final that ends after the gate opened. A second gated copy is still one utterance.
     #[test]
@@ -181,6 +195,31 @@ mod tests {
         let mut h = HeardTwice::default();
         assert_eq!(h.check_gated("mic:shure:1", "4", 30 * S, 33 * S, "Heimdall what time is it", true), None);
         assert_eq!(h.check_gated("mic:airpods:1", "5", 30 * S, 33 * S + S / 2, "Heimdall what time is it", false), None);
+    }
+    /// Review 14 Dec: only a final remembered as the Mac's primary microphone's is evidence for a phone line. The
+    /// previous phone stream's final (a new source id after a reconnect) and another Mac microphone's still dedupe as
+    /// before, but never count as the Mac's copy.
+    #[test]
+    fn only_the_macs_primary_microphone_is_the_macs_copy() {
+        let mut h = HeardTwice::default();
+        let line = "Heimdall, add milk to the shopping list";
+        // All three finals stay inside the 30 s window (`KEEP_NS`) and never overlap each other, so none is evicted
+        // or archived as another's copy before the assertions below.
+        assert_eq!(h.check_from("phone:iphone:7", "1", 10 * S, 12 * S, line, false, false), None);
+        assert_eq!(h.check_from("mic:shure:1", "2", 20 * S, 22 * S, line, false, false), None);
+        assert_eq!(h.check_from("mic:built-in:1", "3", 30 * S, 32 * S, line, false, true), None);
+        assert_eq!(h.recent.len(), 3, "every final is still remembered");
+        // The evidence is there: the new stream's line matches the old stream's and the extra microphone's finals.
+        assert_eq!(h.earlier("phone:iphone:8", 10 * S, 12 * S, line).as_deref(), Some("1"));
+        assert_eq!(h.earlier("phone:iphone:8", 20 * S, 22 * S, line).as_deref(), Some("2"));
+        // ...yet neither carries the Mac's voice verdict.
+        assert!(h.mac_primary_ids("phone:iphone:8", 10 * S, 12 * S, line).is_empty(), "the old stream is not the Mac");
+        assert!(h.mac_primary_ids("phone:iphone:8", 20 * S, 22 * S, line).is_empty(), "an extra Mac microphone has no verdict");
+        assert_eq!(h.mac_primary_ids("phone:iphone:8", 30 * S, 32 * S, line), ["3"]);
+        assert!(h.mac_primary_ids("mic:built-in:1", 30 * S, 32 * S, line).is_empty(), "never its own copy");
+        // Dedup is unchanged: the new stream's copy of the old stream's line is still one utterance.
+        assert_eq!(h.check_from("phone:iphone:8", "4", 10 * S, 12 * S, line, false, false).as_deref(), Some("1"));
+        assert!(h.copies.contains("4"));
     }
     /// The comparison window is bounded: old finals leave it, and it never holds more than `KEEP`.
     #[test]

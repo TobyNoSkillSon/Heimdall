@@ -1,12 +1,12 @@
 //! night1206 secret: `ask_secret`, Heimdall's own secret card (bug note 2026-12-06T23-47-01).
 //!
-//! At 22:05 on 6 Dec the relay needed the user's Mac password for powermetrics. Its only tool was T3 Code's
-//! request_secret, a card inside the T3 window with no notch prompt and no notification; the user found it by chance;
-//! a request for a secret belongs in the notch.
+//! At 22:05 on 6 Dec the relay needed Toby's Mac password for powermetrics. Its only tool was T3 Code's
+//! request_secret, a card inside the T3 window with no notch prompt and no notification; Toby found it by chance
+//! (22:06: "dont ask me questions in t3 code, i didnt even get any notification about it it should be in the notch").
 //!
 //! Now the agent calls `ask_secret` (label, reason, optional placeholder, optional sudo command). The card shows in the
 //! notch as a question card does (`ui::agent_notice::secret_card`), with a secure field, OK and Cancel. The tool returns
-//! at once with the request id; the user's answer reaches the agent as a notice through the action outbox, as a fast read's
+//! at once with the request id; Toby's answer reaches the agent as a notice through the action outbox, as a fast read's
 //! does:
 //! - OK or Return: the value goes from the native secure field straight to `answered` as a `ui::SecretText` (whose
 //!   `Debug` is `<secret>`), and is written to a one-use file: a named pipe, mode 0600, in a private folder (0700) under
@@ -34,7 +34,7 @@ pub use ui::agent_notice::SECRET_CARD_PREFIX as CARD_PREFIX;
 
 /// How long an issued secret file waits for its one read.
 pub const LIFETIME: Duration = Duration::from_secs(10 * 60);
-/// How long the card waits for the user.
+/// How long the card waits for Toby.
 pub const CARD_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// How often the writer looks for a reader (a reader waits at most this long in its open).
 const POLL: Duration = Duration::from_millis(30);
@@ -93,13 +93,13 @@ impl Broker {
         Ok((Some(card), line))
     }
 
-    /// Whether `id` is still waiting for the user.
+    /// Whether `id` is still waiting for Toby.
     #[cfg(test)]
     pub fn is_open(&self, id: &str) -> bool {
         self.pending.lock().unwrap().contains_key(id)
     }
 
-    /// The user's value for request `id`: written to a one-use file, and the agent's notice naming only its path. `None`
+    /// Toby's value for request `id`: written to a one-use file, and the agent's notice naming only its path. `None`
     /// when the request is not open (answered, cancelled, timed out): the value is dropped.
     pub fn answer(&self, id: &str, secret: &ui::SecretText, relay: Option<&str>) -> Option<(Result<Issued>, Option<Sink>)> {
         let mut p = self.pending.lock().unwrap().remove(id)?;
@@ -131,7 +131,7 @@ impl Broker {
         })(), sink))
     }
 
-    /// The user cancelled request `id` (Cancel, Esc), or it timed out (`timed_out`): the agent's notice, or `None` when it
+    /// Toby cancelled request `id` (Cancel, Esc), or it timed out (`timed_out`): the agent's notice, or `None` when it
     /// was not open.
     pub fn close(&self, id: &str, timed_out: bool) -> Option<(String, Option<Sink>)> {
         let p = self.pending.lock().unwrap().remove(id)?;
@@ -265,7 +265,7 @@ pub fn start(tools: &crate::bridge::Tools, actions: &Arc<agent::actions::Actions
     Ok(line)
 }
 
-/// The user's value for card `id` (OK or Return): off the main thread, written to its one-use file, and the agent told
+/// Toby's value for card `id` (OK or Return): off the main thread, written to its one-use file, and the agent told
 /// the path. Never logged.
 pub fn answered(id: String, secret: ui::SecretText) {
     let spawned = std::thread::Builder::new().name("secret-answer".into()).spawn(move || {
@@ -283,7 +283,7 @@ pub fn answered(id: String, secret: ui::SecretText) {
     if let Err(e) = spawned { say(&format!("could not start the answer thread: {e}")); }
 }
 
-/// The user cancelled card `id` (Cancel or Esc).
+/// Toby cancelled card `id` (Cancel or Esc).
 pub fn cancelled(id: String) {
     if let Some((text, sink)) = broker().close(&id, false) {
         std::thread::spawn(move || deliver(&id, &text, sink));

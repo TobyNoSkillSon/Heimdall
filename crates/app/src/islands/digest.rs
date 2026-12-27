@@ -36,7 +36,7 @@ pub struct ThreadInput {
     pub stamp: u64,
     /// T3's status of the thread's own turn ("running", "completed", …).
     pub status: String,
-    /// The thread asks the user something (T3 "waiting" or a pending request): the binding shows that.
+    /// The thread asks Toby something (T3 "waiting" or a pending request): the binding shows that.
     pub asking: bool,
     /// Its sub-agents were listed this pass (a failed lookup says nothing about whether they work).
     pub listed: bool,

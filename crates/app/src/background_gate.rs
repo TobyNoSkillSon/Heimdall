@@ -133,7 +133,7 @@ impl std::error::Error for Paused {}
 //   request's own usage-limit or credits answer;
 // - back: a request on that provider succeeds (the agent's reply, the emergency probe's hand-back turn, a background
 //   answer), or the stated reset passes.
-// Background jobs fall back meanwhile (`background_fallback`): a spent or unavailable backend is
+// Background jobs fall back meanwhile (Toby, 30 Oct 07:37, `background_fallback`): a spent or unavailable backend is
 // skipped when a job's next call picks its backend (`usable`, read between calls only, never mid-call), until its stated
 // reset, else until a probe is due: 10 minutes after it failed, doubling with each failed probe up to an hour. The first
 // call after that goes to it again; its success ends the episode, its failure starts the next wait. A backend that is
@@ -394,11 +394,11 @@ mod tests {
 
     /// Agent off: no background job's request leaves the Mac. The plan refresher (`ask`), the day timeline and the voice
     /// namer (`ask_blocking`) and the suggester (`ask_tools_blocking`) all post through `background_call::post`; the
-    /// friends guest goes to the user instead of its model; the bug scout's case is `heimdall_night::bug_scout`'s test.
+    /// friends guest goes to Toby instead of its model; the bug scout's case is `heimdall_night::bug_scout`'s test.
     #[test]
     fn with_agent_off_no_background_model_request_goes_out() {
         let (base, hits) = counting_server();
-        let e = crate::plan_refresher::Endpoint { base, key: Some("sk-test".into()), workspace: None, timeout: std::time::Duration::from_secs(5), model: None, ..Default::default() };
+        let e = crate::background_call::Endpoint { base, key: Some("sk-test".into()), workspace: None, timeout: std::time::Duration::from_secs(5), model: None, ..Default::default() };
         let gate = Arc::new(DeliveryGate::new(true));
         set(gate.clone());
         gate.intent(agent::delivery::StopReason::Agent, false);
@@ -409,13 +409,6 @@ mod tests {
         assert!(off(call::ask_blocking(&e, &job())), "day timeline, voice namer");
         let tool = Tool { name: "look", description: "d", schema: serde_json::json!({"type": "object"}) };
         assert!(off(call::ask_tools_blocking(&e, &job(), &[tool], "submit", 3, &mut |_, _| String::new())), "suggester");
-        #[cfg(feature = "friends")]
-        {
-            use ::friends::guest::{Decision, HaikuGuest};
-            let haiku = HaikuGuest::with_url("sk-test".into(), format!("{}/v1/messages", e.base)).unwrap();
-            let guest = crate::friends::gated(Arc::new(haiku));
-            assert_eq!(rt.block_on(guest.decide("Is User free Friday?", &[])).unwrap(), Decision::Ask, "friends guest asks User");
-        }
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no connection reached the stand-in");
         // Agent on again: the same call goes out.
@@ -429,7 +422,7 @@ mod tests {
     #[test]
     fn emergency_mode_pauses_every_background_request_quietly_until_resume() {
         let (base, hits) = counting_server();
-        let e = crate::plan_refresher::Endpoint { base, key: Some("sk-test".into()), workspace: None, timeout: std::time::Duration::from_secs(5), model: None, ..Default::default() };
+        let e = crate::background_call::Endpoint { base, key: Some("sk-test".into()), workspace: None, timeout: std::time::Duration::from_secs(5), model: None, ..Default::default() };
         let reset = 1_900_000_000_000;
         emergency_pause(Some(Some(reset)));
         assert_eq!(emergency_paused(), Some(Some(reset)));
@@ -499,14 +492,14 @@ mod tests {
         assert!(quota_check("anthropic", t + 3).unwrap_err().to_string().contains("usage is spent"), "a real limit inside the down wait");
         // T3 itself down: every instance waits; an instance's own success ends it.
         backend_down(T3_ALL, "T3 is not running", t);
-        assert!(!usable("t3:claudeAgent", t + 1) && !usable("t3:claudeAgent_2", t + 1) && usable("openai", t + 1));
+        assert!(!usable("t3:claudeAgent", t + 1) && !usable("t3:claudeAgent_claude_code_2", t + 1) && usable("openai", t + 1));
         quota_back("t3:claudeAgent");
-        assert!(usable("t3:claudeAgent_2", t + 1));
+        assert!(usable("t3:claudeAgent_claude_code_2", t + 1));
         // A bare "t3:" is the default instance: marking it never blocks the other instances.
-        let (default, other) = (format!("t3:{}", ui::T3_DEFAULT_INSTANCE), if ui::T3_DEFAULT_INSTANCE == "claudeAgent" { "t3:claudeAgent_2" } else { "t3:claudeAgent" });
         quota_spent("t3:", Some(t + 60_000), t);
-        assert!(!usable(&default, t + 1) && usable(other, t + 1));
-        quota_back(&default);
+        let (default, other) = if crate::edition::PUBLIC { ("t3:claudeAgent", "t3:claudeAgent_claude_code_2") } else { ("t3:claudeAgent_claude_code_2", "t3:claudeAgent") };
+        assert!(!usable(default, t + 1) && usable(other, t + 1));
+        quota_back(default);
         assert!(says_spent("The ChatGPT user has reached their Subscription Sharing usage limit.") && says_spent("Your credit balance is too low"));
         assert!(!says_spent("rate limit reached, retry in 20 s"));
     }
@@ -608,9 +601,6 @@ mod tests {
                 let shipping = text.split("#[cfg(test)]").next().unwrap();
                 if name != "background_call.rs" { assert!(!shipping.contains("/v1/messages\""), "{name} posts to a Messages endpoint outside background_call::post"); }
                 assert!(!shipping.contains("ask_claude("), "{name} runs the scout's model outside its gated worker");
-                for (at, _) in shipping.match_indices("HaikuGuest::new") {
-                    assert!(shipping[at.saturating_sub(200)..at].contains("Gated("), "{name}: a friends guest without the gate");
-                }
             }
         }
     }

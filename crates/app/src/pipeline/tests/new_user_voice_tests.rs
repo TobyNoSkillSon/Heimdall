@@ -1,6 +1,6 @@
-//! Pub1204: a new user's voice wakes the assistant until their voice print identifies them. "brand
-//! new user, first of all it should be yes until your voice is identified." On Morgan's call (3 Dec 20:59-21:00) his
-//! own transcript read `[EarPods Microphone - morgan] Hei Heimdall.` (short: no verdict, shown under his name) and
+//! Pub1204: a new user's voice wakes the assistant until their voice print identifies them. Toby, 4 Dec 10:35: "brand
+//! new user, first of all it should be yes until your voice is identified." On Foster's call (3 Dec 20:59-21:00) his
+//! own transcript read `[EarPods Microphone - foster] Hei Heimdall.` (short: no verdict, shown under his name) and
 //! `[EarPods Microphone - Unknown] Hey Kuzya, please put four goals for tomorrow…` (long: his print from Setup scored
 //! him as someone else), and nothing woke Kuzya. End to end through the real `Pipeline` and the real print
 //! (`Hooks::use_print`); only the encoder's embeddings are fakes (`Hooks::user_samples`, `Hooks::mic_heard`).
@@ -34,7 +34,7 @@ fn verdicts(a: &Pipeline) -> Vec<(String, String)> {
 
 /// Task 1 (does Setup really make the print the speaker check uses?): on a fresh first run (an empty data folder),
 /// Setup's last step, the phrase said on the user's microphone, is embedded and saved as `user-voice.json`, the print of
-/// the owner's own label (`the user` inside, shown as the user's chosen name); the speaker check of the next microphone line
+/// the owner's own label (`Toby` inside, shown as the user's chosen name); the speaker check of the next microphone line
 /// scores against exactly that print: the same voice 1.0, another voice far below `MIC_OTHER_MAX`. The Microphone step
 /// itself records nothing (crates/ui mac/setup/microphone.rs): the phrase is the only sample.
 #[test]
@@ -58,10 +58,10 @@ fn setups_phrase_is_the_print_the_speaker_check_uses() {
     assert!(same > 0.999 && other < heimdall_voice::MIC_OTHER_MAX, "same {same}, other {other}");
 }
 
-/// Task 3, the user's rule (4 Dec 10:35) and Morgan's case. A brand new user: with no print, any voice wakes by name. With
-/// Setup's print not yet identifying anyone, Morgan's long line in a voice the print does not match (his EarPods) is not
+/// Task 3, Toby's rule (4 Dec 10:35) and Foster's case. A brand new user: with no print, any voice wakes by name. With
+/// Setup's print not yet identifying anyone, Foster's long line in a voice the print does not match (his EarPods) is not
 /// called Unknown and wakes by name, as "Hey Kuzya, please put four goals…" should have; d1 alone still waits for a known
-/// voice. The print's own voice is then verified and identifies the user (saved); from then on the
+/// voice (Toby, 5 Nov 09:44). The print's own voice is then verified and identifies the user (saved); from then on the
 /// existing matching applies: a long line unlike the print is Unknown and never wakes.
 #[test]
 fn a_new_users_voice_wakes_until_their_print_identifies_them() {
@@ -78,7 +78,7 @@ fn a_new_users_voice_wakes_until_their_print_identifies_them() {
     turn(&mut a, &mic, 30 * S, "Show me what you can do", Detect::Final, 0, Some(0.), 2 * S, |_| {});
     a.hooks.phrase_waits = false;
     assert!(a.heimdall_voice.user.ready() && !a.heimdall_voice.user.identified());
-    // Morgan's long line in another voice (voice 1): no longer Unknown, and it wakes by name.
+    // Foster's long line in another voice (voice 1): no longer Unknown, and it wakes by name.
     a.hooks.mic_heard.push_back(voice(1));
     turn(&mut a, &mic, 50 * S, "Hey Heimdall, please put four goals for tomorrow and clean the house", Detect::Final, 0, Some(0.), 2 * S, |_| {});
     assert_eq!(verdicts(&a).last().unwrap(), &("unverified".to_string(), "unidentified".to_string()), "{:?}", verdicts(&a));
@@ -92,7 +92,7 @@ fn a_new_users_voice_wakes_until_their_print_identifies_them() {
     // The print's voice is verified: the print identifies the user, saved with it.
     a.hooks.mic_heard.push_back(voice(0));
     turn(&mut a, &mic, 110 * S, "Heimdall, open the plan for tomorrow morning please", Detect::Final, 0, Some(0.), 2 * S, |_| {});
-    assert_eq!(verdicts(&a).last().unwrap().0, "owner");
+    assert_eq!(verdicts(&a).last().unwrap().0, "toby");
     assert!(a.heimdall_voice.user.identified());
     assert!(heimdall_voice::UserVoice::load(&path).identified(), "saved");
     // Identified: another voice's long line is Unknown and never wakes (the existing matching).
@@ -104,8 +104,8 @@ fn a_new_users_voice_wakes_until_their_print_identifies_them() {
     assert_eq!(sent, 3, "the weather, the four goals and the plan only: {:?}", decisions(&a, &mic));
 }
 
-/// The print's state across versions: a file from before 4 Dec learned from wakes (the user's: many samples) has been
-/// identifying its user and keeps its authority; one made by Setup's phrase alone (Morgan's) has not, nor any public
+/// The print's state across versions: a file from before 4 Dec learned from wakes (Toby's: many samples) has been
+/// identifying its user and keeps its authority; one made by Setup's phrase alone (Foster's) has not, nor any public
 /// edition print from before 4 Dec (alpha.2 never gave a print authority). A print that has
 /// not identified its user lets three agreeing supported wakes on another microphone start that microphone's set, with
 /// no floor against Setup's sample; once identified, the floor and `USER_RESTART` apply as before. EarPods count as the

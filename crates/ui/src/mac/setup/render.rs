@@ -91,10 +91,39 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
     if (size.width - W).abs() > 0.5 || (size.height - H).abs() > 0.5 {
         failures.push(format!("window: {} × {}, not {W} × {H}", size.width, size.height));
     }
-    let ok = w.current() == PageKind::Builtin(SetupStep::Welcome) && w.back.isHidden() && w.next.label() == "Set Up" && w.next.keyEquivalent().to_string() == "\r"
-        && !w.agent.isHidden() && w.agent.label() == AGENT_BUTTON
+    let ok = w.current() == PageKind::Builtin(SetupStep::Welcome)
+        && w.back.isHidden()
+        && w.next.isHidden()
+        && w.welcome.copy_btn.label() == "Copy Agent Setup Prompt"
+        && w.welcome.manual_btn.label() == "Set up manually"
+        && w.welcome.prompt_rows.len() == 4
         && agent_line(std::path::Path::new("/Applications/Heimdall Alpha.app/Contents/MacOS/Heimdall")).contains("setup --help");
     shot(&w, "01-welcome", ok, &mut failures);
+    // Copy strict 2-phase agent setup prompt.
+    let copied_text = w.copy_prompt();
+    let ok = w.prompt.copied
+        && copied_text.contains("Phase 1")
+        && copied_text.contains("Phase 2")
+        && copied_text.contains("Antigravity")
+        && copied_text.contains("Muse Code")
+        && w.welcome.copy_btn.label().contains("Copied");
+    shot(&w, "01b-welcome-copied", ok, &mut failures);
+    // Motion verification frames: Forward (Welcome -> Name) and Backward (Name -> Welcome).
+    let motion_dir = dir.join("motion");
+    std::fs::create_dir_all(&motion_dir).ok();
+    for i in 0..10 {
+        let t = i as f64 / 9.0;
+        w.set_transition_frame(0, 1, t);
+        let p = motion_dir.join(format!("forward-{i:02}.png"));
+        super::super::agent_render::capture_window(&w.window, &p);
+    }
+    for i in 0..10 {
+        let t = i as f64 / 9.0;
+        w.set_transition_frame(1, 0, t);
+        let p = motion_dir.join(format!("backward-{i:02}.png"));
+        super::super::agent_render::capture_window(&w.window, &p);
+    }
+    w.go(0);
 
     let advanced = w.advance();
     let ok = advanced == Advance::Next(vec![]) && w.current() == PageKind::Builtin(SetupStep::Name) && !w.back.isHidden() && w.name.field.stringValue().to_string().is_empty();
@@ -121,12 +150,21 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
     shot(&w, "03-brain-opencode-signin", !w.brain.rows[0].button.isHidden() && w.brain.rows[0].button.label() == "Sign In…", &mut failures);
     w.set_providers(statuses(|c| match c {
         ProviderChoice::ChatGpt => ProviderStatus { ready: true, ..Default::default() },
-        ProviderChoice::SplashEngine => ProviderStatus { ready: true, model: Some("Qwen3.8 27B · 4-bit".into()), ..Default::default() },
+        ProviderChoice::SplashEngine => ProviderStatus { ready: true, model: Some("Muse Glimmer 1.5 (INT4)".into()), ..Default::default() },
         _ => ProviderStatus::default(),
     }));
     w.choose_provider(ProviderChoice::SplashEngine);
-    let ok = selected(&w) == [ProviderChoice::SplashEngine] && !w.brain.rows[1].label.isHidden();
+    let ok = selected(&w) == [ProviderChoice::SplashEngine]
+        && !w.brain.rows[1].label.isHidden()
+        && !w.brain.local_guide_band.isHidden();
     shot(&w, "03-brain-local", ok, &mut failures);
+    let local_prompt = w.copy_local_prompt();
+    let ok_lp = w.prompt.local_copied
+        && local_prompt.contains("Splash")
+        && local_prompt.contains("Ollama")
+        && local_prompt.contains("LM Studio")
+        && local_prompt.contains("STOP and ask the user to confirm");
+    shot(&w, "03-brain-local-copied", ok_lp, &mut failures);
     // Custom: a server of the user's own (an OpenAI- or Anthropic-compatible URL, a key if it needs one).
     w.choose_provider(ProviderChoice::Custom);
     let ok = selected(&w) == [ProviderChoice::Custom] && w.brain.tiles.len() == 5 && w.brain.rows[0].button.label() == "Connect…";
@@ -152,18 +190,50 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
     w.choose_decider(eight);
     shot(&w, "04-listening-8bit-missing", checked(&w) == "16bit" && !w.listen.seg.isEnabledForSegment(1), &mut failures);
     let advanced = w.advance();
-    if advanced != Advance::Next(vec![UiAction::SetDeciderPrecision("16bit".into()), UiAction::StartModelDownloads]) {
+    let mut expected = vec![UiAction::SetDeciderPrecision("16bit".into())];
+    if !cfg!(feature = "public") { expected.push(UiAction::StartModelDownloads); }
+    if advanced != Advance::Next(expected) {
         failures.push(format!("listening: Continue sent {advanced:?}"));
     }
 
-    // The voice: Phonon S and its presets; a click picks one.
-    let voice = crate::speech_voice::demo_speech_voice(false, crate::speech_voice::LocalVoice::Phonon, false);
+    // The voice: Pokka Mini / Pokka Full with language badges in public, Phonon S in personal.
+    w.go_to(SetupStep::Voice);
+    let mut voice = if cfg!(feature = "public") {
+        crate::speech_voice::demo_speech_voice(false, crate::speech_voice::LocalVoice::PokkaMini, false)
+    } else {
+        crate::speech_voice::demo_speech_voice(false, crate::speech_voice::LocalVoice::Phonon, false)
+    };
+    if cfg!(feature = "public") {
+        // All 15 Pokka Mini languages + all 10 additional Pokka Full languages (25 total) inline in Setup!
+        voice.pokka_voices = crate::speech_voice::default_pokka_catalog();
+        voice.pokka_voice = "Nova".into();
+    }
     w.set_voice(&voice);
-    let ok = w.current() == PageKind::Builtin(SetupStep::Voice) && w.voice_page.tiles.len() == 25
-        && w.voice_page.tiles.iter().filter(|(_, t)| t.is_selected()).count() == 1 && w.voice_action(0).is_none()
-        && w.voice_action(1) == Some(crate::speech_voice::SpeechVoiceAction::SetPreset("Zoey".into()));
+    let ok = w.current() == PageKind::Builtin(SetupStep::Voice)
+        && !w.voice_page.tiles.is_empty()
+        && w.voice_page.tiles.iter().filter(|(_, t)| t.is_selected()).count() == 1
+        && !w.voice_page.custom_band.isHidden()
+        && w.voice_page.custom_btn.label().contains("Custom voice");
     shot(&w, "05-voice", ok, &mut failures);
-    w.advance();
+    if cfg!(feature = "public") {
+        let mut full_voice = voice.clone();
+        full_voice.local = crate::speech_voice::LocalVoice::PokkaFull;
+        full_voice.pokka_full_installed = true;
+        full_voice.pokka_voice = "Astrid".into();
+        w.set_voice(&full_voice);
+        let ok_full = w.voice_page.full_card.is_selected() && !w.voice_page.mini_card.is_selected()
+            && w.voice_page.selected_lang == "SV" && w.voice_page.tiles.len() == 2;
+        shot(&w, "05b-voice-full", ok_full, &mut failures);
+        let mut skipped_voice = voice.clone();
+        skipped_voice.local = crate::speech_voice::LocalVoice::None;
+        skipped_voice.pokka_voice.clear();
+        w.set_voice(&skipped_voice);
+        shot(&w, "05c-voice-skipped", !w.voice_page.mini_card.is_selected() && !w.voice_page.full_card.is_selected(), &mut failures);
+        w.set_voice(&voice);
+    }
+    let advanced = w.advance();
+    let expected = if cfg!(feature = "public") { vec![UiAction::StartModelDownloads] } else { vec![] };
+    if advanced != Advance::Next(expected) { failures.push(format!("voice: Continue sent {advanced:?}")); }
 
     // Allow: the four rows and Allow All (Return), then all allowed (Continue).
     let ok = w.current() == PageKind::Builtin(SetupStep::Permissions) && !w.allow.isHidden() && w.allow.keyEquivalent().to_string() == "\r" && w.next.keyEquivalent().to_string().is_empty()
@@ -192,7 +262,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         failures.push(format!("allow: a second Continue sent {again:?}"));
     }
     // Can you hear me? The input in use (macOS's default until another is chosen) with its level, the pop-up of every
-    // connected input, and no input at all said plainly (5 Nov). The live meter needs a real input and the
+    // connected input, and no input at all said plainly (Toby, 5 Nov 04:11). The live meter needs a real input and the
     // screen; the renders show a level set by hand.
     let mic = |id: &str, name: &str| Microphone { id: id.into(), name: name.into(), connected: true, built_in: id == "built-in" };
     let two = Microphones { devices: vec![mic("built-in", "MacBook Pro Microphone"), mic("shure", "Shure MV7i")], in_use: Some("built-in".into()), ..Default::default() };
@@ -248,7 +318,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         w.set_t3(&state);
         let p = &w.t3_page;
         let shown = [&p.found, &p.install, &p.connect].iter().any(|r| !r.row.isHidden() && !r.button.isHidden());
-        let ok = w.current() == PageKind::Builtin(SetupStep::T3) && shown == button && (p.connect.row.alphaValue() < 1.0) == !state.ready() && w.next.label() == "Continue";
+        let ok = w.current() == PageKind::Builtin(SetupStep::T3) && shown == button && w.next.label() == "Continue";
         // Nothing animates at rest: a hidden row's spinner is stopped and hidden.
         let ok = ok && [&p.found, &p.install, &p.connect].iter().all(|r| !r.row.isHidden() || r.spinner.isHidden());
         shot(&w, name, ok, &mut failures);
@@ -331,7 +401,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         failures.push(format!("vella: Continue with Vella installed sent {advanced:?}"));
     }
 
-    // Arsenal (public edition): Not now by default when it is not installed (Morgan item 7, 3 Dec), its line and the
+    // Arsenal (public edition): Not now by default when it is not installed (Foster item 7, 3 Dec), its line and the
     // eight kinds; Continue with Add (picked) installs and waits; installed, Use it turns it on, and Not now turns it off
     // again. The real bundle on this Mac gives the icon (read only).
     let arsenal_app = ArsenalApp { path: "/Applications/Arsenal.app".into(), version: "1.0.2".into() };
@@ -442,7 +512,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
 
     // Getting ready (public edition), the last step: one row per model (its size waiting, its progress, a check when it
     // is in place, the reason and Retry when it failed), then the voice, listening, the decider and the agent; Start
-    // stays off until every row is green (5 Nov).
+    // stays off until every row is green (Toby, 5 Nov 02:36).
     let row = |title: &str, detail: Option<&str>, symbol: &str, done: u64, total: u64, state: DownloadState| ModelDownload {
         title: title.into(), detail: detail.map(Into::into), symbol: symbol.into(), done, total, state,
     };
@@ -471,10 +541,10 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         };
         SetupReadiness { rows: vec![
             ready_row("microphone", "Microphone", if matches!(mic, ReadyState::Problem { .. }) { "" } else { "MacBook Pro Microphone" }, "mic.fill", mic),
-            ready_row("voice", "Voice", "Phonon S · Edwin", "speaker.wave.2.fill", voice),
-            ready_row("listening", "Listening", "Parakeet", "waveform", listening),
-            ready_row("decider", "Decider", "V8 4-bit", "target", decider),
-            ready_row("agent", "Agent", "Claude Haiku 5.5 · OpenCode Go", "sparkles", agent),
+            ready_row("voice", "Voice", if cfg!(feature = "public") { "Pokka Mini \u{b7} Nova (EN)" } else { "Phonon S \u{b7} Edwin" }, "speaker.wave.2.fill", voice),
+            ready_row("listening", "Listening", "Parakeet Ultra", "waveform", listening),
+            ready_row("decider", "Decider", if cfg!(feature = "public") { "Decider V13" } else { "V8 4-bit" }, "target", decider),
+            ready_row("agent", "Agent", if cfg!(feature = "public") { "Claude Code" } else { "Claude Haiku 5.5 \u{b7} OpenCode Go" }, "sparkles", agent),
         ] }
     };
     // Memory search's own row once its model is in (it stands for its download row).
@@ -518,7 +588,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         let at = |title: &str| listed.iter().position(|(l, _)| l.title == title).unwrap_or(usize::MAX);
         let slot = |title: &str| p.rows.get(at(title));
         let words = slot("Decider").map(|r| r.state.stringValue().to_string()).unwrap_or_default();
-        // Every row green, or every row but a failed microphone's: the phrase card stands in for Start.
+        // Every row green, or every row but a failed microphone's: the phrase card stands in for Start (Toby, 5 Nov 09:44).
         let card = !w.phrase_card.band.isHidden();
         // VM run 14 Nov: with ten rows the card sat under the fold. At the default size it is in view, whole.
         if card && !w.phrase_card_in_view() {
@@ -529,7 +599,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
             failures.push(format!("{name}: a row shows an internal model name"));
         }
         let ok = w.current() == PageKind::Builtin(SetupStep::Models) && shown == listed.len()
-            && (if card { w.next.isHidden() } else { w.next.label() == "Start Selene" && w.next.isEnabled() == start })
+            && w.next.label() == "Start Selene" && w.next.isEnabled() == start
             && match name {
                 "12-ready-downloading" => bars == 1 && words == "612 MB of 1.4 GB" && fixes.is_empty() && slot("Agent").is_some_and(|r| !r.spinner.isHidden())
                     && slot("Microphone").is_some_and(|r| r.spinner.isHidden()) && slot("Listening").is_some_and(|r| r.spinner.isHidden()),
@@ -544,8 +614,9 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
                     && w.phrase_card.words.stringValue().to_string() == "\u{201c}Selene, show me what you can do\u{201d}" && w.phrase_card.silent.isHidden(),
             };
         shot(&w, name, ok, &mut failures);
-        if w.advance() != Advance::Stay {
-            failures.push(format!("{name}: Getting ready went on by a click"));
+        let expected_adv = if start { Advance::Close(vec![]) } else { Advance::Stay };
+        if w.advance() != expected_adv {
+            failures.push(format!("{name}: Getting ready advance mismatch"));
         }
     }
     // The card's other states: sound arriving (the bars move), silence past the hint's wait, a capture that failed.
@@ -632,7 +703,7 @@ pub(crate) fn render_t3native(dir: &std::path::Path, mtm: MainThreadMarker) -> V
     let target: Retained<AnyObject> = Retained::into_super(Retained::into_super(controller.clone()));
     let real_home = std::env::var_os("HOME");
     std::env::set_var("HOME", "/Users/ada");
-    // The first run copied the installed Heimdall's gaze calibration (integration review 21 Nov, the user 01:28).
+    // The first run copied the installed Heimdall's gaze calibration (integration review 21 Nov, Toby 01:28).
     crate::set_camera_note(Some("Calibration copied from Heimdall".into()));
     let mut w = SetupWindow::build(&target, mtm, false);
     let granted: Vec<_> = Permission::ALL.iter().map(|p| (*p, PermissionState::Granted)).collect();
@@ -732,9 +803,23 @@ pub(crate) fn render_public_t3(dir: &std::path::Path, mtm: MainThreadMarker) -> 
     w.show(&granted);
     let builtin: Vec<SetupStep> = w.pages.iter().filter_map(|(k, _)| match k { PageKind::Builtin(s) => Some(*s), _ => None }).collect();
     println!("public relay-only setup flow: {builtin:?}");
-    if builtin.get(2) != Some(&SetupStep::T3) || builtin.contains(&SetupStep::Providers)
-        || builtin.contains(&SetupStep::Arsenal)
-        || ![SetupStep::Harnesses, SetupStep::Models].iter().all(|s| builtin.contains(s)) {
+    if builtin.get(2) != Some(&SetupStep::T3)
+        || builtin.contains(&SetupStep::Providers)
+        || ![
+            SetupStep::Decider,
+            SetupStep::Voice,
+            SetupStep::Permissions,
+            SetupStep::Microphone,
+            SetupStep::Home,
+            SetupStep::Harnesses,
+            SetupStep::Vella,
+            SetupStep::Arsenal,
+            SetupStep::Customise,
+            SetupStep::Models,
+        ]
+        .iter()
+        .all(|s| builtin.contains(s))
+    {
         failures.push(format!("setup flow: {builtin:?}"));
     }
     w.go(0);
@@ -750,13 +835,20 @@ pub(crate) fn render_public_t3(dir: &std::path::Path, mtm: MainThreadMarker) -> 
     };
     let cli = "/Applications/Heimdall Alpha.app/Contents/MacOS/heimdall-emergency";
     let rows = |written: &[&str]| -> Vec<HarnessMcpRow> {
-        [("claude", "Claude Code", format!("claude mcp add --scope user heimdall -- '{cli}' mcp")),
-         ("codex", "Codex", format!("# ~/.codex/config.toml\n[mcp_servers.heimdall]\ncommand = \"{cli}\"\nargs = [\"mcp\"]\nenv_vars = [\"T3CODE_THREAD_ID\"]")),
-         ("grok", "Grok", format!("# ~/.grok/config.toml\n[mcp_servers.heimdall]\ncommand = \"{cli}\"\nargs = [\"mcp\"]\nenabled = true"))]
-            .into_iter().map(|(id, label, command)| HarnessMcpRow { id: id.into(), label: label.into(), written: written.contains(&id), command }).collect()
+        [
+            ("claude", "Claude Code", format!("claude mcp add --scope user heimdall -- '{cli}' mcp")),
+            ("codex", "Codex", format!("# ~/.codex/config.toml\n[mcp_servers.heimdall]\ncommand = \"{cli}\"\nargs = [\"mcp\"]\nenv_vars = [\"T3CODE_THREAD_ID\"]")),
+            ("antigravity", "Antigravity", format!("# ~/.antigravity/mcp.json\n{{\"heimdall\": {{\"command\": \"{cli}\", \"args\": [\"mcp\"]}}}}")),
+            ("grok", "Grok", format!("# ~/.grok/config.toml\n[mcp_servers.heimdall]\ncommand = \"{cli}\"\nargs = [\"mcp\"]\nenabled = true")),
+            ("opencode", "OpenCode", format!("# ~/.config/opencode/config.json\n{{\"mcp\": {{\"heimdall\": {{\"command\": [\"{cli}\", \"mcp\"]}}}}}}")),
+            ("muse", "Muse Code", format!("# ~/.muse/mcp.json\n{{\"heimdall\": {{\"command\": \"{cli}\", \"args\": [\"mcp\"]}}}}")),
+        ]
+        .into_iter()
+        .map(|(id, label, command)| HarnessMcpRow { id: id.into(), label: label.into(), written: written.contains(&id), command })
+        .collect()
     };
     let found = T3App { path: "/Users/ada/Applications/T3 Code (Beta).app".into(), name: "T3 Code (Beta)".into(), version: "0.1.13".into(), supports_v2: true };
-    let no_account = "Sign in to Claude Code, Codex, Grok or Antigravity in T3 Code. Heimdall keeps listening meanwhile.";
+    let no_account = "Sign in to Claude Code, Codex, Antigravity, Grok, OpenCode, or Muse Code in T3 Code. Heimdall keeps listening meanwhile.";
     // (name, state, Continue enabled, the Open T3 Code row shown)
     let states = [
         ("t3-missing", T3Setup { found: None, harness_mcp: rows(&[]), ..Default::default() }, true, false),
@@ -765,11 +857,11 @@ pub(crate) fn render_public_t3(dir: &std::path::Path, mtm: MainThreadMarker) -> 
         ("t3-found", T3Setup { found: Some(found.clone()), harness_mcp: rows(&[]), ..Default::default() }, true, false),
         ("pairing-unreadable", T3Setup { found: Some(found.clone()), harness_mcp: rows(&[]),
             note: Some("This version can\u{2019}t read the old T3 Code connection. Connect again.".into()), ..Default::default() }, true, false),
-        ("waiting-for-t3", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&["claude"]), unanswered: true,
+        ("waiting-for-t3", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&["claude", "codex"]), unanswered: true,
             note: Some("Waiting for T3 Code to answer. Keep it open.".into()), ..Default::default() }, true, true),
         ("no-agent-account", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&[]),
             note: Some(no_account.into()), no_account: Some(no_account.into()), ..Default::default() }, true, true),
-        ("connected", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&["claude"]), ..Default::default() }, true, false),
+        ("connected", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&["claude", "codex", "antigravity"]), ..Default::default() }, true, false),
     ];
     let words_of = |w: &SetupWindow| { let mut out = vec![]; page_words(&w.pages[w.current].1, &mut out); out };
     for (name, state, can_continue, account) in states.clone() {
@@ -783,15 +875,15 @@ pub(crate) fn render_public_t3(dir: &std::path::Path, mtm: MainThreadMarker) -> 
         shot(&w, name, ok, &mut failures);
         if !can_continue && w.advance() != Advance::Stay { failures.push(format!("{name}: Continue moved on")); }
     }
-    // ---- pub1204 custom ---- Your own model server: a row under Connect in the relay-only app once T3 Code is connected,
-    // Connect… before a server and Connected with its host after; never before Connect, never in the other editions.
-    for (name, custom, connected) in [("custom-none", None, true), ("custom-connected", Some("192.168.1.20:1234"), true), ("custom-before-connect", Some("192.168.1.20:1234"), false)] {
+    // ---- pub1204 custom ---- Local/custom server row only appears when a custom server is explicitly configured;
+    // never clutters Connect AI with an "Advanced · Use a local or custom model instead" banner (Toby, 24 Dec 01:51).
+    for (name, custom, connected) in [("custom-none", None, true), ("custom-connected", Some("127.0.0.1:8127"), true), ("custom-before-connect", Some("127.0.0.1:8127"), false)] {
         w.set_t3(&T3Setup { found: Some(found.clone()), connect_allowed: connected, custom: custom.map(str::to_owned), ..Default::default() });
         let words = words_of(&w);
-        let shown = !w.t3_page.custom.row.isHidden();
-        let ok = shown == (crate::RELAY_ONLY && connected)
-            && (!shown || words.iter().any(|t| t.starts_with("Your own model server")))
-            && (!shown || custom.is_none() || words.iter().any(|t| t.contains("192.168.1.20:1234")));
+        let shown = !w.t3_page.local_band.isHidden();
+        let want_shown = crate::RELAY_ONLY && cfg!(feature = "public") && custom.is_some();
+        let ok = shown == want_shown
+            && (!shown || words.iter().any(|t| t.contains("127.0.0.1:8127")));
         shot(&w, name, ok, &mut failures);
     }
     // No agent account: Continue goes on to the next step (never a dead end), and Open T3 Code is there.

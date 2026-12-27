@@ -642,9 +642,14 @@ pub fn run() {
         );
         let st = sc.body_texts();
         k.check("Scheduled shows when", st.iter().any(|x| x == "Tonight"), format!("{st:?}"));
-        k.check("Scheduled counts down to a due time", st.iter().any(|x| x == "3 min"), format!("{st:?}"));
+        let tap = sc.island().plan_items().into_iter().find(|i| i.key == "tap").and_then(|i| i.due);
+        k.check("Scheduled shows the local due date and clock", tap.is_some_and(|d| {
+            let cal = crate::model::due::Cal::current();
+            let (h,m) = cal.hour_minute(d);
+            st.contains(&format!("{h:02}:{m:02}")) && st.iter().any(|s| s.starts_with(&cal.day_month(d)))
+        }), format!("{st:?}"));
         k.eventually(
-            "a due Scheduled item stays, first, reading Now, and the app hears it",
+            "a due Scheduled item stays below the next commitment and the app hears it",
             4.0,
             || {
                 let moved = read("goals").and_then(|o| j::objs(o.get("items")).map(|v| v.iter().any(|i| j::str(i.get("id")) == Some("due-now")))).unwrap_or(false);
@@ -652,7 +657,7 @@ pub fn run() {
                 let sc = c("scheduled");
                 still
                     && !moved
-                    && sc.as_ref().is_some_and(|s| s.row_order().first().map(String::as_str) == Some("due-now") && s.body_texts().iter().any(|x| x == "Now"))
+                    && sc.as_ref().is_some_and(|s| s.row_order() == ["tap", "due-now", "menu"] && s.body_texts().iter().any(|x| x == "Due"))
                     && responses().iter().any(|r| {
                         j::str(r.get("kind")) == Some("due") && j::str(r.get("value")) == Some("due-now") && j::str(r.get("island")) == Some("scheduled")
                     })

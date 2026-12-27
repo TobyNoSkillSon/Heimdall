@@ -30,7 +30,6 @@
     }
     /// The menu's count is the inbox's: notes filed by the tool show up, and notes the night round resolved stop
     /// counting the next time the menu opens.
-    #[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
     #[test]
     fn menu_count_follows_the_inbox_when_the_menu_opens() {
         let (_t, mut a, _source) = note_rig();

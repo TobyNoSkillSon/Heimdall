@@ -159,3 +159,10 @@ fn t3_https_fetch_refuses_plain_http() {
     let dir = tempfile::tempdir().unwrap();
     assert!(Https.get("http://example.com/x", &dir.path().join("x")).is_err());
 }
+
+#[test]
+fn setup_compares_stable_versions_numerically() {
+    assert!(version_key("0.1.10") > version_key("0.1.9"));
+    assert!(version_key("0.1.10") > version_key("0.1.10-nightly"));
+    assert!(version_key("0.1.10") < version_key("0.1.11-nightly"));
+}

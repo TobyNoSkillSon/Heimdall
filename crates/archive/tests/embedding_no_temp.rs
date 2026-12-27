@@ -41,19 +41,15 @@ while True:
 "#;
 
 fn python() -> PathBuf {
-    let path = std::env::var_os("HEIMDALL_TEST_PYTHON").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|d| d != std::path::Path::new("/usr/bin"))
-            .map(|d| d.join("python3"))
-            .find(|p| p.is_file())
-            .unwrap_or_default()
-    });
-    assert!(path.is_file(), "fake embedding worker needs a Python: set HEIMDALL_TEST_PYTHON or put python3 on PATH (found {})", path.display());
-    // A wrapper script cannot be a shebang interpreter: use the binary it runs.
-    let out = std::process::Command::new(&path).args(["-I", "-c", "import sys; print(sys.executable)"]).output().expect("run the test Python");
-    let real = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    assert!(real.is_file(), "{} names no interpreter: {:?}", path.display(), out);
-    real
+    if let Some(p) = std::env::var_os("HEIMDALL_TEST_PYTHON").map(PathBuf::from) {
+        assert!(p.is_file(), "fake embedding worker needs a Python: set HEIMDALL_TEST_PYTHON (looked for {})", p.display());
+        return p;
+    }
+    for cand in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+        let p = PathBuf::from(cand);
+        if p.is_file() { return p; }
+    }
+    panic!("fake embedding worker needs a Python: set HEIMDALL_TEST_PYTHON");
 }
 fn fake_models(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -93,7 +89,7 @@ fn archive(root: &Path) -> Result<()> {
     let seg = store::create_segment(&db, sid, "capture", WALL, 0, "native")?;
     db.execute("INSERT INTO sources VALUES(?1,'process:call',?2,0,NULL)", params![seg, json!({"kind":{"Process":{"bundle_id":"helper","owner":{"bundle_id":"com.hnc.Discord"}}}}).to_string()])?;
     let words = ["a", "recorded", "phrase"].iter().enumerate().map(|(i, w)| json!({"text": w, "start_ns": S + i as u64 * 100_000_000, "end_ns": S + (i as u64 + 1) * 100_000_000})).collect::<Vec<_>>();
-    db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'media',?2,'process:call','User',?3,?4,'a recorded phrase',?5)",
+    db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'media',?2,'process:call','Toby',?3,?4,'a recorded phrase',?5)",
         params![sid, ((WALL + 3 * S) / 1_000_000) as i64, S as i64, (3 * S) as i64, serde_json::to_string(&words)?])?;
     timeline::utterance(&db, sid, "media")?;
     let pcm = [0.25f32, 0.75].repeat(2 * 16000);

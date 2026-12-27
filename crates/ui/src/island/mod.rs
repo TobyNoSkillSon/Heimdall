@@ -2,7 +2,7 @@
 //! motion clock. This file keeps its shared types and `Cues`, the queue of command results and health moments the
 //! object composes with everything else:
 //!
-//! A command is detected early (partial, window decode or final) and decided only when the user's turn ends,
+//! A command is detected early (partial, window decode or final) and decided only when Toby's turn ends,
 //! possibly minutes later. So the pill has two moments: `Heard` grows out of the notch with the command's icon and
 //! shrinks to a small glyph that stays while the decision is pending; `Done` or `Failed` expands with a 1-3 word
 //! label, then retracts. A rejected command (`Dropped`) leaves silently. Several pending commands share one glyph
@@ -46,7 +46,7 @@ pub enum CommandKind {
     /// Not a command: Listening was turned on. The glyph waits while the models load, then "Listening".
     Listening,
     Other,
-    /// Not a command: something the user dropped onto the notch (`drop.rs`); its result is what it took ("1 image").
+    /// Not a command: something Toby dropped onto the notch (`drop.rs`); its result is what it took ("1 image").
     Drop(drop::DropKind),
 }
 
@@ -97,7 +97,7 @@ impl CommandKind {
 
 /// Not an SF Symbol: the island draws Heimdall's own helmet glyph for this name.
 pub const HELMET: &str = "heimdall.helmet";
-/// Not SF Symbols: the island's own animated glyphs. The eye is a screenshot and anything Heimdall looks at (the user:
+/// Not SF Symbols: the island's own animated glyphs. The eye is a screenshot and anything Heimdall looks at (Toby:
 /// "the eye for the screenshot"); the check snaps into place when something is back to normal.
 pub const EYE: &str = "heimdall.eye";
 pub const CHECK: &str = "heimdall.check";
@@ -206,7 +206,7 @@ pub enum HealthCue {
 }
 
 impl HealthCue {
-    /// The cue with its words in the configured names (`identity::named`): the app writes them for Heimdall and the user.
+    /// The cue with its words in the configured names (`identity::named`): the app writes them for Heimdall and Toby.
     pub fn named(self) -> Self {
         self.named_with(&crate::identity::current())
     }
@@ -232,13 +232,13 @@ pub enum HealthTone {
     Restarting,
     /// Green: back.
     Recovered,
-    /// Red: needs the user.
+    /// Red: needs Toby.
     Problem,
     /// Orange: a part is down and returns by itself.
     Drop,
     /// The accent colour: information.
     Notice,
-    /// Soft white: Heimdall catching up on its own work (not broken, nothing for the user to do).
+    /// Soft white: Heimdall catching up on its own work (not broken, nothing for Toby to do).
     Busy,
 }
 
@@ -333,7 +333,7 @@ pub const RECOVERED_SECONDS: f64 = 1.7;
 pub const DROP_SECONDS: f64 = 2.6;
 pub const NOTICE_SECONDS: f64 = 3.2;
 /// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-23) `HealthCue::Clear` with this key withdraws the agent's brief
-/// notices, the one on screen and those still waiting: after the user picks Wait on the relay's outage card, its "switching
+/// notices, the one on screen and those still waiting: after Toby picks Wait on the relay's outage card, its "switching
 /// in a minute" notice queued behind another opened 3.1 s later.
 pub const AGENT_NOTICES: &str = "agent-notices";
 pub const ARRIVAL_SECONDS: f64 = 0.8;
@@ -817,7 +817,7 @@ impl Cues {
         self.pending.clear();
         self.heard_at.clear();
         self.heard_unseen.clear();
-        // Results cut short or never shown: Listening off is the user's, but a result he did not get to read is logged.
+        // Results cut short or never shown: Listening off is Toby's, but a result he did not get to read is logged.
         if let Shown::Result(on) = &self.shown {
             let (minimum, shown) = (on.readable(), now - on.since);
             let said = on.said;
@@ -849,7 +849,7 @@ impl Cues {
                 }
             }
             HealthCue::Problem { key, part, label, action, control } => {
-                // The same problem again keeps the user's acknowledgement (no new red pill for a repeated report).
+                // The same problem again keeps Toby's acknowledgement (no new red pill for a repeated report).
                 let acknowledged = self.entry(&key).is_some_and(|e| {
                     matches!(&e.condition, Condition::Problem { label: l, action: a, acknowledged: true, .. } if *l == label && *a == action)
                 });
@@ -893,11 +893,11 @@ impl Cues {
         self.look()
     }
 
-    /// The user clicked the red pill: it collapses to its glyph (the menu-bar helmet stays red until the problem ends).
+    /// Toby clicked the red pill: it collapses to its glyph (the menu-bar helmet stays red until the problem ends).
     /// Returns the clicked problem's key and control.
     pub fn acknowledge(&mut self, now: f64) -> Option<(String, HealthControl)> {
         // The problem on screen, which queued arrivals can make other than the newest. Resolve it before expiring:
-        // an overdue moment is still what the user sees and clicked until the next redraw.
+        // an overdue moment is still what Toby sees and clicked until the next redraw.
         let on_screen = self.displayed_problem().map(|e| e.key.clone());
         self.expire(now);
         let key = match on_screen {
@@ -939,7 +939,7 @@ impl Cues {
         }
     }
 
-    /// Something needs the user: the menu-bar helmet is red.
+    /// Something needs Toby: the menu-bar helmet is red.
     pub fn alerting(&self) -> bool {
         self.health.iter().any(|e| matches!(e.condition, Condition::Problem { .. }))
     }
@@ -1169,7 +1169,7 @@ impl Cues {
         }
     }
 
-    /// A command takes the island: the health moment on screen goes back to the front of the queue, unless the user has
+    /// A command takes the island: the health moment on screen goes back to the front of the queue, unless Toby has
     /// had time to read it.
     fn requeue_health(&mut self, now: f64) {
         if let Shown::Health { look, key, since, until } = &self.shown {

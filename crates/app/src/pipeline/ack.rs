@@ -1,10 +1,10 @@
-//! Instant acknowledgement for a spoken wake: when the user's words go to the agent as a spoken wake (d1's send, his name,
+//! Instant acknowledgement for a spoken wake: when Toby's words go to the agent as a spoken wake (d1's send, his name,
 //! "send it" or the follow-up window), Heimdall says a short recorded line in Jarvis's voice ("On it.", "Will do.").
 //! Whether, when and what plays is the speech gate's (bridge/speech_gate.rs `ack`; bug note 2026-11-30T10-26-47,
-//! "I would treat you talking and the short ack as one thing"): this file gathers the wake's facts (the
+//! Toby, 30 Nov: "I would treat you talking and the short ack as one thing"): this file gathers the wake's facts (the
 //! decider's pick, his quiet, the microphone, the reply timing) and hands them over. A typed message's ack goes to the
 //! same gate (bridge/typed_arrival.rs).
-//! - When: the main voice's rules. The user's turn first: never started while he talks, and in his pause it waits it out
+//! - When: the main voice's rules. Toby's turn first: never started while he talks, and in his pause it waits it out
 //!   (bridge/hold.rs `QUIET_AFTER`), as a reply line does. Calls hold nothing (night 1127): on a call it plays like
 //!   the main voice, quieter (`speech_policy::voice_gain`). `Settings::ack_delay_ms` (0 by default) adds a wait for his
 //!   quiet since his last voiced audio; the island's send arrow and thinking dots wait for the same moment
@@ -12,17 +12,17 @@
 //!   thread).
 //! - Before the reply: if agent speech, a barge-in, Stop or Speaking off comes first, the ack is skipped (never
 //!   played after the reply has begun). The wake's line says so: `[Heimdall is saying: "On it." at 16:04:11, unless
-//!   The user talks first]`.
+//!   Toby talks first]`.
 //! - What: the decider's line (decider v3 and later), fitted to his words (`voicebank::ack_gate`), in the turn's
 //!   language, and not right before an answer expected within the gate's `REPLY_SOON_MS`. His name on a call always
-//!   gets the rule's line, past the fit and the reply-soon rule.
+//!   gets the rule's line (Toby, 5 Nov), past the fit and the reply-soon rule.
 //! - The agent is told: its wake carries `[Heimdall already said: "On it." at 16:04:10]` (`Tools::take_ack_line`),
-//!   so it does not repeat it or open with a second acknowledgement (the user: "the agent should receive that the
+//!   so it does not repeat it or open with a second acknowledgement (Toby: "the agent should receive that the
 //!   decider decided to do a quick acknowledgement, so the agent knows what's happening").
-//! - Not the user: while the ack sounds (and its tail), a microphone utterance lying wholly inside it is Heimdall's own
+//! - Not Toby: while the ack sounds (and its tail), a microphone utterance lying wholly inside it is Heimdall's own
 //!   voice, archived only (bridge/speech_policy.rs `own_sound`), and it counts as Heimdall audible for the barge-in
 //!   and the reply hold like any bank line. Its text is noted as spoken (the barge-in's own-voice check).
-//! - Talked over: the user starting to talk stops it at once where his microphone cannot hear Heimdall (headphones, or
+//! - Talked over: Toby starting to talk stops it at once where his microphone cannot hear Heimdall (headphones, or
 //!   echo cancellation active). Through plain speakers his onset cannot be told from the ack's own echo, so there it
 //!   plays to its end (about a second) unless the barge-in stops it.
 //! - Quiet: Speaking or Listening off, Agent off (dry run), another voice than Jarvis, or Heimdall already talking.
@@ -61,10 +61,10 @@ impl Pipeline {
         }
         decide::send_v3::Generation::shipped().picks_acks()
     }
-    /// The user addressed Heimdall by name in `text` while on a call (`SpeechPolicy::in_conversation`, the same call
-    /// state the main voice's level reads). Rule (5 Nov): answer the user by name in a call within about 2 s with a
-    /// short line: the rule's line always plays, whatever the decider or the reply timing would say. It plays at the call
-    /// level (`speech_policy::voice_gain`); only the user's own talking stops it (`ack_speech_start`; night 1127: guests
+    /// Toby addressed Heimdall by name in `text` while he is on a call (`SpeechPolicy::in_conversation`, the same call
+    /// state the main voice's level reads). Toby, 5 Nov: "answer Toby by name in a call within about 2 s with a short
+    /// line": the rule's line always plays, whatever the decider or the reply timing would say. It plays at the call
+    /// level (`speech_policy::voice_gain`); only Toby's own talking stops it (`ack_speech_start`; night 1127: guests
     /// do not).
     pub(super) fn named_in_call(&self, text: &str) -> bool {
         decide::send::addressed_by_name(text) && self.tools.speech_policy.in_conversation(self.ack_now())
@@ -95,11 +95,11 @@ impl Pipeline {
 // The wake goes at once with no ack and no wake sound. d1's verdict on the same words usually comes about 0.4 s later,
 // well before the ack's moment. Its line then plays like any ack, by the speech gate's rules; its plain send, wait or
 // not-for-Heimdall says nothing and the wake sound plays instead. The wake has already gone, so once the line actually
-// plays the agent is told by a context note (no turn): `[Heimdall already said: "On it." at 16:04:11]`. The user talking
+// plays the agent is told by a context note (no turn): `[Heimdall already said: "On it." at 16:04:11]`. Toby talking
 // at the verdict, a newer wake, or no verdict by the ack's moment (`LATE_GRACE_NS` at least): no line; the wake sound
 // stands in unless he is talking.
 
-/// The ack reason for the user's ⌃⌘\ (`Pipeline::force_wake`): no line, and the wake sound plays at once (bug note
+/// The ack reason for Toby's ⌃⌘\ (`Pipeline::force_wake`): no line, and the wake sound plays at once (bug note
 /// 2026-11-21T20-13-04).
 pub(crate) const FORCED_WAKE: &str = "forced_wake";
 /// The least time d1 gets after the wake before the wake sound stands in for its line.
@@ -130,7 +130,7 @@ impl Pipeline {
             a.tools.speech_gate.journal.write(source, utterance, record);
         };
         let Some(&voice) = self.quiet_since.get(source) else {
-            skipped(self, "owner_talking");
+            skipped(self, "toby_talking");
             return false;
         };
         let now = self.ack_now();
@@ -173,11 +173,11 @@ impl Pipeline {
         if late.claimed.swap(true, Ordering::AcqRel) {
             return; // the deadline came first, and journalled it
         }
-        // The user talking at the verdict: as for the main voice, no line starts over him (the speech gate's `turn`). Words
+        // Toby talking at the verdict: as for the main voice, no line starts over him (the speech gate's `turn`). Words
         // of his since the wake with him quiet now no longer drop it: it waits out his pause, as a reply would.
-        let talked = self.tools.owner.ack_floor() == gate::Floor::Skipped;
+        let talked = self.tools.toby.ack_floor() == gate::Floor::Skipped;
         let plan = if talked {
-            AckPlan::Silent("owner_talked_again")
+            AckPlan::Silent("toby_talked_again")
         } else if self.dispatched_through > through {
             // A newer wake: his words reached the agent, which drops a waiting reply line too.
             AckPlan::Silent("newer_wake")
@@ -197,13 +197,13 @@ impl Pipeline {
             // sound waits for a gap in his speech (pipeline/silent_send.rs `cue_after_his_talk`).
             super::silent_send::wake_sound_after_his_talk(&self.tools);
         } else if !started && talked {
-            self.tools.speech_policy.wake_skipped("owner_talked_again");
+            self.tools.speech_policy.wake_skipped("toby_talked_again");
         }
     }
 }
 
 impl Pipeline {
-    /// Called as the user's words are handed to the agent as a wake, before the wake is sent. Whether an ack started.
+    /// Called as Toby's words are handed to the agent as a wake, before the wake is sent. Whether an ack started.
     #[cfg(test)]
     pub(super) fn instant_ack(&mut self, source: &str, through: u64, utterance: &str, text: &str) -> bool {
         self.instant_ack_with(source, through, utterance, text, AckPlan::Rule)
@@ -258,7 +258,7 @@ impl Pipeline {
             utterance,
             source,
             wait: std::time::Duration::from_nanos(wait),
-            speakers: !self.ack_onset_is_owner(),
+            speakers: !self.ack_onset_is_toby(),
             named,
             reply_soon: self.reply_expected_soon(source),
             closed,
@@ -277,28 +277,28 @@ impl Pipeline {
         record["reason"] = json!(reason);
         self.tools.speech_gate.journal.write(source, utterance, record);
     }
-    /// The user started talking on `source`: an ack playing stops when his microphone cannot be hearing the ack itself. Its
-    /// outcome is journalled once by the player (`stopped`, `owner_talked_over`).
-    /// Night 1130 (only a voice identified as his stops Heimdall): once his voice print exists, an
+    /// Toby started talking on `source`: an ack playing stops when his microphone cannot be hearing the ack itself. Its
+    /// outcome is journalled once by the player (`stopped`, `toby_talked_over`).
+    /// Night 1130 (Toby, 29 Nov 08:17: only a voice identified as his stops Heimdall): once his voice print exists, an
     /// onset (no voice known yet) stops nothing; his verified voice still stops the ack through the barge-in, which arms
     /// on voice-bank lines too (pipeline/barge_in.rs).
     pub(super) fn ack_speech_start(&mut self, source: &str) {
         if !self.primary_mic(source) || !self.tools.voice_bank.ack_playing() || self.voice_identity_on() {
             return;
         }
-        if self.ack_onset_is_owner() {
+        if self.ack_onset_is_toby() {
             self.tools.voice_bank.stop_ack();
         }
     }
-    /// Through headphones (or with echo cancellation on) a speech onset during the ack is the user, not the ack.
-    fn ack_onset_is_owner(&self) -> bool {
+    /// Through headphones (or with echo cancellation on) a speech onset during the ack is Toby, not the ack.
+    fn ack_onset_is_toby(&self) -> bool {
         #[cfg(test)]
         return !self.hooks.speakers;
         #[cfg(not(test))]
         return !self.replay && super::output_route::current() != super::output_route::Route::Speakers;
     }
-    /// Words on the user's microphone that lie wholly inside Heimdall's own sound (the wake sound, an acknowledgement and
-    /// its tail): that sound, not the user. Judged by the words' own times: the speech detector dates an onset up to a
+    /// Words on Toby's microphone that lie wholly inside Heimdall's own sound (the wake sound, an acknowledgement and
+    /// its tail): that sound, not Toby. Judged by the words' own times: the speech detector dates an onset up to a
     /// second early (its pre-roll), which would put Heimdall's echo before the sound that made it. Without words, the
     /// detector's span `from_ns..to_ns` (0: none).
     pub(super) fn heard_own_sound(&self, source: &str, words: &[super::Word], from_ns: u64, to_ns: u64) -> bool {
@@ -310,7 +310,7 @@ impl Pipeline {
         self.user_source(source) && (self.tools.speech_policy.cue_covers(from, to) || self.echo_verdict(source, words).is_some_and(|v| v.own()))
     }
     /// Words with Heimdall's own sound left out (each lying wholly inside it), for command matching: an echo of
-    /// "Let me take a look." merged with the user's next words never becomes a screenshot.
+    /// "Let me take a look." merged with Toby's next words never becomes a screenshot.
     pub(super) fn without_own_sound(&self, source: &str, words: &[super::Word]) -> Vec<super::Word> {
         if !self.user_source(source) {
             return words.to_vec();
@@ -330,7 +330,7 @@ impl Pipeline {
         let moment = u64::from(self.settings.ack_delay_ms).max(quiet_ms);
         gate::reply_soon(expected, moment)
     }
-    /// The user's quiet before the ack and the island's arrow and dots (`Settings::ack_delay_ms`, 0 by default).
+    /// Toby's quiet before the ack and the island's arrow and dots (`Settings::ack_delay_ms`, 0 by default).
     fn ack_quiet_ns(&self) -> u64 {
         u64::from(self.settings.ack_delay_ms) * 1_000_000
     }
@@ -345,13 +345,13 @@ impl Pipeline {
 
 // ---- The island waits for the same moment ("That is an animation, but also speech").
 //
-// A spoken wake's send arrow and thinking dots show when the ack would sound: once the user has been quiet `ack_delay_ms`
+// A spoken wake's send arrow and thinking dots show when the ack would sound: once Toby has been quiet `ack_delay_ms`
 // since his last voiced audio (`ack_quiet_ns`, the one setting for both). He talks again before then: the island waits
 // for his quiet again (the ack itself is skipped for that turn; the agent is still working, so the dots come back once
 // he has been quiet the same delay). Once shown, his talking no longer hides them.
 
 impl Pipeline {
-    /// A spoken wake from the user on `source` is being handed over: hold the island until the ack's moment.
+    /// A spoken wake from Toby on `source` is being handed over: hold the island until the ack's moment.
     pub(super) fn hold_island(&mut self, source: &str) {
         let until = match self.quiet_since.get(source) {
             Some(&voice) if !self.tools.is_speaking() => voice.saturating_add(self.ack_quiet_ns()),
@@ -360,7 +360,7 @@ impl Pipeline {
         self.island_hold = Some((source.into(), until));
         self.send_island_hold();
     }
-    /// The user's voice on `source` started (`talking`) or ended with his last voice at `voice`: a hold not yet over
+    /// Toby's voice on `source` started (`talking`) or ended with his last voice at `voice`: a hold not yet over
     /// waits for his quiet again.
     pub(super) fn island_hold_voice(&mut self, source: &str, talking: bool, voice: u64) {
         let now = self.ack_now();
@@ -422,15 +422,14 @@ mod tests {
         a.tools.speech_gate.journal.settle();
         a.index.evidence.records().unwrap().into_iter().filter(|r| r.kind == gate::KIND && r.payload["line"] == "ack").map(|r| r.payload).collect()
     }
-    /// The user's line on the microphone ended (last voice at `end`), and its wake is being handed over at `now`.
+    /// Toby's line on the microphone ended (last voice at `end`), and its wake is being handed over at `now`.
     fn quiet(a: &mut Pipeline, mic: &str, end: u64, now: u64) {
         a.quiet_since.insert(mic.into(), end);
         a.hooks.ack_now = Some(now);
     }
 
-    /// 13 Nov (the phone is a full microphone): the user's line on the phone's live microphone gets its ack too, and it is
+    /// 13 Nov (the phone is a full microphone): Toby's line on the phone's live microphone gets its ack too, and it is
     /// said on the phone (its wake made it a phone turn), not on the Mac.
-    #[cfg(feature = "phone")]
     #[test]
     fn a_phone_mic_line_gets_its_ack_on_the_phone() {
         let (_t, mut a, _mic) = rig();
@@ -462,7 +461,6 @@ mod tests {
         crate::remote::HUB.unsubscribe(sub);
     }
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn ack_plays_after_quiet_in_the_turns_language_varies_and_tells_the_agent() {
         let (_t, mut a, mic) = rig();
@@ -520,7 +518,7 @@ mod tests {
         a.settings.dry_run = true;
         assert!(!a.instant_ack(&mic, 4, "s:4", "Build it."));
         let reasons: Vec<_> = acks(&a).iter().map(|r| r["reason"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(reasons, ["owner_talking", "no_clip_for_language", "speaking_off", "agent_off"]);
+        assert_eq!(reasons, ["toby_talking", "no_clip_for_language", "speaking_off", "agent_off"]);
         assert!(log.lock().unwrap().is_empty(), "nothing played");
         assert!(a.tools.take_ack_line(Some(9)).is_none(), "and nothing told to the agent");
     }
@@ -528,7 +526,6 @@ mod tests {
     /// The ack waits 2.5 s of quiet, not 1.5 s (2 s). The wake reaches the ack
     /// about 1.6 s after his last word (measured on 22 Oct: 80 of 90 acks at 1.6–1.9 s), so it waits out the rest on its
     /// own; the wake is not held.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn the_ack_waits_out_its_quiet_without_holding_the_wake() {
         let (_t, mut a, mic) = rig();
@@ -561,7 +558,6 @@ mod tests {
 
     /// The ack waits `Settings::ack_delay_ms` (2 s by default since; it was 2.5 s) after his last voiced audio, never
     /// less; his voice inside the wait cancels it for that turn; a reply that starts first wins. `quiet` is the clock.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn the_ack_delay_is_a_setting_and_his_voice_or_a_reply_inside_it_cancels_the_ack() {
         let (_t, mut a, mic) = rig();
@@ -598,7 +594,7 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 2, "never played");
         assert!(a.tools.take_ack_line(Some(3)).is_none(), "and not claimed to the agent");
         let r = acks(&a);
-        assert_eq!((r[2]["outcome"].as_str(), r[2]["reason"].as_str(), r[2]["wait_ms"].as_f64()), (Some("skipped"), Some("owner_talking"), Some(1_400.)), "{r:#?}");
+        assert_eq!((r[2]["outcome"].as_str(), r[2]["reason"].as_str(), r[2]["wait_ms"].as_f64()), (Some("skipped"), Some("toby_talking"), Some(1_400.)), "{r:#?}");
 
         // The reply is ready before the wait ends: the reply plays, the ack is skipped.
         quiet(&mut a, &mic, 40_000_000_000, 42_600_000_000);
@@ -612,7 +608,6 @@ mod tests {
     /// ("That is an animation, but also speech"): the island's send arrow and thinking dots wait for
     /// the ack's own moment, one setting (`ack_delay_ms`) for both. His voice before it holds the island until he has
     /// been quiet that long again; once shown, his talking no longer hides it.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn the_island_and_the_ack_wait_for_the_same_moment() {
         let (_t, mut a, mic) = rig();
@@ -690,7 +685,6 @@ mod tests {
     /// He told Heimdall to go easy on Opus and heard "Stopping now." The decider's line passes the
     /// precision gate (`voicebank::ack_gate`): a stop line without a stop order becomes the neutral "Got it.", a remark
     /// gets nothing, and a fitting line plays as picked.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn the_deciders_line_plays_only_when_his_words_ask_for_it() {
         let (_t, mut a, mic) = rig();
@@ -714,7 +708,6 @@ mod tests {
 
     /// Fewer acks. When recent replies start within 2 s of the ack's moment (the delay's end, or
     /// the wake's moment once that has passed), the reply answers by itself and the ack is skipped.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn no_ack_when_the_reply_is_expected_right_behind_it() {
         let (_t, mut a, mic) = rig();
@@ -746,11 +739,10 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 2);
     }
 
-    /// Bug note 2026-11-30T10-26-47 ("I would treat you talking and the short ack as one thing"): calls hold
+    /// Bug note 2026-11-30T10-26-47 (Toby, 30 Nov: "I would treat you talking and the short ack as one thing"): calls hold
     /// nothing for the main voice since night 1127, so an ack on a call plays like the main voice, at once and named or
     /// not. Until 30 Nov acks stayed silent for ten minutes after any call line unless he said Heimdall's name
     /// (`ACK_CALL_NS`; three acks dropped that week as `in_conversation`).
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn an_ack_on_a_call_plays_like_the_main_voice() {
         let (_t, mut a, mic) = rig();
@@ -774,26 +766,25 @@ mod tests {
             "at the main voice's call level");
     }
 
-    /// Bug note 2026-11-30T10-26-47: the user talking treats an ack exactly as a main-voice line (bridge/hold.rs). While he
+    /// Bug note 2026-11-30T10-26-47: Toby talking treats an ack exactly as a main-voice line (bridge/hold.rs). While he
     /// talks it never starts; in his pause (`QUIET_AFTER`) it waits it out and then plays. Until 30 Nov an ack was
     /// dropped outright whenever he was in that pause or had talked again.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
-    fn an_ack_while_owner_talks_behaves_like_a_main_voice_line() {
+    fn an_ack_while_toby_talks_behaves_like_a_main_voice_line() {
         let (_t, mut a, mic) = rig();
         a.settings.ack_delay_ms = 0;
         jarvis(&a, "on_it", "On it.", "en", 900);
         let log = probe(&a.tools, Duration::from_millis(1));
         let pause = Duration::from_millis(300);
-        a.tools.owner.set_quiet(pause);
+        a.tools.toby.set_quiet(pause);
         quiet(&mut a, &mic, 10_000_000_000, 11_600_000_000);
         // Talking: a main-voice line would be skipped (`Floor::Skipped`), and so is the ack.
         a.tools.voice(&mic, true);
-        assert_eq!(a.tools.owner.ack_floor(), gate::Floor::Skipped);
+        assert_eq!(a.tools.toby.ack_floor(), gate::Floor::Skipped);
         assert!(!a.instant_ack(&mic, 1, "s:1", "Build it."));
         // His pause: a main-voice line waits it out (`Floor::Held`); the ack waits too, then plays.
         a.tools.voice(&mic, false);
-        assert_eq!(a.tools.owner.ack_floor(), gate::Floor::Held);
+        assert_eq!(a.tools.toby.ack_floor(), gate::Floor::Held);
         let asked = Instant::now();
         assert!(a.instant_ack(&mic, 2, "s:2", "Build it."));
         assert!(a.tools.voice_bank.ack_waiting() && log.lock().unwrap().is_empty(), "waiting for his pause to end");
@@ -812,41 +803,39 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 1, "never played over him");
         let r = acks(&a);
         let got: Vec<_> = r.iter().map(|r| (r["outcome"].as_str().unwrap().to_owned(), r["reason"].as_str().unwrap_or("").to_owned())).collect();
-        assert_eq!(got, [("skipped".into(), "owner_talking".into()), ("played".into(), String::new()), ("skipped".into(), "owner_talking".into())], "{r:#?}");
-        assert_eq!(r[1]["waited_for_owner"], true);
+        assert_eq!(got, [("skipped".into(), "toby_talking".into()), ("played".into(), String::new()), ("skipped".into(), "toby_talking".into())], "{r:#?}");
+        assert_eq!(r[1]["waited_for_toby"], true);
     }
 
     /// Review 1130 #5: an ack never starts while a voice not yet judged is open on his microphone, however long the
     /// speaker check takes (the hold's `VERIFY_MAX` once let it start over him at 3 s), and the check runs for a
     /// waiting ack (the barge-in's hold check) so a verdict can end the wait. Once the voice ends, his pause, then it
     /// plays.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_waiting_ack_never_starts_over_an_unverified_voice() {
         let (_t, mut a, mic) = rig();
         a.settings.ack_delay_ms = 0;
         jarvis(&a, "on_it", "On it.", "en", 900);
         let log = probe(&a.tools, Duration::from_millis(1));
-        a.tools.owner.set_quiet(Duration::from_millis(100));
-        a.tools.owner.set_verify_max(Duration::from_millis(50));
+        a.tools.toby.set_quiet(Duration::from_millis(100));
+        a.tools.toby.set_verify_max(Duration::from_millis(50));
         quiet(&mut a, &mic, 10_000_000_000, 11_600_000_000);
-        a.tools.owner.verify(&mic, true);
+        a.tools.toby.verify(&mic, true);
         a.tools.voice(&mic, true);
-        assert_eq!(a.tools.owner.ack_floor(), gate::Floor::Held, "an unjudged onset holds it");
+        assert_eq!(a.tools.toby.ack_floor(), gate::Floor::Held, "an unjudged onset holds it");
         assert!(a.instant_ack(&mic, 1, "s:1", "Build it."));
         assert!(a.barge_wanted(&mic), "the speaker check runs for the waiting ack");
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(a.tools.owner.ack_floor(), gate::Floor::Held, "still held past VERIFY_MAX");
+        assert_eq!(a.tools.toby.ack_floor(), gate::Floor::Held, "still held past VERIFY_MAX");
         assert!(log.lock().unwrap().is_empty(), "never started while the voice is open");
         a.tools.voice(&mic, false);
         wait_idle(&a.tools);
         assert_eq!(log.lock().unwrap().len(), 1, "played after the voice ended and his pause");
     }
 
-    /// 5 Nov: answer the user by name in a call within about 2 s with a short line. On a call his name always gets
+    /// Toby, 5 Nov: "answer Toby by name in a call within about 2 s with a short line". On a call his name always gets
     /// the rule's line at once: decider v3 does not hold it for d1's verdict (which may pick nothing), and a reply
     /// expected soon does not skip it. Off a call, or without his name, the decider's plan stands as before.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn on_a_call_his_name_always_gets_the_short_line_at_once() {
         let (_t, mut a, mic) = rig();
@@ -878,7 +867,6 @@ mod tests {
     /// Review 5 Nov: the in-call level (`CALL_VOICE_GAIN`) was set only when the agent queued speech, so his name's ack
     /// in a call played at full level, and after the call lines stayed quiet until the agent spoke. Now every line
     /// takes its level from the call state as it starts.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn in_a_call_the_ack_is_quieter_and_after_the_call_the_next_line_is_at_full_level() {
         let (_t, mut a, mic) = rig();
@@ -903,7 +891,6 @@ mod tests {
 
     /// Review 23 Oct: a waiting ack that is skipped or fails on the player thread before its first sample is withdrawn
     /// too, with its reason.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_waiting_ack_that_never_starts_is_withdrawn() {
         let (_t, a, _mic) = rig();
@@ -920,7 +907,6 @@ mod tests {
     /// Decider v3: a wake sent before d1 answered holds its sound; d1's line on the same words then waits
     /// out the rest of the 2 s of quiet, plays, and only then is the agent told, by a context note (the wake has
     /// gone), never through a later wake's line.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_late_line_waits_out_the_quiet_then_plays_and_tells_the_agent() {
         let (_t, mut a, mic) = rig();
@@ -957,7 +943,6 @@ mod tests {
     }
 
     /// Agent speech that is already going when the ack's moment comes wins: the ack never plays after the reply began.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_reply_already_speaking_skips_the_waiting_ack() {
         let (_t, mut a, mic) = rig();
@@ -973,7 +958,6 @@ mod tests {
         assert!(a.tools.take_ack_line(Some(1)).is_none());
     }
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn talking_over_stops_the_ack_through_headphones_but_not_its_own_echo_through_speakers() {
         let (_t, mut a, mic) = rig();
@@ -1004,7 +988,6 @@ mod tests {
 
     /// Review 22 Oct: an ack that never reaches the speaker is not claimed to the agent (the wake goes without its
     /// line, and so with its sound); a line left by a wake that never went out is never told to a later wake.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn an_ack_that_never_played_is_not_claimed_and_stale_lines_are_dropped() {
         let (_t, a, _mic) = rig();
@@ -1027,12 +1010,12 @@ mod tests {
     }
 
     #[test]
-    fn the_acks_own_voice_on_the_microphone_is_heimdalls_not_owner() {
+    fn the_acks_own_voice_on_the_microphone_is_heimdalls_not_toby() {
         let (_t, a, _mic) = rig();
         let p = &a.tools.speech_policy;
         p.own_sound(5_000_000_000, 6_400_000_000);
         assert!(p.cue_covers(5_100_000_000, 6_000_000_000), "the ack's echo lies wholly inside");
-        assert!(!p.cue_covers(5_100_000_000, 7_000_000_000), "User talking past it is his");
+        assert!(!p.cue_covers(5_100_000_000, 7_000_000_000), "Toby talking past it is his");
         assert!(!p.cue_covers(4_000_000_000, 5_500_000_000), "speech that began before it is his");
     }
 }

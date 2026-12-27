@@ -5,6 +5,7 @@ mod agent;
 // The island domain's renderer lives in src/island/mac/ (one folder per domain); module paths stay crate::mac::*.
 #[cfg(feature = "lab")]
 pub(crate) mod agent_render;
+mod apple_events;
 pub(crate) mod bugs;
 /// Background Tasks greyed under one warning triangle in emergency mode (docs/claude-relay.md).
 pub(crate) mod background_paused;
@@ -35,6 +36,7 @@ pub(crate) mod lab;
 #[path = "../island/mac/space.rs"]
 pub(crate) mod overlay_space;
 pub(crate) mod menu;
+mod session;
 /// Camera ▸ Show Gaze's live marker (personal edition; bug note 2026-11-20T13-34-01).
 #[cfg(not(feature = "public"))]
 pub(crate) mod gaze_marker;
@@ -54,15 +56,13 @@ pub(crate) mod chrome_render;
 #[cfg(feature = "lab")]
 pub(crate) mod menu_rows;
 pub mod permissions;
+pub(crate) mod phone_pairing;
 pub(crate) mod provider_key;
 pub(crate) mod provider_rows;
 pub(crate) mod model_choice;
 // ---- t3native ---- Heimdall T3's Agent and Model list.
 #[cfg(feature = "relay-only")]
 pub(crate) mod t3native_menu;
-// ---- t3native ---- Loki, the personal Heimdall T3's private mode: the switch row and Agent ▸ Loki.
-#[cfg(all(feature = "t3native", not(feature = "public")))]
-pub(crate) mod loki_menu;
 pub(crate) mod accounts_menu; // night1130 accounts-routing: Agent ▸ Allowed Accounts, All Background Tasks
 /// Agent ▸ Model ▸ On This Mac's precision rows.
 pub(crate) mod engine_rows;
@@ -76,6 +76,8 @@ pub(crate) mod engine_section;
 pub(crate) mod engine_section_render;
 /// The menu's Decider section: the decider's version and its precision, click-then-Confirm, hot-swapped.
 pub(crate) mod decider_section;
+/// Engine packages v1 menu choice rows and local code-trust approval dialog.
+pub(crate) mod engine_packages;
 /// `--decider-section`: the Decider section's states and Setup's Decider step, rendered and checked.
 #[cfg(feature = "lab")]
 pub(crate) mod decider_section_render;
@@ -91,7 +93,6 @@ pub(crate) mod setup;
 // Global shortcuts (24 Oct): Carbon registration, the menu's suspension, macOS's own shortcuts.
 pub(crate) mod shortcuts;
 mod speaker;
-mod friend_invite;
 mod speakers;
 // [speech] Speaking ▸ the voice rows and their target (night 1022 menu).
 pub(crate) mod speaking_menu;
@@ -99,6 +100,8 @@ pub(crate) mod personalise;
 #[path = "../island/mac/streams.rs"]
 pub(crate) mod streams;
 pub(crate) mod submenus_left;
+/// The open status menu above the floating islands (bug note 2026-12-14T17-41-33).
+pub(crate) mod status_layer;
 #[cfg(feature = "lab")]
 pub(crate) mod menu_live;
 pub(crate) mod menu_motion;
@@ -136,9 +139,18 @@ pub(crate) struct State {
     status_shown: RefCell<Option<StatusLook>>,
     menu: Retained<NSMenu>,
     menu_open: bool,
-    /// [menu lane, night 1027] A state change came while the menu was closed and its rows were not synced: the next
-    /// open rebuilds it (`menuNeedsUpdate:`), or, if that could not take the state, syncs it (`menuWillOpen:`).
+    /// The menu must be built again before it next shows: a change laid rows the in-place syncs cannot (Friends ▸, the
+    /// voice rows, the model pickers, the Engine and Decider rows), or an open left something in place that must not
+    /// outlive it (`close_rebuilds`). A change of values only leaves it clean: every open syncs (`open_work`). Bug note
+    /// 2026-12-14T17-41-33: routine updates and every close marked it, and opens rebuilt 56 rows in 500 ms.
     menu_stale: bool,
+    /// The device and update lists the menu was last built with (`menu::ListShape`): an open that finds them changed
+    /// builds it again (`State::needs_rebuild`).
+    built_shape: Option<menu::ListShape>,
+    /// `menuNeedsUpdate:` did this open's work; `menuWillOpen:` syncs when it could not take the state.
+    open_prepared: bool,
+    /// Add Model's search filtered a provider's rows in this open: the filter does not outlive it.
+    menu_filtered: bool,
     /// Background Tasks ▸ Model's submenu, laid again in place when its model set changes while the menu is open.
     background_menu: Option<Retained<NSMenu>>,
     /// The Agent submenu's radio buttons, in `Harness::ALL` order (kept in sync while the menu tracks).
@@ -168,11 +180,18 @@ pub(crate) struct State {
     pub(crate) decider: crate::model::DeciderStatus,
     pub(crate) decider_pending: Option<String>,
     pub(crate) decider_rows: decider_section::Rows,
+    /// Engine packages v1 (`UiUpdate::EnginePackages`): per-capability choice rows and submenu item.
+    pub(crate) engine_packages: crate::model::EnginePackagesState,
+    pub(crate) engine_packages_item: Option<Retained<NSMenuItem>>,
+    pub(crate) engine_choice_tokens: std::collections::HashMap<isize, engine_packages::ChoiceToken>,
+    pub(crate) engine_choice_gen: u64,
+    pub(crate) next_engine_choice_tag: isize,
     /// Each foldable section's header and the rows it shows or hides (`menu::apply_sections`).
     pub(crate) sections: std::collections::BTreeMap<MenuSection, (Retained<controls::CheckRow>, Vec<Retained<NSMenuItem>>)>,
     /// The line under the tiles (hidden while there is nothing to say) and the Agent section's session line.
     status_line: Option<(Retained<NSMenuItem>, Retained<controls::LabelRow>)>,
     session_item: Option<(Retained<NSMenuItem>, Retained<controls::LabelRow>)>,
+    caffeinated_row: Option<Retained<controls::CheckRow>>,
     login_row: Option<Retained<controls::CheckRow>>,
     /// Speaking ▸ Wake Sound (speech-policy, night 3).
     wake_sound_row: Option<Retained<controls::CheckRow>>,
@@ -182,6 +201,7 @@ pub(crate) struct State {
     background_paused: Option<background_paused::Paused>,
     /// Who answers for the agent (`UiUpdate::AgentRelay`): the notch's emergency token and Background Tasks' pause.
     relay: crate::model::RelayIndicator,
+    live_relay: Option<(String, String, String)>,
     /// Agent ▸ Model ▸ Claude Code subscription's radio.
     relay_row: Option<Retained<objc2_app_kit::NSButton>>,
     /// Agent ▸ Model's pending choice: clicked, not confirmed yet (`model_choice`). Dropped when the menu closes.
@@ -191,6 +211,7 @@ pub(crate) struct State {
     relay_models: Vec<crate::model::RelayModel>,
     /// The harness instances T3 runs (`UiUpdate::T3Instances`): Background Tasks ▸ Model's T3 providers.
     t3_instances: Vec<crate::model::T3Instance>,
+    relay_instances: Option<Vec<crate::model::T3Instance>>,
     /// Background tasks the fallback moved off their pick (`UiUpdate::BackgroundRoutes`): Background Tasks' sign.
     background_routes: Vec<(crate::model::BackgroundTask, String, String)>,
     relay_model_rows: Vec<(Retained<objc2_app_kit::NSButton>, String)>,
@@ -208,6 +229,9 @@ pub(crate) struct State {
     islands_display_names: Vec<String>,
     /// What its rows show now (the displays, the lock): refilled only when that changes.
     islands_display_shown: Option<(Vec<String>, Option<String>)>,
+    /// The connected displays as last read (`islands_display::screen_names`): read once per build and again only after
+    /// a display change (`menu::watch_displays_for_menu`), so the syncs of an open menu read no screens.
+    displays_read: Option<Vec<String>>,
     // ---- end islands display ----
     /// Listening and Seeing as last told to the island (`sync_switches`), and whether the app has said how Listening is.
     switches_told: Option<(bool, bool)>,
@@ -236,9 +260,6 @@ pub(crate) struct State {
     camera_caption_item: Option<Retained<NSMenuItem>>,
     /// Agent ▸ Control Apps (night1111 computer control).
     computer_control_row: Option<Retained<controls::CheckRow>>,
-    /// Agent ▸ Talk to Loki / Back to Heimdall, and Agent ▸ Loki's model rows (`loki_menu`).
-    loki_row: Option<Retained<NSMenuItem>>,
-    loki_model_rows: Vec<(Retained<objc2_app_kit::NSButton>, Option<String>)>,
     // ---- night1130 accounts-routing ---- (`accounts_menu`)
     allowed_menu: Option<(Retained<NSMenuItem>, Retained<NSMenu>)>,
     allowed_account_rows: Vec<(Retained<objc2_app_kit::NSButton>, String)>,
@@ -273,11 +294,11 @@ pub(crate) struct State {
     /// Inference Engine ▸ API Providers as the app last reported it (with the asked-for selection meanwhile).
     api: ApiProviders,
     api_rows: menu::ApiRows,
-    /// API model rows whose details the user opened; collapsed by default, kept for this run.
+    /// API model rows whose details Toby opened; collapsed by default, kept for this run.
     api_expanded: std::collections::BTreeSet<(String, String)>,
     api_item: Option<Retained<NSMenuItem>>,
     key_panel: Option<provider_key::KeyPanel>,
-    /// [menu lane] Each picker's Add Provider: the user's open/closed choice this run, and the header with its rows.
+    /// [menu lane] Each picker's Add Provider: Toby's open/closed choice this run, and the header with its rows.
     add_provider_choice: std::collections::BTreeMap<menu::Picker, bool>,
     /// The folded lists header presses sent that the app has not echoed yet, oldest first, with when each was sent.
     /// While one is unanswered the menu keeps its own list: an echo of an earlier press never folds or opens it again.
@@ -305,6 +326,8 @@ pub(crate) struct State {
     /// Setup's home and T3 Code states, kept so a wizard opened later starts on them.
     setup_home: HomeState,
     setup_t3: T3Setup,
+    setup_choices: Vec<UiAction>,
+    resume_t3: bool,
     setup_vella: VellaSetup,
     /// Setup ▸ Getting ready (`UiUpdate::ModelDownloads`).
     setup_downloads: ModelDownloads,
@@ -323,12 +346,13 @@ pub(crate) struct State {
     bug_notes: Vec<BugNote>,
     /// Renders only: the Memory row's reading, instead of this process's own tree (`crate::memory::current`).
     memory_demo: Option<crate::memory::MemoryReport>,
+    /// The last reading of Heimdall's process tree (`crate::memory::current`, read off the main thread as the menu
+    /// opens), the Memory row it fills, and whether a reading is under way (one at a time).
+    memory_report: Option<crate::memory::MemoryReport>,
+    memory_item: Option<Retained<NSMenuItem>>,
+    memory_reading: bool,
     bug_window: Option<bugs::BugNotesWindow>,
     name_entry: speaker::NameEntry,
-    /// Friends (personal edition): the friends the submenu lists, and the endpoint IDs its rows carry, in menu order.
-    friends: Vec<crate::FriendRow>,
-    friend_menu_ids: Vec<String>,
-    friend_invite: friend_invite::InvitePanel,
     setup_timer: Option<Retained<NSTimer>>,
     _activation_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
@@ -402,6 +426,22 @@ thread_local! {
     static PENDING_ALERTS: std::cell::RefCell<std::collections::VecDeque<UpdateAlert>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// The updater alert on screen (non-modal) and whether its first button installs.
     static OPEN_ALERT: std::cell::RefCell<Option<(Retained<objc2_app_kit::NSAlert>, bool)>> = const { std::cell::RefCell::new(None) };
+    /// Local custom engine executable approval prompts waiting for their timer (main thread only).
+    static PENDING_ENGINE_APPROVALS: std::cell::RefCell<std::collections::VecDeque<engine_packages::ApprovalPrompt>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// The non-modal engine executable approval alert on screen and the prompt it approves.
+    static OPEN_ENGINE_APPROVAL: std::cell::RefCell<Option<(Retained<objc2_app_kit::NSAlert>, engine_packages::ApprovalPrompt)>> = const { std::cell::RefCell::new(None) };
+    /// Background `UiUpdate::ShowSetupUpdate` deferred while a game was frontmost.
+    static PENDING_SETUP_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a queued updater alert may steal focus and open now (bug note 2026-12-13T21-59-57).
+fn should_show_update_alert(allow_front: bool, open: bool, pending: bool) -> bool {
+    allow_front && !open && pending
+}
+
+/// Whether a background `UiUpdate::ShowSetupUpdate` may open and activate Setup now.
+fn should_open_setup_update(allow_front: bool) -> bool {
+    allow_front
 }
 
 /// Quits now. Updater alerts are non-modal (`showUpdateAlert:`); should any modal session be open, it is aborted
@@ -415,6 +455,7 @@ fn terminate(mtm: MainThreadMarker) {
         });
         return;
     }
+    session::stop();
     TERMINATING.set(true);
     // A quit from outside (an Apple Event, a logout) waits on `TerminateLater`: answer it; else end now.
     if QUIT_ASKED.get() { app.replyToApplicationShouldTerminate(true) } else { app.terminate(None) }
@@ -429,7 +470,7 @@ thread_local! {
 
 /// What AppKit's terminate request gets (`applicationShouldTerminate:`), and whether the menu's Quit starts now.
 /// macOS 27.2 moved menu-bar items into MenuBarAgent, so the install could no longer click Heimdall's Quit through
-/// System Events: a plain quit event (`tell application id …
+/// System Events (5 Dec 19:24, Toby: "figure out how to do it yourself"): a plain quit event (`tell application id …
 /// to quit`, a logout) now runs that same Quit, with the drain, and AppKit ends the app only once it answers.
 fn should_terminate(terminating: bool, asked: bool) -> (NSApplicationTerminateReply, bool) {
     if terminating { (NSApplicationTerminateReply::TerminateNow, false) } else { (NSApplicationTerminateReply::TerminateLater, !asked) }
@@ -452,7 +493,7 @@ fn updates() -> &'static Mutex<crate::updates::UpdateQueue> {
     UPDATES.get_or_init(Default::default)
 }
 
-/// The island family follows the user across Spaces: whatever is showing (the pill, the question card, a speaker prompt)
+/// The island family follows Toby across Spaces: whatever is showing (the pill, the question card, a speaker prompt)
 /// is ordered in again on the Space he moves to. Event-driven: nothing runs between Space changes. The observer lives
 /// as long as the app.
 pub(crate) fn watch_spaces() {
@@ -460,7 +501,6 @@ pub(crate) fn watch_spaces() {
         DispatchQueue::main().exec_async(|| {
             island::space_changed();
             with_state(|s| s.name_entry.space_changed());
-            with_state(|s| s.friend_invite.space_changed());
         });
     });
     let center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
@@ -483,15 +523,16 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
     menu_motion::install();
     menu_group::install();
     let controller = Controller::new(mtm);
-    // A lab instance leaves the menu bar to the user's own Heimdall.
+    // A lab instance leaves the menu bar to Toby's own Heimdall.
     let lab = options.lab;
     let status_item = (!lab).then(|| NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength));
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
-    // A lab instance too: its quit event drains like the user's (`should_terminate`). The state keeps the controller.
+    // A lab instance too: its quit event drains like Toby's (`should_terminate`). The state keeps the controller.
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     if let Some(item) = &status_item {
+        if let Some(button) = item.button(mtm) { submenus_left::bind_status(&menu, &button); }
         item.setMenu(Some(&menu));
     }
 
@@ -507,7 +548,10 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
         let bundle = app.and_then(|a| a.bundleIdentifier()).map(|b| b.to_string());
         DispatchQueue::main().exec_async(move || with_state(move |s| {
             if !s.options.fake_permissions { s.poll_permissions(); }
-            if s.options.render_dir.is_none() { if let Some(w) = s.setup.as_mut() { w.app_activated(bundle, own); } }
+            if s.options.render_dir.is_none() {
+                if let Some(w) = s.setup.as_mut() { w.app_activated(bundle, own); }
+                s.drain_deferred_for_focus();
+            }
         }));
     });
     let observer = unsafe { center.addObserverForName_object_queue_usingBlock(
@@ -526,9 +570,10 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
         state.set_permission(Permission::SystemAudio, permissions::system_audio());
     }
     state.name_entry.hidden = state.options.render_dir.is_some();
-    state.friend_invite.hidden = state.options.render_dir.is_some();
     state.update_status_button();
     state.rebuild_menu();
+    // The Memory row's first reading, off the main thread: the first open finds it (`read_memory`).
+    state.read_memory();
     STATE.with(|cell| *cell.borrow_mut() = Some(state));
     // The island (one object: lines, the turn, the voice, questions, notes, the reader, drawing mode's keys and
     // light, pointing, health) exists from launch, its windows ordered out, so the screen capture filters can
@@ -536,7 +581,7 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
     // menu here first.
     island::install(mtm);
     // The drop target at the notch: ordered out until a drag starts anywhere (not in renders; a lab instance leaves
-    // drags to the user's own Heimdall).
+    // drags to Toby's own Heimdall).
     drop_target::install(mtm, render_dir.is_none() && !lab);
     if lab {
         lab::shareable();
@@ -561,7 +606,7 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
         let sent = on_action_for_drawing.clone();
         gaze_calibration::install(std::rc::Rc::new(move || sent(UiAction::StopGazeCalibration)), mtm);
     }
-    // ⌃⌘. ⌃⌘/ ⌃⌘M ⌃⌘,, the user's own Heimdall's: never in offscreen renders or a lab instance.
+    // ⌃⌘. ⌃⌘/ ⌃⌘M ⌃⌘,, Toby's own Heimdall's: never in offscreen renders or a lab instance.
     if render_dir.is_none() && !lab {
         shortcuts::install(mtm);
     }
@@ -595,6 +640,9 @@ impl State {
             menu,
             menu_open: false,
             menu_stale: false,
+            built_shape: None,
+            open_prepared: false,
+            menu_filtered: false,
             background_menu: None,
             microphone_buttons: Vec::new(),
             microphones: Microphones::default(),
@@ -611,18 +659,26 @@ impl State {
             decider: Default::default(),
             decider_pending: None,
             decider_rows: Default::default(),
+            engine_packages: Default::default(),
+            engine_packages_item: None,
+            engine_choice_tokens: Default::default(),
+            engine_choice_gen: 0,
+            next_engine_choice_tag: 0,
             sections: Default::default(),
             status_line: None,
             session_item: None,
+            caffeinated_row: None,
             login_row: None,
             wake_sound_row: None,
             background_task_rows: Vec::new(),
             background_paused: None,
             relay: crate::model::RelayIndicator::Off,
+            live_relay: None,
             relay_row: None,
             pending_choice: None,
             relay_models: Vec::new(),
             t3_instances: Vec::new(),
+            relay_instances: None,
             background_routes: Vec::new(),
             relay_model_rows: Vec::new(),
             relay_accounts: Vec::new(),
@@ -633,6 +689,7 @@ impl State {
             islands_display_item: None,
             islands_display_names: vec![],
             islands_display_shown: None,
+            displays_read: None,
             switches_told: None,
             listen_known: false,
             shortcut_items: Vec::new(),
@@ -648,8 +705,6 @@ impl State {
             reset_gaze_item: None,
             camera_caption_item: None,
             computer_control_row: None, // night1111 computer control
-            loki_row: None,
-            loki_model_rows: Vec::new(),
             allowed_menu: None, allowed_account_rows: Vec::new(), all_background_row: None, // night1130 accounts-routing
             speed_row: None,
             voice_sample_note: None,
@@ -689,6 +744,8 @@ impl State {
             setup: None,
             setup_home: HomeState::default(),
             setup_t3: T3Setup::default(),
+            setup_choices: vec![],
+            resume_t3: false,
             setup_vella: VellaSetup::default(),
             setup_downloads: ModelDownloads::default(),
             setup_arsenal: ArsenalSetup::default(),
@@ -700,11 +757,11 @@ impl State {
             speakers: None,
             bug_notes: Vec::new(),
             memory_demo: None,
+            memory_report: None,
+            memory_item: None,
+            memory_reading: false,
             bug_window: None,
             name_entry: speaker::NameEntry::default(),
-            friends: Vec::new(),
-            friend_menu_ids: Vec::new(),
-            friend_invite: friend_invite::InvitePanel::default(),
             setup_timer: None,
             _activation_observer,
         }
@@ -729,6 +786,47 @@ impl State {
         }}
     }
 
+    /// Replays updater alerts and background Setup update prompts that waited while a game was frontmost.
+    fn drain_deferred_for_focus(&mut self) {
+        if !self.live() {
+            return;
+        }
+        let pending = PENDING_ALERTS.with(|q| !q.borrow().is_empty());
+        let engine = PENDING_ENGINE_APPROVALS.with(|q| !q.borrow().is_empty());
+        if !pending && !engine && !PENDING_SETUP_UPDATE.get() { return; }
+        let allow = island::field::frontmost_allows_focus();
+        if should_show_update_alert(allow, OPEN_ENGINE_APPROVAL.with(|a| a.borrow().is_some()), engine) {
+            unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.0, &self.controller, sel!(showEngineApproval:), None, false,
+                );
+            }
+        }
+        if should_open_setup_update(allow) && PENDING_SETUP_UPDATE.with(|p| p.get()) {
+            self.show_setup_update();
+        }
+        let open = OPEN_ALERT.with(|a| a.borrow().is_some());
+        if should_show_update_alert(allow, open, pending) {
+            unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.0, &self.controller, sel!(showUpdateAlert:), None, false,
+                );
+            }
+        }
+    }
+
+    fn show_setup_update(&mut self) {
+        if self.live() && !should_open_setup_update(island::field::frontmost_allows_focus()) {
+            PENDING_SETUP_UPDATE.with(|p| p.set(true));
+            return;
+        }
+        PENDING_SETUP_UPDATE.with(|p| p.set(false));
+        self.show_setup_at(Some(SetupStep::T3));
+        if let Some(w) = self.setup.as_mut() { w.set_update_only(true); }
+        self.sync_setup();
+        self.report_setup_step();
+    }
+
     /// An updater notice as a native alert, shown non-modally from a run-loop timer (`showUpdateAlert:`), so the menu
     /// and Quit keep working while it is up (VM finding P-01, 28 Oct). An offer's Update installs.
     fn update_alert(&self, alert: UpdateAlert) {
@@ -741,11 +839,52 @@ impl State {
         }
     }
 
+    /// Local explicit code-trust approval for an unapproved custom engine executable (non-modal, so Quit never blocks).
+    fn engine_approval_alert(&self, prompt: engine_packages::ApprovalPrompt) {
+        if !self.live() { return; }
+        // One alert per exact content: a second click on the same row while its alert waits or shows adds nothing.
+        let same = |p: &engine_packages::ApprovalPrompt| p.capability == prompt.capability && p.option_id == prompt.option_id && p.pin == prompt.pin;
+        if OPEN_ENGINE_APPROVAL.with(|a| a.borrow().as_ref().is_some_and(|(_, p)| same(p))) { return; }
+        let queued = PENDING_ENGINE_APPROVALS.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.iter().any(same) { return false; }
+            q.push_back(prompt.clone());
+            true
+        });
+        if !queued { return; }
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.0, &self.controller, sel!(showEngineApproval:), None, false,
+            );
+        }
+    }
+
+    /// Engine Packages ▸ a capability's choice row clicked: resolves monotonic token against current generation
+    /// so stale indices after a rescan are ignored; unapproved custom executables ask for explicit local approval first.
+    pub(crate) fn choose_engine_option(&mut self, tag: isize) {
+        match engine_packages::resolve_token_click(
+            &self.engine_packages,
+            &self.engine_choice_tokens,
+            self.engine_choice_gen,
+            tag,
+        ) {
+            engine_packages::ChoiceClick::Ignore => {}
+            engine_packages::ChoiceClick::Switch(action) => self.emit(action),
+            engine_packages::ChoiceClick::Approve(prompt) => self.engine_approval_alert(prompt),
+        }
+    }
+
     fn apply(&mut self, update: UiUpdate) {
         // Setup shows the providers' sign-in, the engine, the identity and the voice: it follows them after each.
-        let setup_follows = matches!(update, UiUpdate::ApiProviders(_) | UiUpdate::Engine { .. } | UiUpdate::Settings(_) | UiUpdate::Identity(_) | UiUpdate::SpeechVoice(_) | UiUpdate::RuntimeSettings(_));
+        let setup_follows = matches!(update, UiUpdate::EnginePackages(_) | UiUpdate::ApiProviders(_) | UiUpdate::Engine { .. } | UiUpdate::Settings(_) | UiUpdate::Identity(_) | UiUpdate::SpeechVoice(_) | UiUpdate::RuntimeSettings(_));
+        let reshapes = reshapes_closed_menu(&update);
         self.apply_update(update);
         if setup_follows { self.sync_setup(); }
+        // Opens that find the menu clean only sync it: what changes its rows without `refresh_menu` marks it.
+        if reshapes && !self.menu_open && !menu_on_screen(self.mtm) {
+            self.menu_stale = true;
+            if self.live() { prebuild_after_close(); }
+        }
     }
 
     /// Setup's copies of what the menu knows: each provider tile's state, the identity, the voice.
@@ -755,6 +894,7 @@ impl State {
         w.set_providers(ProviderChoice::ALL.iter().map(|c| (*c, setup::provider_status(*c, &api, &self.engine))).collect());
         let identity = crate::identity::current();
         if w.identity != identity { w.set_identity(&identity); }
+        w.set_voice_packages(&self.engine_packages);
         if w.voice != self.speech_voice { w.set_voice(&self.speech_voice); }
         w.set_setup_requested(self.runtime_settings.setup_requested);
     }
@@ -775,7 +915,9 @@ impl State {
                 let rows = held(&self.engine) != held(&engine);
                 self.engine = engine;
                 if !self.menu_open && !menu_on_screen(self.mtm) {
-                    self.menu_stale = true;
+                    // Shut: only a change that lays rows again (the picker moved, This Mac's rows, the Engine section's
+                    // shape) waits for a rebuild; state, progress and cache figures follow in the open's sync.
+                    if engine_relays(moved, rows, self.engine_rows.shape.as_ref(), &self.engine, &self.api_expanded) { self.menu_stale = true; }
                     return;
                 }
                 engine_section::relay(self);
@@ -796,6 +938,11 @@ impl State {
             UiUpdate::AskSet { id, answer } => island::apply(Event::AskSet { id, answer }),
             UiUpdate::AgentSent => island::apply(Event::Sent),
             // The notch's emergency token and the menu's Background Tasks pause (docs/claude-relay.md).
+            UiUpdate::LiveRelay(live) => {
+                if self.live_relay == live { return; }
+                self.live_relay = live;
+                self.refresh_menu();
+            }
             UiUpdate::AgentRelay(relay) => {
                 if self.relay == relay { return; }
                 let was = self.relay.emergency();
@@ -807,6 +954,11 @@ impl State {
                 if self.relay_models == models { return; }
                 self.relay_models = models;
                 self.rebuild_agent_models();
+            }
+            UiUpdate::RelayInstances(instances) => {
+                if self.relay_instances.as_ref() == Some(&instances) { return; }
+                self.relay_instances = Some(instances);
+                self.refresh_menu();
             }
             UiUpdate::T3Instances(instances) => {
                 if self.t3_instances == instances { return; }
@@ -831,6 +983,7 @@ impl State {
             UiUpdate::HeimdallSpeechCut => island::apply(Event::SpeechCut),
             UiUpdate::SpokenText(text) => island::apply(Event::SpokenText(text)),
             UiUpdate::SpokenByPersona(on) => island::apply(Event::SpokenByPersona(on)),
+            UiUpdate::PublishedReply(text,id) => island::apply(Event::PublishedReply(text,id)),
             UiUpdate::LastReply(text) => island::apply(Event::LastReply(text)),
             UiUpdate::WithdrawReply(text) => island::apply(Event::WithdrawReply(text)),
             UiUpdate::Chat(history) => island::apply(Event::Chat(history)),
@@ -921,35 +1074,36 @@ impl State {
                 let (mtm, target) = (self.mtm, self.target());
                 self.name_entry.show(code, &quote, &target, mtm);
             }
-            // The Friends submenu reads this list when the menu opens; nothing to redraw while it is shut.
-            UiUpdate::Friends(rows) => {
-                self.friends = rows;
-                // An open menu shows the change (a Revoke keeps the menu open): Friends ▸ refilled in place.
-                if self.menu_open || menu_on_screen(self.mtm) {
-                    let item = self.menu.itemArray().iter().find(|i| i.title().to_string() == "Friends" && i.hasSubmenu());
-                    if let Some(item) = item {
-                        let target = self.target();
-                        let (fresh, ids) = menu::friends_menu(&self.friends, Some(&*target), self.mtm);
-                        menu::refill(&item, &fresh);
-                        self.friend_menu_ids = ids;
+            UiUpdate::EnginePackages(packages) => {
+                if self.engine_packages == packages { return; }
+                let presence_changed = self.engine_packages.capabilities.is_empty() != packages.capabilities.is_empty();
+                self.engine_packages = packages;
+                // An open approval alert whose package changed, vanished or began switching closes: Allow could no
+                // longer approve what it names.
+                let stale = OPEN_ENGINE_APPROVAL.with(|a| a.borrow().as_ref().is_some_and(|(_, p)| !engine_packages::approval_is_live(&self.engine_packages, p)));
+                if stale {
+                    if let Some((panel, _)) = OPEN_ENGINE_APPROVAL.with(|a| a.borrow_mut().take()) {
+                        panel.window().orderOut(None);
+                        let keep = MainOnly(panel);
+                        DispatchQueue::main().exec_async(move || drop(keep));
+                    }
+                    if PENDING_ENGINE_APPROVALS.with(|q| !q.borrow().is_empty()) {
+                        unsafe {
+                            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                                0.0, &self.controller, sel!(showEngineApproval:), None, false,
+                            );
+                        }
                     }
                 }
-            }
-            UiUpdate::FriendName(suggested) => {
-                let (mtm, target) = (self.mtm, self.target());
-                self.name_entry.show_friend(&suggested, &target, mtm);
-            }
-            UiUpdate::FriendReply { card_id, question } => {
-                let (mtm, target) = (self.mtm, self.target());
-                self.name_entry.show_reply(&card_id, &question, &target, mtm);
-            }
-            UiUpdate::FriendInvite(Some(invite)) => {
-                let (mtm, target) = (self.mtm, self.target());
-                if !self.friend_invite.show(&invite.label, &invite.png, &target, mtm) {
-                    eprintln!("friends: the invite's QR code could not be drawn");
+                if presence_changed {
+                    self.menu_stale = true;
+                    if self.menu_open || menu_on_screen(self.mtm) {
+                        self.rebuild_menu();
+                    }
+                } else if self.engine_packages_item.is_some() {
+                    engine_packages::sync(self);
                 }
             }
-            UiUpdate::FriendInvite(None) => self.friend_invite.close(),
             UiUpdate::Speakers(list) => {
                 // A call sends the same list on every diarization frame: rebuild only a change on screen (opening rebuilds).
                 let visible = self.speakers.as_ref().is_some_and(|w| w.window.isVisible());
@@ -984,12 +1138,8 @@ impl State {
                 #[cfg(not(feature = "public"))]
                 if !self.settings_value.show_gaze { gaze_marker::apply(false, None, self.mtm); }
                 for section in opened { self.show_section_rows(section); }
-                // ---- menu-jump ---- Loki's row is in the Agent section: its sync shows it even folded, and only the
-                // refresh's `apply_sections` folds it again, so both go in one batch on an open menu.
                 let open = self.menu_open || menu_on_screen(self.mtm);
                 self.batched(|s| {
-                    #[cfg(all(feature = "t3native", not(feature = "public")))]
-                    loki_menu::sync(s);
                     accounts_menu::sync(s); // night1130 accounts-routing
                     if open { menu::apply_sections(s); }
                 });
@@ -1002,8 +1152,14 @@ impl State {
                 // Model is rebuilt whole (Disconnect keeps the menu open); any other change syncs its rows.
                 let connected = |a: &crate::ApiProviders| a.providers.iter().map(|p| (p.id.clone(), p.auth == ProviderAuth::Missing)).collect::<Vec<_>>();
                 let moved = connected(&self.api) != connected(&api);
+                // A provider's Add Model list or status changed ("Loading models…" filled): an open menu refills those
+                // submenus in place; a shut one is built again as it opens (`menu::ListShape` holds them).
+                let lists = menu::provider_shape(&self.api) != menu::provider_shape(&api);
                 self.api = api;
-                if moved { self.rebuild_whole_agent_models(); } else { self.refresh_menu(); }
+                if moved { self.rebuild_whole_agent_models(); } else {
+                    if lists && (self.menu_open || menu_on_screen(self.mtm)) { menu::relay_provider_menus(self); }
+                    self.refresh_menu();
+                }
             }
             UiUpdate::ProviderLogin { provider, code, url } => {
                 let Some(panel) = self.key_panel.as_mut().filter(|p| p.provider == provider && p.mode == provider_key::Mode::SignIn) else { return };
@@ -1088,12 +1244,7 @@ impl State {
             UiUpdate::ShowSetup => self.show_setup(),
             UiUpdate::ShowSetupAt(step) => self.show_setup_at(Some(step)),
             // ---- public-t3 ---- an alpha.2 update: Connect T3 Code alone.
-            UiUpdate::ShowSetupUpdate => {
-                self.show_setup_at(Some(SetupStep::T3));
-                if let Some(w) = self.setup.as_mut() { w.set_update_only(true); }
-                self.sync_setup();
-                self.report_setup_step();
-            }
+            UiUpdate::ShowSetupUpdate => self.show_setup_update(),
             // The phrase was heard: Setup closes as Start would (its first message is the app's).
             UiUpdate::SetupHeard => {
                 if let Some(advance) = self.setup.as_mut().filter(|w| w.is_visible()).map(|w| w.finish()) {
@@ -1106,12 +1257,19 @@ impl State {
             }
             UiUpdate::T3Setup(t3) => {
                 if let Some(w) = self.setup.as_mut() { w.set_t3(&t3); }
-                // Claude Code chosen: T3 Code, once installed, is connected (that tile's click was the consent).
+                // Install & Connect T3 Code (or Claude Code tile): once T3 Code lands, connect automatically.
                 if self.claude_waits_for_t3 && t3.ready() {
                     self.claude_waits_for_t3 = false;
                     if !t3.connect_allowed { self.emit(UiAction::ConnectT3); }
                 }
                 self.setup_t3 = t3;
+                if self.resume_t3 && self.setup_t3.onboarding.rechecked && self.setup_t3.repaired() {
+                    self.resume_t3 = false;
+                    if let Some(w) = self.setup.as_mut().filter(|w| w.is_visible() && w.current() == setup::PageKind::Builtin(SetupStep::T3)) {
+                        let advance = w.advance();
+                        self.after_setup_advance(advance);
+                    }
+                }
             }
             UiUpdate::VellaSetup(vella) => {
                 if let Some(w) = self.setup.as_mut() { w.set_vella(&vella); }
@@ -1193,8 +1351,8 @@ impl State {
         self.refresh_menu();
     }
 
-    /// Listening and Seeing as the island's token holds them (24 Oct: the user sees Heimdall is deaf or blind); `moment`:
-    /// the one the user just turned, which shows its glyph turning. Nothing is told before the app's first Listen.
+    /// Listening and Seeing as the island's token holds them (24 Oct: Toby sees Heimdall is deaf or blind); `moment`:
+    /// the one Toby just turned, which shows its glyph turning. Nothing is told before the app's first Listen.
     fn sync_switches(&mut self, moment: Option<Switch>) {
         if self.switches_told.is_none() && moment.is_none() && !self.listen_known {
             return;
@@ -1263,10 +1421,25 @@ impl State {
         if let Some(window) = self.sections.values().find_map(|(h, _)| h.window()) { menu_group::repaint_soon(&window); }
     }
 
-    /// An opening section's rows all show; the next sync hides again the ones its own state hides.
+    /// An opening section's rows all show; reset stretched custom row widths before unhiding so AppKit never
+    /// feeds previous menu padding back into its width calculation.
     fn show_section_rows(&self, section: MenuSection) {
         if let Some((_, items)) = self.sections.get(&section) {
-            for item in items { item.setHidden(false); }
+            for item in items {
+                if let Some(view) = item.view() {
+                    let intrinsic = view.intrinsicContentSize();
+                    let cur = view.frame().size;
+                    let target_w = if intrinsic.width > 0.0 {
+                        intrinsic.width.min(controls::TILE_ROW_WIDTH)
+                    } else {
+                        cur.width.min(controls::TILE_ROW_WIDTH)
+                    };
+                    if (cur.width - target_w).abs() > 0.5 {
+                        view.setFrameSize(objc2_foundation::NSSize::new(target_w, cur.height));
+                    }
+                }
+                item.setHidden(false);
+            }
         }
     }
 
@@ -1280,7 +1453,7 @@ impl State {
         let Some((row, items)) = self.add_provider_rows.get(&picker) else { return };
         let open = !row.is_on();
         row.set_on(open);
-        // Its group labels stay hidden, as the pickers' (the user's rules: no eyebrow labels).
+        // Its group labels stay hidden, as the pickers' (Toby's rules: no eyebrow labels).
         for item in items { item.setHidden(!open || item.isSectionHeader()); }
         self.add_provider_choice.insert(picker, open);
     }
@@ -1365,7 +1538,7 @@ impl State {
     }
     // ---- end hands ----
 
-    /// Camera ▸ Eye Tracking: the app starts or stops gaze on the running camera; off also takes
+    /// Camera ▸ Eye Tracking (Toby, 22 Nov 19:41): the app starts or stops gaze on the running camera; off also takes
     /// the marker down at once (no point comes while it is off).
     pub(crate) fn toggle_eye_tracking(&mut self) {
         self.settings_value.eye_tracking = !self.settings_value.eye_tracking;
@@ -1469,12 +1642,12 @@ impl State {
             // ---- t3native ---- Heimdall T3's agent is its relay thread in T3 Code (parity gap 13, 21 Nov).
             HealthControl::OpenAgent => match open_agent_emits(crate::RELAY_ONLY) { Some(a) => self.emit(a), None => self.show_agent() },
             HealthControl::OpenMenu => {
-                // The menu is rebuilt before it opens: a state change made while it was closed was not synced, and
-                // menuNeedsUpdate: cannot take the state while this call holds it.
-                self.rebuild_menu();
+                // A menu that needs a build gets it before it opens, in case menuNeedsUpdate: cannot take the state; a
+                // clean one is left for that open's sync (`open_work`), with no rebuild before its first frame.
+                if self.needs_rebuild() { self.rebuild_menu(); }
                 if let Some(button) = self.status_item.as_ref().and_then(|i| i.button(self.mtm)) {
                     // The status item's own click, after the state is released: the menu opens under the helmet, as when
-                    // the user clicks it.
+                    // Toby clicks it.
                     let button = MainOnly(button);
                     DispatchQueue::main().exec_async(move || {
                         let button = button;
@@ -1531,10 +1704,11 @@ impl State {
     }
 
     /// A quick-pick row of the Engine section: that precision loads (the engine turns on); the agent keeps its model.
-    /// The row the user clicked shows as the engine's at once, on its way; the app's update follows.
+    /// The row Toby clicked shows as the engine's at once, on its way; the app's update follows.
     pub(crate) fn load_pick(&mut self, index: usize) {
-        let Some(p) = self.engine_rows.picks.get(index) else { return };
-        let e = p.entry.clone();
+        // The row's precision as the engine reports it now, not as the row was laid: another pick loaded while the
+        // menu stayed open, or the memory ceiling moved (a row gone since does nothing).
+        let Some(e) = self.engine_rows.picks.get(index).and_then(|p| engine_section::current_pick(&self.engine, &p.entry)) else { return };
         if e.kind != engine_section::PickKind::OnDisk || !e.fits { return; }
         if e.loaded && self.engine.state.holds_model() { self.refresh_menu(); return; }
         self.emit(UiAction::LoadEngineModel { id: e.id.clone(), quant: e.quant.clone() });
@@ -1605,14 +1779,14 @@ impl State {
         menu::sync_tracking(self);
     }
 
-    /// Vella rebuilds the menu when it opens (`menuNeedsUpdate:`); a state change only syncs its rows in place. A rebuild costs 15–40 ms on the main thread (its controls size themselves through SwiftUI), the
-    /// in-place sync about 0.2 ms, and agent state changes arrive exactly when the island starts moving
-    /// (lab/postinstall, 19 Oct). While the menu is closed nothing is synced (night 1027): the next open rebuilds
-    /// it from the state anyway.
+    /// A state change syncs an open menu's rows in place. A rebuild costs 15–40 ms on the main thread in a render and
+    /// about 500 ms with Toby's 56 rows (bug note 2026-12-14T17-41-33), the in-place sync about 0.2 ms, and agent state
+    /// changes arrive exactly when the island starts moving (lab/postinstall, 19 Oct). While the menu is closed nothing
+    /// is done and nothing is marked (night 1027): every open syncs (`open_work`), and one whose device or update lists
+    /// changed is built again (`State::needs_rebuild`).
     fn refresh_menu(&mut self) {
         // A menu on screen counts as open even if `menuWillOpen:` could not take the state to say so.
         if !self.menu_open && !menu_on_screen(self.mtm) {
-            self.menu_stale = true;
             return;
         }
         // ---- menu-jump (bug note 2026-11-27T16-02-43) ----
@@ -1622,9 +1796,31 @@ impl State {
         self.batched(menu::sync_tracking);
     }
 
+    /// Memory ▸'s reading of Heimdall's process tree (`crate::memory::current` walks every helper's footprint, path
+    /// and children), taken off the main thread so an open never waits on it: the row fills in place when it lands
+    /// (`memory_arrived`). One reading at a time. Renders keep `memory_demo`; an instance without the status item
+    /// reads in place as the menu builds (`menu::build`).
+    pub(crate) fn read_memory(&mut self) {
+        if self.memory_demo.is_some() || self.memory_reading || !self.live() { return; }
+        self.memory_reading = true;
+        let spawned = std::thread::Builder::new().name("heimdall-menu-memory".into()).spawn(|| {
+            let report = crate::memory::current();
+            DispatchQueue::main().exec_async(move || with_state(move |s| s.memory_arrived(report)));
+        });
+        if spawned.is_err() { self.memory_reading = false; }
+    }
+
+    /// A reading landed: the Memory row (open or not) shows it; an unchanged reading touches nothing.
+    fn memory_arrived(&mut self, report: crate::memory::MemoryReport) {
+        self.memory_reading = false;
+        if !menu::memory_lands(self.memory_report.as_ref(), &report) { return; }
+        if let Some(item) = &self.memory_item { menu::sync_memory(item, &report, self.mtm); }
+        self.memory_report = Some(report);
+    }
+
     /// `f` with AppKit's per-item change messages held, so the menu lays out once for the net change (MENU_UNBATCHED:
     /// AppKit's per-row updates, for the before measurement).
-    fn batched(&mut self, f: impl FnOnce(&mut Self)) {
+    pub(crate) fn batched(&mut self, f: impl FnOnce(&mut Self)) {
         let batch = std::env::var_os("MENU_UNBATCHED").is_none();
         // Already held by a caller (a header press): nested, the outer re-enable lays out.
         #[allow(deprecated)]
@@ -1637,8 +1833,8 @@ impl State {
     }
     // ---- /menu-jump ----
 
-    /// Brings a window forward and activates Heimdall (the user opened it from the menu). Render mode only orders it in,
-    /// so rendering never takes focus from the app the user is using.
+    /// Brings a window forward and activates Heimdall (Toby opened it from the menu). Render mode only orders it in,
+    /// so rendering never takes focus from the app Toby is using.
     fn present(&self, window: &NSWindow) {
         if self.options.render_dir.is_some() {
             window.setAlphaValue(0.0);
@@ -1703,6 +1899,8 @@ impl State {
         let w = self.ensure_agent_window();
         w.set_session(&session);
         let window = w.window.clone();
+        // A timeline that missed updates while closed is caught up before its first frame (Debug Agent catch-up).
+        if let Some(w) = self.agent_window.as_mut() { w.reopen(&self.agent_view) }
         self.present(&window);
     }
 
@@ -1779,7 +1977,7 @@ impl State {
             self.watch_key_panel();
         }
         if p.custom_url {
-            // [providers] An OpenAI-compatible server or the user's own engine: its URL (the saved one to change) and key.
+            // [providers] An OpenAI-compatible server or Toby's own engine: its URL (the saved one to change) and key.
             let clipboard = self.clipboard();
             let panel = self.key_panel.as_mut().unwrap();
             panel.reset(clipboard.as_deref());
@@ -1790,7 +1988,7 @@ impl State {
         }
         if !p.sign_in {
             // A key-only provider (Anthropic): its API-keys page in the browser, and the paste field, filled from
-            // the clipboard only while this panel is open (now, and whenever the user comes back to it).
+            // the clipboard only while this panel is open (now, and whenever Toby comes back to it).
             let clipboard = self.clipboard();
             let panel = self.key_panel.as_mut().unwrap();
             panel.reset(clipboard.as_deref());
@@ -1874,6 +2072,7 @@ impl State {
         let Some(w) = self.setup.as_ref().filter(|w| w.is_visible()) else { return };
         let setup::PageKind::Builtin(step) = w.current() else { return };
         if self.setup_reported == Some(step) { return; }
+        self.resume_t3 = false;
         self.setup_reported = Some(step);
         self.emit(UiAction::SetupAt(step));
     }
@@ -1990,7 +2189,7 @@ define_class!(
     unsafe impl NSObjectProtocol for Controller {}
 
     /// The Setup window's delegate (only it): closed before the first Setup is finished, Heimdall asks to quit, since
-    /// a half-set-up Heimdall is no state to leave. Cancel keeps Setup open.
+    /// a half-set-up Heimdall is no state to leave (Toby, 5 Nov 02:36). Cancel keeps Setup open.
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> objc2::runtime::Bool {
@@ -2015,6 +2214,10 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
             let (reply, start) = should_terminate(TERMINATING.get(), QUIT_ASKED.get());
+            // A receipt: a quit that never reaches here and one waiting on the drain look alike from outside.
+            if !TERMINATING.get() {
+                eprintln!("quit event: {}", if start { "the menu's drained Quit starts" } else { "asked again while the Quit drains" });
+            }
             if start {
                 QUIT_ASKED.set(true);
                 with_state(|s| s.quit());
@@ -2029,33 +2232,53 @@ define_class!(
             let menu = MainOnly(menu.retain());
             with_state_retry_once(move |s| {
                 if std::ptr::eq(&*menu.0, &*s.menu) && !s.menu_open {
-                    s.rebuild_menu();
+                    // The open's work holds the main thread before the menu's first frame: a slow one is logged
+                    // (bug note 2026-12-14T17-41-33 had no timing to go on).
+                    let start = std::time::Instant::now();
+                    let work = open_work(s.needs_rebuild());
+                    match work {
+                        OpenWork::Rebuild => s.rebuild_menu(),
+                        // Nothing reshaped it since its last build: what changed while it was shut (values only) follows
+                        // in place, as an open menu's rows do.
+                        OpenWork::Sync => s.batched(menu::sync_tracking),
+                    }
+                    s.open_prepared = true;
+                    if let Some(line) = slow_open_line(start.elapsed(), s.menu.numberOfItems(), work) { eprintln!("{line}"); }
                 }
             });
         }
 
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
+            // While it is open, an Apple event (the install's quit) waiting behind its tracking closes it.
+            submenus_left::tracking(menu, true);
+            apple_events::menu_opened(menu, self);
             let menu = MainOnly(menu.retain());
             with_state_retry_once(move |s| {
                 // SAFETY: reads the menu's parent; Heimdall's menus are alive on the main thread.
                 let submenu = unsafe { menu.0.supermenu() }.is_some_and(|m| std::ptr::eq(&*m, &*s.menu));
                 if std::ptr::eq(&*menu.0, &*s.menu) {
                     s.menu_open = true;
-                    // menuNeedsUpdate: could not rebuild it (the state was busy): sync what changed while closed.
-                    if s.menu_stale {
-                        menu::sync_tracking(s);
-                        s.menu_stale = false;
-                    }
+                    // menuNeedsUpdate: could not take the state (it was busy): what changed while closed is synced in
+                    // place now, the rows kept; a mark stays, so the build after the close still runs.
+                    if !std::mem::take(&mut s.open_prepared) { s.batched(menu::sync_tracking); }
                     menu::log_lit_support(s);
                     // The spinners the close stopped (a rebuild started its own).
                     for p in engine_section::indicators(s).iter().chain(&decider_section::indicators(s)).filter(|p| p.isIndeterminate()) { unsafe { p.startAnimation(None) }; }
                     shortcuts::menu_opened();
                     s.emit(UiAction::RefreshApiCatalog);
+                    // Memory ▸ is read as the menu opens, off the main thread; the row fills in place.
+                    s.read_memory();
+                } else if background_picker::is_picker_menu(s, &menu.0) {
+                    // Opening any model picker submenu refreshes harness models even if the main menu stayed open.
+                    s.emit(UiAction::RefreshHarnessModels { provider: String::new() });
                 }
-                // Drawing Mode chosen in the menu draws over a still of it (and of the submenu it is in).
+                // Drawing Mode chosen in the menu draws over a still of it (and of the submenu it is in). Only the
+                // menu and Shortcuts ▸ hold Drawing Mode: another submenu (Name & Icon ▸) takes no display capture.
                 let main = std::ptr::eq(&*menu.0, &*s.menu);
-                if main || submenu {
+                // SAFETY: reads a live item's menu on the main thread.
+                let shortcuts = submenu && s.shortcut_items.first().and_then(|(_, i)| unsafe { i.menu() }).is_some_and(|m| std::ptr::eq(&*m, &*menu.0));
+                if main || shortcuts {
                     draw::still::menu_opened(main, s.mtm);
                 }
             });
@@ -2063,6 +2286,7 @@ define_class!(
 
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, menu: &NSMenu) {
+            submenus_left::tracking(menu, false);
             // Any top-level menu of Heimdall's closing ends a menu still's life, even when the state is busy.
             // SAFETY: reads the menu's parent on the main thread.
             if unsafe { menu.supermenu() }.is_none() {
@@ -2070,20 +2294,30 @@ define_class!(
             }
             // No row keeps the pointer's highlight past its menu (a press that closes it gets no exit).
             controls::menu_closed(menu);
+            apple_events::menu_closed(menu);
             let menu = MainOnly(menu.retain());
             with_state(move |s| {
+                if std::ptr::eq(&*menu.0, &*s.menu) || background_picker::is_picker_menu(s, &menu.0) {
+                    background_picker::dismiss(s);
+                }
                 if std::ptr::eq(&*menu.0, &*s.menu) {
                     s.menu_open = false;
-                    // An unconfirmed click switches nothing.
-                    if s.pending_choice.take().is_some() { s.menu_stale = true; }
-                    // Nor does a precision clicked in Decider without Confirm (Escape closes the menu too).
-                    if s.decider_pending.take().is_some() { s.menu_stale = true; }
-                    // An armed trash does not survive the menu.
+                    s.open_prepared = false;
+                    // What the open left in place does not outlive it: an unconfirmed click switches nothing (Toby,
+                    // 28 Oct 17:30), nor does a precision clicked in Decider without Confirm (Escape closes the menu
+                    // too); an armed trash and a search's filter go. Only these mark the menu for a build.
+                    let armed = s.api_expanded.iter().any(|(k, _)| k == menu::TRASH_ARMED);
+                    let leftovers = close_rebuilds(s.pending_choice.take().is_some(), s.decider_pending.take().is_some(), armed, std::mem::take(&mut s.menu_filtered));
+                    if leftovers { s.menu_stale = true; }
                     s.api_expanded.retain(|(k, _)| k != menu::TRASH_ARMED);
                     // Nothing animates in a closed menu: its spinners and bars stop until it opens again.
                     for p in engine_section::indicators(s).into_iter().chain(decider_section::indicators(s)) { unsafe { p.stopAnimation(None) }; }
                     shortcuts::menu_closed();
                     s.listen_pending = None;
+                    // A menu that needs a build (left behind above, or reshaped while it was open: a microphone that
+                    // arrived, a role that changed) gets it soon after the close, not as it next opens. A plain look
+                    // at the menu leaves it clean: no build, and a reopen at once only syncs.
+                    if s.needs_rebuild() { prebuild_after_close(); }
                 }
             });
         }
@@ -2205,6 +2439,7 @@ define_class!(
                 let key = (model_choice::RELAY_KEY.0.to_string(), model_choice::RELAY_KEY.1.to_string());
                 if open { s.api_expanded.insert(key); } else { s.api_expanded.remove(&key); }
                 for item in &s.relay_detail.1 { item.setHidden(!open); }
+                if open { s.emit(UiAction::RefreshHarnessModels { provider: "relay".into() }); }
             });
         }
 
@@ -2304,21 +2539,16 @@ define_class!(
             });
         }
 
-        /// Background Tasks ▸ Model ▸ a model: every background job's model from now on. A row that cannot run is
-        /// refused (it says why); the chosen one stays chosen.
         #[unsafe(method(chooseBackgroundModel:))]
         fn choose_background_model(&self, sender: &AnyObject) {
-            let index: isize = unsafe { objc2::msg_send![sender, tag] };
-            let enabled = sender.downcast_ref::<NSButton>().is_none_or(|b| b.isEnabled());
-            with_state(move |s| {
-                let Some((_, provider, id)) = s.background_rows.models.get(index as usize).cloned() else { return };
-                let key = (provider.clone(), id.clone());
-                if enabled && !menu::background_row_on(&s.settings_value.background_model, &provider, &id) {
-                    s.settings_value.background_model = key;
-                    s.emit(UiAction::SetBackgroundModel { provider, id });
-                }
-                s.refresh_menu();
-            });
+            let sender = MainOnly(sender.retain());
+            with_state(move |s| background_picker::stage(s, &sender.0));
+        }
+
+        #[unsafe(method(resolvePicker:))]
+        fn resolve_picker(&self, sender: &NSButton) {
+            let sender = sender.retain();
+            with_state(move |s| background_picker::resolve(s, &sender));
         }
 
         /// Background Tasks ▸ Model ▸ a provider's disclosure (or a press on its row): its models show or hide in place.
@@ -2336,22 +2566,6 @@ define_class!(
             with_state(move |s| background_picker::level_picked(s, &sender));
         }
 
-        /// Background Tasks ▸ a task's own Model ▸ a model, or Use Default Model (`UiAction::SetTaskModel`).
-        #[unsafe(method(chooseTaskModel:))]
-        fn choose_task_model(&self, sender: &NSButton) {
-            let sender = sender.retain();
-            with_state(move |s| background_picker::task_chosen(s, &sender));
-        }
-
-        /// ---- pub1204 picker ---- Agent and Model ▸ a model, or Automatic: the relay's account and model, at once
-        /// (`UiAction::SelectRelayRoute`, `SelectRelayAccount(None)`).
-        #[unsafe(method(chooseAgentModel:))]
-        fn choose_agent_model(&self, sender: &AnyObject) {
-            // The radio (pointer) or its item (Return on the highlighted row): both carry the row's tag.
-            let index: isize = unsafe { objc2::msg_send![sender, tag] };
-            with_state(move |s| background_picker::agent_chosen(s, index));
-        }
-
         /// Inference Engine ▸ Thinking for the local model.
         #[unsafe(method(engineThinking:))]
         fn engine_thinking(&self, sender: &objc2_app_kit::NSSegmentedControl) {
@@ -2364,7 +2578,7 @@ define_class!(
             });
         }
 
-        /// [providers] Add Model's search field: the provider's list filters as the user types.
+        /// [providers] Add Model's search field: the provider's list filters as Toby types.
         #[unsafe(method(apiModelSearch:))]
         fn api_model_search(&self, sender: &objc2_app_kit::NSSearchField) {
             let index = sender.tag() as usize;
@@ -2372,6 +2586,7 @@ define_class!(
             with_state(move |s| {
                 let Some(provider) = s.api.providers.get(index).map(|p| p.id.clone()) else { return };
                 menu::filter_picker(&s.api_rows, &provider, &query);
+                s.menu_filtered = true;
             });
         }
 
@@ -2416,7 +2631,8 @@ define_class!(
             let height = button.bounds().size.height;
             menu.popUpMenuPositioningItem_atLocation_inView(None, objc2_foundation::NSPoint::new(0.0, height + 4.0), Some(&button));
             // The pop-up closed: an unconfirmed click in it switches nothing and does not come back in the menu.
-            with_state(|s| { s.menu_open = false; if s.pending_choice.take().is_some() { s.menu_stale = true; } });
+            // Its build took over the model rows the status menu syncs: the status menu is built again.
+            with_state(|s| { s.menu_open = false; s.pending_choice = None; s.menu_stale = true; });
         }
 
         /// Connect <provider>… / Sign In Again…: the browser sign-in starts and the panel shows its code.
@@ -2455,7 +2671,7 @@ define_class!(
         #[unsafe(method(claudeViaT3:))]
         fn claude_via_t3(&self, _sender: &objc2_app_kit::NSMenuItem) {
             // The Claude relay added as a provider (Settings::relay_added, docs/claude-relay.md): its row joins Agent ▸
-            // Model's Cloud list and it leaves Add Provider; the agent keeps its model until the user picks the relay there.
+            // Model's Cloud list and it leaves Add Provider; the agent keeps its model until Toby picks the relay there.
             with_state(|s| {
                 s.settings_value.relay_added = true;
                 s.emit(UiAction::ClaudeViaT3);
@@ -2521,7 +2737,7 @@ define_class!(
                 let Some(panel) = &s.key_panel else { return };
                 let key = panel.key();
                 let provider = panel.provider.clone();
-                // [providers] A provider on the user's own URL connects with the URL and (unless keyless) the key.
+                // [providers] A provider on Toby's own URL connects with the URL and (unless keyless) the key.
                 if let Some(key_required) = panel.custom {
                     let url = panel.url();
                     if url.trim().is_empty() { panel.set_status(Some(("Enter the server's URL", true))); return; }
@@ -2564,7 +2780,7 @@ define_class!(
                 let Some((_, false, id)) = s.microphone_buttons.get(index).cloned() else { return };
                 let Some(device) = s.microphones.devices.iter().find(|m| m.id == id).cloned() else { return };
                 if !device.connected { s.refresh_menu(); return; }
-                let primary = (!device.built_in).then(|| id.clone());
+                let primary = (cfg!(feature = "public") || !device.built_in).then(|| id.clone());
                 if s.microphones.primary != primary || s.microphones.in_use.as_deref() != Some(id.as_str()) {
                     s.microphones.primary = primary;
                     s.microphones.in_use = Some(id.clone());
@@ -2605,23 +2821,6 @@ define_class!(
             with_state(|s| { if !s.runtime_settings.pending_reload.is_empty() { s.emit(UiAction::Reload); } });
         }
 
-        /// Agent ▸ Talk to Loki / Back to Heimdall (`loki_menu`).
-        #[unsafe(method(toggleLoki:))]
-        fn toggle_loki(&self, _sender: &AnyObject) {
-            with_state(|s| { s.menu.cancelTracking(); s.emit(UiAction::ToggleLoki) });
-        }
-
-        /// Agent ▸ Loki ▸ a model (`loki_menu`): Loki's next turn runs there.
-        #[unsafe(method(chooseLokiModel:))]
-        fn choose_loki_model(&self, sender: &NSButton) {
-            let index = sender.tag() as usize;
-            with_state_after_event(move |s| {
-                let Some((_, id)) = s.loki_model_rows.get(index).cloned() else { return };
-                for (n, (button, _)) in s.loki_model_rows.iter().enumerate() { button.setState(if n == index { 1 } else { 0 }); }
-                s.emit(UiAction::SelectLokiModel(id));
-            });
-        }
-
         #[unsafe(method(openAgent:))]
         fn open_agent(&self, _sender: &AnyObject) {
             // ---- t3native ---- Heimdall T3's Debug Agent is the relay's T3 thread (`UiAction::OpenRelayThread`).
@@ -2659,6 +2858,16 @@ define_class!(
         #[unsafe(method(openSpeakers:))]
         fn open_speakers(&self, _sender: &AnyObject) {
             with_state(|s| s.show_speakers());
+        }
+
+        #[unsafe(method(toggleCaffeinated:))]
+        fn toggle_caffeinated(&self, _sender: &AnyObject) {
+            check_row_clicked(menu::CAFFEINATED_ROW);
+        }
+
+        #[unsafe(method(checkSparkle:))]
+        fn check_sparkle(&self, sender: &objc2_app_kit::NSMenuItem) {
+            session::check(sender);
         }
 
         /// Launch at Login's item action (`performActionForItemAtIndex`); a click goes through `check_row_clicked`.
@@ -2788,7 +2997,11 @@ define_class!(
         #[unsafe(method(showUpdateAlert:))]
         fn show_update_alert(&self, _timer: &NSTimer) {
             let mtm = self.mtm();
-            if OPEN_ALERT.with(|a| a.borrow().is_some()) { return }
+            let open = OPEN_ALERT.with(|a| a.borrow().is_some());
+            let pending = PENDING_ALERTS.with(|q| !q.borrow().is_empty());
+            if !should_show_update_alert(island::field::frontmost_allows_focus(), open, pending) {
+                return;
+            }
             let Some(alert) = PENDING_ALERTS.with(|q| q.borrow_mut().pop_front()) else { return };
             let panel = objc2_app_kit::NSAlert::new(mtm);
             panel.setMessageText(&util::ns(&alert.title));
@@ -2837,6 +3050,102 @@ define_class!(
             }
         }
 
+        /// Engine Packages ▸ a capability option clicked.
+        #[unsafe(method(chooseEngineOption:))]
+        fn choose_engine_option(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            with_state_after_event(move |s| s.choose_engine_option(tag));
+        }
+
+        /// Engine Packages ▸ Refresh Engines (manifest rescan without restart or code execution).
+        #[unsafe(method(refreshEnginePackages:))]
+        fn refresh_engine_packages(&self, _sender: &NSMenuItem) {
+            with_state_after_event(|s| s.emit(UiAction::RefreshEngines));
+        }
+
+        /// Engine Packages ▸ Open Engines Folder.
+        #[unsafe(method(openEnginesFolder:))]
+        fn open_engines_folder(&self, _sender: &NSMenuItem) {
+            with_state(|s| s.emit(UiAction::OpenEnginesFolder));
+        }
+
+        /// Engine Packages ▸ Author Docs ▸ Protocol or capability doc.
+        #[unsafe(method(openEngineDoc:))]
+        fn open_engine_doc(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            with_state(move |s| {
+                if let Some(action) = engine_packages::doc_action_for_tag(tag) {
+                    s.emit(action);
+                }
+            });
+        }
+
+        /// Non-modal local code-trust approval alert for an unapproved custom engine executable.
+        #[unsafe(method(showEngineApproval:))]
+        fn show_engine_approval(&self, _timer: &NSTimer) {
+            let mtm = self.mtm();
+            if !island::field::frontmost_allows_focus() || OPEN_ENGINE_APPROVAL.with(|a| a.borrow().is_some()) { return }
+            // A prompt queued before a rescan that changed, removed or began switching its package is dropped unshown:
+            // an alert only ever names the content the catalog holds now.
+            let Some(prompt) = PENDING_ENGINE_APPROVALS.with(|q| {
+                let mut q = q.borrow_mut();
+                while let Some(p) = q.pop_front() {
+                    // Borrowed state (an AppKit re-entry): show it; Allow checks the live catalog again before emitting.
+                    if with_state_now(|s| engine_packages::approval_is_live(&s.engine_packages, &p)).unwrap_or(true) { return Some(p) }
+                }
+                None
+            }) else { return };
+            let panel = objc2_app_kit::NSAlert::new(mtm);
+            panel.setMessageText(&util::ns(&prompt.title));
+            panel.setInformativeText(&util::ns(&prompt.message));
+            panel.addButtonWithTitle(&util::ns("Allow & Switch"));
+            panel.addButtonWithTitle(&util::ns("Cancel")).setKeyEquivalent(&util::ns("\u{1b}"));
+            panel.layout();
+            for (i, button) in panel.buttons().iter().enumerate() {
+                unsafe {
+                    button.setTarget(Some(self));
+                    button.setAction(Some(sel!(engineApprovalButton:)));
+                }
+                button.setTag(i as isize);
+            }
+            let window = panel.window();
+            window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+            window.center();
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            window.makeKeyAndOrderFront(None);
+            OPEN_ENGINE_APPROVAL.with(|a| *a.borrow_mut() = Some((panel, prompt)));
+        }
+
+        /// Handles Allow & Switch (tag 0) or Cancel (tag 1) on the local custom engine approval alert.
+        #[unsafe(method(engineApprovalButton:))]
+        fn engine_approval_button(&self, sender: &NSButton) {
+            let Some((panel, prompt)) = OPEN_ENGINE_APPROVAL.with(|a| a.borrow_mut().take()) else { return };
+            panel.window().orderOut(None);
+            let keep = MainOnly(panel);
+            DispatchQueue::main().exec_async(move || drop(keep));
+            if sender.tag() == 0 {
+                with_state(move |s| {
+                    if let Some(action) = engine_packages::confirm_approval(&s.engine_packages, &prompt) {
+                        s.emit(action);
+                    }
+                });
+            }
+            if PENDING_ENGINE_APPROVALS.with(|q| !q.borrow().is_empty()) {
+                unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.0, self, sel!(showEngineApproval:), None, false,
+                    );
+                }
+            }
+        }
+
+        /// An open menu's look at the Apple event port (`apple_events`).
+        #[unsafe(method(appleEventWatch:))]
+        fn apple_event_watch(&self, _timer: &NSTimer) {
+            apple_events::tick();
+        }
+
         #[unsafe(method(quitFallback:))]
         fn quit_fallback(&self, _timer: &NSTimer) {
             terminate(self.mtm());
@@ -2847,10 +3156,6 @@ define_class!(
         fn voice_name_confirm(&self, _sender: &AnyObject) {
             with_state(|s| match s.name_entry.answer() {
                 Some((speaker::Purpose::Voice(code), name)) => s.emit(UiAction::NameVoice { code, name }),
-                // The same prompt names a friend to invite (Friends ▸ Invite a friend…).
-                Some((speaker::Purpose::Friend, name)) => s.emit(UiAction::InviteFriendNamed { name }),
-                // The same prompt types the reply to a friend's ask (its Answer… on the card).
-                Some((speaker::Purpose::Reply(card_id), text)) => s.emit(UiAction::FriendReply { card_id, text }),
                 None => {}
             });
         }
@@ -2858,28 +3163,6 @@ define_class!(
         #[unsafe(method(voiceNameCancel:))]
         fn voice_name_cancel(&self, _sender: &AnyObject) {
             with_state(|s| s.name_entry.close());
-        }
-
-        // Friends (personal edition): Invite a friend…, a friend's Revoke (the row's index in the menu as built), and
-        // the invite panel's Done.
-        #[unsafe(method(inviteFriend:))]
-        fn invite_friend(&self, _sender: &AnyObject) {
-            with_state(|s| s.emit(UiAction::InviteFriend));
-        }
-
-        #[unsafe(method(revokeFriend:))]
-        fn revoke_friend(&self, sender: &AnyObject) {
-            let row = sender.downcast_ref::<NSMenuItem>().map(|item| item.tag()).unwrap_or(-1);
-            with_state(move |s| {
-                if let Some(id) = usize::try_from(row).ok().and_then(|i| s.friend_menu_ids.get(i)).cloned() {
-                    s.emit(UiAction::RevokeFriend { id });
-                }
-            });
-        }
-
-        #[unsafe(method(friendInviteDone:))]
-        fn friend_invite_done(&self, _sender: &AnyObject) {
-            with_state(|s| s.friend_invite.close());
         }
 
         // [chrome] The transcript's "Who is Speaker 2?" sheet.
@@ -2983,6 +3266,26 @@ define_class!(
             });
         }
 
+        /// Allow ▸ Microphone row button: requests Microphone-only when undetermined, opens Microphone Settings when denied.
+        #[unsafe(method(setupAllowMic:))]
+        fn setup_allow_mic(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                if s.options.fake_permissions {
+                    s.set_permission(Permission::Microphone, PermissionState::Granted);
+                    s.after_permissions_changed();
+                    return;
+                }
+                match permissions::microphone() {
+                    PermissionState::Denied => permissions::open_system_settings(Permission::Microphone),
+                    PermissionState::Granted => s.after_permissions_changed(),
+                    _ => {
+                        permissions::request_at_launch(true, false, false);
+                        s.after_permissions_changed();
+                    }
+                }
+            });
+        }
+
         // Setup window.
         #[unsafe(method(setupAllow:))]
         fn setup_allow(&self, _sender: &AnyObject) {
@@ -3027,12 +3330,69 @@ define_class!(
             });
         }
 
+        #[unsafe(method(setupVoicePreview:))]
+        fn setup_preview_voice(&self, _sender: &NSButton) {
+            with_state(|s| {
+                if let Some(w) = s.setup.as_ref() {
+                    w.preview_voice();
+                }
+                // Trigger live synthesis preview for the active Pokka/Phonon voice as well.
+                let v = &s.speech_voice;
+                if v.local.is_pokka() && !v.pokka_voice.is_empty() {
+                    let act = crate::speech_voice::SpeechVoiceAction::SetPokkaVoice {
+                        full: v.local == crate::speech_voice::LocalVoice::PokkaFull,
+                        id: v.pokka_voice.clone(),
+                    };
+                    s.emit(UiAction::SpeechVoice(act));
+                } else if !v.preset.is_empty() {
+                    s.emit(UiAction::SpeechVoice(crate::speech_voice::SpeechVoiceAction::SetPreset(v.preset.clone())));
+                }
+            });
+        }
+
+        #[unsafe(method(setupVoicePack:))]
+        fn setup_voice_pack(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            let index = sender.indexOfSelectedItem() as usize;
+            with_state(move |s| {
+                if let Some(w) = s.setup.as_mut() { w.browse_voice(index); }
+            });
+        }
+
+        #[unsafe(method(setupActivateVoice:))]
+        fn setup_activate_voice(&self, _sender: &NSButton) {
+            with_state(|s| {
+                let Some(w) = s.setup.as_mut() else { return };
+                let key = w.pack_key().to_owned();
+                w.voice_clicked();
+                if key == "legacy" {
+                    let preset = w.first_phonon();
+                    let Some(name) = preset else { return };
+                    speaking_menu::choose(s, crate::speech_voice::SpeechVoiceAction::SetPreset(name));
+                    if let Some(w) = s.setup.as_mut() { w.set_voice(&s.speech_voice); }
+                }
+                let Some(row) = s.engine_packages.capabilities.iter().find(|r| r.capability == "speech") else { return };
+                let Some(o) = row.options.iter().find(|o| o.id == key) else { return };
+                let token = engine_packages::ChoiceToken { generation: 1, capability: row.capability.clone(),
+                    option_id: o.id.clone(), expected_needs_approval: o.needs_approval, pin: o.pin.clone() };
+                let tokens = std::collections::HashMap::from([(0, token)]);
+                match engine_packages::resolve_token_click(&s.engine_packages, &tokens, 1, 0) {
+                    engine_packages::ChoiceClick::Switch(action) => s.emit(action),
+                    engine_packages::ChoiceClick::Approve(prompt) => s.engine_approval_alert(prompt),
+                    engine_packages::ChoiceClick::Ignore => {}
+                }
+            });
+        }
+
         /// Setup ▸ How should I sound? ▸ a voice: Phonon S with that preset, as Speaking's menu chooses it.
         #[unsafe(method(setupVoice:))]
         fn setup_voice(&self, sender: &NSButton) {
             let index = sender.tag() as usize;
             with_state(move |s| {
                 if let Some(w) = s.setup.as_mut() { w.voice_clicked(); }
+                if let Some(action) = s.setup.as_ref().and_then(|w| w.stock_action(index)) {
+                    s.emit(action);
+                    return;
+                }
                 let Some(action) = s.setup.as_ref().and_then(|w| w.voice_action(index)) else { return };
                 speaking_menu::choose(s, action);
                 let voice = s.speech_voice.clone();
@@ -3080,6 +3440,14 @@ define_class!(
             with_state(|s| { if let Some(w) = s.setup.as_mut() { w.back() } s.report_setup_step(); });
         }
 
+        #[unsafe(method(setupSkip:))]
+        fn setup_skip(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                let Some(advance) = s.setup.as_mut().map(|w| w.skip()) else { return };
+                s.after_setup_advance(advance);
+            });
+        }
+
         /// Home ▸ Choose…: a folder picker on the Setup window (folders only; New Folder allowed).
         #[unsafe(method(setupChooseHome:))]
         fn setup_choose_home(&self, _sender: &AnyObject) {
@@ -3111,22 +3479,16 @@ define_class!(
             with_state(|s| s.emit(UiAction::ConfirmHomeMove));
         }
 
-        /// Providers ▸ a row: shown as chosen, then what the Add Provider menu row of that name does: the engine on,
-        /// the custom kinds' choice (a menu under the row, then the connect panel), Claude Code subscription, or the panel.
+        /// Providers ▸ a tile clicked: selects the provider (shows its card + guidance without auto-downloading weights
+        /// for `This Mac`; Toby, 24 Dec 01:55). Clicking a card row's action button (`setupProviderAction:`) runs it.
         #[unsafe(method(setupProvider:))]
         fn setup_provider(&self, sender: &NSButton) {
             let Some(choice) = ProviderChoice::ALL.get(sender.tag() as usize).copied() else { return };
             let kinds = with_state_now(move |s| {
                 if let Some(w) = s.setup.as_mut() { w.choose_provider(choice); }
                 match choice.menu_action() {
-                    // This Mac: the engine, and its model downloaded and then the agent's when it is not here yet
-                    // (its progress is a Getting ready row).
-                    ProviderAction::Engine => {
-                        s.emit(UiAction::SetEngine(true));
-                        if let Some(m) = s.engine.models.first().filter(|m| !m.ready() && m.download.is_none()) {
-                            s.emit(UiAction::DownloadEngineModel { id: m.id.clone(), quant: m.quant.clone(), then_select: true });
-                        }
-                    }
+                    // Selecting "This Mac" shows the local-model recommendations & agent prompt first — never downloads weights unasked.
+                    ProviderAction::Engine => {}
                     // Claude Code: the relay, with T3 Code installed when missing and connected (the click is the consent).
                     ProviderAction::ClaudeViaT3 => {
                         s.emit(UiAction::ClaudeViaT3);
@@ -3147,15 +3509,51 @@ define_class!(
                 }
                 None
             }).flatten();
-            // The kinds pop up under the row, outside the state borrow (the menu's tracking blocks until it closes).
             if let Some(menu) = kinds {
                 let height = sender.bounds().size.height;
                 menu.popUpMenuPositioningItem_atLocation_inView(None, objc2_foundation::NSPoint::new(0.0, height + 4.0), Some(sender));
             }
         }
 
-        /// T3 Code's button: Connect (the only way Heimdall connects in the public edition), Install, or after a
-        /// failed install the download page.
+        /// Providers ▸ card row action button (e.g. "Use" for This Mac, "Sign In…", "Connect…"): explicit user confirmation.
+        #[unsafe(method(setupProviderAction:))]
+        fn setup_provider_action(&self, sender: &NSButton) {
+            let Some(choice) = ProviderChoice::ALL.get(sender.tag() as usize).copied() else { return };
+            let kinds = with_state_now(move |s| {
+                if let Some(w) = s.setup.as_mut() { w.choose_provider(choice); }
+                match choice.menu_action() {
+                    ProviderAction::Engine => {
+                        s.emit(UiAction::SetEngine(true));
+                        if let Some(m) = s.engine.models.first().filter(|m| !m.ready() && m.download.is_none()) {
+                            s.emit(UiAction::DownloadEngineModel { id: m.id.clone(), quant: m.quant.clone(), then_select: true });
+                        }
+                    }
+                    ProviderAction::ClaudeViaT3 => {
+                        s.emit(UiAction::ClaudeViaT3);
+                        if !s.setup_t3.ready() {
+                            s.claude_waits_for_t3 = true;
+                            if !matches!(s.setup_t3.install, T3Install::Working(_)) { s.emit(UiAction::InstallT3); }
+                        } else if !s.setup_t3.connect_allowed {
+                            s.emit(UiAction::ConnectT3);
+                        }
+                    }
+                    ProviderAction::Connect(id) => {
+                        if let Some(index) = s.api.providers.iter().position(|p| p.id == id) { s.show_sign_in_panel(index) }
+                    }
+                    ProviderAction::CustomKinds => {
+                        let target = s.target();
+                        return s.live().then(|| provider_rows::custom_kinds_menu(&s.api, false, Some(&target), s.mtm)).flatten();
+                    }
+                }
+                None
+            }).flatten();
+            if let Some(menu) = kinds {
+                let height = sender.bounds().size.height;
+                menu.popUpMenuPositioningItem_atLocation_inView(None, objc2_foundation::NSPoint::new(0.0, height + 4.0), Some(sender));
+            }
+        }
+
+        /// T3 Code's button: Connect, Install & Connect (carries connect intent through install completion), or Download Page.
         #[unsafe(method(setupT3:))]
         fn setup_t3(&self, _sender: &AnyObject) {
             with_state(|s| {
@@ -3165,6 +3563,7 @@ define_class!(
                 } else if matches!(t3.install, T3Install::Failed(_)) {
                     s.open_url(T3_DOWNLOAD_PAGE);
                 } else {
+                    s.claude_waits_for_t3 = true;
                     s.emit(UiAction::InstallT3);
                 }
             });
@@ -3172,6 +3571,61 @@ define_class!(
 
         /// ---- public-t3 ---- Connect T3 Code ▸ Open T3 Code (no agent account yet): T3 Code comes forward, where the
         /// user signs in to an agent (the same action as Debug Agent).
+        #[unsafe(method(setupT3Options:))]
+        fn setup_t3_options(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            let popup = with_state_now(|s| {
+                let o = &s.setup_t3.onboarding;
+                if tag == 3 {
+                    s.resume_t3 = true;
+                    s.emit(UiAction::SetupT3Retry);
+                    return None;
+                }
+                if tag == 4 {
+                    if let Some(link) = &o.link { s.open_url(link); return None }
+                }
+                let mut entries = vec![];
+                if tag == 2 {
+                    for (id, name) in [("codex","Install or sign in to Codex"), ("claude","Sign in to installed Claude Code"), ("antigravity","Open installed Antigravity CLI")] {
+                        if !o.routes.iter().any(|r| r.0.to_ascii_lowercase().starts_with(id)) {
+                            entries.push((name.to_owned(),UiAction::SetupT3Login(id.into())));
+                        }
+                    }
+                } else {
+                    for (a,m,label) in &o.routes {
+                        if tag == 4 {
+                            entries.push((format!("Ask {label}"),UiAction::SetupT3Help(a.clone(),m.clone())));
+                        } else {
+                            entries.push((label.clone(),UiAction::SetupT3Pick{account:a.clone(),model:m.clone(),background:tag==1}));
+                        }
+                    }
+                }
+                let menu = NSMenu::new(s.mtm);
+                s.setup_choices.clear();
+                for (title,action) in entries {
+                    let item = util::menu_item(&title, None, Some(sel!(setupT3Select:)), "", Some(&s.target()), s.mtm);
+                    item.setTag(s.setup_choices.len() as isize);
+                    s.setup_choices.push(action);
+                    menu.addItem(&item);
+                }
+                Some(menu)
+            }).flatten();
+            if let Some(menu) = popup {
+                menu.popUpMenuPositioningItem_atLocation_inView(None, objc2_foundation::NSPoint::new(0.0, sender.bounds().size.height + 4.0), Some(sender));
+            }
+        }
+
+        #[unsafe(method(setupT3Select:))]
+        fn setup_t3_select(&self, sender: &NSMenuItem) {
+            let tag=sender.tag() as usize;
+            with_state(move |s| {
+                if let Some(action)=s.setup_choices.get(tag).cloned() {
+                    if matches!(action,UiAction::SetupT3Help(..)) { s.resume_t3=true; }
+                    s.emit(action);
+                }
+            });
+        }
+
         #[unsafe(method(setupT3Account:))]
         fn setup_t3_account(&self, _sender: &AnyObject) {
             with_state(|s| s.emit(UiAction::OpenRelayThread));
@@ -3222,6 +3676,79 @@ define_class!(
         #[unsafe(method(setupLetAgent:))]
         fn setup_let_agent(&self, _sender: &AnyObject) {
             if let Some(mtm) = MainThreadMarker::new() { setup::show_agent_line(mtm) }
+        }
+
+        /// Welcome ▸ Agent Setup Prompt checkbox row toggled.
+        #[unsafe(method(setupPromptToggle:))]
+        fn setup_prompt_toggle(&self, sender: &NSButton) {
+            let index = sender.tag() as usize;
+            with_state(move |s| {
+                if let Some(w) = s.setup.as_mut() { w.toggle_prompt(index); }
+            });
+        }
+
+        /// Welcome ▸ Copy Agent Setup Prompt to clipboard.
+        #[unsafe(method(setupCopyPrompt:))]
+        fn setup_copy_prompt(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                if let Some(w) = s.setup.as_mut() { let _ = w.copy_prompt(); }
+            });
+        }
+
+        /// T3 ▸ Copy Local Prompt (always includes Muse Glimmer 1.5 + Splash regardless of Welcome checkboxes).
+        #[unsafe(method(setupCopyLocalPrompt:))]
+        fn setup_copy_local_prompt(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                if let Some(w) = s.setup.as_mut() { let _ = w.copy_local_prompt(); }
+            });
+        }
+
+        /// Voice ▸ Level-1 language pill clicked (filters Level-2 speakers to that language).
+        #[unsafe(method(setupVoiceLang:))]
+        fn setup_voice_lang(&self, sender: &NSButton) {
+            let index = sender.tag() as usize;
+            with_state(move |s| {
+                let action = s.setup.as_mut().and_then(|w| w.choose_voice_lang(index));
+                if let Some(act) = action {
+                    speaking_menu::choose(s, act);
+                    let voice = s.speech_voice.clone();
+                    if let Some(w) = s.setup.as_mut() { w.set_voice(&voice); }
+                }
+            });
+        }
+
+        /// Voice ▸ Pokka Mini (tag 0) or Pokka Full (tag 1) card clicked.
+        #[unsafe(method(setupPokkaPack:))]
+        fn setup_pokka_pack(&self, sender: &NSButton) {
+            let full = sender.tag() == 1;
+            with_state(move |s| {
+                let Some(action) = s.setup.as_mut().map(|w| w.choose_pokka_pack(full)) else { return };
+                speaking_menu::choose(s, action);
+                let voice = s.speech_voice.clone();
+                if let Some(w) = s.setup.as_mut() { w.set_voice(&voice); }
+            });
+        }
+
+        /// Voice ▸ Custom voice / Set up later: opens the custom TTS engine panel (or lets user configure later).
+        #[unsafe(method(setupCustomVoice:))]
+        fn setup_custom_voice(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                let target: Retained<AnyObject> = Retained::into_super(Retained::into_super(s.controller.clone()));
+                if s.key_panel.as_ref().is_none_or(|k| k.provider != crate::speech_voice::OWN_VOICE) {
+                    s.key_panel = Some(provider_key::KeyPanel::new(
+                        crate::speech_voice::OWN_VOICE,
+                        crate::speech_voice::OWN_VOICE_NAME,
+                        Some(false),
+                        &target,
+                        mtm,
+                    ));
+                }
+                if let Some(panel) = s.key_panel.as_mut() {
+                    panel.reset(None);
+                    panel.panel.makeKeyAndOrderFront(None);
+                }
+            });
         }
 
         /// Getting ready ▸ a row's fix: its action (Retry, Download, Check Again) or the step to go back to.
@@ -3286,9 +3813,17 @@ define_class!(
         }
 
         /// The menu's Home Folder…: Setup at its home step.
+        #[unsafe(method(openPhonePairing:))]
+        fn open_phone_pairing(&self, _sender: &AnyObject) { phone_pairing::request_phone_pairing(); }
+
         #[unsafe(method(openHomeFolder:))]
         fn open_home_folder(&self, _sender: &AnyObject) {
             with_state(|s| s.show_setup_at(Some(SetupStep::Home)));
+        }
+
+        #[unsafe(method(openSetup:))]
+        fn open_setup(&self, _sender: &AnyObject) {
+            with_state(|s| s.show_setup_at(Some(SetupStep::Welcome)));
         }
 
         #[unsafe(method(setupOpenSettings:))]
@@ -3370,6 +3905,81 @@ pub(crate) fn status_tooltip(name: &str, listen: &ListenState, alerting: bool) -
     format!("{name} · {what}")
 }
 
+/// What a status-menu open does before its first frame: build it again (something reshaped it while it was closed),
+/// or only sync its values in place (`menu::sync_tracking`, about 0.2 ms against a rebuild's 15–40 ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenWork { Rebuild, Sync }
+
+pub(crate) fn open_work(stale: bool) -> OpenWork {
+    if stale { OpenWork::Rebuild } else { OpenWork::Sync }
+}
+
+/// Updates that lay the menu's rows as it is built, with no in-place sync for a shut menu: a closed menu is marked for
+/// a rebuild. Personalisation lays its voice rows as it is built.
+/// (`refresh_menu`'s values need no mark: every open syncs them.)
+pub(crate) fn reshapes_closed_menu(update: &UiUpdate) -> bool {
+    matches!(update, UiUpdate::SpeechVoice(_))
+}
+
+/// Whether a shut menu must be built before it shows: it was marked, it was never built, or its device and update
+/// lists (`menu::ListShape`) differ from the build's, so rows and their tags match what it lists.
+pub(crate) fn rebuild_needed(stale: bool, built: Option<&menu::ListShape>, now: &menu::ListShape) -> bool {
+    stale || built != Some(now)
+}
+
+/// Whether a closing menu is marked for a build: only for what its open left in place (an unconfirmed model pick, a
+/// Decider precision without Confirm, an armed trash, a search's filter). A plain look leaves it clean.
+pub(crate) fn close_rebuilds(pending_choice: bool, decider_pending: bool, armed_trash: bool, filtered: bool) -> bool {
+    pending_choice || decider_pending || armed_trash || filtered
+}
+
+/// Whether an engine update to a shut menu marks it for a build: the agent's picker moved between Providers and Add
+/// Provider, This Mac's rows hold another model or window, or the Engine section's rows would be laid again
+/// (`engine_section::relay`, by its shape). Its state, progress and cache figures follow in the open's sync. A menu
+/// with no Engine section (Heimdall T3) has no shape to lay.
+pub(crate) fn engine_relays(moved: bool, rows: bool, laid: Option<&engine_section::Shape>, engine: &EngineStatus, expanded: &std::collections::BTreeSet<(String, String)>) -> bool {
+    moved || rows || laid.is_some_and(|l| *l != engine_section::shape(engine, &engine_section::armed(expanded)))
+}
+
+/// How soon after the status menu closes it is built again, when it needs one (its item's action, a window opening,
+/// goes first).
+pub(crate) const PREBUILD_AFTER_CLOSE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether the build after a close runs: the menu is still shut (no menu of Heimdall's on screen) and still needs it.
+pub(crate) fn prebuilds(shown: bool, needed: bool) -> bool {
+    !shown && needed
+}
+
+/// The status menu built again soon after a close (or a background update while shut) that left it needing one,
+/// so its next open finds it clean and only syncs (`open_work`). Debounced via `PREBUILD_QUEUED`: at most one
+/// pending prebuild at a time, never a loop.
+fn prebuild_after_close() {
+    static PREBUILD_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PREBUILD_QUEUED
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(when) = dispatch2::DispatchTime::try_from(PREBUILD_AFTER_CLOSE) else {
+        PREBUILD_QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    };
+    let _ = DispatchQueue::main().after(when, || {
+        PREBUILD_QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        with_state(|s| {
+            if prebuilds(s.menu_open || menu_on_screen(s.mtm), s.needs_rebuild()) { s.rebuild_menu(); }
+        });
+    });
+}
+
+/// The log line for a menu open whose work held the main thread past one 60 Hz frame; `None` for a quick one.
+pub(crate) fn slow_open_line(took: std::time::Duration, items: isize, work: OpenWork) -> Option<String> {
+    let ms = took.as_secs_f64() * 1000.0;
+    let did = match work { OpenWork::Rebuild => "rebuilt", OpenWork::Sync => "synced" };
+    (took > std::time::Duration::from_micros(16_700)).then(|| format!("menu: open {did} {items} rows in {ms:.0} ms before its first frame"))
+}
+
 /// Whether one of Heimdall's menus is on screen (its window is visible).
 fn menu_on_screen(mtm: MainThreadMarker) -> bool {
     NSApplication::sharedApplication(mtm).windows().iter().any(|w| w.isVisible() && w.class().name().to_string_lossy().contains("Menu"))
@@ -3406,7 +4016,14 @@ pub(crate) fn transcript_name_requested(span: transcript::SpeakerSpan) {
 
 /// A `CheckRow`'s click or accessibility press.
 pub(crate) fn check_row_clicked(row: usize) {
-    if row == menu::LOGIN_ROW {
+    if row == menu::CAFFEINATED_ROW {
+        with_state(|s| {
+            if let Some(row) = &s.caffeinated_row {
+                session::toggle();
+                row.set_on(session::active());
+            }
+        });
+    } else if row == menu::LOGIN_ROW {
         with_state(|s| s.toggle_launch_at_login());
     } else if row == menu::WAKE_SOUND_ROW {
         with_state(|s| s.toggle_wake_sound());
@@ -3477,6 +4094,177 @@ mod quit_event_tests {
 }
 
 #[cfg(test)]
+mod slow_open_tests {
+    use std::time::Duration;
+
+    /// A rebuild within one frame stays out of heimdall.log; a slower one says how long and how many rows.
+    #[test]
+    fn only_an_open_that_holds_the_first_frame_is_logged() {
+        use super::OpenWork::{Rebuild, Sync};
+        assert_eq!(super::slow_open_line(Duration::from_millis(9), 40, Rebuild), None);
+        assert_eq!(super::slow_open_line(Duration::from_micros(16_700), 40, Rebuild), None);
+        assert_eq!(super::slow_open_line(Duration::from_millis(42), 58, Rebuild).as_deref(),
+            Some("menu: open rebuilt 58 rows in 42 ms before its first frame"));
+        assert_eq!(super::slow_open_line(Duration::from_millis(20), 58, Sync).as_deref(),
+            Some("menu: open synced 58 rows in 20 ms before its first frame"));
+    }
+
+    /// An open rebuilds only a menu something reshaped while it was shut; a clean one syncs its values in place.
+    #[test]
+    fn a_clean_open_syncs_and_a_marked_one_rebuilds() {
+        assert_eq!(super::open_work(true), super::OpenWork::Rebuild);
+        assert_eq!(super::open_work(false), super::OpenWork::Sync);
+    }
+
+    /// The build after a close runs only while the menu stays shut and still needs it: a reopen within the delay
+    /// does its own work, and a menu already clean is left alone.
+    #[test]
+    fn the_build_after_a_close_waits_for_a_shut_marked_menu() {
+        assert!(super::prebuilds(false, true));
+        assert!(!super::prebuilds(true, true), "open again: its own open did the work");
+        assert!(!super::prebuilds(false, false), "already clean");
+        assert!(super::PREBUILD_AFTER_CLOSE >= Duration::from_millis(300), "the clicked item's window opens first");
+    }
+
+    /// Bug note 2026-12-14T17-41-33 (opens at 00:50:53 and :54 both rebuilt 56 rows in 515 ms): a close after a
+    /// plain look, a header fold or a switch flipped leaves the menu clean, so a reopen a second later only syncs; an
+    /// unconfirmed pick, a Decider precision without Confirm, an armed trash or a search's filter still mark it.
+    #[test]
+    fn a_close_marks_the_menu_only_for_what_its_open_left_behind() {
+        assert!(!super::close_rebuilds(false, false, false, false), "a plain look");
+        assert_eq!(super::open_work(super::close_rebuilds(false, false, false, false)), super::OpenWork::Sync);
+        assert!(super::close_rebuilds(true, false, false, false), "an unconfirmed model pick");
+        assert!(super::close_rebuilds(false, true, false, false), "a Decider precision without Confirm");
+        assert!(super::close_rebuilds(false, false, true, false), "an armed trash");
+        assert!(super::close_rebuilds(false, false, false, true), "Add Model's search filtered rows");
+    }
+
+    /// A shut menu is built again only when marked, never built, or its device and update lists moved; otherwise the
+    /// open syncs whatever values changed.
+    #[test]
+    fn a_shut_menu_rebuilds_only_when_marked_or_its_lists_moved() {
+        let now = shape(&mics(&["builtin"], None, &[]), &apps(&[("com.apple.Music", false, false)]), None);
+        assert!(!super::rebuild_needed(false, Some(&now), &now));
+        assert!(super::rebuild_needed(true, Some(&now), &now), "marked");
+        assert!(super::rebuild_needed(false, None, &now), "never built");
+        let more = shape(&mics(&["builtin", "usb"], None, &[]), &apps(&[("com.apple.Music", false, false)]), None);
+        assert!(super::rebuild_needed(false, Some(&now), &more), "a microphone arrived");
+    }
+
+    fn mic(id: &str) -> crate::Microphone {
+        crate::Microphone { id: id.into(), name: format!("{id} mic"), connected: true, built_in: id == "builtin" }
+    }
+
+    fn mics(ids: &[&str], primary: Option<&str>, extras: &[&str]) -> crate::Microphones {
+        crate::Microphones { devices: ids.iter().map(|i| mic(i)).collect(), primary: primary.map(Into::into),
+            in_use: Some(primary.unwrap_or("builtin").into()), extras: extras.iter().map(|e| e.to_string()).collect() }
+    }
+
+    fn apps(list: &[(&str, bool, bool)]) -> crate::AppAudio {
+        crate::AppAudio { apps: list.iter().map(|(id, playing, recorded)| crate::App { id: id.to_string(),
+            name: id.rsplit('.').next().unwrap_or(id).into(), icon_path: None, playing: *playing, recorded: *recorded }).collect() }
+    }
+
+    fn shape(m: &crate::Microphones, a: &crate::AppAudio, update: Option<&crate::UpdateRow>) -> super::menu::ListShape {
+        super::menu::list_shape(m, a, &crate::Cameras::default(), None, &crate::ScreenRecording::default(), &[(3456, 2234)], update, &crate::ApiProviders::default())
+    }
+
+    /// What changes many times a minute keeps the list shape (the open only syncs it); what adds, removes or moves a
+    /// row changes it (that open rebuilds, so every row's tag names a device the menu lists: no stale action).
+    #[test]
+    fn routine_device_changes_keep_the_list_shape_and_new_rows_change_it() {
+        let base_apps = [("com.apple.Music", false, false), ("com.hnc.Discord", false, true)];
+        let base = shape(&mics(&["builtin", "usb"], None, &[]), &apps(&base_apps), None);
+        // An app starting or stopping sound, a checkbox flipped, an extra microphone switched on: values only.
+        let playing = shape(&mics(&["builtin", "usb"], None, &["usb"]), &apps(&[("com.apple.Music", true, true), ("com.hnc.Discord", false, true)]), None);
+        assert_eq!(base, playing);
+        // Recording's choice among the rows it offers: a check moves, no row comes or goes.
+        let fps = super::menu::list_shape(&mics(&["builtin", "usb"], None, &[]), &apps(&base_apps), &crate::Cameras::default(), None,
+            &crate::ScreenRecording { fps: 10, ..Default::default() }, &[(3456, 2234)], None, &crate::ApiProviders::default());
+        assert_eq!(base, fps);
+        // A new app heard, a microphone plugged in or out, the primary moved to USB: rows come, go or change role.
+        assert_ne!(base, shape(&mics(&["builtin", "usb"], None, &[]), &apps(&[("com.apple.Music", false, false), ("com.apple.Safari", true, false), ("com.hnc.Discord", false, true)]), None));
+        assert_ne!(base, shape(&mics(&["builtin", "usb", "airpods"], None, &[]), &apps(&base_apps), None));
+        assert_ne!(base, shape(&mics(&["builtin"], None, &[]), &apps(&base_apps), None));
+        assert_ne!(base, shape(&mics(&["builtin", "usb"], Some("usb"), &[]), &apps(&base_apps), None));
+        // The updater's row is built, never synced: its offer arriving rebuilds.
+        let offer = crate::UpdateRow { title: "Update to 0.2.3…".into(), enabled: true };
+        assert_ne!(base, shape(&mics(&["builtin", "usb"], None, &[]), &apps(&base_apps), Some(&offer)));
+    }
+
+    /// Review of the open-work fix: Providers ▸ a provider ▸ Add Model is laid only as the menu is built, so a shut
+    /// menu whose provider lists changed must be built again as it opens ("Loading models…" would stay, and its
+    /// checkboxes' tags would name models it no longer lists). A model added or removed, or a selection, only moves a
+    /// check or a model row the open's sync handles.
+    #[test]
+    fn a_provider_list_that_changes_reshapes_the_menu_and_a_check_does_not() {
+        use crate::{ApiModelRow, ApiProviderRow, ApiProviders, ProviderAuth};
+        let provider = ApiProviderRow { id: "anthropic".into(), name: "Anthropic".into(), icon: "anthropic".into(), console_url: String::new(),
+            auth: ProviderAuth::Connected, notice: None, sign_in: false, custom_url: false, key_required: true, endpoint: None,
+            group: Default::default(), key_fallback: false };
+        let row = |id: &str, added: bool| ApiModelRow { provider: "anthropic".into(), id: id.into(), name: id.to_uppercase(), added, unavailable: None, detail: None };
+        let shape = |api: &ApiProviders| super::menu::list_shape(&mics(&["builtin"], None, &[]), &apps(&[]), &crate::Cameras::default(), None,
+            &crate::ScreenRecording::default(), &[(3456, 2234)], None, api);
+        let loading = ApiProviders { providers: vec![provider.clone()], ..Default::default() };
+        let filled = ApiProviders { catalog: vec![row("haiku", false), row("opus", false)], ..loading.clone() };
+        let built = shape(&loading);
+        let differs = |api: &ApiProviders| super::rebuild_needed(false, Some(&built), &shape(api));
+        if crate::RELAY_ONLY {
+            assert!(!differs(&filled), "Heimdall T3 lists no providers");
+            return;
+        }
+        assert!(differs(&filled), "Loading models… filled");
+        let from_filled = |api: &ApiProviders| super::rebuild_needed(false, Some(&shape(&filled)), &shape(api));
+        assert!(from_filled(&ApiProviders { catalog: vec![row("haiku", false)], ..filled.clone() }), "a model left the list");
+        assert!(from_filled(&ApiProviders { catalog_problem: Some("Anthropic unreachable".into()), catalog: vec![], ..filled.clone() }), "the list failed");
+        let mut unusable = filled.clone();
+        unusable.catalog[1].unavailable = Some("Needs a paid plan".into());
+        assert!(from_filled(&unusable), "a row's reason is part of its title");
+        let mut checking = filled.clone();
+        checking.providers[0].auth = ProviderAuth::Checking;
+        assert!(from_filled(&checking), "the provider's status line");
+        // Values the open syncs: a model added from the list (its check and the model rows above), the selection.
+        let added = ApiProviders { catalog: vec![row("haiku", true), row("opus", false)], models: vec![row("haiku", true)],
+            selected: Some(("anthropic".into(), "haiku".into())), ..filled.clone() };
+        assert!(!from_filled(&added));
+    }
+
+    /// An engine update to a shut menu: state, progress and cache figures leave it clean (the open syncs them); a
+    /// precision that arrives on disk lays the Engine section's rows again, and the picker or This Mac's rows moving
+    /// marks it as before. A menu with no Engine section (Heimdall T3) is never marked by its shape.
+    #[test]
+    fn engine_figures_leave_a_shut_menu_clean_and_new_rows_mark_it() {
+        use crate::model::{EngineModel, EngineQuant, EngineState, EngineStatus};
+        let quant = |q: &str, downloaded| EngineQuant { quant: q.into(), source: format!("repo:{q}"), downloaded, ..Default::default() };
+        let engine = EngineStatus {
+            state: EngineState::Ready, model_id: "m".into(), model_label: "M".into(), port: 8100,
+            models: vec![EngineModel { id: "m".into(), label: "M".into(), quant: "4bit".into(), quants: vec![quant("4bit", true), quant("8bit", false)], ..Default::default() }],
+            cache_used_bytes: Some(1 << 30), ..Default::default()
+        };
+        let none = std::collections::BTreeSet::new();
+        let laid = super::engine_section::shape(&engine, &[]);
+        let figures = EngineStatus { state: EngineState::Idle, cache_used_bytes: Some(3 << 30), ..engine.clone() };
+        assert!(!super::engine_relays(false, false, Some(&laid), &figures, &none), "state and cache figures");
+        let mut arrived = engine.clone();
+        arrived.models[0].quants[1].downloaded = true;
+        assert!(super::engine_relays(false, false, Some(&laid), &arrived, &none), "a precision on disk");
+        assert!(super::engine_relays(true, false, Some(&laid), &figures, &none), "the picker moved");
+        assert!(super::engine_relays(false, true, Some(&laid), &figures, &none), "This Mac's rows");
+        assert!(!super::engine_relays(false, false, None, &arrived, &none), "no Engine section");
+    }
+
+    /// Voice rows change without `refresh_menu`, so a shut menu is marked for them; island-only
+    /// updates leave a clean menu clean.
+    #[test]
+    fn voice_marks_a_shut_menu_and_island_updates_do_not() {
+        use crate::UiUpdate;
+        assert!(super::reshapes_closed_menu(&UiUpdate::SpeechVoice(Default::default())));
+        assert!(!super::reshapes_closed_menu(&UiUpdate::SpeechLevel(500)));
+        assert!(!super::reshapes_closed_menu(&UiUpdate::HeimdallSpeaking(true)));
+    }
+}
+
+#[cfg(test)]
 mod status_look_tests {
     use super::{status_needs_redraw, status_tooltip, StatusLook};
     use crate::model::ListenState;
@@ -3517,3 +4305,26 @@ mod t3_open_agent_tests {
     }
 }
 // ---- end t3native ----
+
+#[cfg(test)]
+mod game_focus_defer_tests {
+    use super::island::field::allow_front;
+    use super::{should_open_setup_update, should_show_update_alert};
+
+    #[test]
+    fn update_alerts_and_setup_update_wait_for_non_game_foreground() {
+        let game = allow_front(Some("Sikarugir"), None);
+        let wine = allow_front(Some("Other"), Some("/Applications/Sikarugir.app/Contents/SharedSupport/wine/bin/wine"));
+        let desktop = allow_front(Some("Finder"), None);
+
+        assert!(!should_show_update_alert(game, false, true));
+        assert!(!should_show_update_alert(wine, false, true));
+        assert!(!should_show_update_alert(desktop, true, true));
+        assert!(!should_show_update_alert(desktop, false, false));
+        assert!(should_show_update_alert(desktop, false, true));
+
+        assert!(!should_open_setup_update(game));
+        assert!(!should_open_setup_update(wine));
+        assert!(should_open_setup_update(desktop));
+    }
+}

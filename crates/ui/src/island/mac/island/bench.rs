@@ -30,9 +30,9 @@ impl Rng {
 }
 
 const WORDS: &[&str] = &[
-    "the", "build", "is", "green", "and", "I", "kept", "old", "one", "as", "rollback", "Dave", "pushed", "audio", "fix", "an", "hour", "ago", "memory",
+    "the", "build", "is", "green", "and", "I", "kept", "old", "one", "as", "rollback", "Kuba", "pushed", "audio", "fix", "an", "hour", "ago", "memory",
     "free", "about", "sixty", "gigabytes", "no", "swap", "in", "use", "model", "cache", "cleared", "worker", "started", "on", "Verdict", "tests", "pass",
-    "except", "two", "timeouts", "that", "fail", "identically", "base", "commit", "island", "notch", "conversation", "scroll", "reply", "spoken", "User",
+    "except", "two", "timeouts", "that", "fail", "identically", "base", "commit", "island", "notch", "conversation", "scroll", "reply", "spoken", "Toby",
     "asked", "for", "a", "summary", "of", "today's", "work", "plan", "tomorrow", "morning", "release", "Arsenal", "Vella", "Vireo", "download", "finished",
     "it", "took", "minutes", "GPU", "was", "busy", "with", "training", "run", "stopped", "at", "step", "loss", "went", "down", "to", "Heimdall", "said",
     "nothing", "new", "since", "last", "check", "email", "from", "recruiter", "Poznań", "job", "offer", "salary", "range", "looks", "fine", "should", "reply",
@@ -208,7 +208,7 @@ pub(crate) fn run(n: usize) -> String {
     // Heimdall spoke before (the fonts are loaded, as in the running app).
     super::apply(Event::Speaking(true));
     advance(0.1);
-    super::apply(Event::SpokenText(Some("Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.".into())));
+    super::apply(Event::SpokenText(Some("Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.".into())));
     advance(1.0);
     super::apply(Event::Speaking(false));
     advance(3.0);
@@ -259,7 +259,7 @@ pub(crate) fn run(n: usize) -> String {
     let _ = writeln!(out, "    speech-level events while open (not speaking): {}", stats(&mut lv));
     // Speaking while the conversation is open: the level is part of the scene (33 updates a second).
     {
-        let long = (0..6).map(|i| format!("Paragraph {i}: the build is green and I kept the old one as the rollback, Dave pushed the audio fix an hour ago and the tests pass except two timeouts.")).collect::<Vec<_>>().join("\n\n");
+        let long = (0..6).map(|i| format!("Paragraph {i}: the build is green and I kept the old one as the rollback, Kuba pushed the audio fix an hour ago and the tests pass except two timeouts.")).collect::<Vec<_>>().join("\n\n");
         super::apply(Event::LastReply(long));
         super::apply(Event::Speaking(true));
         super::apply(Event::SpokenText(Some("Paragraph 0: the build is green.".into())));

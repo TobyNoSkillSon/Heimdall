@@ -173,7 +173,7 @@ mod tests {
         // Steady state: repeats are dropped.
         assert!(!q.push(UiUpdate::Listen(ListenState::Listening)));
         assert!(q.drain().is_empty());
-        // The user clicked Listening off; the app could not stop and confirms Listening: the tile must hear it.
+        // Toby clicked Listening off; the app could not stop and confirms Listening: the tile must hear it.
         q.expect_listen();
         assert!(q.push(UiUpdate::Listen(ListenState::Listening)));
         assert_eq!(q.drain().len(), 1);

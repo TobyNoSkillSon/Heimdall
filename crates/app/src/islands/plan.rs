@@ -1,6 +1,6 @@
 //! The plan islands: Goals (31 Oct, in To do's place: its `items` are the asks, its `goals` the goals; the shadow
 //! keeps them, `goals::ops`), Scheduled and Settled, docked left in that order. Items carry a stable `id` (the app
-//! diffs by it to animate). Shared by `plan_edit`, approvals and ticks (responses.rs). A plan island the user closes is
+//! diffs by it to animate). Shared by `plan_edit`, approvals and ticks (responses.rs). A plan island Toby closes is
 //! hidden, never deleted (bug note 2026-10-31T15-57-16: closing To do deleted the whole list): the app writes
 //! `hidden: true`, and a copy is kept beside it however the close arrived (`keep_closed`), so `reopen_closed` brings it
 //! back. Contract: `docs/archive/briefs/night-1022-islands.md`, `docs/goals.md`.
@@ -163,7 +163,7 @@ fn with_goal<T>(root: &Root, id: &str, now: i64, change: impl FnOnce(&mut Map<St
     })
 }
 
-/// A goal finished on the user's yes (`yes`: how he said it): state done, `finished` stamped. An ongoing goal has no end.
+/// A goal finished on Toby's yes (`yes`: how he said it): state done, `finished` stamped. An ongoing goal has no end.
 /// Returns its title; `None` when there is no such goal.
 pub fn finish_goal(root: &Root, id: &str, yes: Value, now: i64) -> Result<Option<String>> {
     with_goal(root, id, now, |g| crate::goals::ops::finish(g, yes, now).map_err(anyhow::Error::msg))
@@ -309,10 +309,10 @@ pub fn change_item(root: &Root, list: &str, id: &str, changes: &Map<String, Valu
 /// brought it back): hidden beside the lists, so the helper never shows it.
 fn closed_file(root: &Root, list: &str) -> std::path::PathBuf { crate::goals::ops::closed_file(root, list) }
 
-/// Hidden by the user's close (the app writes `hidden: true` in place of deleting the file).
+/// Hidden by Toby's close (the app writes `hidden: true` in place of deleting the file).
 pub fn hidden(o: &Map<String, Value>) -> bool { o.get("hidden").and_then(Value::as_bool) == Some(true) }
 
-/// The user closed a plan island: keep its last content for `reopen_closed`, from the file (hidden, as the app leaves it
+/// Toby closed a plan island: keep its last content for `reopen_closed`, from the file (hidden, as the app leaves it
 /// now), else what the watcher saw (`seen`), else the copy kept at its last write (an app that still deletes the
 /// file, a close before the watcher ever saw it: bug note 2026-10-31T15-57-16). Never deleted.
 pub fn keep_closed(root: &Root, list: &str, seen: Option<&Map<String, Value>>) -> Result<()> {
@@ -384,7 +384,7 @@ pub fn show(root: &Root, list: &str) -> Result<Map<String, Value>> {
 #[derive(Debug, PartialEq)]
 pub enum Returned { Back, AlreadyTold, NotThere }
 
-/// A Scheduled item an older islands app moved into `todo.json` when it fell due: back into Scheduled, due (the user,
+/// A Scheduled item an older islands app moved into `todo.json` when it fell due: back into Scheduled, due (Toby,
 /// 31 Oct 17:58: no To do list; a due Scheduled item stays in Scheduled), stamped `told` with its due time, and a To do
 /// left empty goes. One already told for that due time stays where it is (review 31 Oct: that helper moves a past due
 /// item out of Scheduled at every change, so moving it back looped forever, a notice each round).
@@ -435,7 +435,7 @@ pub fn list_of(island: &str, o: Option<&Map<String, Value>>) -> Option<&'static 
     LISTS.iter().find(|x| x.0 == canonical(island)).map(|x| x.0)
 }
 
-/// The user's choice on an approval: Yes moves the item to Running (the work goes ahead), Done ticks it off (he looked, he
+/// Toby's choice on an approval: Yes moves the item to Running (the work goes ahead), Done ticks it off (he looked, he
 /// did it), Later to Discussed (no decision yet), No takes it off the plan. The proposal goes with the decision.
 /// Returns the item's title. On Goals an ask he answered leaves at once (Later keeps it, chosen "later").
 pub fn approve(root: &Root, list: &str, id: &str, action: &str) -> Result<Option<String>> {
@@ -471,7 +471,7 @@ pub fn approve(root: &Root, list: &str, id: &str, action: &str) -> Result<Option
     })
 }
 
-/// The user ticked (`done`) or unticked (`undo`) an item. Returns its title. On Goals: a ticked ask is answered and
+/// Toby ticked (`done`) or unticked (`undo`) an item. Returns its title. On Goals: a ticked ask is answered and
 /// leaves; a ticked task is done and marked his (`ticked`: the shadow never moves it back), unticked it is in hand
 /// again.
 /// Review 19 Nov (S9): who ticked an item by the user's own click (`ticked_by`), so a clean-up never takes it soon after.
@@ -520,7 +520,7 @@ fn tick_goals(root: &Root, id: &str, done: bool) -> Result<Option<String>> {
     })
 }
 
-/// The shape of the user's real `settled.json` on 22 Oct (copied, read-only): no `preset`/`list`, nine plain strings.
+/// The shape of Toby's real `settled.json` on 22 Oct (copied, read-only): no `preset`/`list`, nine plain strings.
 #[cfg(test)]
 pub(crate) const REAL_SETTLED: &str = r#"{
   "edgeY" : 157, "expanded" : false, "icon" : "checkmark.seal", "id" : "settled",
@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn ticks_answer_asks_finish_tasks_as_owners_and_mark_other_lists() {
+    fn ticks_answer_asks_finish_tasks_as_tobys_and_mark_other_lists() {
         let (_d, r) = root();
         r.put("goals", json!({"preset": "todo", "list": "goals", "items": [{"id": "a", "title": "Pick a cut"}],
             "goals": [{"id": "g", "title": "Ship", "tasks": [{"id": "t", "title": "Scan", "state": "now"}]}]}).as_object().unwrap()).unwrap();

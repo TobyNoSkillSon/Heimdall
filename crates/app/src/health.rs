@@ -53,7 +53,7 @@ impl Health {
         self.hold(key, Held::Drop(label.into())).then(|| HealthCue::Drop { key: key.into(), part, label: label.into() })
     }
 
-    /// Ends `key` without a message (the user turned the part off; it no longer applies).
+    /// Ends `key` without a message (Toby turned the part off; it no longer applies).
     pub fn clear(&mut self, key: &str) -> Option<HealthCue> {
         self.held.remove(key).map(|_| HealthCue::Clear { key: key.into() })
     }
@@ -136,7 +136,7 @@ pub enum MicCue {
     Missing,
     /// A microphone is in use again after `Missing`.
     Found,
-    /// An extra microphone the user switched on disconnected (uid, name): a pill until it returns.
+    /// An extra microphone Toby switched on disconnected (uid, name): a pill until it returns.
     ExtraGone(String, String),
     ExtraBack(String, String),
 }
@@ -147,7 +147,7 @@ pub const MIC_BACK_SECONDS: u64 = 5;
 
 /// Tracks capture's microphone reports for the island: the switch to the built-in microphone when the chosen one
 /// goes (unplugged, Bluetooth dropped, removed while recording, or failing), the switch back once it is stable,
-/// and no microphone at all. The system default input never matters: Heimdall uses the user's choice, else built-in.
+/// and no microphone at all. The system default input never matters: Heimdall uses Toby's choice, else built-in.
 #[derive(Default, Debug)]
 pub struct MicWatch {
     names: HashMap<String, String>,
@@ -168,7 +168,7 @@ impl MicWatch {
             self.names.entry(uid.clone()).or_insert_with(|| name.into());
         }
         let mut cues = vec![];
-        // Extras the user switched on: gone while not connected, back when they return (or are switched off).
+        // Extras Toby switched on: gone while not connected, back when they return (or are switched off).
         let connected = |uid: &String| state.devices.iter().any(|d| &d.uid == uid);
         for uid in state.extras.iter().filter(|u| !connected(u) && state.chosen.as_ref() != Some(*u)) {
             if self.extras_gone.insert(uid.clone()) {
@@ -196,7 +196,7 @@ impl MicWatch {
                 self.back_since = None;
             }
             Some(chosen) if *chosen != in_use => {
-                // A different choice than the one announced (the user picked another mic) starts over.
+                // A different choice than the one announced (Toby picked another mic) starts over.
                 if self.announced.as_ref().is_none_or(|(c, _)| c != chosen) {
                     cues.push(MicCue::Switched(format!("{} → {}", self.name(chosen), self.name(&in_use))));
                     self.announced = Some((chosen.clone(), in_use));
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(m.update(&state(vec![dev("Zoom", "ZoomAudioDevice", false)], None, None), None, t), [MicCue::Missing]);
         assert!(m.update(&state(vec![], None, None), None, t).is_empty());
         assert_eq!(m.update(&state(vec![dev("BuiltIn", "MacBook Pro Microphone", true)], None, Some("BuiltIn")), None, t), [MicCue::Found]);
-        // The user chooses a mic that is not connected: the switch is announced once for that choice.
+        // Toby chooses a mic that is not connected: the switch is announced once for that choice.
         let usb = m.update(&state(vec![dev("BuiltIn", "MacBook Pro Microphone", true)], Some("USB"), Some("BuiltIn")), Some("Shure MV7"), t);
         assert_eq!(usb, [MicCue::Switched("Shure MV7 → MacBook Pro Microphone".into())]);
     }

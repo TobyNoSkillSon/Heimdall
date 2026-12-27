@@ -21,7 +21,7 @@ pub enum SourceKind {
         owner: Option<AppOwner>,
         output_devices: Vec<String>,
     },
-    /// The user's iPhone microphone, streamed by the phone's bridge while he toggles the live mic on
+    /// Toby's iPhone microphone, streamed by the HeimdallRemote bridge while he toggles the live mic on
     /// (`PushSource`, the app's `phone_mic.rs`). `kind`: the phone's input (`iphone`, `airpods`, `bluetooth`,
     /// `headset`, `usb`, `car`, `other`); `name`: that input's name; `capture`: `room` or `headset`. A new input is a
     /// new source, so each archived frame's source names the microphone that heard it. `voice_processing`: Apple's

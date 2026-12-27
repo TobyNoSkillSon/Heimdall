@@ -1,4 +1,4 @@
-//! Barge-in by voice (decision 31): while Heimdall's voice plays, speech that speaker ID confidently
+//! Barge-in by voice (decision 31, Toby 28 Oct 20:33): while Heimdall's voice plays, speech that speaker ID confidently
 //! matches to the user stops it at once; other voices and Heimdall's own echo never do. No side transcript, no decider.
 //! End to end through the real `Pipeline` with the encoder's scores injected (pipeline/heimdall_voice.rs `Scores`).
 use super::plumbing_tests::{rig, Speech};
@@ -37,6 +37,33 @@ fn scores(a: &mut Pipeline, windows: &[(f32, f32)]) {
     for (u, h) in windows {
         a.hooks.user_voice.push_back(Some(*u));
         a.hooks.voice.push_back(Some(*h));
+    }
+}
+
+// 26 Dec 18:20:11 and :57. A negative during playback resets the
+// streak, unlike a negative during the hold. Vella can start mid-check.
+#[test]
+fn december_26_other_user_user_cuts_only_on_the_third_verdict() {
+    for dictate in [false, true] {
+        let (_t, mut a, mic, speech) = speaking(SAID, 2 * S, true);
+        a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 2 * S }).unwrap();
+        scores(&mut a, &[(0.10, 0.10), (0.72, 0.12), (0.75, 0.10)]);
+        hear(&mut a, &mic, 3 * S + 720 * MS);
+        speech.still_speaking();
+        assert_eq!(reasons(&a), ["voice_other", "user_voice_once"]);
+        if dictate {
+            a.vella.alive = |_| true;
+            super::vella_tests::vella(&mut a, "on", "start", 4 * S);
+        }
+        hear(&mut a, &mic, 4 * S + 240 * MS);
+        if dictate {
+            speech.still_speaking();
+            assert_eq!(reasons(&a), ["voice_other", "user_voice_once", "dictated_to_vella"]);
+            a.tools.interrupt();
+        } else {
+            assert_eq!(reasons(&a), ["voice_other", "user_voice_once", "user_voice"]);
+        }
+        speech.cancelled(SAID);
     }
 }
 
@@ -90,10 +117,10 @@ fn a_quiet_window_is_not_scored_and_breaks_the_streak() {
     speech.cancelled(SAID);
 }
 
-/// Through speakers: the echo alone never stops Heimdall (the 13:35:37 cut, now scored), however long; then the user over
+/// Through speakers: the echo alone never stops Heimdall (the 13:35:37 cut, now scored), however long; then Toby over
 /// the echo does, at the first window where his voice is confident and beats Heimdall's.
 #[test]
-fn echo_never_stops_heimdall_and_owner_over_it_does() {
+fn echo_never_stops_heimdall_and_toby_over_it_does() {
     let (_t, mut a, mic, speech) = speaking(SAID, 2 * S, true);
     a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 2 * S }).unwrap();
     // Echo: Heimdall's voice, or unsure; his score low or not beating Heimdall's by the margin.
@@ -109,10 +136,10 @@ fn echo_never_stops_heimdall_and_owner_over_it_does() {
     assert_eq!(reasons(&a).last().map(String::as_str), Some("user_voice"));
 }
 
-/// Another person's voice (a guest in the room, a video) never stops Heimdall, and keeps being checked; when the user
+/// Another person's voice (a guest in the room, a video) never stops Heimdall, and keeps being checked; when Toby
 /// starts talking over it, his voice stops Heimdall.
 #[test]
-fn another_voice_never_stops_heimdall_but_owner_starting_does() {
+fn another_voice_never_stops_heimdall_but_toby_starting_does() {
     let (_t, mut a, mic, speech) = speaking(SAID, 2 * S, false);
     a.hooks.voice_enrolled = false;
     a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 2 * S }).unwrap();
@@ -218,7 +245,7 @@ fn a_failed_check_never_stops_heimdall() {
 }
 
 /// An answer that never comes (the encoder's thread gone) does not leave the barge-in waiting: three seconds of audio
-/// later the window counts as unchecked and the newest window is asked; the user can still stop Heimdall.
+/// later the window counts as unchecked and the newest window is asked; Toby can still stop Heimdall.
 #[test]
 fn a_lost_answer_never_blocks_later_checks() {
     let (_t, mut a, mic, speech) = speaking(SAID, 2 * S, true);
@@ -345,7 +372,7 @@ fn an_enrolled_voice_is_saved_with_the_others_and_used_at_once() {
 }
 
 /// Bug note 2026-11-07T04-31-47 (04:30:56 on 7 Nov): a 1.2-second onset on the Shure that never held a word skipped a
-/// reply the user wanted to hear. Now a reply that comes up over speech on his microphone waits for the speaker check: a
+/// reply Toby wanted to hear. Now a reply that comes up over speech on his microphone waits for the speaker check: a
 /// voice that is not his lets it play while that speech goes on; his voice skips it, as before. Through the real
 /// pipeline and hold, with the encoder's scores injected.
 #[test]
@@ -376,21 +403,21 @@ fn a_reply_waits_for_the_speaker_check_and_only_his_voice_skips_it() {
         // the hold this microphone is checked, so even that first report is unverified (review, 7 Nov).
         a.hold_verify_tick();
         a.tools.voice(&mic, true);
-        assert!(a.tools.owner.unverified(&mic), "{user}: the worker's onset waits for the check");
+        assert!(a.tools.toby.unverified(&mic), "{user}: the worker's onset waits for the check");
         a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 2 * S }).unwrap();
         agent::mcp::ToolHost::speak(&*a.tools, "The zoom view is rebuilt.", "en", &a.tools.agent_enabled.permit().unwrap()).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(played.load(std::sync::atomic::Ordering::SeqCst), 0, "{user}: not over the onset");
-        assert!(!a.tools.owner.skipping(), "{user}: an onset alone skips nothing");
+        assert!(!a.tools.toby.skipping(), "{user}: an onset alone skips nothing");
         scores(&mut a, &[(user, heimdall)]);
         hear(&mut a, &mic, 3 * S + 300 * MS);
         let b = barges(&a);
         assert_eq!((b[0]["armed_by"].as_str(), b[0]["outcome"].as_str()), (Some("hold_check"), Some("hold_check")), "{user}: {b:?}");
         let began = Instant::now();
-        while played.load(std::sync::atomic::Ordering::SeqCst) == 0 && !a.tools.owner.skipping() && began.elapsed() < Duration::from_secs(2) {
+        while played.load(std::sync::atomic::Ordering::SeqCst) == 0 && !a.tools.toby.skipping() && began.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(a.tools.owner.skipping(), skipped, "{user}");
+        assert_eq!(a.tools.toby.skipping(), skipped, "{user}");
         assert_eq!(played.load(std::sync::atomic::Ordering::SeqCst) > 0, !skipped, "{user}");
         a.tools.interrupt();
     }
@@ -398,7 +425,7 @@ fn a_reply_waits_for_the_speaker_check_and_only_his_voice_skips_it() {
 
 /// Bug note 2026-12-03T22-40-00, the log of 3 Dec 21:54:23–28 replayed: a 33-word reply waits on an onset the speaker
 /// check has not judged; the hold hears "another voice by speaker check" and the reply plays; then two windows of that
-/// same speech score as his ("user_voice_once", "user_voice") and cut it (owner_talked_over). The stop follows the hold's
+/// same speech score as his ("user_voice_once", "user_voice") and cut it (toby_talked_over). The stop follows the hold's
 /// verdict: speech the hold rejected never stops the line it released. His next onset is judged afresh, and his voice
 /// in it stops Heimdall as before.
 #[test]
@@ -428,6 +455,9 @@ fn speech_the_hold_rejected_never_stops_the_reply_it_released() {
     let (_t, mut a, mic) = rig(false);
     a.tools.set_agent_enabled(true);
     a.hooks.voice_enrolled = true;
+    // Only the hold's verdict releases the reply here: its 3 s wall-clock limit on an unjudged onset ran out under a
+    // loaded test run before the first window was judged, and the reply started before it (bug note 2026-12-04T02-10-00).
+    a.tools.toby.set_verify_max(Duration::from_secs(600));
     let (played, cut) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
     a.tools.test_held_speech_queue(Quick, Plays(played.clone(), cut.clone()));
     a.audio.insert(mic.clone(), AudioRing { start: 0, samples: vec![0.01; (2 * S / 62500) as usize].into() });
@@ -435,7 +465,15 @@ fn speech_the_hold_rejected_never_stops_the_reply_it_released() {
     a.tools.voice(&mic, true);
     a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 2 * S }).unwrap();
     agent::mcp::ToolHost::speak(&*a.tools, "Thirty-three words of a reply.", "en", &a.tools.agent_enabled.permit().unwrap()).unwrap();
-    // 21:54:25.940: not the user's (another voice by speaker check); the reply waiting for it plays.
+    // The reply waits on the hold before his audio is heard, as on 3 Dec. Queued but not yet waiting (the queue's
+    // thread late under load), it counted as Heimdall speaking and his onset armed as a talk-over (bug note
+    // 2026-12-04T02-10-00).
+    let began = Instant::now();
+    while !a.tools.toby.waiting() {
+        assert!(began.elapsed() < Duration::from_secs(5), "the reply never waited on the hold");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // 21:54:25.940: not Toby's (another voice by speaker check); the reply waiting for it plays.
     scores(&mut a, &[(0.15, 0.12)]);
     hear(&mut a, &mic, 3 * S + 300 * MS);
     let b = barges(&a);

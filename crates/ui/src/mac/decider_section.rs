@@ -1,4 +1,4 @@
-//! The menu's Decider section ("a Decider section in the menu, one more collapsible section, where
+//! The menu's Decider section (Toby, 30 Oct 02:59: "a Decider section in the menu, one more collapsible section, where
 //! we choose the quantization, so we can hot-swap"). Its header folds like the others (a fork's symbol, "Decider", the
 //! chevron) and says at its trailing edge which precision runs: grey at rest, with a spinner while it loads or swaps
 //! (until the new decider has answered), red "Failed" when nothing runs. Under it the version ("Decider V5") as the other
@@ -104,8 +104,10 @@ pub(crate) fn add_rows(state: &mut super::State, menu: &NSMenu, header: Retained
         let item = menu_item(&o.label, None, Some(sel!(pickDeciderPrecision:)), "", target, mtm);
         item.setTag(i as isize);
         let view = ProminentRow::in_place(&item, mtm);
-        view.set_detail(Some(&super::setup::size_text(o.memory_bytes)));
-        view.setToolTip(Some(&ns(&format!("{} memory \u{b7} {} on disk", super::setup::size_text(o.memory_bytes), super::setup::size_text(o.disk_bytes)))));
+        if o.memory_bytes != 0 {
+            view.set_detail(Some(&super::setup::size_text(o.memory_bytes)));
+            view.setToolTip(Some(&ns(&format!("{} memory \u{b7} {} on disk", super::setup::size_text(o.memory_bytes), super::setup::size_text(o.disk_bytes)))));
+        }
         item.setView(Some(&view));
         menu.addItem(&item);
         options.push((item, view, o.key.clone()));
@@ -186,10 +188,10 @@ impl super::State {
         self.refresh_decider();
     }
 
-    /// The section synced in place in an open menu (folded sections stay folded); a closed one rebuilds when it opens.
+    /// The section synced in place in an open menu (folded sections stay folded); a closed one syncs as it opens (a new
+    /// set of precisions marks it for a build in `UiUpdate::Decider`, bug note 2026-12-14T17-41-33).
     pub(crate) fn refresh_decider(&mut self) {
         if !self.menu_open && !super::menu_on_screen(self.mtm) {
-            self.menu_stale = true;
             return;
         }
         super::menu::sync_tracking(self);

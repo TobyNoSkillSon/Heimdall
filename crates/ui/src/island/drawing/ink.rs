@@ -1,6 +1,6 @@
-//! The user's strokes: a pure model (points in the overlay view's coordinates, y up, in points). The overlay draws them
+//! Toby's strokes: a pure model (points in the overlay view's coordinates, y up, in points). The overlay draws them
 //! as shape layers and the screenshot composite draws them into the image with the same path (`mac::draw::ink`), so
-//! what the user sees is what the agent receives.
+//! what Toby sees is what the agent receives.
 
 /// Points closer than this to the previous one add nothing but jitter.
 const MIN_STEP: f64 = 0.75;

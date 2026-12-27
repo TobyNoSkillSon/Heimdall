@@ -40,6 +40,7 @@ use super::viewer_text;
 use crate::model::geometry::{Point, Rect, Size};
 use crate::model::page_pinch;
 use crate::model::viewer_loaded::{Outcome, HANDLER, LOAD_SCRIPT};
+use crate::model::viewer_paint::{self as paint, Paint, Settle};
 use crate::model::zoom::{self, Range};
 use crate::model::{ViewerAction, ViewerKind};
 
@@ -118,7 +119,7 @@ fn class(name: &std::ffi::CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
 }
 
-/// A pinch over a PDF ("as much as I want"): every event scales it by `1 + delta` within its
+/// A pinch over a PDF (Toby, 24 Nov 00:51: "as much as I want"): every event scales it by `1 + delta` within its
 /// scale range (`apply_pdf_zoom` sets it to half to 8× its fit), and the page point under the event stays under it.
 /// PDFView's own pinch (its inner scroll view's) anchored at the pointer it tracks, not the event's point; the panel
 /// hands the event here first (`pinch`).
@@ -328,7 +329,7 @@ pub struct PinchIvars {
 }
 
 define_class!(
-    /// A text's or picture's scroll view whose pinch follows the fingers ("zoom in and zoom out by
+    /// A text's or picture's scroll view whose pinch follows the fingers (Toby, 24 Nov 00:51: "zoom in and zoom out by
     /// moving my fingers on the trackpad ... as much as I want"): every magnify event scales it by `1 + delta` about
     /// the event's own point, within its range, as it comes. AppKit's live magnify anchored at the pointer it tracks
     /// rather than the event's point and stretched past the range only to spring back.
@@ -453,6 +454,33 @@ impl FlippedView {
     }
 }
 
+define_class!(
+    /// The note over a blank page (`FileViewer::show_blank`): drawn, never hit, so clicks, scrolls and the pointer go
+    /// to the page under it (review 15 Dec).
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FIViewerBlankNote"]
+    pub struct BlankNote;
+
+    impl BlankNote {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _p: CGPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+impl BlankNote {
+    pub fn new(frame: CGRect) -> Retained<BlankNote> {
+        unsafe { msg_send![Self::alloc(mtm()), initWithFrame: frame] }
+    }
+}
+
 /// The viewer's web content rules: every load over the network is blocked (WebKit's filters take no alternation,
 /// so one rule per scheme; `^[a-z]+://` would block files too).
 pub const OFFLINE_RULES: &str = r#"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]"#;
@@ -460,6 +488,30 @@ pub const OFFLINE_RULES: &str = r#"[{"trigger":{"url-filter":"^https?://"},"acti
 /// Report folders whose pages may show remote pictures and video, besides the islands folder's docs: Heimdall passes
 /// its report folders (`supervisor.rs`), `:`-separated absolute paths.
 pub const WEB_ROOTS_ENV: &str = "FLOATING_ISLANDS_WEB_ROOTS";
+
+/// Only the generated tracker itself gets a Refresh control. Never grant the
+/// whole Journal script access or let a linked file inherit the tracker path.
+fn tracker_page(page: &Path, root: Option<&Path>) -> bool {
+    let Some(root) = root.filter(|r| r.is_absolute() && r.parent().is_some()) else { return false };
+    let Ok(root) = root.canonicalize() else { return false };
+    let expected = root.join("Journal/Biography/CV/tracker/index.html");
+    page.canonicalize().is_ok_and(|real| real == expected)
+}
+
+fn is_tracker(page: &Path) -> bool {
+    let root = std::env::var_os(READ_ROOT_ENV).map(PathBuf::from);
+    tracker_page(page, root.as_deref())
+}
+
+/// Imported documents render as static content. The panel store is a
+/// separate script origin and never inherits report save privileges.
+fn script_access(page:&Path,roots:&[PathBuf],panels:Option<&Path>)->bool {
+    let Ok(real)=page.canonicalize() else {return false};
+    if roots.iter().filter_map(|r|r.canonicalize().ok()).any(|r|real.starts_with(r)) {return true}
+    let Some(store)=panels.and_then(|r|r.canonicalize().ok()) else {return false};
+    let Some(parent)=real.parent() else {return false};
+    parent.parent()==Some(store.as_path()) && parent.file_name()==real.file_stem() && real.extension().is_some_and(|e|e=="html")
+}
 
 /// The pages that may show HTTPS pictures and video: the islands folder's docs (pulled-out replies) and the report
 /// folders in `WEB_ROOTS_ENV` (bug note 2026-11-04T00-46-09: a video report showed every video crossed out). A folder
@@ -494,7 +546,7 @@ pub fn trusted_root(root: &Path, home: &Path) -> bool {
 /// The viewer's content rules for pages under `trusted` (bug note 2026-11-04T00-46-09). Everything in
 /// `OFFLINE_RULES` stays blocked for every page: scripts, fetch and XHR, sockets, frames, pings and plain http. A page
 /// under a trusted folder may also load HTTPS pictures and video (`image`, `media`), as a report written there for
-/// the user embeds them; a page anywhere else (Downloads, a temporary folder) stays wholly offline, so a downloaded page
+/// Toby embeds them; a page anywhere else (Downloads, a temporary folder) stays wholly offline, so a downloaded page
 /// still cannot read its folder and send it out (review, 30 Oct). A symlinked root is matched both ways.
 pub fn web_rules(trusted: &[PathBuf]) -> String {
     let mut rules: Vec<serde_json::Value> = serde_json::from_str(OFFLINE_RULES).expect("offline rules");
@@ -549,12 +601,12 @@ pub fn top_url_patterns(root: &Path) -> Vec<String> {
     out
 }
 
-/// Heimdall's home folder (the Work), whose local pages may read files anywhere inside it (`read_scope`); Heimdall
+/// Heimdall's home folder (the Vault), whose local pages may read files anywhere inside it (`read_scope`); Heimdall
 /// passes it (`supervisor.rs`). Unset: every page reads only its own folder.
 pub const READ_ROOT_ENV: &str = "FLOATING_ISLANDS_READ_ROOT";
 
 /// The folder a local page may read (bug note 2026-11-19T13-05-15: a listening page's players stayed empty because its
-/// clips sit in sibling folders of the Work). A page under `read_root` reads the whole of it, never the disk; a page
+/// clips sit in sibling folders of the Vault). A page under `read_root` reads the whole of it, never the disk; a page
 /// anywhere else, or in a scratch or download folder even inside it (`trusted_root` on its folder), reads only its own
 /// folder, as before. A symlinked root or page is matched both ways.
 pub fn read_scope(page: &Path, read_root: Option<&Path>, home: &Path) -> PathBuf {
@@ -574,19 +626,19 @@ pub fn read_scope(page: &Path, read_root: Option<&Path>, home: &Path) -> PathBuf
     own
 }
 
-// ---- review 20 Nov (S4): a page that reads the Work sends nothing to the web ----
+// ---- review 20 Nov (S4): a page that reads the Vault sends nothing to the web ----
 /// What a local page may reach: the folder it may read, and the content rules it loads under.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Access {
     pub scope: PathBuf,
-    /// The page reads more than its own folder (the Work): it then loads wholly offline (`OFFLINE_RULES`).
+    /// The page reads more than its own folder (the Vault): it then loads wholly offline (`OFFLINE_RULES`).
     pub wide: bool,
     pub rules: String,
 }
 
 /// A page's reach (review 20 Nov S4). A page under a report folder trusted with HTTPS pictures and video (`web`) reads
-/// only its own folder, as before; any other Work page may read the whole Work (`read_scope`) and then loads
-/// nothing from the web at all, so whatever its scripts read or probe (a Work `.js` file, a clip's size) has no way
+/// only its own folder, as before; any other Vault page may read the whole Vault (`read_scope`) and then loads
+/// nothing from the web at all, so whatever its scripts read or probe (a Vault `.js` file, a clip's size) has no way
 /// out. A page that reads only its own folder keeps `web_rules`.
 pub fn page_access(page: &Path, read_root: Option<&Path>, home: &Path, web: &[PathBuf]) -> Access {
     let own = page.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -610,7 +662,7 @@ pub fn viewer_read_scope(page: &Path) -> PathBuf {
     viewer_access(page).scope
 }
 
-/// A web link in a page that reads the Work opens in the user's browser only on his own click (a mouse event being
+/// A web link in a page that reads the Vault opens in Toby's browser only on his own click (a mouse event being
 /// handled now), never on the page's scripted `click()`, which could carry what it read in the link (review 20 Nov S4).
 pub fn web_link_opens(wide: bool, clicked: bool, mouse_event_now: bool) -> bool {
     clicked && (!wide || mouse_event_now)
@@ -628,10 +680,22 @@ pub struct WebIvars {
     finished: Cell<bool>,
     /// The app itself reloads the page once (a lab probe, `FileViewer::allow_one_reload`).
     allow_next: Cell<bool>,
-    /// The page (or a frame of it) failed to load: the failing URL (load report, night 1120).
-    failed: RefCell<Option<Box<dyn Fn(String)>>>,
-    /// The page reads the whole Work (`Access::wide`, review 20 Nov S4).
+    /// The page failed to load: the failing URL (`None`: a navigation cancelled or refused before it showed anything,
+    /// no failure), and whether it ended before showing anything (the page shown before, if any, stays) (load report,
+    /// night 1120).
+    failed: RefCell<Option<Box<dyn Fn(Option<String>, bool)>>>,
+    /// The page reads the whole Vault (`Access::wide`, review 20 Nov S4).
     wide: Cell<bool>,
+    /// The page's own scripts run (`script_access`); without them a script-built page draws nothing (`viewer_paint`).
+    scripts_on: Cell<bool>,
+    /// Bumped by each paint check and each new navigation: a late answer about an earlier load is dropped.
+    paint_gen: Cell<u64>,
+    /// A main-frame navigation started (review 15 Dec): its load report waits for its own paint verdict.
+    started: RefCell<Option<Box<dyn Fn()>>>,
+    /// The current navigation failed: its report stays not ok, whatever a later look finds.
+    nav_failed: Cell<bool>,
+    /// Looks the late-paint watch made that still found the page blank (`viewer_paint::watch_settle`).
+    rechecks: Cell<u32>,
 }
 
 define_class!(
@@ -651,20 +715,29 @@ define_class!(
             }
         }
 
+        /// Review 15 Dec: a new page (the first, the app's own reload, a link to another file) starts its own paint
+        /// check; what was in flight for the previous one is dropped.
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn did_start(&self, _web: &AnyObject, _nav: Option<&AnyObject>) {
+            if let Some(f) = self.ivars().started.borrow().as_ref() {
+                f();
+            }
+        }
+
         // ---- load report (night 1120): a page that did not load says so ----
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(&self, _web: &AnyObject, _nav: Option<&AnyObject>, err: &AnyObject) {
-            self.load_failed(err);
+            self.load_failed(err, false);
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail_provisional(&self, _web: &AnyObject, _nav: Option<&AnyObject>, err: &AnyObject) {
-            self.load_failed(err);
+            self.load_failed(err, true);
         }
         // ---- end load report ----
 
         /// The page stays a local file (review, 30 Oct: a downloaded page could read its folder and send it out): a
-        /// navigation to anything but a file is cancelled; a web link the user clicks opens in his browser instead.
+        /// navigation to anything but a file is cancelled; a web link Toby clicks opens in his browser instead.
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide(&self, web: &AnyObject, action: &AnyObject, decision: &block2::DynBlock<dyn Fn(isize)>) {
             let (url, kind, page) = unsafe {
@@ -697,7 +770,7 @@ define_class!(
 
 impl WebLoadWatcher {
     fn new(f: Box<dyn Fn()>) -> Retained<WebLoadWatcher> {
-        let this = Self::alloc(mtm()).set_ivars(WebIvars { loaded: RefCell::new(Some(f)), finished: Cell::new(false), allow_next: Cell::new(false), failed: RefCell::new(None), wide: Cell::new(false) });
+        let this = Self::alloc(mtm()).set_ivars(WebIvars { loaded: RefCell::new(Some(f)), finished: Cell::new(false), allow_next: Cell::new(false), failed: RefCell::new(None), wide: Cell::new(false), scripts_on: Cell::new(false), paint_gen: Cell::new(0), started: RefCell::new(None), nav_failed: Cell::new(false), rechecks: Cell::new(0) });
         let w: Retained<WebLoadWatcher> = unsafe { msg_send![super(this), init] };
         // WebKit asks `conformsToProtocol:` of some delegates: declare it.
         unsafe {
@@ -710,12 +783,16 @@ impl WebLoadWatcher {
     }
 
     // ---- load report (night 1120) ----
-    fn set_on_failed(&self, f: Box<dyn Fn(String)>) {
+    fn set_on_failed(&self, f: Box<dyn Fn(Option<String>, bool)>) {
         *self.ivars().failed.borrow_mut() = Some(f);
     }
 
+    fn set_on_started(&self, f: Box<dyn Fn()>) {
+        *self.ivars().started.borrow_mut() = Some(f);
+    }
+
     /// A refused or interrupted navigation (the page's own reload, a link) is not a failed load.
-    fn load_failed(&self, err: &AnyObject) {
+    fn load_failed(&self, err: &AnyObject, provisional: bool) {
         let (code, url) = unsafe {
             let code: isize = msg_send![err, code];
             let info: Option<Retained<NSDictionary<NSString, AnyObject>>> = msg_send![err, userInfo];
@@ -725,11 +802,13 @@ impl WebLoadWatcher {
             });
             (code, url)
         };
-        if crate::model::viewer_loaded::navigation_error_ignored(code) {
+        let ignored = crate::model::viewer_loaded::navigation_error_ignored(code);
+        // A cancelled or refused navigation that had started still ends its wait (review 15 Dec): the page before stays.
+        if ignored && !provisional {
             return;
         }
         if let Some(f) = self.ivars().failed.borrow().as_ref() {
-            f(url.unwrap_or_default());
+            f(if ignored { None } else { Some(url.unwrap_or_default()) }, provisional);
         }
     }
     // ---- end load report ----
@@ -739,13 +818,83 @@ impl WebLoadWatcher {
 
 /// Defines `window.heimdall.send(action, value, label)` before the page's own scripts run, and tells the page it is
 /// there with a `heimdall-ready` event (on `document` and `window`, at DOMContentLoaded or at once if later).
-pub const BRIDGE_SCRIPT: &str = r#"(()=>{const post=m=>{try{window.webkit.messageHandlers.heimdall.postMessage(JSON.stringify(m))}catch(e){}};
-window.heimdall=Object.freeze({send(action,value,label){post({action:String(action),value:value===undefined?null:value,label:label==null?null:String(label)})}});
+pub const BRIDGE_SCRIPT: &str = r#"(()=>{
+let serial=Math.floor(Math.random()*2**48),lastTracker,genericRefresh;
+const pending=new Map();
+// The tracker predates receipt promises and sets Refreshing synchronously after send.
+// Keep its last results intact and update only the initiating button.
+function tracker(status){
+ const button=document.querySelector('[data-act="applications.refresh"]');
+ const label=button?.querySelector('span');
+ if(!label)return;
+ button.disabled=['sending','queued','accepted','unresolved'].includes(status);
+ label.textContent=({sending:'Sending…',queued:'Queued',accepted:'Checking…',done:'Checked',
+  failed:'Retry',refused:'Refused',unknown:'Retry',unresolved:'Outcome unknown'})[status];
+}
+const receipt=(id,status)=>{const entry=pending.get(id);if(!entry)return;
+ clearTimeout(entry.timer);
+ if(entry.tracker)queueMicrotask(()=>tracker(status));
+ if(!entry.refresh||!['queued','accepted','unknown','unresolved'].includes(status)){
+  pending.delete(id);
+  if(entry===genericRefresh)genericRefresh=undefined;
+ }
+ const detail={id,status};entry.done(detail);window.dispatchEvent(new CustomEvent("heimdall-receipt",{detail}));};
+Object.defineProperty(window,"__heimdallReceipt",{value:receipt});
+window.heimdall=Object.freeze({send(action,value,label){
+ // The host has one callback per durable refresh. Share it within this document.
+ const generic=String(action).toLowerCase()==='refresh';
+ if(generic&&genericRefresh){
+  if(!genericRefresh.retry)return genericRefresh.promise;
+  pending.delete(genericRefresh.id);
+ }
+ const id=++serial;
+ const entry={id,tracker:action==='applications.refresh',refresh:action==='applications.refresh'||generic};
+ entry.promise=new Promise(done=>{entry.done=done});
+ pending.set(id,entry);
+ if(generic){
+  genericRefresh=entry;
+  // A lost initial acknowledgement must still allow retry with the host's durable ID.
+  entry.timer=setTimeout(()=>{
+   entry.retry=true;
+   receipt(id,'unknown');
+  },10000);
+ }
+ if(entry.tracker){
+  pending.delete(lastTracker);lastTracker=id;
+  queueMicrotask(()=>tracker('sending'));
+  entry.timer=setTimeout(()=>receipt(id,'unknown'),10000);
+ }
+ try{window.webkit.messageHandlers.heimdall.postMessage(JSON.stringify({id,action:String(action),value:value===undefined?null:value,label:label==null?null:String(label)}))}
+ catch(e){receipt(id,"failed")}
+ return entry.promise;
+}});
 const ready=()=>{for(const t of[document,window])t.dispatchEvent(new Event('heimdall-ready'))};
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ready,{once:true});else ready();})();"#;
 
+// This page sits outside the report roots. Leave document scripts disabled
+// and bind only its Refresh button with the viewer's own main-frame script.
+const TRACKER_SCRIPT: &str = r#"
+document.addEventListener('DOMContentLoaded',()=>{
+ const button=document.querySelector('[data-act="applications.refresh"]');
+ if(!button||button.classList.contains('on'))return;
+ button.classList.add('on');
+ button.addEventListener('click',e=>{
+  e.preventDefault();e.stopPropagation();
+  if(!button.disabled)window.heimdall.send('applications.refresh',null,'Refresh applications');
+ });
+},{once:true});"#;
+
+/// A retry before dispatch acknowledgement must reuse the durable ID. A
+/// restarted viewer may have only the host's reservation to go on.
+fn refresh_request(pending: Option<&str>, receipt: Option<&str>) -> String {
+    pending.and_then(|key| key.strip_prefix("html-refresh:"))
+        .or_else(|| receipt.and_then(|key| key.strip_prefix("html-pending:")))
+        .map(str::to_owned).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos().to_string())
+}
+
 /// What a report message does once received: (action, value, label).
-pub type OnReport = Rc<dyn Fn(String, serde_json::Value, Option<String>)>;
+pub type OnReport = Rc<dyn Fn(String, serde_json::Value, Option<String>) -> bool>;
 
 type OnMessage = Rc<dyn Fn(serde_json::Value)>;
 
@@ -764,6 +913,9 @@ define_class!(
     impl ReportBridge {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn received(&self, _ucc: &AnyObject, message: &AnyObject) {
+            let frame: Retained<AnyObject> = unsafe { msg_send![message, frameInfo] };
+            let main: bool = unsafe { msg_send![&*frame, isMainFrame] };
+            if !main { return }
             let body: Option<Retained<AnyObject>> = unsafe { msg_send![message, body] };
             let Some(v) = body.and_then(|b| json_of(&b)) else { return };
             let f = self.ivars().on_message.borrow().clone();
@@ -813,9 +965,10 @@ type Cap = (ViewerAction, Retained<CALayer>, Retained<CATextLayer>);
 
 pub struct RowIvars {
     actions: Vec<ViewerAction>,
-    on_action: RefCell<Option<Rc<dyn Fn(ViewerAction)>>>,
+    on_action: RefCell<Option<Rc<dyn Fn(ViewerAction) -> bool>>>,
     caps: RefCell<Vec<Cap>>,
     chosen: RefCell<Option<String>>,
+    receipt: RefCell<Option<(String,String)>>,
     pressed: Cell<Option<usize>>,
     reset_work: RefCell<Option<Work1>>,
     /// "Sure?" over the clicked button's row and the timer that puts the row back.
@@ -866,6 +1019,7 @@ impl ActionRow {
             on_action: RefCell::new(None),
             caps: RefCell::new(vec![]),
             chosen: RefCell::new(None),
+            receipt: RefCell::new(None),
             pressed: Cell::new(None),
             reset_work: RefCell::new(None),
             confirming: RefCell::new(None),
@@ -878,7 +1032,7 @@ impl ActionRow {
         v
     }
 
-    pub fn set_on_action(&self, f: Rc<dyn Fn(ViewerAction)>) {
+    pub fn set_on_action(&self, f: Rc<dyn Fn(ViewerAction) -> bool>) {
         *self.ivars().on_action.borrow_mut() = Some(f);
     }
 
@@ -956,7 +1110,16 @@ impl ActionRow {
                 };
                 look::set_bg(cap, &fill);
                 cap.setOpacity(if iv.pressed.get() == Some(i) { 0.7 } else { 1.0 });
-                let label = if is_chosen { format!("✓  {}", a.label) } else { a.label.clone() };
+                let receipt=iv.receipt.borrow();
+                let state=receipt.as_ref().filter(|(k,_)| k==&a.action).map(|(_,status)|status.as_str());
+                let label=match state {
+                    Some("failed")=>format!("Retry · {}",a.label),
+                    Some("done")=>format!("✓  {}",a.label),
+                    Some("accepted")=>"Working…".into(),
+                    Some("queued")=>"Queued".into(),
+                    _ if is_chosen=>"Sent".into(),
+                    _=>a.label.clone(),
+                };
                 let s = look::attributed(&label, &look::attrs(&font, &ink, None, false));
                 unsafe { t.setString(Some(any(&*s))) };
                 let f = cap.frame();
@@ -1056,10 +1219,15 @@ impl ActionRow {
     fn send(&self, i: usize) {
         let Some(a) = self.ivars().caps.borrow().get(i).map(|c| c.0.clone()) else { return };
         let f = self.ivars().on_action.borrow().clone();
-        if let Some(f) = f {
-            f(a.clone());
-        }
-        self.show_choice(&a.action);
+        if self.ivars().receipt.borrow().as_ref().is_some_and(|(_,s)| matches!(s.as_str(),"queued"|"accepted")) {return}
+        self.ivars().receipt.borrow_mut().take();
+        if f.is_some_and(|f| f(a.clone())) { self.show_choice(&a.action); }
+        else { self.receipt(&a.action,"failed"); }
+    }
+
+    pub fn receipt(&self,action:&str,status:&str) {
+        *self.ivars().receipt.borrow_mut()=Some((action.into(),status.into()));
+        self.restyle();
     }
 
     pub fn show_choice(&self, action: &str) {
@@ -1100,7 +1268,7 @@ pub struct FileViewer {
     path: PathBuf,
     kind: RefCell<ViewerKind>,
     actions: Vec<ViewerAction>,
-    on_action: RefCell<Option<Rc<dyn Fn(ViewerAction)>>>,
+    on_action: RefCell<Option<Rc<dyn Fn(ViewerAction) -> bool>>>,
     /// A report page's messages (`window.heimdall.send`), after a `save` is written.
     on_report: RefCell<Option<OnReport>>,
     bridge: RefCell<Option<Retained<ReportBridge>>>,
@@ -1122,6 +1290,9 @@ pub struct FileViewer {
     root: RefCell<Option<Retained<ViewerRootView>>>,
     content: RefCell<Option<Retained<NSView>>>,
     action_row: RefCell<Option<Retained<ActionRow>>>,
+    action_receipt: RefCell<Option<(String,String,Option<String>)>>,
+    report_path: String,
+    pending_refresh: RefCell<Option<(String, u64)>>,
     audio: RefCell<Option<Retained<AudioPlayerView>>>,
     video: RefCell<Option<Retained<NSView>>>,
     poster: RefCell<Option<Image>>,
@@ -1142,10 +1313,10 @@ pub struct FileViewer {
     generation: Cell<u64>,
     /// What was loaded (`None`: no file), taken at `new`.
     stamp: Option<Stamp>,
-    /// A scroll position to restore once the content is laid out (a reload keeps the user's place).
+    /// A scroll position to restore once the content is laid out (a reload keeps Toby's place).
     restore_offset: Cell<Option<CGPoint>>,
 
-    /// Zoom (`model::zoom`): the zoom the user chose (remembered per file), the one last saved, the width text was first
+    /// Zoom (`model::zoom`): the zoom Toby chose (remembered per file), the one last saved, the width text was first
     /// laid out at (fit-to-width scales from it), the pinch/scale observer, and a picture's magnifying scroll view.
     zoom: Cell<f64>,
     saved_zoom: Cell<f64>,
@@ -1190,6 +1361,9 @@ impl FileViewer {
             root: RefCell::new(None),
             content: RefCell::new(None),
             action_row: RefCell::new(None),
+            action_receipt: RefCell::new(None),
+            report_path: path.to_owned(),
+            pending_refresh: RefCell::new(None),
             audio: RefCell::new(None),
             video: RefCell::new(None),
             poster: RefCell::new(None),
@@ -1252,8 +1426,29 @@ impl FileViewer {
     /// A message from the page: `save` writes its data beside the page first (a bare `*.json` name only), then the
     /// owner hears of it (the island writes the `report` response).
     fn report(&self, body: serde_json::Value) {
-        let Some((action, mut value, label)) = crate::model::onesys::report_message(&body) else { return };
+        let body = match body {
+            serde_json::Value::String(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            v => v,
+        };
+        let reply = |status:&str| {
+            if let (Some(id),Some(w)) = (body["id"].as_u64(),self.web_view()) {
+                eval_bool(&w,&format!("window.__heimdallReceipt?.({id},'{status}');true"), |_|{});
+            }
+        };
+        let Some((action, mut value, label)) = crate::model::onesys::report_message(&body) else { return reply("failed") };
+        let source = self.web_view().and_then(|w| {
+            let url:Option<Retained<objc2_foundation::NSURL>> = unsafe { msg_send![&*w, URL] };
+            url.filter(|u|u.isFileURL())?.path().and_then(|p| PathBuf::from(p.to_string()).canonicalize().ok())
+        });
+        let Some(path)=source.filter(|p| self.path.canonicalize().ok().as_ref()==Some(p)) else { return reply("refused") };
+        let trusted = web_roots().iter().filter_map(|r|r.canonicalize().ok()).any(|r|path.starts_with(r));
+        if action == "applications.refresh" && is_tracker(&path) {
+            // The recipe comes from the source directory, never from imported HTML.
+            value = serde_json::Value::from(path.with_file_name("REFRESH.md").to_string_lossy().into_owned());
+        } else if !trusted && !action.starts_with("panel.") { return reply("refused") }
+        let save = action=="save";
         if action == "save" {
+            if let Some(o)=value.as_object_mut() { o.remove("saved"); o.remove("refused"); }
             match crate::model::onesys::save_request(&value) {
                 Some((file, data)) => match crate::model::onesys::save_beside(&self.path, &file, &data) {
                     Ok(p) => {
@@ -1271,13 +1466,59 @@ impl FileViewer {
             }
         }
         let f = self.on_report.borrow().clone();
-        if let Some(f) = f {
-            f(action, value, label);
+        if action.eq_ignore_ascii_case("refresh") || action == "applications.refresh" {
+            // The bridge id is page-local. Stamp a durable request here, after the
+            // source check, and keep the original value separate from our metadata.
+            let previous = self.pending_refresh.borrow().clone();
+            let active = self.action_receipt.borrow().clone();
+            if let Some((key, status, _)) = active.as_ref().filter(|(_, s, _)| matches!(s.as_str(), "queued" | "accepted")) {
+                if key.starts_with("html-refresh:") {
+                    *self.pending_refresh.borrow_mut() = Some((key.clone(), body["id"].as_u64().unwrap_or(0)));
+                    return reply(status)
+                }
+                if let Some(id) = key.strip_prefix("html-pending:") {
+                    *self.pending_refresh.borrow_mut() = Some((format!("html-refresh:{id}"), body["id"].as_u64().unwrap_or(0)));
+                    return reply("unresolved")
+                }
+                return reply("failed")
+            }
+            // No acknowledgement yet. Resend only the same request ID, so a lost
+            // response file is recoverable and a late delivery cannot run twice.
+            let request = refresh_request(previous.as_ref().map(|p| p.0.as_str()), active.as_ref().map(|p| p.0.as_str()));
+            let envelope = serde_json::json!({"request":request,"path":self.report_path,"payload":value});
+            if !f.is_some_and(|f| f(action, envelope, label)) { return reply("failed") }
+            *self.pending_refresh.borrow_mut() = Some((format!("html-refresh:{request}"), body["id"].as_u64().unwrap_or(0)));
+            return
         }
+        let saved = save && value["saved"].is_string();
+        let queued = f.is_some_and(|f| f(action,value,label));
+        reply(if saved { "saved" } else if save || !queued { "failed" } else { "queued" });
     }
 
-    pub fn set_on_action(&self, f: Box<dyn Fn(ViewerAction)>) {
-        let f: Rc<dyn Fn(ViewerAction)> = Rc::from(f);
+    pub fn set_action_receipt(&self,key:&str,status:&str,request:Option<&str>) {
+        let next = (key.to_owned(), status.to_owned(), request.map(str::to_owned));
+        if self.action_receipt.borrow().as_ref() == Some(&next) { return }
+        *self.action_receipt.borrow_mut() = Some(next);
+        // Only a matching dispatch result (never the reservation) reaches JS.
+        let pending = self.pending_refresh.borrow().clone();
+        if let Some((_, id)) = pending.filter(|(expected, _)| expected == key) {
+            let result = match status {
+                "queued" | "accepted" => status,
+                "failed" | "done" => {
+                    self.pending_refresh.take();
+                    status
+                }
+                _ => return,
+            };
+            if let Some(w) = self.web_view() {
+                eval_bool(&w, &format!("window.__heimdallReceipt?.({id},'{result}');true"), |_| {});
+            }
+        }
+        if let Some(row)=self.action_row() {row.receipt(key,status);}
+    }
+
+    pub fn set_on_action(&self, f: Box<dyn Fn(ViewerAction) -> bool>) {
+        let f: Rc<dyn Fn(ViewerAction) -> bool> = Rc::from(f);
         *self.on_action.borrow_mut() = Some(f.clone());
         if let Some(r) = self.action_row.borrow().as_ref() {
             r.set_on_action(f);
@@ -1456,6 +1697,9 @@ impl FileViewer {
             let row = ActionRow::new(self.actions.clone());
             if let Some(f) = self.on_action.borrow().clone() {
                 row.set_on_action(f);
+            }
+            if let Some((key,status,_))=self.action_receipt.borrow().as_ref() {
+                row.receipt(key,status);
             }
             r.addSubview(&row);
             *self.action_row.borrow_mut() = Some(row);
@@ -1658,8 +1902,15 @@ impl FileViewer {
     fn build_web(&self) -> Retained<NSView> {
         let cfg_cls = class(c"WKWebViewConfiguration").expect("WebKit");
         let cfg: Retained<AnyObject> = unsafe { msg_send![cfg_cls, new] };
+        let scripts_on;
         unsafe {
             let _: () = msg_send![&*cfg, setSuppressesIncrementalRendering: true];
+            let store=std::env::var_os("FLOATING_ISLANDS_PANEL_ROOT").map(PathBuf::from);
+            scripts_on = script_access(&self.path,&web_roots(),store.as_deref());
+            if !scripts_on {
+                let preferences:Retained<AnyObject>=msg_send![&*cfg, defaultWebpagePreferences];
+                let _:()=msg_send![&*preferences, setAllowsContentJavaScript:false];
+            }
             if viewer_audio::muted_by_env() {
                 // Lab runs: no page media starts on its own.
                 let _: () = msg_send![&*cfg, setMediaTypesRequiringUserActionForPlayback: usize::MAX];
@@ -1694,6 +1945,8 @@ impl FileViewer {
             let Some(w) = web.load() else { return };
             if let Some(me) = me.upgrade() {
                 me.measure_web(&w);
+                // Bug note 2026-12-15T00-36-27: a load is not paint; look at what the page shows before "loaded".
+                me.check_paint();
             }
         }));
         unsafe {
@@ -1705,14 +1958,15 @@ impl FileViewer {
         // A page under a trusted folder may show HTTPS pictures and video (`web_rules`, bug note 2026-11-04T00-46-09).
         // The page loads only once the rules are in place; rules that fail to compile leave it unloaded.
         let url = file_url(&self.path);
-        // Read access: the page's folder, or the whole Work for a page inside it (`read_scope`, bug note
+        // Read access: the page's folder, or the whole Vault for a page inside it (`read_scope`, bug note
         // 2026-11-19T13-05-15), never the disk.
-        // Review 20 Nov (S4): a page that reads the Work loads nothing from the web (`page_access`).
+        // Review 20 Nov (S4): a page that reads the Vault loads nothing from the web (`page_access`).
         let access = viewer_access(&self.path);
         if access.wide {
             eprintln!("viewer: {} may read files under {} and loads nothing from the web", self.path.display(), access.scope.display());
         }
         watcher.ivars().wide.set(access.wide);
+        watcher.ivars().scripts_on.set(scripts_on);
         let dir = file_url(&access.scope);
         let (wv, ucc): (Retained<NSView>, Retained<AnyObject>) = (w.clone(), unsafe { msg_send![&*cfg, userContentController] });
         // The report bridge: `window.heimdall` before the page's scripts, its messages to the island's responses.
@@ -1725,7 +1979,8 @@ impl FileViewer {
             }));
             let _: () = msg_send![&*ucc, addScriptMessageHandler: &*bridge, name: &*ns("heimdall")];
             if let Some(us_cls) = class(c"WKUserScript") {
-                let us: Retained<AnyObject> = msg_send![msg_send![us_cls, alloc], initWithSource: &*ns(BRIDGE_SCRIPT), injectionTime: 0isize, forMainFrameOnly: true];
+                let script = if is_tracker(&self.path) { format!("{BRIDGE_SCRIPT}{TRACKER_SCRIPT}") } else { BRIDGE_SCRIPT.to_owned() };
+                let us: Retained<AnyObject> = msg_send![msg_send![us_cls, alloc], initWithSource: &*ns(&script), injectionTime: 0isize, forMainFrameOnly: true];
                 let _: () = msg_send![&*ucc, addUserScript: &*us];
                 // Pages render as in a browser (bug note 2026-11-30T09-58-03): the defaults WebKit lacks, ahead of the
                 // page's own styles (`model::viewer_kind::BROWSER_DEFAULTS_CSS`), in every frame.
@@ -1735,10 +1990,15 @@ impl FileViewer {
             }
             *self.bridge.borrow_mut() = Some(bridge);
         }
+        let me_rules = self.me.clone();
         let done = block2::RcBlock::new(move |list: *mut AnyObject, err: *mut AnyObject| {
             if list.is_null() {
                 let why: String = if err.is_null() { String::new() } else { unsafe { let d: Retained<objc2_foundation::NSString> = msg_send![&*err, localizedDescription]; d.to_string() } };
                 eprintln!("viewer: the offline rules did not compile ({why}); the page is not loaded");
+                // Bug note 2026-12-15T00-36-27: never a silent black view; say so on screen and in the load report.
+                if let Some(m) = me_rules.upgrade() {
+                    m.not_opened(paint::BLANK_RULES);
+                }
                 return;
             }
             unsafe {
@@ -1754,7 +2014,16 @@ impl FileViewer {
                     let id = if access.wide { "fi-viewer-offline" } else { "fi-viewer-web" };
                     let _: () = msg_send![&*store, compileContentRuleListForIdentifier: &*ns(id), encodedContentRuleList: &*ns(&access.rules), completionHandler: &*done];
                 }
-                None => eprintln!("viewer: no content rule store; the page is not loaded"),
+                None => {
+                    eprintln!("viewer: no content rule store; the page is not loaded");
+                    // The web view is stored once this returns: show the recovery just after.
+                    let me = self.me.clone();
+                    sys::soon(move || {
+                        if let Some(m) = me.upgrade() {
+                            m.not_opened(paint::BLANK_RULES);
+                        }
+                    });
+                }
             }
         }
         *self.web_watcher.borrow_mut() = Some(watcher);
@@ -1762,7 +2031,7 @@ impl FileViewer {
     }
 
     /// A pinch over a page that does not take its own: the page zooms continuously, every event as it comes, from half
-    /// to 8× (`Range::CONTENT`) ("zoom in and zoom out by moving my fingers on the trackpad ... as
+    /// to 8× (`Range::CONTENT`) (Toby, 24 Nov 00:51: "zoom in and zoom out by moving my fingers on the trackpad ... as
     /// much as I want"). WebKit's own pinch held a page between 1× and 3×. Above the page zoom it magnifies about the
     /// fingers; below it the page zoom itself goes down (it reflows, as ⌘− does), since a magnification under 1 leaves
     /// the rest of the view blank. The page zoom is what the viewer remembers; the magnification folds into it on the
@@ -2347,7 +2616,7 @@ impl FileViewer {
         *self.measured.borrow_mut() = None;
     }
 
-    /// The zoom the user chose for this file (1: as first laid out).
+    /// The zoom Toby chose for this file (1: as first laid out).
     pub fn zoom(&self) -> f64 {
         self.zoom.get()
     }
@@ -2811,9 +3080,14 @@ pub fn video_poster(path: &Path) -> Option<Image> {
 
 #[derive(Default)]
 struct LoadReport {
+    /// The last outcome reported, or one held for its paint verdict (`awaiting_paint`).
     outcome: Option<Outcome>,
     on_loaded: Option<Rc<dyn Fn()>>,
     bridge: Option<Retained<ReportBridge>>,
+    /// The late-paint watch's handler (`viewer_paint::WATCH_HANDLER`).
+    watch: Option<Retained<ReportBridge>>,
+    /// What was reported for the page shown before the navigation in flight (`paint_restart`).
+    before_nav: Option<Outcome>,
 }
 
 impl FileViewer {
@@ -2822,8 +3096,10 @@ impl FileViewer {
         self.load.borrow_mut().on_loaded = Some(f);
     }
 
+    /// What was reported; `None` while a page's report is held for its paint verdict (review 15 Dec: nothing reads a
+    /// held "ok" before the look).
     pub fn load_outcome(&self) -> Option<Outcome> {
-        self.load.borrow().outcome.clone()
+        self.load.borrow().outcome.clone().filter(|o| !o.awaiting_paint)
     }
 
     fn load_done(&self, o: Outcome) {
@@ -2859,37 +3135,468 @@ impl FileViewer {
         self.load_done(Outcome::new(ok, &kind));
     }
 
-    /// The load script (`viewer_loaded::LOAD_SCRIPT`) and its handler; failed navigations from `watcher`.
+    /// The load script (`viewer_loaded::LOAD_SCRIPT`) and its handler; navigation starts and failures from `watcher`;
+    /// the late-paint watch's handler, in its own script world (`viewer_paint::WATCH_WORLD`), out of the page's reach.
     fn add_load_report(&self, cfg: &AnyObject, watcher: &WebLoadWatcher) {
         let me = self.me.clone();
-        watcher.set_on_failed(Box::new(move |url| {
+        watcher.set_on_started(Box::new(move || {
             if let Some(m) = me.upgrade() {
-                let mut o = m.load_outcome().filter(|o| o.kind == "html").unwrap_or_else(|| Outcome::new(false, &ViewerKind::Html));
-                o.add_failed(if url.is_empty() { m.path.to_str().unwrap_or("the page") } else { url.as_str() });
-                m.load_done(o);
+                m.paint_restart();
+            }
+        }));
+        let me = self.me.clone();
+        watcher.set_on_failed(Box::new(move |url, provisional| {
+            if let Some(m) = me.upgrade() {
+                m.navigation_failed(url.as_deref(), provisional);
             }
         }));
         let me = self.me.clone();
         let bridge = ReportBridge::new(Rc::new(move |v| {
             if let Some(m) = me.upgrade() {
-                let mut o = m.load_outcome().filter(|o| o.kind == "html").unwrap_or_else(|| Outcome::new(true, &ViewerKind::Html));
-                o.ok = true;
+                let nav_failed = m.web_watcher.borrow().as_ref().is_some_and(|w| w.ivars().nav_failed.get());
+                let mut o = m.current_outcome().filter(|o| o.kind == "html").unwrap_or_else(|| Outcome::new(true, &ViewerKind::Html));
+                // A page judged blank stays not ok (bug note 2026-12-15T00-36-27): its load script ran, nothing drew.
+                // So does a page whose navigation failed.
+                o.ok = !nav_failed && o.blank.is_none();
                 o.add_script_report(&v);
-                if m.load_outcome().as_ref() != Some(&o) {
-                    m.load_done(o);
+                if m.current_outcome().as_ref() != Some(&o) {
+                    m.report_or_hold(o);
                 }
+            }
+        }));
+        let me = self.me.clone();
+        let watch = ReportBridge::new(Rc::new(move |v| {
+            if let Some(m) = me.upgrade() {
+                m.paint_poked(&v);
             }
         }));
         unsafe {
             let ucc: Retained<AnyObject> = msg_send![cfg, userContentController];
             let _: () = msg_send![&*ucc, addScriptMessageHandler: &*bridge, name: &*ns(HANDLER)];
+            if let Some(world) = paint_world() {
+                let _: () = msg_send![&*ucc, addScriptMessageHandler: &*watch, contentWorld: &*world, name: &*ns(paint::WATCH_HANDLER)];
+            }
             if let Some(us_cls) = class(c"WKUserScript") {
                 let us: Retained<AnyObject> = msg_send![msg_send![us_cls, alloc], initWithSource: &*ns(LOAD_SCRIPT), injectionTime: 0isize, forMainFrameOnly: true];
                 let _: () = msg_send![&*ucc, addUserScript: &*us];
             }
         }
-        self.load.borrow_mut().bridge = Some(bridge);
+        let mut l = self.load.borrow_mut();
+        l.bridge = Some(bridge);
+        l.watch = Some(watch);
     }
+
+    // ---- paint check (bug notes 2026-12-15T00-36-27, 00-44-34; review 15 Dec; `model::viewer_paint`) ----
+
+    /// The outcome as it stands, a held one included (`load_outcome` shows only what was reported).
+    fn current_outcome(&self) -> Option<Outcome> {
+        self.load.borrow().outcome.clone()
+    }
+
+    /// A page outcome waiting for its paint verdict is kept, not reported: "loaded" only once something was seen.
+    fn report_or_hold(&self, o: Outcome) {
+        if o.awaiting_paint {
+            self.load.borrow_mut().outcome = Some(o);
+        } else {
+            self.load_done(o);
+        }
+    }
+
+    /// Review 15 Dec: a main-frame navigation started (the first load, the app's own reload, a link to another file).
+    /// Checks in flight and the late-paint watch of the page before are dropped (their generation is past), and this
+    /// page's report is held from now on, so a load-script message that beats `didFinish` cannot say "loaded" before
+    /// the look. What was reported before is kept aside: a navigation that never shows anything leaves it on screen.
+    fn paint_restart(&self) {
+        let Some(watcher) = self.web_watcher.borrow().clone() else { return };
+        let iv = watcher.ivars();
+        iv.paint_gen.set(iv.paint_gen.get() + 1);
+        iv.nav_failed.set(false);
+        iv.rechecks.set(0);
+        let mut l = self.load.borrow_mut();
+        if let Some(shown) = l.outcome.take().filter(|o| !o.awaiting_paint) {
+            l.before_nav = Some(shown);
+        }
+        let mut o = Outcome::new(true, &ViewerKind::Html);
+        o.awaiting_paint = true;
+        l.outcome = Some(o);
+    }
+
+    /// A navigation ended without its page (`url` `None`: refused or cancelled, not a failure; empty: the failing URL
+    /// is unknown). One that ended before showing anything leaves the page before on screen: that page is looked at
+    /// again, with the failure named. Any other failure is reported at once, not ok, and nothing held waits for a
+    /// `didFinish` that will not come.
+    fn navigation_failed(&self, url: Option<&str>, provisional: bool) {
+        let Some(watcher) = self.web_watcher.borrow().clone() else { return };
+        let iv = watcher.ivars();
+        let url = url.map(|u| if u.is_empty() { self.path.to_str().unwrap_or("the page").to_owned() } else { u.to_owned() });
+        let before = if provisional { self.load.borrow_mut().before_nav.take() } else { None };
+        if let Some(mut o) = before {
+            if let Some(u) = &url {
+                o.add_failed(u);
+            }
+            iv.nav_failed.set(!o.ok && o.blank.is_none());
+            self.load.borrow_mut().outcome = Some(o);
+            return self.check_paint();
+        }
+        // Cancelled with nothing shown before: the navigation that replaced it starts its own wait.
+        let Some(url) = url else { return };
+        iv.paint_gen.set(iv.paint_gen.get() + 1);
+        iv.nav_failed.set(true);
+        let mut o = self.current_outcome().filter(|o| o.kind == "html").unwrap_or_else(|| Outcome::new(false, &ViewerKind::Html));
+        o.add_failed(&url);
+        o.ok = false;
+        o.awaiting_paint = false;
+        self.load_done(o);
+    }
+
+    /// The page finished loading: hold its report and look at it (`FIRST_LOOK`, then `SECOND_LOOK` if WebKit drew
+    /// nothing yet); a check that never answers releases the report unchecked after `GIVE_UP`.
+    fn check_paint(&self) {
+        let Some(watcher) = self.web_watcher.borrow().clone() else { return };
+        let gen = watcher.ivars().paint_gen.get() + 1;
+        watcher.ivars().paint_gen.set(gen);
+        if let Some(w) = self.web_view() {
+            clear_blank(&w);
+        }
+        {
+            let mut l = self.load.borrow_mut();
+            l.before_nav = None;
+            let o = l.outcome.get_or_insert_with(|| Outcome::new(true, &ViewerKind::Html));
+            o.awaiting_paint = true;
+        }
+        let me = self.me.clone();
+        sys::after(paint::FIRST_LOOK, move || {
+            if let Some(m) = me.upgrade() {
+                m.paint_look(gen, false);
+            }
+        });
+        let me = self.me.clone();
+        sys::after(paint::GIVE_UP, move || {
+            if let Some(m) = me.upgrade() {
+                m.paint_settled(gen, None, None);
+            }
+        });
+    }
+
+    fn paint_current(&self, gen: u64) -> bool {
+        self.web_view().is_some() && self.web_watcher.borrow().as_ref().is_some_and(|w| w.ivars().paint_gen.get() == gen)
+    }
+
+    /// One look: what the page has visible (`PROBE_SCRIPT`, run by the viewer, so it works with page scripts off),
+    /// then what WebKit drew (a snapshot of the view, read as pixels in memory and dropped).
+    fn paint_look(&self, gen: u64, last: bool) {
+        if !self.paint_current(gen) {
+            return;
+        }
+        let Some(w) = self.web_view() else { return };
+        let me = self.me.clone();
+        let web = w.clone();
+        let block = block2::RcBlock::new(move |v: *mut AnyObject, _e: *mut AnyObject| {
+            let probe = if v.is_null() {
+                None
+            } else {
+                // SAFETY: WebKit's result object, alive for this call.
+                let v: &AnyObject = unsafe { &*v };
+                json_of(v).and_then(|j| paint::Probe::parse(&j))
+            };
+            if let Some(m) = me.upgrade() {
+                m.paint_snapshot(&web, gen, last, probe);
+            }
+        });
+        unsafe {
+            let _: () = msg_send![&*w, evaluateJavaScript: &*ns(paint::PROBE_SCRIPT), completionHandler: &*block];
+        }
+    }
+
+    /// The snapshot counts as "nothing drawn" only from a view really on screen, before and after it was taken
+    /// (`viewer_paint::pixels_seen`, review 15 Dec): off the current Space, hidden or covered, WebKit need not draw.
+    fn paint_snapshot(&self, w: &NSView, gen: u64, last: bool, probe: Option<paint::Probe>) {
+        if !self.paint_current(gen) {
+            return;
+        }
+        let b = w.bounds();
+        if b.size.width < paint::MIN_VIEW || b.size.height < paint::MIN_VIEW {
+            return self.paint_judged(gen, last, probe, None);
+        }
+        let Some(cfg_cls) = class(c"WKSnapshotConfiguration") else { return self.paint_judged(gen, last, probe, None) };
+        let cfg: Retained<AnyObject> = unsafe { msg_send![cfg_cls, new] };
+        unsafe {
+            let _: () = msg_send![&*cfg, setRect: b];
+        }
+        let shown = view_on_screen(w);
+        let me = self.me.clone();
+        let block = block2::RcBlock::new(move |img: *mut objc2_app_kit::NSImage, _e: *mut AnyObject| {
+            let drawn = if img.is_null() { None } else { snapshot_painted(unsafe { &*img }) };
+            if let Some(m) = me.upgrade() {
+                let still = m.web_view().is_some_and(|v| view_on_screen(&v));
+                m.paint_judged(gen, last, probe, paint::pixels_seen(drawn, shown && still));
+            }
+        });
+        unsafe {
+            let _: () = msg_send![w, takeSnapshotWithConfiguration: &*cfg, completionHandler: &*block];
+        }
+    }
+
+    fn paint_judged(&self, gen: u64, last: bool, probe: Option<paint::Probe>, pixels: Option<bool>) {
+        let scripts_on = self.web_watcher.borrow().as_ref().is_some_and(|w| w.ivars().scripts_on.get());
+        // VM run 15 Dec: with page scripts off WebKit keeps no script elements, so an empty page with scripts reads
+        // the file's own tags to say why (only the count is kept).
+        let probe = probe.map(|p| {
+            if scripts_on || p.has_content(false) || p.scripts > 0 {
+                return p;
+            }
+            p.with_source_scripts(self.shown_page().map_or(0, |f| source_scripts(&f)))
+        });
+        match paint::judge(probe, pixels, scripts_on, last) {
+            Some(p) => self.paint_settled(gen, Some(p), pixels),
+            None => {
+                let me = self.me.clone();
+                sys::after(paint::SECOND_LOOK, move || {
+                    if let Some(m) = me.upgrade() {
+                        m.paint_look(gen, true);
+                    }
+                });
+            }
+        }
+    }
+
+    /// The verdict lands in the load report (`blank`, `painted`; a blank page is not ok) and a blank page shows why
+    /// on screen, with the late-paint watch armed under it. `None`: the give-up, which only releases a report still
+    /// held. A look the watch asked for that could not see anything (`Unchecked`) changes nothing and watches on.
+    /// Only counts and the verdict are kept.
+    fn paint_settled(&self, gen: u64, verdict: Option<Paint>, pixels: Option<bool>) {
+        if !self.paint_current(gen) {
+            return;
+        }
+        let prev = self.current_outcome().filter(|o| o.kind == "html");
+        let held = prev.as_ref().is_some_and(|o| o.awaiting_paint);
+        // The page itself failed to load (a failed navigation): it stays not ok, whatever the look found.
+        let nav_failed = self.web_watcher.borrow().as_ref().is_some_and(|w| w.ivars().nav_failed.get());
+        let (blank, ok) = match paint::settle(verdict.as_ref(), held, prev.as_ref().is_some_and(|o| o.blank.is_some()), nav_failed) {
+            Settle::Ignore => return,
+            Settle::Rewatch => return self.watch_paint(gen),
+            Settle::Report { blank, ok } => (blank, ok),
+        };
+        let mut o = prev.unwrap_or_else(|| Outcome::new(true, &ViewerKind::Html));
+        let was_blank = o.blank.take();
+        o.awaiting_paint = false;
+        o.painted = pixels;
+        o.blank = blank.map(str::to_owned);
+        o.ok = ok;
+        match &o.blank {
+            Some(why) => {
+                if was_blank.as_ref() != Some(why) || !self.blank_shown() {
+                    super::island::debug(&format!("viewer: {} opened blank: {why}", self.path.display()));
+                    self.show_blank(why);
+                }
+                self.watch_paint(gen);
+            }
+            None => {
+                if let Some(w) = self.web_view() {
+                    clear_blank(&w);
+                }
+                if was_blank.is_some() {
+                    super::island::debug(&format!("viewer: {} painted after it was judged blank", self.path.display()));
+                }
+            }
+        }
+        if held || self.current_outcome().as_ref() != Some(&o) {
+            self.load_done(o);
+        }
+    }
+
+    /// Arms the late-paint watch (`viewer_paint::watch_script`) over a page judged blank, in the viewer's own script
+    /// world: it posts once when the page changes in a way that can bring paint, and nothing runs until then.
+    fn watch_paint(&self, gen: u64) {
+        let Some(w) = self.web_view() else { return };
+        let Some(world) = paint_world() else { return };
+        let looks = self.web_watcher.borrow().as_ref().map_or(0, |w| w.ivars().rechecks.get());
+        let src = paint::watch_script(gen, paint::watch_settle(looks));
+        let done = block2::RcBlock::new(|_v: *mut AnyObject, _e: *mut AnyObject| {});
+        unsafe {
+            let _: () = msg_send![&*w, evaluateJavaScript: &*ns(&src), inFrame: std::ptr::null::<AnyObject>(), inContentWorld: &*world, completionHandler: &*done];
+        }
+    }
+
+    /// The watch saw a change on a page judged blank: one more look, at once and final. A post about another load or
+    /// a page that is no longer blank is dropped.
+    fn paint_poked(&self, v: &serde_json::Value) {
+        let posted = paint::watch_gen(v);
+        let current = self.web_watcher.borrow().as_ref().map(|w| w.ivars().paint_gen.get());
+        let reported_blank = self.current_outcome().is_some_and(|o| o.blank.is_some() && !o.awaiting_paint);
+        let Some(gen) = current.filter(|g| self.web_view().is_some() && paint::watch_post_counts(posted, *g, reported_blank)) else { return };
+        if let Some(w) = self.web_watcher.borrow().as_ref() {
+            let n = &w.ivars().rechecks;
+            n.set(n.get().saturating_add(1));
+        }
+        self.paint_look(gen, true);
+    }
+
+    /// The page was never opened (its offline rules did not compile): say so on screen and in the report.
+    fn not_opened(&self, why: &str) {
+        self.show_blank(why);
+        let mut o = Outcome::new(false, &ViewerKind::Html);
+        o.blank = Some(why.to_owned());
+        self.load_done(o);
+    }
+
+    /// Over a blank page: what happened, in two lines, on a small dark card at its top. The card is see-through
+    /// around its edges and takes no clicks, scrolls or focus (`BlankNote`), so a page that paints late is never
+    /// hidden or blocked by it; the watch takes it away when the page paints.
+    fn show_blank(&self, why: &str) {
+        let Some(w) = self.web_view() else { return };
+        clear_blank(&w);
+        let mtm = mtm();
+        let (title, detail) = paint::recovery_text(why);
+        let b = w.bounds();
+        let (margin, h) = (12.0, 70.0);
+        let width = (b.size.width - 2.0 * margin).max(120.0);
+        let flipped = w.isFlipped();
+        let y = if flipped { margin } else { (b.size.height - margin - h).max(0.0) };
+        let card = BlankNote::new(cgr(Rect::new(margin, y, width, h)));
+        let top = if flipped { objc2_app_kit::NSAutoresizingMaskOptions::ViewMaxYMargin } else { objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin };
+        card.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable | top);
+        card.setWantsLayer(true);
+        if let Some(l) = card.layer() {
+            l.setBackgroundColor(Some(&look::black().colorWithAlphaComponent(0.88).CGColor()));
+            l.setCornerRadius(12.0);
+        }
+        let inner = (width - 28.0).max(90.0);
+        let t = NSTextField::labelWithString(&ns(title), mtm);
+        t.setFont(Some(&look::body_strong()));
+        t.setTextColor(Some(&look::ink()));
+        t.setFrame(cgr(Rect::new(14.0, 10.0, inner, 20.0)));
+        let d = NSTextField::wrappingLabelWithString(&ns(&detail), mtm);
+        d.setFont(Some(&look::small_font()));
+        d.setTextColor(Some(&look::ink2()));
+        d.setSelectable(false);
+        d.setFrame(cgr(Rect::new(14.0, 32.0, inner, 32.0)));
+        for f in [&t, &d] {
+            f.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
+            card.addSubview(f);
+        }
+        unsafe {
+            let _: () = msg_send![&*card, setIdentifier: &*ns(BLANK_ID)];
+        }
+        w.addSubview(&card);
+    }
+
+    /// The recovery shown over the page now, if any (lab checks).
+    pub fn blank_shown(&self) -> bool {
+        self.web_view().is_some_and(|w| blank_cover(&w).is_some())
+    }
+
+    /// The local file the web view shows now (a link may have taken it off `self.path`).
+    fn shown_page(&self) -> Option<PathBuf> {
+        let w = self.web_view()?;
+        let url: Option<Retained<NSURL>> = unsafe { msg_send![&*w, URL] };
+        let url = url.filter(|u| u.isFileURL())?;
+        url.path().map(|p| PathBuf::from(p.to_string()))
+    }
+
+    /// Whether this page's own scripts run (`script_access`); `None` before its web view is built (lab checks).
+    #[cfg(feature = "lab")]
+    pub fn page_scripts_on(&self) -> Option<bool> {
+        self.web_watcher.borrow().as_ref().map(|w| w.ivars().scripts_on.get())
+    }
+
+    /// Whether the late-paint watch is armed over this page now, asked in its own world (lab checks).
+    #[cfg(feature = "lab")]
+    pub fn paint_watch_armed(&self, done: impl FnOnce(bool) + 'static) {
+        let js = "JSON.stringify({armed:typeof window.__fiPaintStop==='function'})";
+        self.lab_eval(paint_world(), js, move |v| done(v.and_then(|v| v.get("armed").and_then(serde_json::Value::as_bool)).unwrap_or(false)));
+    }
+
+    /// Runs `js` in a script world of the lab's own (`fi-viewer-lab`), apart from the page's and the watch's: a lab
+    /// change to the page (its DOM) that needs no page script, so it works with page scripts off.
+    #[cfg(feature = "lab")]
+    pub fn lab_change_page(&self, js: &str, done: impl FnOnce(Option<serde_json::Value>) + 'static) {
+        let world: Option<Retained<AnyObject>> = class(c"WKContentWorld").and_then(|cls| unsafe { msg_send![cls, worldWithName: &*ns("fi-viewer-lab")] });
+        self.lab_eval(world, js, done);
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_eval(&self, world: Option<Retained<AnyObject>>, js: &str, done: impl FnOnce(Option<serde_json::Value>) + 'static) {
+        let (Some(w), Some(world)) = (self.web_view(), world) else { return done(None) };
+        let done = RefCell::new(Some(done));
+        let block = block2::RcBlock::new(move |v: *mut AnyObject, _e: *mut AnyObject| {
+            let got = if v.is_null() { None } else { json_of(unsafe { &*v }) };
+            let got = got.map(|g| match g {
+                serde_json::Value::String(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+                g => g,
+            });
+            if let Some(f) = done.borrow_mut().take() {
+                f(got);
+            }
+        });
+        unsafe {
+            let _: () = msg_send![&*w, evaluateJavaScript: &*ns(js), inFrame: std::ptr::null::<AnyObject>(), inContentWorld: &*world, completionHandler: &*block];
+        }
+    }
+    // ---- end paint check ----
+}
+
+/// The script tags in a page's file (`viewer_paint::scripts_in_source`), its first `MAX_SOURCE` bytes; 0 unreadable.
+fn source_scripts(page: &Path) -> u64 {
+    use std::io::Read;
+    let mut src = Vec::new();
+    match std::fs::File::open(page).and_then(|f| f.take(paint::MAX_SOURCE).read_to_end(&mut src)) {
+        Ok(_) => paint::scripts_in_source(&src),
+        Err(_) => 0,
+    }
+}
+
+const BLANK_ID: &str = "fi-viewer-blank";
+
+fn blank_cover(w: &NSView) -> Option<Retained<NSView>> {
+    w.subviews().iter().find(|s| {
+        let id: Option<Retained<NSString>> = unsafe { msg_send![&**s, identifier] };
+        id.is_some_and(|i| i.to_string() == BLANK_ID)
+    })
+}
+
+fn clear_blank(w: &NSView) {
+    while let Some(c) = blank_cover(w) {
+        c.removeFromSuperview();
+    }
+}
+
+/// Whether a WebKit snapshot holds paint (`viewer_paint::painted`), read at `SAMPLE` pixels a side; `None` when it
+/// cannot be read. The pixels stay in this function.
+fn snapshot_painted(img: &objc2_app_kit::NSImage) -> Option<bool> {
+    let cg: *mut CGImage = unsafe {
+        msg_send![img, CGImageForProposedRect: std::ptr::null_mut::<CGRect>(), context: std::ptr::null::<AnyObject>(), hints: std::ptr::null::<AnyObject>()]
+    };
+    if cg.is_null() {
+        return None;
+    }
+    // SAFETY: a live image owned by its NSImage; we take our own reference.
+    let image = Cf::new(unsafe { CGImageRetain(cg as Ref) }).map(Image)?;
+    let n = paint::SAMPLE;
+    let bm = draw::Bitmap::new(n, n)?;
+    bm.draw(&image, CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(n as f64, n as f64)));
+    let (px, stride) = bm.pixels()?;
+    Some(paint::painted(px, n, n, stride))
+}
+
+/// Whether WebKit draws this view now: shown in a window that is ordered in, opaque enough, on the current Space and
+/// not fully covered (`occlusionState`), with room to draw. Otherwise its snapshot proves nothing (review 15 Dec).
+fn view_on_screen(w: &NSView) -> bool {
+    if w.isHiddenOrHasHiddenAncestor() {
+        return false;
+    }
+    let Some(win) = w.window() else { return false };
+    if !win.isVisible() || win.alphaValue() < 0.05 || !win.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible) {
+        return false;
+    }
+    let r = w.visibleRect();
+    r.size.width >= paint::MIN_VIEW && r.size.height >= paint::MIN_VIEW
+}
+
+/// The viewer's own script world for the late-paint watch: isolated from the page's scripts (`viewer_paint::WATCH_WORLD`).
+fn paint_world() -> Option<Retained<AnyObject>> {
+    let cls = class(c"WKContentWorld")?;
+    unsafe { msg_send![cls, worldWithName: &*ns(paint::WATCH_WORLD)] }
 }
 // ---- end load report ----
 
@@ -2916,7 +3623,7 @@ mod tests {
     /// load stays blocked for it, and a page elsewhere stays wholly offline.
     #[test]
     fn a_trusted_page_shows_https_pictures_and_video_and_nothing_else() {
-        let rules: serde_json::Value = serde_json::from_str(&web_rules(&[PathBuf::from("/Users/x/My Work")])).unwrap();
+        let rules: serde_json::Value = serde_json::from_str(&web_rules(&[PathBuf::from("/Users/x/My Workspace")])).unwrap();
         let rules = rules.as_array().unwrap();
         let offline: serde_json::Value = serde_json::from_str(OFFLINE_RULES).unwrap();
         assert_eq!(&rules[..3], offline.as_array().unwrap().as_slice(), "the offline rules come first, unchanged");
@@ -2925,59 +3632,103 @@ mod tests {
         assert_eq!(allow["trigger"]["url-filter"], "^https://", "https only: plain http, sockets and ftp stay blocked");
         assert_eq!(allow["trigger"]["resource-type"], serde_json::json!(["image", "media"]), "no scripts, fetch, XHR, frames or pings");
         let tops: Vec<&str> = allow["trigger"]["if-top-url"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(tops, ["^file:///Users/x/My%20Work/"], "a missing folder has no canonical twin; both encodings agree");
+        assert_eq!(tops, ["^file:///Users/x/My%20Workspace/"], "a missing folder has no canonical twin; both encodings agree");
         // Nothing trusted: the offline rules alone.
         assert_eq!(serde_json::from_str::<serde_json::Value>(&web_rules(&[])).unwrap(), offline);
     }
 
+    #[test]
+    fn applications_refresh_reuses_unacknowledged_request_across_loss() {
+        let first = refresh_request(None, None);
+        let pending = format!("html-refresh:{first}");
+        assert_eq!(refresh_request(Some(&pending), None), first);
+        assert_eq!(refresh_request(None, Some(&format!("html-pending:{first}"))), first);
+        assert_ne!(refresh_request(None, Some("html-refresh:11")), "11");
+    }
+
+    #[test]
+    fn applications_refresh_only_on_the_exact_tracker_without_enabling_imported_scripts() {
+        let root = std::env::temp_dir().join(format!("fi-tracker-{}", std::process::id()));
+        let dir = root.join("Journal/Biography/CV/tracker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("index.html");
+        let other = dir.join("copy.html");
+        std::fs::write(&page, "fixture").unwrap();
+        std::fs::write(&other, "fixture").unwrap();
+        assert!(tracker_page(&page, Some(&root)));
+        assert!(!tracker_page(&page, None));
+        assert!(!tracker_page(&other, Some(&root)));
+        assert!(!script_access(&page, &[], None));
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink(&other, &page).unwrap();
+        assert!(!tracker_page(&page, Some(&root)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_scripts_cannot_borrow_a_report_path() {
+        let dir=std::env::temp_dir().join(format!("fi-script-access-{}",std::process::id()));
+        let reports=dir.join("Reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let outside=dir.join("import.html");
+        std::fs::write(&outside,"").unwrap();
+        let link=reports.join("link.html");
+        std::os::unix::fs::symlink(&outside,&link).unwrap();
+        let roots=vec![reports.clone()];
+        assert!(!script_access(&link,&roots,None));
+        let page=reports.join("page.html");
+        std::fs::write(&page,"").unwrap();
+        assert!(script_access(&page,&roots,None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// A folder that would trust too much is never trusted: `/`, the home folder or above it, Downloads, scratch.
     #[test]
     fn only_report_folders_are_trusted_with_remote_media() {
         let home = Path::new("/Users/x");
-        for ok in ["/Users/x/Work/Assistant/Research", "/Users/x/Work/Reports", "/Users/x/Library/Application Support/FloatingIslands/docs"] {
+        for ok in ["/Users/x/Workspace/Assistant/Research", "/Users/x/Workspace/Reports", "/Users/x/Library/Application Support/FloatingIslands/docs"] {
             assert!(trusted_root(Path::new(ok), home), "{ok}");
         }
-        for no in ["/", "/Users", "/Users/x", "/Users/x/", "/Users/x/Downloads", "/Users/x/Downloads/r", "/Users/x/Work/Assistant/Temp/a", "/tmp/r", "/private/var/folders/r", "relative/r"] {
+        for no in ["/", "/Users", "/Users/x", "/Users/x/", "/Users/x/Downloads", "/Users/x/Downloads/r", "/Users/x/Workspace/Assistant/Temp/a", "/tmp/r", "/private/var/folders/r", "relative/r"] {
             assert!(!trusted_root(Path::new(no), home), "{no}");
         }
     }
 
-    /// Bug note 2026-11-19T13-05-15: a listening page in one Work folder plays clips from sibling folders, so a page
-    /// inside the Work reads the whole Work; never the disk, and a page outside it or in scratch reads only its folder.
+    /// Bug note 2026-11-19T13-05-15: a listening page in one Vault folder plays clips from sibling folders, so a page
+    /// inside the Vault reads the whole Vault; never the disk, and a page outside it or in scratch reads only its folder.
     #[test]
     fn a_vault_page_reads_the_vault_and_nothing_wider() {
         let home = Path::new("/Users/x");
-        let vault = Path::new("/Users/x/Work");
-        let page = Path::new("/Users/x/Work/Projects/ModelLab/lab/tiny-voca-jarvis/listen/blind.html");
+        let vault = Path::new("/Users/x/Workspace");
+        let page = Path::new("/Users/x/Workspace/Projects/TrainingLab/lab/tiny-voca-jarvis/listen/blind.html");
         assert_eq!(read_scope(page, Some(vault), home), vault);
         // Its clips: a sibling folder and another project, both inside the scope.
-        for clip in ["/Users/x/Work/Projects/ModelLab/lab/tiny-voca-jarvis/eval/ft1/clips/listen00.wav", "/Users/x/Work/Projects/Heimdall/lab/tiny-jarvis/clips/a.wav"] {
+        for clip in ["/Users/x/Workspace/Projects/TrainingLab/lab/tiny-voca-jarvis/eval/ft1/clips/listen00.wav", "/Users/x/Workspace/Projects/Heimdall/lab/tiny-jarvis/clips/a.wav"] {
             assert!(Path::new(clip).starts_with(read_scope(page, Some(vault), home)), "{clip}");
         }
-        // Outside the Work, in scratch inside it, or with no root given: the page's own folder, as before.
+        // Outside the Vault, in scratch inside it, or with no root given: the page's own folder, as before.
         assert_eq!(read_scope(Path::new("/Users/x/Desktop/p.html"), Some(vault), home), Path::new("/Users/x/Desktop"));
-        assert_eq!(read_scope(Path::new("/Users/x/Work/Assistant/Temp/p.html"), Some(vault), home), Path::new("/Users/x/Work/Assistant/Temp"));
-        assert_eq!(read_scope(Path::new("/Users/x/Work/Downloads/p.html"), Some(vault), home), Path::new("/Users/x/Work/Downloads"));
+        assert_eq!(read_scope(Path::new("/Users/x/Workspace/Assistant/Temp/p.html"), Some(vault), home), Path::new("/Users/x/Workspace/Assistant/Temp"));
+        assert_eq!(read_scope(Path::new("/Users/x/Workspace/Downloads/p.html"), Some(vault), home), Path::new("/Users/x/Workspace/Downloads"));
         assert_eq!(read_scope(page, None, home), page.parent().unwrap());
         // A root that would open too much (the home folder, `/`, relative) is refused.
-        for wide in ["/Users/x", "/", "/Users", "Work"] {
+        for wide in ["/Users/x", "/", "/Users", "Vault"] {
             assert_eq!(read_scope(page, Some(Path::new(wide)), home), page.parent().unwrap(), "{wide}");
         }
         // A sibling with a longer name is not inside.
-        assert_eq!(read_scope(Path::new("/Users/x/WorkOther/p.html"), Some(vault), home), Path::new("/Users/x/WorkOther"));
+        assert_eq!(read_scope(Path::new("/Users/x/VaultOther/p.html"), Some(vault), home), Path::new("/Users/x/VaultOther"));
     }
 
-    /// Review 20 Nov (S4): a Work page plays a clip from a sibling folder, and while it reads the Work it loads
+    /// Review 20 Nov (S4): a Vault page plays a clip from a sibling folder, and while it reads the Vault it loads
     /// nothing remote; a report under a trusted report folder keeps its HTTPS pictures and reads only its own folder.
     #[test]
     fn a_page_that_reads_the_vault_loads_nothing_remote() {
         let home = Path::new("/Users/x");
-        let vault = Path::new("/Users/x/Work");
-        let web = [PathBuf::from("/Users/x/Work/Reports"), PathBuf::from("/Users/x/Work/Assistant/Research")];
-        let page = Path::new("/Users/x/Work/Projects/ModelLab/lab/listen/blind.html");
+        let vault = Path::new("/Users/x/Workspace");
+        let web = [PathBuf::from("/Users/x/Workspace/Reports"), PathBuf::from("/Users/x/Workspace/Assistant/Research")];
+        let page = Path::new("/Users/x/Workspace/Projects/TrainingLab/lab/listen/blind.html");
         let a = page_access(page, Some(vault), home, &web);
         assert!(a.wide && a.scope == vault, "{a:?}");
-        assert!(Path::new("/Users/x/Work/Projects/ModelLab/lab/eval/clips/listen00.wav").starts_with(&a.scope), "the sibling clip plays");
+        assert!(Path::new("/Users/x/Workspace/Projects/TrainingLab/lab/eval/clips/listen00.wav").starts_with(&a.scope), "the sibling clip plays");
         let rules: serde_json::Value = serde_json::from_str(&a.rules).unwrap();
         assert_eq!(rules, serde_json::from_str::<serde_json::Value>(OFFLINE_RULES).unwrap(), "wholly offline");
         assert!(!a.rules.contains("ignore-previous-rules"), "no remote exemption");
@@ -2986,7 +3737,7 @@ mod tests {
             assert!(blocked(url), "{url}");
         }
         // A report under a trusted report folder: its own folder only, with HTTPS pictures and video as before.
-        let report = Path::new("/Users/x/Work/Assistant/Research/night/report.html");
+        let report = Path::new("/Users/x/Workspace/Assistant/Research/night/report.html");
         let r = page_access(report, Some(vault), home, &web);
         assert!(!r.wide && r.scope == report.parent().unwrap(), "{r:?}");
         assert!(r.rules.contains("ignore-previous-rules"));
@@ -3011,7 +3762,7 @@ mod tests {
 
     #[test]
     fn a_top_url_pattern_matches_only_pages_under_its_folder() {
-        assert_eq!(top_url_patterns(Path::new("/Users/x/Work/")), ["^file:///Users/x/Work/"]);
+        assert_eq!(top_url_patterns(Path::new("/Users/x/Workspace/")), ["^file:///Users/x/Workspace/"]);
         assert_eq!(top_url_patterns(Path::new("/Users/x/Library/Application Support/Floating.Islands")), ["^file:///Users/x/Library/Application%20Support/Floating\\.Islands/"]);
         // Foundation leaves `(`, `)` and `+` in a file URL; the strict form encodes them. Regex characters are escaped.
         assert_eq!(top_url_patterns(Path::new("/a/(b)+c")), ["^file:///a/\\(b\\)\\+c/", "^file:///a/%28b%29%2Bc/"]);

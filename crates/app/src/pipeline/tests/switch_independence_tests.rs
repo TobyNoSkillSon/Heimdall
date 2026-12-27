@@ -172,7 +172,7 @@ fn no_agent_visible_text_names_listening_or_seeing() {
         assert!(tells_a_switch(text).is_none(), "{name} tells the agent {:?}: {text}", tells_a_switch(text));
     }
     // The one exception (bug notes 2026-11-10T15-35-42, 2026-11-10T17-55-57): asking for the screen while Seeing is
-    // off fails with an error that names Seeing, since when, and that only the user turns it back on.
+    // off fails with an error that names Seeing, since when, and that only Toby turns it back on.
     let t = tempfile::tempdir().unwrap();
     let tools = crate::bridge::Tools::new(t.path(), t.path());
     tools.set_screen_off(true, false);

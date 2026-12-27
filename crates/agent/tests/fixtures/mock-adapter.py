@@ -204,7 +204,7 @@ for line in sys.stdin:
         # Knob: the turn is accepted, its reply waits while 'hold-reply' exists (a test's ack plays first).
         while (session.parent/'hold-reply').exists(): time.sleep(.01)
         if scenario == '[fixture:thinking]':
-            # Still thinking when the user presses Stop: the turn ends only through abort (aborted settlement).
+            # Still thinking when Toby presses Stop: the turn ends only through abort (aborted settlement).
             emit({'type':'message_update','assistantMessageEvent':{'type':'thinking_delta','contentIndex':0,'delta':'hmm'}})
             loop_pending = True
             continue
@@ -218,7 +218,7 @@ for line in sys.stdin:
             else:
                 emit({'type':'message_update','assistantMessageEvent':{'type':'thinking_delta','delta':'thinking'}})
             # The model starts writing right after it thought (night review 4): a reply, or a tool call's arguments.
-            # Both events are written at once, so the bridge may still be reading the first when the user speaks.
+            # Both events are written at once, so the bridge may still be reading the first when Toby speaks.
             if scenario == '[fixture:steering-reply-streaming]':
                 emit({'type':'message_update','assistantMessageEvent':{'type':'text_start','contentIndex':1}})
                 emit({'type':'message_update','assistantMessageEvent':{'type':'text_delta','contentIndex':1,'delta':'The build'}})

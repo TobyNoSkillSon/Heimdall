@@ -29,47 +29,46 @@ impl Pipeline {
 
     /// The menu's and Setup's picture of the decider.
     pub(crate) fn decider_status(&self) -> ui::DeciderStatus {
-        // [night1208-ui] The personal edition picks a version (bug note 2026-12-07T14-57-40); the public edition, which
-        // downloads its decider by precision, keeps the precision picker.
         if !crate::edition::PUBLIC {
             return self.decider_versions_status();
         }
         let models = self.models.join("decide");
-        let chosen = self.decider_pick();
-        let running = self.send_worker.as_ref().and_then(|w| w.choice.running());
-        let state = match (&self.decider_swapping, &self.decider_phase) {
-            (Some((_, to)), _) => ui::DeciderState::Swapping { to: to.precision.key().into() },
-            (None, Phase::Off) => ui::DeciderState::Off,
-            (None, Phase::Loading) => ui::DeciderState::Loading,
-            (None, Phase::Ready) => ui::DeciderState::Ready,
-            (None, Phase::Failed(why)) => ui::DeciderState::Failed(why.clone()),
+        let pick = Pick::new(decide::precision::DeciderModel::V13, Precision::Int8);
+        let present = precision::present(&models, pick);
+        let running = self.send_worker.as_ref().and_then(|w| w.choice.running()).map(|p| p.model.key().to_string());
+        let state = match &self.decider_phase {
+            Phase::Off => ui::DeciderState::Off,
+            Phase::Loading => ui::DeciderState::Loading,
+            Phase::Ready => ui::DeciderState::Ready,
+            Phase::Failed(why) => ui::DeciderState::Failed(why.clone()),
         };
-        // A missing folder: what would load for the choice (the nearest present one), said in the menu. The header names
-        // the version that runs (V5 when V6's folders are missing), its precisions that version's folders.
-        let resolved = precision::resolve(chosen, |p| precision::present(&models, p));
-        let shown = running.map_or(resolved.used.model, |p| p.model);
-        // The public edition downloads a missing precision when it is chosen; its size is the download's.
-        let downloads = crate::model_store::global();
-        let disk = |p: Precision| downloads.as_ref().and_then(|d| d.lock().group(&crate::model_store::decider_group(p)).map(|g| g.bytes())).unwrap_or(Pick::new(shown, p).disk_bytes());
-        ui::DeciderStatus {
-            version: precision::version_label(Pick::new(shown, chosen.precision)),
-            options: Precision::ALL.iter().map(|p| ui::DeciderOption {
-                key: p.key().into(),
-                label: p.label().into(),
-                disk_bytes: disk(*p),
-                memory_bytes: p.memory_bytes(),
-                present: precision::present(&models, Pick::new(shown, *p)),
-            }).collect(),
-            chosen: chosen.precision.key().into(),
-            running: running.map(|p| p.precision.key().into()),
-            fallback: (resolved.precision_fell_back() && self.decider_swapping.is_none()).then(|| resolved.used.precision.key().into()),
-            reason: self.decider_reason.clone().or_else(|| resolved.model_fell_back().then(|| resolved.reason()).flatten()),
+        let mut status = ui::DeciderStatus {
+            version: decide::precision::DeciderModel::V13.label().into(),
+            options: vec![ui::DeciderOption {
+                key: "v13".into(),
+                label: pick.label(),
+                disk_bytes: pick.disk_bytes(),
+                memory_bytes: pick.memory_bytes(),
+                present,
+            }],
+            chosen: "v13".into(),
+            running,
+            fallback: None,
+            reason: self.decider_reason.clone(),
             state,
-            downloadable: downloads.is_some(),
-        }
+            downloadable: true,
+        };
+        apply_engine_status(
+            &mut status,
+            external_active(),
+            external_label().as_deref(),
+            heimdall_engines::state(heimdall_engines::Capability::Decider),
+            builtin_override(Precision::Int8),
+        );
+        status
     }
 
-    // [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40). "right now we have the
+    // [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40). Toby, 7 Dec 14:56: "right now we have the
     // mmBERTs in 4-bit, 8-bit and 16-bit... That will be for the night pass." V9 runs its one 16-bit folder whatever
     // the precision setting says, so the menu's rows are the versions, V9 mmBERT and its rollback V8 (4-bit, the only
     // V8 that ships), each with its own memory; a version only the settings file names (V7, V6, V5) gets a row of its
@@ -103,7 +102,7 @@ impl Pipeline {
         }
         // A version's row shows the folder that would run for it (V8 at any precision setting runs its 4-bit).
         let options = picks.into_iter().map(|p| row(precision::resolve(p, |q| q.model == p.model && precision::present(&models, q)).used)).collect();
-        ui::DeciderStatus {
+        let mut status = ui::DeciderStatus {
             version: precision::version_label(shown),
             options,
             chosen: key(chosen),
@@ -112,7 +111,15 @@ impl Pipeline {
             reason: self.decider_reason.clone(),
             state,
             downloadable: false,
-        }
+        };
+        apply_engine_status(
+            &mut status,
+            external_active(),
+            external_label().as_deref(),
+            heimdall_engines::state(heimdall_engines::Capability::Decider),
+            builtin_override(chosen.precision),
+        );
+        status
     }
 
     pub(crate) fn publish_decider(&self) {
@@ -140,10 +147,18 @@ impl Pipeline {
     }
 
     /// The setting changed from `from`: the running decider swaps to it. With no owner yet the next load reads it; while
-    /// a swap runs, its completion starts the next one.
+    /// a swap runs, its completion starts the next one. While an external engine or builtin package profile is active,
+    /// the legacy setting is stored without loading the heavyweight native model.
     pub(super) fn decider_pick_changed(&mut self, from: Pick) {
         let to = self.decider_pick();
         self.decider_reason = None;
+        if external_active() || builtin_override(to.precision).is_some() {
+            if let Some(owner) = self.send_worker.as_ref() {
+                owner.choice.set_chosen(to);
+            }
+            self.publish_decider();
+            return;
+        }
         if self.decider_swapping.is_some() || from == to {
             self.publish_decider();
             return;
@@ -178,9 +193,27 @@ impl Pipeline {
         self.publish_decider();
     }
 
+    /// Runtime `engine.decider` selection changed (`external`, `builtin v8/v9`, or `legacy`): reconcile the live
+    /// owner thread without restarting Heimdall (drops heavyweight native model immediately when external is active).
+    #[allow(dead_code)]
+    pub(crate) fn decider_engine_changed(&mut self) {
+        self.decider_reason = None;
+        if let Some(owner) = self.send_worker.as_ref() {
+            let _ = owner.sync_engine(|p| {
+                p.publish_decider();
+                Ok(())
+            });
+        }
+        self.publish_decider();
+    }
+
     /// The chosen precision finished downloading while another one runs in its place: it swaps in, as a pick does.
     pub(super) fn decider_download_landed(&mut self) {
         let to = self.decider_pick();
+        if external_active() || builtin_override(to.precision).is_some() {
+            self.publish_decider();
+            return;
+        }
         let running = self.send_worker.as_ref().and_then(|w| w.choice.running());
         let Some(from) = running.filter(|r| *r != to && self.decider_swapping.is_none()) else {
             self.publish_decider();
@@ -250,6 +283,51 @@ impl Pipeline {
     }
 }
 
+/// Whether an external decider package is currently active in `heimdall-engines`.
+fn external_active() -> bool {
+    heimdall_engines::active(heimdall_engines::Capability::Decider)
+}
+
+/// Safe display label for the currently selected external decider package, if known.
+fn external_label() -> Option<String> {
+    if !external_active() {
+        return None;
+    }
+    let current = heimdall_engines::current(heimdall_engines::Capability::Decider);
+    heimdall_engines::options(heimdall_engines::Capability::Decider, true)
+        .into_iter()
+        .find(|(id, _)| *id == current)
+        .map(|(_, label)| label)
+}
+
+/// Active first-party built-in decider profile (`v8` or `v9`), if selected in `heimdall-engines`.
+fn builtin_override(fallback_precision: Precision) -> Option<decide::engine::BuiltinProfile> {
+    if crate::edition::PUBLIC { return None; }
+    let (id, defaults) = heimdall_engines::builtin(heimdall_engines::Capability::Decider)?;
+    decide::engine::resolve_builtin(&id, &defaults, fallback_precision).ok()
+}
+
+/// Applies runtime `heimdall-engines` selection metadata onto the menu's `DeciderStatus` without
+/// mutating legacy settings or leaking paths/errors.
+fn apply_engine_status(
+    status: &mut ui::DeciderStatus,
+    external: bool,
+    ext_label: Option<&str>,
+    engine_state: &str,
+    builtin: Option<decide::engine::BuiltinProfile>,
+) {
+    if external {
+        status.version = ext_label.unwrap_or("External decider").to_owned();
+        status.running = None;
+        status.fallback = None;
+        if engine_state == "switching" && !matches!(status.state, ui::DeciderState::Off) {
+            status.state = ui::DeciderState::Loading;
+        }
+    } else if let Some(profile) = builtin {
+        status.version = precision::version_label(profile.pick);
+    }
+}
+
 /// After a swap to `to` loaded `used`: whether `to` should load now (a fallback ran, and `to` is here by now).
 pub(super) fn swap_again(used: Pick, to: Pick, present: impl Fn(Pick) -> bool) -> bool {
     used != to && present(to)
@@ -267,12 +345,54 @@ mod swap_again_tests {
         assert!(!swap_again(v6_4, v6_8, |_| false), "still downloading: the landing swaps it in later");
         assert!(!swap_again(v6_8, v6_8, |_| true), "it loaded itself");
     }
+
+    #[test]
+    fn engine_status_overlay_reflects_external_and_builtin_v8_v9_without_touching_legacy() {
+        let base = ui::DeciderStatus {
+            version: "Decider V9 mmBERT".into(),
+            options: vec![],
+            chosen: "v9".into(),
+            running: Some("v9".into()),
+            fallback: Some("v8".into()),
+            reason: None,
+            state: ui::DeciderState::Ready,
+            downloadable: false,
+        };
+
+        // Legacy leaves status untouched.
+        let mut legacy = base.clone();
+        apply_engine_status(&mut legacy, false, None, "ready", None);
+        assert_eq!(legacy.version, "Decider V9 mmBERT");
+        assert_eq!(legacy.running.as_deref(), Some("v9"));
+
+        // External hides legacy running/fallback and shows safe label.
+        let mut ext = base.clone();
+        apply_engine_status(&mut ext, true, Some("Example Echo"), "switching", None);
+        assert_eq!(ext.version, "Example Echo");
+        assert_eq!(ext.running, None);
+        assert_eq!(ext.fallback, None);
+        assert_eq!(ext.state, ui::DeciderState::Loading);
+
+        // Builtin V8 shows Decider V8 without overwriting chosen legacy key.
+        let v8 = decide::engine::resolve_builtin("v8", &serde_json::json!({}), Precision::Int4).unwrap();
+        let mut b8 = base.clone();
+        apply_engine_status(&mut b8, false, None, "ready", Some(v8));
+        assert_eq!(b8.version, "Decider V8");
+        assert_eq!(b8.chosen, "v9");
+    }
 }
 
 // [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40).
 /// The versions the personal edition's menu offers, newest first: V9 mmBERT and its rollback V8 (4-bit).
 pub(crate) fn versions_offered() -> Vec<Pick> {
-    vec![Pick::new(decide::precision::DeciderModel::V9, Precision::Int4), Pick::new(decide::precision::DeciderModel::V8, Precision::Int4)]
+    use decide::precision::DeciderModel::*;
+    let mut rows=vec![Pick::new(V9,Precision::Int4),Pick::new(V8,Precision::Int4)];
+    if cfg!(feature="t3native") {
+        rows.insert(0, Pick::new(V10, Precision::Int8));
+        rows.insert(0, Pick::new(V11, Precision::Int8));
+        rows.insert(0, Pick::new(V13, Precision::Int8));
+    }
+    rows
 }
 
 /// A version row's key (`decider_versions_status`) as the pick it sets: the version, and V8's one shipped precision;

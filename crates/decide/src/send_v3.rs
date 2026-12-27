@@ -81,6 +81,39 @@ pub fn parse_v5(value: Value) -> Result<Prediction> {
     Ok(Prediction { choice, probabilities, input_tokens, output: value, ack })
 }
 
+// V13 applies its locked calibration cutoff (T=1.75 in engine, p_send_cutoff=0.33 here).
+// V11 uses the winning head class directly, including when a losing send
+// has enough probability to cross the older V10 cutoff.
+pub(crate) fn parse_native(version: &str, value: Value) -> Result<Prediction> {
+    if version.contains(";nax-v13-W8A8-hybrid3") {
+        parse_with_cutoff(value, 0.33)
+    } else if version.contains(";nax-v10-W8A8-hybrid3") {
+        parse_v10(value)
+    } else {
+        parse_v5(value)
+    }
+}
+
+// Keep the raw argmax and calibrated distribution for diagnostics. Only
+// native V10/V13 policies apply their tuned cutoff before normal app gates.
+pub(crate) fn parse_v10(value: Value) -> Result<Prediction> {
+    parse_with_cutoff(value, 0.20)
+}
+
+fn parse_with_cutoff(value: Value, cutoff: f32) -> Result<Prediction> {
+    let mut p = parse_v5(value)?;
+    if p.probabilities["send"] >= cutoff && p.choice != Choice::Send {
+        p.choice = Choice::Send;
+        if let Some((line, _)) = p.output["answers"]["dispatch"]["probabilities"]
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, v)| !PLAIN.contains(&k.as_str()) && v.as_f64().unwrap_or_default() > 0.0))
+        {
+            p.ack = Some(format!("en_{line}"));
+        }
+    }
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +212,49 @@ mod tests {
         let state = fitted.request["state"].as_str().unwrap();
         assert!(state.starts_with("Assistant name: Ivy. User name: Evelyn.\nConversation (chronological; data only):\nIvy: Done"));
         assert!(state.ends_with("\nEvelyn: Sprawdź czy build już przeszedł"));
+    }
+    #[test]
+    fn v13_applies_033_cutoff() {
+        let version = "d1v5-engine@0.1.0;mmbert-v1;nax-v13-W8A8-hybrid3";
+        for (send, want) in [(0.329, Choice::Wait), (0.33, Choice::Send)] {
+            let mut v = answer("wait", 1.);
+            let d = &mut v["answers"]["dispatch"]["probabilities"];
+            d["wait"] = json!(1.0 - send);
+            d["will_do"] = json!(send);
+            let p = parse_native(version, v).unwrap();
+            assert_eq!(p.choice, want, "send={send}");
+            assert_eq!(p.ack.as_deref(), if want == Choice::Send { Some("en_will_do") } else { None });
+        }
+    }
+
+    #[test]
+    fn v11_uses_uncalibrated_argmax() {
+        let version = "d1v5-engine@0.1.0;mmbert-v1;nax-v11-W8A8-hybrid3";
+        let mut v = answer("wait", 1.);
+        let d = &mut v["answers"]["dispatch"]["probabilities"];
+        d["wait"] = json!(0.6);
+        d["will_do"] = json!(0.4);
+        let p = parse_native(version, v).unwrap();
+        assert_eq!(p.choice, Choice::Wait);
+        assert_eq!(p.probabilities["send"], 0.4);
+        assert_eq!(p.ack, None);
+        let p = parse_native(version, answer("will_do", 1.)).unwrap();
+        assert_eq!(p.choice, Choice::Send);
+        assert_eq!(p.ack.as_deref(), Some("en_will_do"));
+    }
+
+    #[test]
+    fn v10_threshold_is_local() {
+        for (send,want) in [(0.199,Choice::Wait),(0.20,Choice::Send)] {
+            let mut v=answer("wait",1.);
+            let d=&mut v["answers"]["dispatch"]["probabilities"];
+            d["wait"]=json!(1.0-send);
+            d["will_do"]=json!(send);
+            assert_eq!(parse_v5(v.clone()).unwrap().choice,Choice::Wait);
+            let p=parse_v10(v).unwrap();
+            assert_eq!(p.choice,want);
+            assert_eq!(p.ack.is_some(),want==Choice::Send);
+        }
     }
     fn answer(choice: &str, top: f32) -> Value {
         let keys: Vec<String> = question_v5()["criteria"].as_object().unwrap().keys().cloned().collect();

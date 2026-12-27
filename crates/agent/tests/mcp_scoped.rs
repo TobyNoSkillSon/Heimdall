@@ -7,8 +7,9 @@ use agent::{
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
+mod mcp_support;
+
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
 struct Host(Mutex<Vec<String>>);
@@ -38,14 +39,7 @@ impl ScopedTools for Own {
     }
 }
 async fn rpc(url: &str, token: &str, value: Value) -> String {
-    let address = url.trim_start_matches("http://").trim_end_matches("/mcp");
-    let Ok(mut socket) = tokio::net::TcpStream::connect(address).await else { return "refused".into() };
-    let body = value.to_string();
-    let request = format!("POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n{body}", body.len());
-    socket.write_all(request.as_bytes()).await.unwrap();
-    let mut reply = String::new();
-    let _ = socket.read_to_string(&mut reply).await;
-    reply
+    mcp_support::rpc_or_refused(url, token, value).await
 }
 fn call(name: &str, args: Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{"heimdallActionId":"cli-1"}}})
@@ -122,4 +116,26 @@ async fn every_call_on_the_relay_s_server_is_one_line_in_tools_log() {
     assert!(lines[2].contains("  speak  ERROR  ") && lines[2].contains("INVALID_ARGUMENT"), "{}", lines[2]);
     assert!(lines[3].contains("  no_such_tool  ERROR  ") && lines[3].contains("unknown tool no_such_tool") && lines[3].chars().count() < 1_000, "{}", lines[3]);
     scoped.shutdown().await;
+}
+
+#[test]
+fn shared_mcp_request_builder_matches_legacy_wire_format_parity() {
+    let url = "http://127.0.0.1:41234/mcp";
+    let address = mcp_support::endpoint_address(url);
+    assert_eq!(address, "127.0.0.1:41234");
+    let payloads = [
+        (Some("tok-alpha"), call("speak", json!({"text": "hello"}))),
+        (None, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})),
+        (Some("tok-beta"), call("emergency_status", json!({"nested": [1, 2, "zażółć"]}))),
+    ];
+    let mut checked = 0usize;
+    for (tok, payload) in &payloads {
+        let body = payload.to_string();
+        let auth = tok.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let legacy = format!("POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{auth}\r\n{body}", body.len());
+        let shared = mcp_support::build_request(address, *tok, payload);
+        assert_eq!(shared, legacy);
+        checked += 1;
+    }
+    assert_eq!(checked, payloads.len());
 }

@@ -108,6 +108,7 @@ fn failure_line(tool: &str, ms: u64, output: &str) -> String {
 }
 /// `2026-10-19 12:16:41  speak  ok  0.4 s  {"text":"Yes."}  ->  Speech queued.`
 fn line(at_ms: u64, tool: &str, error: bool, ms: u64, args: &str, result: &str) -> String {
+    let (args, result) = if tool.ends_with("recognition_word") { ("[private]", "[private]") } else { (args, result) };
     use chrono::TimeZone;
     let at = chrono::Local.timestamp_millis_opt(at_ms as i64).single().map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
     let tool = heimdall_emergency::mcp::strip_prefix(tool).unwrap_or(tool);
@@ -222,10 +223,10 @@ mod tests {
             ("export OPENAI_API_KEY=sk-proj-AbC123dEf456 && run", "export OPENAI_API_KEY=[redacted] && run"),
             ("key sk-ant-api03-AbCdEf123456 used", "key [redacted] used"),
             ("https://x.test/v1?api_key=Zx9Zx9Zx9&page=2", "https://x.test/v1?api_key=[redacted]&page=2"),
-            (r#"{"command":"login","password":"hunter22","user":"owner"}"#, r#"{"command":"login","password":"[redacted]","user":"owner"}"#),
+            (r#"{"command":"login","password":"hunter22","user":"toby"}"#, r#"{"command":"login","password":"[redacted]","user":"toby"}"#),
             (r#"{"command":"curl -d "token=abcd1234efgh" x"}"#, r#"{"command":"curl -d "token=[redacted]" x"}"#),
             ("GITHUB_TOKEN: ghp_0123456789abcdef", "GITHUB_TOKEN: [redacted]"),
-            ("Authorization: Basic dXNlcjpodW50ZXIy", "Authorization: Basic [redacted]"),
+            ("Authorization: Basic dG9ieTpodW50ZXIy", "Authorization: Basic [redacted]"),
             ("hf_abcdefghijk zażółć", "[redacted] zażółć"),
         ] {
             assert_eq!(redact(text), kept, "{text}");
@@ -254,7 +255,7 @@ mod tests {
         for text in [
             "curl -H 'Authorization: Bearer abcDEF123456.xyz' https://api.example.com",
             "export OPENAI_API_KEY=sk-proj-AbC123dEf456 && run",
-            r#"{"command":"login","password":"hunter22","user":"owner"}"#,
+            r#"{"command":"login","password":"hunter22","user":"toby"}"#,
             "https://x.test/v1?api_key=Zx9Zx9Zx9&page=2",
             "GITHUB_TOKEN: ghp_0123456789abcdef",
             "Authorization: Basic dG9ieTpodW50ZXIy",

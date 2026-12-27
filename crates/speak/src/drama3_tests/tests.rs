@@ -588,8 +588,8 @@ for line in sys.stdin:
     #[test]
     fn normalizes_tags_punctuation_and_apostrophes() {
         assert_eq!(
-            normalize("[calm] <speak>I'm ready, User: it’s done — tak?</speak>"),
-            "I'm ready User it's done tak?"
+            normalize("[calm] <speak>I'm ready, Toby: it’s done — tak?</speak>"),
+            "I'm ready Toby it's done tak?"
         );
         assert_eq!(normalize("[sad]<break/>"), "");
     }
@@ -1217,7 +1217,7 @@ fn memory_gate(s: &Service, used_gib: u64, pressure: i64) -> (Arc<Mutex<crate::m
     (reading, move |secs| *offset.lock().unwrap() += Duration::from_secs(secs))
 }
 /// Bug note 2026-12-07T23-06-34, the 7 Dec 23:04–23:06 sequence: Drama chosen with too little free memory for the
-/// engine's admission is held at once (no load the engine refuses), and says why; the user choosing Drama again while it
+/// engine's admission is held at once (no load the engine refuses), and says why; Toby choosing Drama again while it
 /// is still tight says why again (never silent); once memory has room, his choice loads Jarvis at once instead of
 /// after the hold's minute, so the next line is Jarvis's.
 #[test]
@@ -1368,7 +1368,7 @@ fn a_hold_during_the_retry_pause_stops_the_retry() {
 }
 
 /// Review 4 Nov: the memory notice was re-armed at every return, so a return the sidecar refused (exit 73) showed
-/// "Jarvis off for memory · Phonon S" again each cycle. The user hears of a hold once; again only after Jarvis was back.
+/// "Jarvis off for memory · Phonon S" again each cycle. Toby hears of a hold once; again only after Jarvis was back.
 #[test]
 fn the_memory_notice_repeats_only_after_jarvis_was_actually_back() {
     let (_dir, s) = sidecar("import json,os,sys\nm=os.path.join(os.path.dirname(os.path.abspath(__file__)),'runs')\nopen(m,'a').write('x')\nif len(open(m).read())<=2:\n print(json.dumps({'event':'fatal','reason':'Not enough free memory for Jarvis right now (needs 31.1 GB, 20.0 GB free)'}),flush=True);os._exit(73)\nprint(json.dumps({'event':'ready'}),flush=True)\nfor line in sys.stdin: pass\n");
@@ -1381,13 +1381,13 @@ fn the_memory_notice_repeats_only_after_jarvis_was_actually_back() {
         s.configure(true);
         settle(s);
     };
-    // Refused at Speaking on: held, and the user hears of it once.
+    // Refused at Speaking on: held, and Toby hears of it once.
     s.configure(true);
     settle(&s);
     assert!(s.memory_held().is_some(), "{:?}", s.events());
     s.lighter_voice("One.", NOTICE_NOT_LOADED, "not loaded");
     assert_eq!(notices(&s), 1);
-    // A minute later he returns, and the sidecar refuses again: the same hold to the user, now two minutes long.
+    // A minute later he returns, and the sidecar refuses again: the same hold to Toby, now two minutes long.
     returned(&s, 60);
     assert!(s.memory_held().is_some() && !s.ready(), "{:?}", s.events());
     s.lighter_voice("Two.", NOTICE_NOT_LOADED, "not loaded");
@@ -1478,7 +1478,7 @@ fn switch_unloads_and_holds_without_a_give_way_each_leave_an_event_with_the_reas
     {
         let mut r = reading.lock().unwrap();
         r.need = 62 * gb;
-        r.why = vec!["Vella Nemotron (robin-nemotron-wer.json)".into()];
+        r.why = vec!["Vella Nemotron (angel-nemotron-wer.json)".into()];
     }
     later(2);
     s.configure_for(true, "Speaking on");
@@ -1486,7 +1486,7 @@ fn switch_unloads_and_holds_without_a_give_way_each_leave_an_event_with_the_reas
     let events = s.events();
     let hold: Vec<_> = events.iter().filter(|e| e["event"] == "memory_hold").collect();
     assert_eq!(hold.len(), 1, "{events:?}");
-    assert!(hold[0]["reason"].as_str().unwrap().contains("62.0 GB needed for Vella Nemotron (robin-nemotron-wer.json)"), "{hold:?}");
+    assert!(hold[0]["reason"].as_str().unwrap().contains("62.0 GB needed for Vella Nemotron (angel-nemotron-wer.json)"), "{hold:?}");
     assert_eq!(hold[0]["hold_s"], 60.0);
     later(2);
     s.configure_for(true, "Speaking on");
@@ -1566,6 +1566,7 @@ fn the_memory_tick_holds_no_reload_while_his_own_worker_leaves() {
     assert!(!other.own_worker_exiting());
     other.memory_tick();
     assert!(other.memory_held().is_some(), "92 GB + Jarvis passes 105 GB: held as before");
+    assert!(reaped_within(theirs.id() as libc::pid_t, Duration::from_secs(5)));
     drop((own, theirs));
 }
 

@@ -1,4 +1,4 @@
-//! A ModelLab run as a job island sees it (30 Oct, background-jobs redesign): `Projects/ModelLab/runs/<run>/`
+//! A TrainingLab run as a job island sees it (30 Oct, background-jobs redesign): `Projects/TrainingLab/runs/<run>/`
 //! holds `meta.json` (`total_steps`, `started`) and `metrics.jsonl` (`k: m` steps with `loss`, `tokens_per_s`,
 //! `sys_mem_gb`; `k: e` evals; `k: end` with a status; `k: resume`). Round 1 of the island design learned that
 //! "Training" from command text alone is wrong (edits to `train_v5.py` before the launch looked like training): only a
@@ -56,11 +56,30 @@ impl Status {
     }
 }
 
-/// The run as of `now`, from its folder; `upto` reads only lines written by then (replays and tests).
-pub fn read(dir: &Path, now: f64, upto: Option<f64>) -> Option<Train> {
+/// Cached tail & metadata for a TrainingLab run so unchanged sync passes skip re-reading `metrics.jsonl` (up to
+/// 512 KB) and re-parsing its JSON lines.
+#[derive(Clone, Debug, Default)]
+pub struct Cache {
+    dir: PathBuf,
+    metrics_sig: Option<(u64, Option<std::time::SystemTime>)>,
+    meta_sig: Option<(u64, Option<std::time::SystemTime>)>,
+    meta: Value,
+    values: Vec<Value>,
+    last: Option<Option<Train>>,
+    /// Earliest `now` at which a `Live` run's status could flip (pause/stall) without new lines.
+    next_flip: Option<f64>,
+    /// Number of `metrics.jsonl` tail reads performed from disk (for regression tests).
+    pub disk_reads: usize,
+}
+
+fn file_sig(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+fn read_tail_values(path: &Path) -> Option<Vec<Value>> {
     use std::io::{Read, Seek, SeekFrom};
-    let path = dir.join("metrics.jsonl");
-    let mut f = std::fs::File::open(&path).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let from = len.saturating_sub(TAIL_BYTES);
     f.seek(SeekFrom::Start(from)).ok()?;
@@ -69,8 +88,72 @@ pub fn read(dir: &Path, now: f64, upto: Option<f64>) -> Option<Train> {
     let text = String::from_utf8_lossy(&bytes);
     // A tail read starts mid-line: its first line is dropped.
     let lines = text.lines().skip(usize::from(from > 0));
+    Some(lines.filter_map(|l| serde_json::from_str(l).ok()).collect())
+}
+
+fn last_open_end(values: &[Value]) -> Option<f64> {
+    for v in values.iter().rev() {
+        match v["k"].as_str() {
+            Some("end") => return Some(v["t"].as_f64().unwrap_or(0.0)),
+            Some("m" | "resume") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The run as of `now`, reusing decoded tail lines in `cache` while `metrics.jsonl` and `meta.json` are unchanged.
+pub fn read_cached(cache: &mut Cache, dir: &Path, now: f64, upto: Option<f64>) -> Option<Train> {
+    let metrics_path = dir.join("metrics.jsonl");
+    let Some(metrics_sig) = file_sig(&metrics_path) else {
+        *cache = Cache::default();
+        return None;
+    };
+    let meta_path = dir.join("meta.json");
+    let meta_sig = file_sig(&meta_path);
+    let same_dir = cache.dir == dir;
+    let mut dirty = !same_dir;
+    if !same_dir || cache.metrics_sig != Some(metrics_sig) {
+        let Some(values) = read_tail_values(&metrics_path) else {
+            *cache = Cache::default();
+            return None;
+        };
+        cache.values = values;
+        cache.metrics_sig = Some(metrics_sig);
+        cache.disk_reads += 1;
+        dirty = true;
+    }
+    if !same_dir || cache.meta_sig != meta_sig {
+        cache.meta = std::fs::read(&meta_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        cache.meta_sig = meta_sig;
+        dirty = true;
+    }
+    if !same_dir { cache.dir = dir.to_path_buf(); }
+    if !dirty && upto.is_none() {
+        if let Some(cached) = &cache.last {
+            if cache.next_flip.is_none_or(|t| now < t) {
+                return cached.clone();
+            }
+        }
+    }
+    let train = parse_values(dir, &cache.meta, cache.values.iter(), now, upto);
+    if upto.is_none() {
+        cache.next_flip = match train.as_ref() {
+            Some(t) if t.status == Some(Status::Live) => {
+                last_open_end(&cache.values).map(|at| at + PAUSE_AFTER_S).or(Some(t.last_t + STALLED_AFTER_S))
+            }
+            _ => None,
+        };
+        cache.last = Some(train.clone());
+    }
+    train
+}
+
+/// The run as of `now`, from its folder; `upto` reads only lines written by then (replays and tests).
+pub fn read(dir: &Path, now: f64, upto: Option<f64>) -> Option<Train> {
+    let values = read_tail_values(&dir.join("metrics.jsonl"))?;
     let meta: Value = std::fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    parse(dir, &meta, lines, now, upto)
+    parse_values(dir, &meta, values.iter(), now, upto)
 }
 
 /// `read` on lines already in hand.
@@ -148,13 +231,13 @@ fn thin(v: &[f64]) -> Vec<f64> {
 
 fn round4(x: f64) -> f64 { (x * 10_000.0).round() / 10_000.0 }
 
-/// ModelLab's runs folder (the personal edition's; the public one has none).
+/// TrainingLab's runs folder (the personal edition's; the public one has none).
 pub fn runs_root() -> Option<PathBuf> {
     if crate::edition::PUBLIC { return None }
-    Some(heimdall_home::home_dir().join("Projects/ModelLab/runs"))
+    Some(heimdall_home::home_dir().join("Projects/TrainingLab/runs"))
 }
 
-/// The run a thread's commands point at: one they name (`ModelLab/runs/<name>`, a glob prefix like
+/// The run a thread's commands point at: one they name (`TrainingLab/runs/<name>`, a glob prefix like
 /// `decider-v5-2026*` matches the newest run under it), else one that started within `HINT_WINDOW` after a
 /// training command (`train_v5.py --run`, which names no run folder: trainlog makes it). Newest first.
 pub fn find(root: &Path, named: &[String], hints: &[f64]) -> Option<PathBuf> {
@@ -183,10 +266,10 @@ fn first_time(dir: &Path) -> Option<f64> {
     serde_json::from_str::<Value>(&line).ok()?["t"].as_f64()
 }
 
-/// Run names a command points at: the folder after `ModelLab/runs/`, cut at the first glob or shell character
+/// Run names a command points at: the folder after `TrainingLab/runs/`, cut at the first glob or shell character
 /// (`decider-v5-2026*` → `decider-v5-2026`); at least four characters.
 pub fn named_runs(text: &str) -> Vec<String> {
-    const AT: &str = "ModelLab/runs/";
+    const AT: &str = "TrainingLab/runs/";
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = text[from..].find(AT) {
@@ -240,8 +323,8 @@ mod tests {
 
     #[test]
     fn named_runs_are_folder_prefixes_and_a_training_command_finds_the_run_it_started() {
-        assert_eq!(named_runs("D=$(ls -d /Users/t/Work/Projects/ModelLab/runs/decider-v5-2026*); tail $D/metrics.jsonl"), ["decider-v5-2026"]);
-        assert_eq!(named_runs("cat Projects/ModelLab/runs/.server-8766.log"), Vec::<String>::new());
+        assert_eq!(named_runs("D=$(ls -d /Users/t/Workspace/Projects/TrainingLab/runs/decider-v5-2026*); tail $D/metrics.jsonl"), ["decider-v5-2026"]);
+        assert_eq!(named_runs("cat Projects/TrainingLab/runs/.server-8766.log"), Vec::<String>::new());
         let d = tempfile::tempdir().unwrap();
         let run = d.path().join("decider-v5-20261029-050146");
         std::fs::create_dir_all(&run).unwrap();
@@ -250,5 +333,33 @@ mod tests {
         assert_eq!(find(d.path(), &["other".into()], &[]), None);
         assert_eq!(find(d.path(), &[], &[900.0]), Some(run), "started 100 s after the training command");
         assert_eq!(find(d.path(), &[], &[1000.0 + HINT_WINDOW + 10.0]), None);
+    }
+
+    #[test]
+    fn read_cached_skips_disk_reads_when_unchanged_and_flips_on_stall_or_append() {
+        let d = tempfile::tempdir().unwrap();
+        let run = d.path().join("decider-v10-run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("meta.json"), r#"{"total_steps": 100}"#).unwrap();
+        let metrics = run.join("metrics.jsonl");
+        std::fs::write(&metrics, "{\"k\":\"m\",\"t\":1000.0,\"step\":10,\"loss\":0.5}\n").unwrap();
+        let mut cache = Cache::default();
+        let t1 = read_cached(&mut cache, &run, 1030.0, None).unwrap();
+        assert_eq!((t1.status, t1.step, cache.disk_reads), (Some(Status::Live), Some(10), 1));
+        // Unchanged file before stall threshold: zero new disk reads.
+        let t2 = read_cached(&mut cache, &run, 1100.0, None).unwrap();
+        assert_eq!((t2.status, t2.step, cache.disk_reads), (Some(Status::Live), Some(10), 1));
+        // Past stall threshold with unchanged file: flips to Paused with zero new disk reads.
+        let t3 = read_cached(&mut cache, &run, 1000.0 + STALLED_AFTER_S + 5.0, None).unwrap();
+        assert_eq!((t3.status, cache.disk_reads), (Some(Status::Paused), 1));
+        // New line appended: re-reads once and picks up the new step and Done status.
+        std::fs::write(
+            &metrics,
+            "{\"k\":\"m\",\"t\":1000.0,\"step\":10,\"loss\":0.5}\n{\"k\":\"m\",\"t\":2000.0,\"step\":100,\"loss\":0.2}\n{\"k\":\"end\",\"t\":2005.0,\"status\":\"done\"}\n",
+        ).unwrap();
+        let t4 = read_cached(&mut cache, &run, 2010.0, None).unwrap();
+        assert_eq!((t4.status, t4.step, cache.disk_reads), (Some(Status::Done), Some(100), 2));
+        let t5 = read_cached(&mut cache, &run, 9000.0, None).unwrap();
+        assert_eq!((t5.status, cache.disk_reads), (Some(Status::Done), 2));
     }
 }

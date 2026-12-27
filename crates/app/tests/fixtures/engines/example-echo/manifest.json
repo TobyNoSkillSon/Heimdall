@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "id": "example.echo",
+  "title": "Example Echo",
+  "capability": "decider",
+  "protocol": 1,
+  "executable": "bin/engine",
+  "assets": [],
+  "defaults": {}
+}

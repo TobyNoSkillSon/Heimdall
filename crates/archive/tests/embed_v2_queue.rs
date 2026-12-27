@@ -12,14 +12,12 @@ use rusqlite::{params, Connection, StatementStatus};
 use std::cell::Cell;
 use std::collections::HashMap;
 
+mod support { pub mod fixtures; }
+
 const S: u64 = 1_000_000_000;
 const T0: u64 = 1_800_000_000 * S;
 
-fn open() -> (tempfile::TempDir, Connection) {
-    let t = tempfile::tempdir().unwrap();
-    let db = store::open(t.path()).unwrap();
-    (t, db)
-}
+fn open() -> (tempfile::TempDir, Connection) { support::fixtures::open_store().unwrap() }
 fn item(kind: Kind, id: &str, source: &str, start: u64, end: Option<u64>, anchor: Option<String>, state: &str) -> Item {
     Item {
         id: id.into(),
@@ -53,7 +51,7 @@ fn burst(db: &Connection, e: &mut dyn Embedder, s: &mut dyn Source, at: u64, for
     let clock = Cell::new(at);
     queue::run_burst(db, &Direct(db), e, s, &mut || clock.get(), force, &mut || true).unwrap()
 }
-fn count(db: &Connection, sql: &str) -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() }
+fn count(db: &Connection, sql: &str) -> i64 { support::fixtures::count(db, sql) }
 fn vector_row(db: &Connection, item: &str) -> Option<(String, String, i64, i64)> {
     db.query_row(
         "SELECT vector_id,origin_item,shared_with_old,created_wall_ns FROM embed_vectors WHERE item_id=?1",
@@ -64,10 +62,7 @@ fn vector_row(db: &Connection, item: &str) -> Option<(String, String, i64, i64)>
 }
 /// Store a vector as the queue does (content-hash id, zstd float32).
 fn store_vector(db: &Connection, v: &[f32]) -> String {
-    let bytes = audio::pcm_bytes(v);
-    let id = heimdall_archive::hash(&bytes);
-    db.execute("INSERT OR IGNORE INTO vectors VALUES(?1,768,?2)", params![id, heimdall_archive::zstd::bulk::compress(&bytes, 1).unwrap()]).unwrap();
-    id
+    support::fixtures::put_vector(db, v, 1).unwrap()
 }
 fn line_item(db: &Connection, utterance: &str, first: usize, end: usize, start: u64, stop: u64) -> Item {
     let id = embed_v2::line_id(1, utterance, first, start);
@@ -380,7 +375,7 @@ fn extend_rename_reproject_keep_the_vector() {
     assert!(!Item::close(&db, &open_span.id, 9_000, T0 + 9_000).unwrap());
     // Rename and re-project: the old projection re-runs with a new speaker label.
     timeline::utterance(&db, 1, "u1").unwrap();
-    db.execute("UPDATE utterances SET speaker='User' WHERE id='u1'", []).unwrap();
+    db.execute("UPDATE utterances SET speaker='Toby' WHERE id='u1'", []).unwrap();
     timeline::utterance(&db, 1, "u1").unwrap();
     // Re-project v2: the item insert is a no-op; a replayed enqueue must not replace the vector either.
     assert!(!line.insert(&db).unwrap());
@@ -402,8 +397,8 @@ fn line_reuse_and_shared_blobs() {
     let (t, db) = open();
     let words = [("hello", S), ("there", 2 * S), ("general", 3 * S), ("kenobi", 4 * S)];
     let quote = "hello there general kenobi";
-    utterance(&db, "u1", "mic", "User", &words);
-    utterance(&db, "u2", "mic", "User", &words.map(|(w, at)| (w, at + 100 * S)));
+    utterance(&db, "u1", "mic", "Toby", &words);
+    utterance(&db, "u2", "mic", "Toby", &words.map(|(w, at)| (w, at + 100 * S)));
     let old_v = FakeEmbedder::vector_for(&Input::text(quote));
     let vid = old_chunk(&db, "1:text:utterance:u1", "text", "mic", S, 4 * S + S / 4, quote, &old_v);
     let whole = line_item(&db, "u1", 0, 4, S, 4 * S + S / 4);
@@ -542,7 +537,7 @@ fn chunk_skips_and_whole_line_reuse() {
     assert!(matches!(src.plan(&db, &h).unwrap(), Plan::Skip("heimdall")));
     // Mic bleed: the mic repeats the app's words.
     let call = [("can", 41 * S), ("you", 42 * S), ("hear", 43 * S), ("me", 44 * S)];
-    utterance(&db, "m1", "mic", "User", &call);
+    utterance(&db, "m1", "mic", "Toby", &call);
     utterance(&db, "a1", "com.discord", "Speaker 1", &call.map(|(w, at)| (w, at + S / 10)));
     chunk("chunk:1:b:discord", "com.discord", 40 * S, 60 * S, "words");
     let m = chunk("chunk:1:b:mic", "mic", 40 * S, 60 * S, "vad");

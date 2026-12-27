@@ -11,7 +11,6 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSScreen, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -29,7 +28,7 @@ use super::selftest::{read, responses};
 use super::sys;
 use crate::jobj;
 use crate::model::geometry::Rect;
-use crate::model::{j, IslandFile, Json, Paths};
+use crate::model::{j, IslandFile, Paths};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -570,5 +569,3 @@ pub fn run(out: &str) {
     });
 }
 
-#[allow(dead_code)]
-fn _unused(_: &AnyObject, _: &Json) {}

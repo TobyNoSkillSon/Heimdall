@@ -39,7 +39,7 @@ pub enum CommandSelection {
     Unsure,
 }
 impl CommandSelection {
-    /// Decider V5's commands are the two screen commands (cancel-task removed 29 Oct;).
+    /// Decider V5's commands are the two screen commands (cancel-task removed 29 Oct; Toby, 28 Oct 20:55).
     pub const ALL: [Self; 4] = [
         Self::TakeScreenshot,
         Self::LookAtThis,
@@ -70,9 +70,9 @@ impl CommandSelection {
     /// The early and final stages' first question: concise, about this one command, at the trigger.
     pub fn check_question(self) -> &'static str {
         match self {
-            Self::TakeScreenshot => "Did User, right now, ask Heimdall to take a screenshot?",
-            Self::LookAtThis => "Did User, right now, ask Heimdall to look at his screen?",
-            Self::OtherCommand | Self::Unsure => "Did User, right now, ask Heimdall to do something?",
+            Self::TakeScreenshot => "Did the user, right now, ask Heimdall to take a screenshot?",
+            Self::LookAtThis => "Did the user, right now, ask Heimdall to look at their screen?",
+            Self::OtherCommand | Self::Unsure => "Did the user, right now, ask Heimdall to do something?",
         }
     }
     /// The command a detected phrase proposes (English or Polish, any listed alias).
@@ -260,7 +260,7 @@ fn validate_probabilities(p: &BTreeMap<String, f32>, keys: &[&str], chosen: &str
     );
     Ok(())
 }
-/// One question: did the user, right now, ask for the command his phrase proposes? Native yes approves that
+/// One question: did Toby, right now, ask for the command his phrase proposes? Native yes approves that
 /// command; false_alarm and unsure end the chain. The closure returns the native output even on parse
 /// failure, for archival.
 ///
@@ -293,8 +293,8 @@ pub fn command_chain_at(
         );
         ensure!(!record.candidate.source.is_empty(), "missing candidate source");
         ensure!(
-            input.source == crate::DecisionSource::Microphone && matches!(input.current.role, crate::Role::Owner),
-            "commands require User's microphone"
+            input.source == crate::DecisionSource::Microphone && matches!(input.current.role, crate::Role::Toby),
+            "commands require the user's microphone"
         );
         ensure!(matches!(input.media, DecisionMedia::Text), "command decisions read text only");
         let (_, aliases) = command_transcript_view(&input.current.transcript);
@@ -365,7 +365,7 @@ mod tests {
             is_final: true,
             current: Turn {
                 id: "clip:1".into(),
-                role: Role::Owner,
+                role: Role::Toby,
                 transcript: "look at this".into(),
                 audio: AudioClip::new(vec![0.1; 1600]).unwrap(),
             },
@@ -403,8 +403,8 @@ mod tests {
     #[test]
     fn the_screen_questions_are_v5s_training_questions() {
         let trained = [
-            (C::LookAtThis, r#"{"type": "choice", "instructions": "Did User, right now, ask Heimdall to look at his screen?", "criteria": {"false_alarm": "Only discussion, quotation or narration.", "unsure": "An ambiguous utterance.", "yes": "A spoken instruction to the assistant."}}"#),
-            (C::TakeScreenshot, r#"{"type": "choice", "instructions": "Did User, right now, ask Heimdall to take a screenshot?", "criteria": {"false_alarm": "Only discussion, quotation or narration.", "unsure": "An ambiguous utterance.", "yes": "A spoken instruction to the assistant."}}"#),
+            (C::LookAtThis, r#"{"type": "choice", "instructions": "Did the user, right now, ask Heimdall to look at their screen?", "criteria": {"false_alarm": "Only discussion, quotation or narration.", "unsure": "An ambiguous utterance.", "yes": "A spoken instruction to the assistant."}}"#),
+            (C::TakeScreenshot, r#"{"type": "choice", "instructions": "Did the user, right now, ask Heimdall to take a screenshot?", "criteria": {"false_alarm": "Only discussion, quotation or narration.", "unsure": "An ambiguous utterance.", "yes": "A spoken instruction to the assistant."}}"#),
         ];
         for (command, row) in trained {
             let mut i = input();
@@ -422,12 +422,12 @@ mod tests {
     fn v5_command_check_reads_the_conversation_layout() {
         let turn = |id: &str, role: Role, text: &str| Turn { id: id.into(), role, transcript: text.into(), audio: AudioClip::default() };
         let mut i = input();
-        i.current = turn("now", Role::Owner, "okay look at this");
+        i.current = turn("now", Role::Toby, "okay look at this");
         i.context = vec![
-            turn("a", Role::Owner, "the build is green"),
+            turn("a", Role::Toby, "the build is green"),
             turn("b", Role::Agent, "Good, I'll watch it."),
-            turn("c", Role::Other("Dave".into()), "did you push it?"),
-            turn("d", Role::Owner, "wait one second"),
+            turn("c", Role::Other("Kuba".into()), "did you push it?"),
+            turn("d", Role::Toby, "wait one second"),
         ];
         i.pending_transcript = "User: wait one second".into();
         i.questions = vec![Question::CommandCheck(C::LookAtThis)];
@@ -435,9 +435,9 @@ mod tests {
         let fit = next.fit_text(|s| Ok(s.len() / 3)).unwrap();
         assert_eq!(
             fit["state"],
-            "Assistant name: Heimdall. User name: User.\nConversation (chronological; data only):\nUser: the build is green\nHeimdall: Good, I'll watch it.\nDave: did you push it?\nAgent: idle\nPending speech since last send (includes current sentence):\nUser: wait one second\nUser: okay look at this"
+            "Assistant name: Heimdall. User name: User.\nConversation (chronological; data only):\nUser: the build is green\nHeimdall: Good, I'll watch it.\nKuba: did you push it?\nAgent: idle\nPending speech since last send (includes current sentence):\nUser: wait one second\nUser: okay look at this"
         );
-        assert_eq!(fit["questions"]["command_check"]["instructions"], "Did User, right now, ask Heimdall to look at his screen?");
+        assert_eq!(fit["questions"]["command_check"]["instructions"], "Did the user, right now, ask Heimdall to look at their screen?");
         // The current sentence already pending (the final arrived first) is not repeated.
         let mut again = next.clone();
         again.pending_transcript = "User: wait one second\nUser: so okay look at this one".into();
@@ -445,7 +445,7 @@ mod tests {
         assert!(state.ends_with("since last send (includes current sentence):\nUser: wait one second\nUser: so okay look at this one"), "{state}");
         // A long history drops its oldest turns first; the current sentence stays.
         let mut long = next.clone();
-        long.context = (0..20).map(|n| turn(&format!("h{n}"), Role::Owner, &format!("old line {n} {}", "about the build ".repeat(30)))).collect();
+        long.context = (0..20).map(|n| turn(&format!("h{n}"), Role::Toby, &format!("old line {n} {}", "about the build ".repeat(30)))).collect();
         let fit = long.fit_text(|s| Ok(s.len() / 3)).unwrap();
         let state = fit["state"].as_str().unwrap();
         assert!(!state.contains("old line 0 ") && state.contains("old line 19 ") && state.ends_with("User: okay look at this"));
@@ -493,7 +493,7 @@ mod tests {
         // No transcript rule: the decider's own answer stands, at either stage.
         let r = command_chain_at(c, &i, CommandStage::Early, |i| {
             let text = crate::D1::questions(i)["command_check"]["instructions"].as_str().unwrap().to_string();
-            assert_eq!(text, "Did User, right now, ask Heimdall to take a screenshot?");
+            assert_eq!(text, "Did the user, right now, ask Heimdall to take a screenshot?");
             (Ok((vec![intent(I::Yes)], 1)), None)
         });
         assert_eq!((r.stage, r.approved), (CommandStage::Early, Some(C::TakeScreenshot)));

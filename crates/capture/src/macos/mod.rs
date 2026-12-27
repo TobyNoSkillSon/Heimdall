@@ -1,9 +1,9 @@
 mod hal;
 mod tap;
 mod vpio;
-/// Dirty bit: the user chose a different microphone.
+/// Dirty bit: Toby chose a different microphone.
 pub const MICROPHONE: u32 = hal::MICROPHONE;
-/// Dirty bit: the user changed which apps App Audio records.
+/// Dirty bit: Toby changed which apps App Audio records.
 pub const APPS: u32 = hal::APPS;
 use crate::{
     pipeline::{self, Command, Pipeline},
@@ -413,7 +413,7 @@ fn run(
             // A new grant (the menu's or Setup's Allow) also asks for system audio again after a failed ask.
             if grants & 4 != 0 { failed.clear(); gate.ask_again(); }
             // One primary microphone (the chosen one, else built-in) plus only the extras
-            // the user switched on. An explicit choice retries a mic whose recovery was exhausted.
+            // Toby switched on. An explicit choice retries a mic whose recovery was exhausted.
             if bits & hal::MICROPHONE != 0 {
                 failed.retain(|key, _| !key.starts_with("mic:"));
             }
@@ -447,7 +447,7 @@ fn run(
             }
             if let Some(p) = pipeline.as_ref() {
                 // Process taps wait for system audio's ask (its first tap can block for minutes on the prompt);
-                // microphones never do. The ask is sent only once a tap is wanted.
+                // microphones never do (Toby, 5 Nov 07:45). The ask is sent only once a tap is wanted.
                 let taps = (grants & 2 != 0 && candidates.iter().any(|c| matches!(c.kind, crate::SourceKind::Process { .. })))
                     .then(|| gate.access());
                 if let Some(t) = &taps {
@@ -1196,7 +1196,7 @@ mod fallback_tests {
         let first = Failure { attempts: 1, retry_ns: 2_000_000_000 };
         assert_eq!(state(Some(&first), 1_000_000_000).as_deref(), Some("BuiltIn"));
         assert_eq!(state(Some(&first), 2_000_000_000).as_deref(), Some("AirPods"));
-        // Exhausted: built-in until a HAL event or the user's choice releases it.
+        // Exhausted: built-in until a HAL event or Toby's choice releases it.
         let exhausted = Failure { attempts: 4, retry_ns: 0 };
         assert_eq!(state(Some(&exhausted), 99_000_000_000).as_deref(), Some("BuiltIn"));
     }

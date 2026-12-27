@@ -1,6 +1,6 @@
 //! Harness trouble on the relay and crew threads (Heimdall T3, harness lane, 20 Nov).
 //!
-//! "Anything that is harness related, T3 Code. Heimdall should contact T3 Code: okay, emergency,
+//! Toby, 19 Nov: "Anything that is harness related, T3 Code. Heimdall should contact T3 Code: okay, emergency,
 //! something happened, we ran out of quota, let's try to use the first account; so in T3 Code we just switch that one
 //! thread into the other account, or maybe to a completely different harness within T3 Code." And 15:31: "the only
 //! tool that the new thread would need to connect to… is the Heimdall MCP."
@@ -15,7 +15,7 @@
 //!    Claude accounts first, then the other harnesses the user enabled in T3 (Codex, then Grok, then any other), never a
 //!    spent one, at most one move per reset window (`failover::may_move`), then sends the resume message. Never while
 //!    the thread still runs work a move would kill (`Port::live_work`). Every move is a "harness switch" record in the
-//!    journal (`Journal`). The user is told only when no account or harness is left; the thread is then resumed once
+//!    journal (`Journal`). Toby is told only when no account or harness is left; the thread is then resumed once
 //!    something is free again.
 //! 3. **Check** the move: for the relay, a Heimdall tool call answered after the move by a client of the harness it
 //!    moved to (for another Claude account, from a proxy session that began after the move); for a crew thread, a new
@@ -25,7 +25,7 @@
 //! 4. **Codex and Grok for the relay**: their MCP sessions carry no T3 thread id, so a move there issues a one-time
 //!    binding (`heimdall_emergency::binding`) whose token only the resume message carries. A binding whose session is
 //!    gone (the harness restarted it) is issued again when the relay asks; a token someone else presented is
-//!    re-issued once, then the user is told.
+//!    re-issued once, then Toby is told.
 //!
 //! A move is recorded before T3 is changed, so a crash or a failed call midway leaves a move to check or undo, never a
 //! thread moved with no record (review 20 Nov, B1).
@@ -68,7 +68,14 @@ pub struct Selection { pub instance: String, pub model: String }
 
 /// One provider instance from `orchestrator_capabilities`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Provider { pub instance: String, pub enabled: bool, pub models: Vec<String>, pub default_model: Option<String> }
+pub struct Provider {
+    pub instance: String,
+    pub enabled: bool,
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+    /// Each model's raw `options` array from `orchestrator_capabilities` (absent key: unknown).
+    pub model_options: BTreeMap<String, Vec<Value>>,
+}
 
 /// What Heimdall needs of a thread: where it runs (and its selection's options, such as effort), its current run and
 /// that run's state, and that run's failure text.
@@ -119,24 +126,31 @@ pub trait Port {
     fn unbind(&self);
     /// The relay's binding: fine, lost (its session is gone and a new one asks), or contested.
     fn binding(&self, thread: &str, now_ms: u64) -> Health;
+    fn answered_binding(&self, thread: &str) -> bool;
     /// The client that had a Heimdall tool call answered for `thread` at or after `since_ms`.
     fn answered(&self, thread: &str, since_ms: u64) -> Option<Client>;
     /// Work still running in `thread` that a move would kill (its background commands and sub-agents), in words.
     async fn live_work(&self, thread: &str) -> Option<String>;
     /// Stops what runs in `thread` (only for a move the user forced, `force_move`).
     async fn stop(&self, _thread: &str) -> Result<()> { Ok(()) }
-    /// Whether Heimdall T3 holds back now (another Heimdall listens, `crate::quiet`): its agent is woken only by the user's
+    /// Whether Heimdall T3 holds back now (another Heimdall listens, `crate::quiet`): its agent is woken only by Toby's
     /// own input, so no step starts a run in the relay by itself until the quiet ends (review r3, sol B10).
     fn quiet(&self) -> bool;
     /// Whether a message a step sent to `thread` still waits undelivered (a crewmate's inbox holds it, as for a paused
     /// crewmate): its move's check waits for it rather than fail (review r3, neon S6).
     fn held(&self, thread: &str) -> bool;
+    fn owner_hold(&self, _thread:&str)->bool {false}
     /// `dead`'s sign-in died and a thread was moved off it to `to`: every other crewmate and task Heimdall follows on
     /// `dead` is asked to move there too (`evacuate`). Each one asked, in words.
     async fn evacuate(&self, _dead: &str, _to: &str, _why: &str, _now_ms: u64) -> Vec<String> { vec![] }
+    /// An asked move of `thread` to `to` failed with `why` and has been settled (no longer pending).
+    fn asked_move_failed(&self, _thread: &str, _to: &str, _why: &str) {}
     /// A task Heimdall follows, other than `except`, whose turn failed on `instance`'s sign-in at or after `since_ms`
     /// (`Workers::sign_in_failed_on`): evidence from another thread that the account's sign-in is down.
     fn sign_in_failed_elsewhere(&self, _instance: &str, _except: &str, _since_ms: u64) -> Option<String> { None }
+    /// Whether run `run` of `thread` is a Report Refresh's own turn (`Workers::told_refresh`): never retried, moved or
+    /// resumed, whatever it failed on (integrated review, 15 Dec).
+    fn refresh_turn(&self, _thread: &str, _run: &str) -> bool { false }
     /// ---- night1201 network ---- What is known of the network for a run on `instance` that failed as a drop at
     /// `failed_ms` (`agent::net::Net::seen`: checking, down since, or up again). Review 1201 #1: the instance's own
     /// provider's host (Codex's, not Anthropic's, for a relay on Codex); a provider with no host of its own is up.
@@ -160,8 +174,8 @@ pub enum Outcome {
     Verified { to: Selection, client: Option<Client> },
     /// The move failed its check and was undone: the one line to say.
     MovedBack(String),
-    /// Nothing left to move to, or the relay's binding was taken: the one line to say to the user.
-    TellOwner(String),
+    /// Nothing left to move to, or the relay's binding was taken: the one line to say to Toby.
+    TellUser(String),
     /// Bug note 2026-11-22T13-30-45: `instance`'s sign-in died, the thread moved to `to`, and every other crewmate and
     /// task on `instance` was asked to follow (`moved`, in words). Logged and journaled.
     SignedOut { instance: String, to: Selection, moved: Vec<String> },
@@ -246,7 +260,7 @@ struct ThreadState {
     /// Targets whose check failed, until when they are not tried again.
     failed_check: BTreeMap<String, u64>,
     pending: Option<Pending>,
-    /// Told the user nothing is left, until this reset.
+    /// Told Toby nothing is left, until this reset.
     told_none_until: Option<u64>,
     #[serde(default)]
     seen: Option<Seen>,
@@ -334,7 +348,7 @@ pub const FAILING_GAP_MS: u64 = 2 * FAILING_MAX_MS;
 /// The relay waits for the network: its run `run` failed as a drop (`text::Down::Network`), seen at `seen_ms`, and the
 /// provider's host was then confirmed unreachable, down since `since_ms`; `back_ms` once it answers again. Review 1201
 /// #3: never without that confirmation. No retry, no account check, no
-/// card, no move meanwhile: the controller holds the user's words and the wakes, and puts them into the same thread once
+/// card, no move meanwhile: the controller holds Toby's words and the wakes, and puts them into the same thread once
 /// it is back (`app::emergency`, "network"), then says so here (`network_resumed`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetHold { pub run: String, pub since_ms: u64, pub seen_ms: u64, pub back_ms: Option<u64> }
@@ -597,7 +611,7 @@ fn out_until(instance: &str, accounts: &[AccountQuota], spent: &BTreeMap<String,
 pub fn targets(current: &str, providers: &[Provider], accounts: &[AccountQuota], spent: &BTreeMap<String, u64>, failed_check: &BTreeMap<String, u64>, now_ms: u64) -> Vec<String> {
     let mut list: Vec<(u8, usize, &Provider)> = providers.iter().enumerate()
         .filter(|(_, p)| p.enabled && p.instance != current && !p.models.is_empty() && out_until(&p.instance, accounts, spent, failed_check, now_ms).is_none())
-        // ---- night1130 accounts-routing ---- only accounts the user allowed, never one seen dead (billing, sign-in).
+        // ---- night1130 accounts-routing ---- only accounts Toby allowed, never one seen dead (billing, sign-in).
         .filter(|(_, p)| agent::accounts::routable(&p.instance, now_ms))
         .map(|(i, p)| (rank(&p.instance), i, p)).collect();
     list.sort_by_key(|(r, i, _)| (*r, *i));
@@ -624,12 +638,12 @@ pub fn target_model(from_model: &str, to: &Provider) -> String {
 pub fn app_of(instance: &str) -> &str {
     if is_claude(instance) { "claudeAgent" } else { instance.split('_').next().unwrap_or(instance) }
 }
-/// "when we are switching from Fable to Opus, like this is still Claude Code ... we don't really have
+/// Toby, 30 Nov 07:33: "when we are switching from Fable to Opus, like this is still Claude Code ... we don't really have
 /// to do any magic right, but when we are hopping harnesses ... it does make sense to actually open a new thread in T3
 /// Code". A move between these two stays in its thread; any other opens a new relay thread.
 pub fn same_app(a: &str, b: &str) -> bool { app_of(a) == app_of(b) }
 // ---- end night1130 relay-switch ----
-/// An instance's name as the user says it.
+/// An instance's name as Toby says it.
 pub fn name(instance: &str) -> String {
     if is_claude(instance) { return failover::account_name(instance); }
     match instance { "codex" => "Codex".into(), "grok" => "Grok".into(), "antigravity" => "Antigravity".into(), "opencode" => "OpenCode".into(), other => other.into() }
@@ -671,14 +685,14 @@ pub fn resume_message(role: Role, why: &str, from: &str, to: &str, token: Option
 /// on 3 Dec its relay called islands_list at 18:00:50 with no binding, and its bind_session at 18:02:28 was answered
 /// "Bound already: this session names Heimdall's relay thread". Codex and Grok stay bound: that their sessions carry the
 /// id has never been checked (docs/claude-relay.md, "T3CODE_THREAD_ID reaching MCP servers is checked for Claude").
-pub fn names_thread(instance: &str) -> bool { is_claude(instance) || app_of(instance) == "antigravity" }
+pub fn names_thread(instance: &str) -> bool { heimdall_emergency::driver::names_thread(instance) }
 /// The words that hand a binding token to the relay's thread.
 pub fn bind_line(token: &str) -> String {
     // night1130 relay-switch (bug note 2026-11-30T07-24-00 item 2): no nudge toward the CLI. Antigravity has Heimdall's
     // MCP tools and its sessions name the thread; the old "through his CLI it answers at once" sent it to the CLI, whose
     // calls the move's check did not see. The CLI stays the fallback for a harness with no MCP tools (bug note
     // 2026-11-21T19-03-30), and its calls count now too.
-    format!(" First call Heimdall's bind_session tool once with token {token}, as an MCP tool (it ties this session to Heimdall's relay; it works once, and says so when your session already names this thread). Only without Heimdall's MCP tools, run the same tools through his CLI.")
+    format!(" If Heimdall lists bind_session, call it once as an MCP tool with token {token} before checking in. If Heimdall lists other tools but omits bind_session, check in directly with islands_list. A successful response proves access. On refusal stop and report it, never try the CLI to bypass a refusal. With no tools, use his CLI only if the shell already carries the relay T3CODE_THREAD_ID. Otherwise wait for the recovery notice and bind through MCP.")
 }
 /// night1130 relay-switch: the relay's first act after any switch.
 pub const CHECK_IN_FIRST: &str = " Before any other tool, command or diagnosis, check in with Heimdall's own tools: that is your first step.";
@@ -751,7 +765,7 @@ impl Harness {
     /// The relay while Heimdall T3 is quiet: nothing is sent into it; journaled once per hold.
     fn quiet_hold(&mut self, thread: &str, now_ms: u64) -> Result<()> {
         if !std::mem::replace(&mut self.ts(thread).quiet_held, true) {
-            self.journal.append(&json!({"type":"harness held","thread":thread,"why":"another Heimdall listens, so Heimdall wakes its agent only on User's own input","at_ms":now_ms}))?;
+            self.journal.append(&json!({"type":"harness held","thread":thread,"why":"another Heimdall listens, so Heimdall wakes its agent only on the user's own input","at_ms":now_ms}))?;
         }
         Ok(())
     }
@@ -768,11 +782,12 @@ impl Harness {
             }
             Reach::Closed => return self.t3_closed(port, thread, now_ms).await,
         }
+        if port.owner_hold(thread) {return Ok(vec![])}
         let view = port.thread(thread).await?;
         let mut out = vec![];
-        // Review r3 (sol B10): while another Heimdall listens, Heimdall T3 wakes its agent only on the user's own input, so
+        // Review r3 (sol B10): while another Heimdall listens, Heimdall T3 wakes its agent only on Toby's own input, so
         // no retry, resume, move message, resend or rebind goes into the relay; what waits stays as it is until the quiet
-        // ends, or until the user's own new turn there replaces the failed one.
+        // ends, or until Toby's own new turn there replaces the failed one.
         let hush = role == Role::Relay && port.quiet();
         if !hush { self.ts(thread).quiet_held = false; }
         // 2. The relay's binding on a harness without thread ids.
@@ -887,7 +902,7 @@ impl Harness {
         let run = match &trouble { Trouble::UsageLimit { run, .. } | Trouble::Failed { run, .. } => run.clone() };
         // Bug note 2026-11-22T13-30-45: a run that failed on its account's sign-in ("Failed to authenticate: this login
         // reached its time limit"). Review 23 Nov (blocker): one such failure is known to be transient, so it moves
-        // nobody else. The relay is continued once at once and then moved, as any failure (it answers the user, so it does
+        // nobody else. The relay is continued once at once and then moved, as any failure (it answers Toby, so it does
         // not wait); a crewmate is continued where it is after `workers::AUTH_RETRY_MS`, as a task is, and moved only when
         // that retry fails too or another thread fails on the same sign-in (`Harness::sign_in`). Only then, the account
         // re-checked, every other crewmate and task on it follows (`Port::evacuate`).
@@ -896,6 +911,14 @@ impl Harness {
         // a crew turn's resume (integration review 21 Nov, F05). Its usage limits and T3's outages stay here.
         if role == Role::Crew && matches!(trouble, Trouble::Failed { .. }) && sign_in.is_none() { return Ok(out); }
         if self.ts(thread).handled_run.as_deref() == Some(run.as_str()) { return Ok(out); }
+        // Integrated review, 15 Dec: a crewmate's turn a Report Refresh message started is the refresh's alone. Its usage
+        // limit or sign-in failure moves and retries nothing (the app closes the request; a late resend would refresh a
+        // page nobody waits for); the crewmate's next real turn meets the account as it is.
+        if role == Role::Crew && port.refresh_turn(thread, &run) {
+            self.ts(thread).handled_run = Some(run.clone());
+            self.journal.append(&json!({"type":"harness refresh turn","thread":thread,"run":run,"why":"a Report Refresh's own turn is never moved or retried","at_ms":now_ms}))?;
+            return Ok(out);
+        }
         if hush {
             self.quiet_hold(thread, now_ms)?;
             return Ok(out);
@@ -1085,7 +1108,7 @@ impl Harness {
             t.told_none_until = Some(back);
             t.told_none_from = Some(from.instance.clone());
             let who = match role { Role::Relay => "Heimdall's agent".to_owned(), Role::Crew => format!("A crewmate's thread ({thread})") };
-            out.push(Outcome::TellOwner(format!("{who} stopped because {}, and no other account or harness is left to move it to. The first one back is free at {}; Heimdall resumes it then.", seen.why, agent::limits::when(back, now_ms))));
+            out.push(Outcome::TellUser(format!("{who} stopped because {}, and no other account or harness is left to move it to. The first one back is free at {}; Heimdall resumes it then.", seen.why, agent::limits::when(back, now_ms))));
             return Ok(out);
         };
         if self.deferred(port, thread, now_ms).await? { return Ok(out); }
@@ -1242,7 +1265,7 @@ impl Harness {
         let to = Selection { instance: target.instance.clone(), model: target_model(&from.model, target) };
         // The same driver keeps the selection's options (its effort); another harness starts from its own.
         let options = from_options.clone().filter(|_| is_claude(&from.instance) && is_claude(&to.instance));
-        let bound = role == Role::Relay && !is_claude(&to.instance);
+        let bound = role == Role::Relay && !names_thread(&to.instance);
         // The binding first: local and cheap, and undone when the move fails.
         let token = if bound {
             match port.bind(thread, &to.instance, now_ms) {
@@ -1303,10 +1326,10 @@ impl Harness {
             let t = self.ts(thread);
             t.handled_run = Some(p.run.clone());
             t.last_move_until = Some(until);
-            t.bound = (role == Role::Relay && !is_claude(&p.to.instance)).then(|| p.to.instance.clone());
+            t.bound = (role == Role::Relay && !names_thread(&p.to.instance)).then(|| p.to.instance.clone());
         }
         p.resends += 1;
-        let token = if role == Role::Relay && !is_claude(&p.to.instance) { Some(port.bind(thread, &p.to.instance, now_ms)?) } else { None };
+        let token = if role == Role::Relay && !names_thread(&p.to.instance) { Some(port.bind(thread, &p.to.instance, now_ms)?) } else { None };
         // One request id per continuation: a send whose answer was lost and is sent again is T3's duplicate, never a
         // second turn. A message with a fresh binding token is a new message (the old token no longer works).
         let named = p.request.as_deref().unwrap_or(&p.run);
@@ -1329,7 +1352,7 @@ impl Harness {
         let who = match role { Role::Relay => "Heimdall's agent", Role::Crew => "A crewmate's thread" };
         // The relay's choice failed: back to the card without it (`RelayDown::failed`); no turn is spent anywhere.
         if self.ts(thread).down.is_some() {
-            if !is_claude(&p.to.instance) { port.unbind(); }
+            if !names_thread(&p.to.instance) { port.unbind(); }
             let t = self.ts(thread);
             t.pending = None;
             t.bound = None;
@@ -1338,7 +1361,7 @@ impl Harness {
         }
         let until = self.state.spent.get(&p.from.instance).copied().unwrap_or(now_ms + failover::DEFAULT_SPENT_MS);
         self.ts(thread).failed_check.insert(p.to.instance.clone(), until.max(now_ms + FAILED_SPENT_MS));
-        if role == Role::Relay && !is_claude(&p.to.instance) {
+        if role == Role::Relay && !names_thread(&p.to.instance) {
             port.unbind();
             self.ts(thread).bound = None;
         }
@@ -1372,7 +1395,7 @@ impl Harness {
         }
         port.configure(thread, &p.from, p.from_options.as_ref()).await?;
         // Back on Codex or Grok, the relay needs a binding there again.
-        let token = (role == Role::Relay && !is_claude(&p.from.instance)).then(|| port.bind(thread, &p.from.instance, now_ms).ok()).flatten();
+        let token = (role == Role::Relay && !names_thread(&p.from.instance)).then(|| port.bind(thread, &p.from.instance, now_ms).ok()).flatten();
         let message = format!("Heimdall moved this thread back to {} because {what}.{} Check what is already done on disk, then continue.",
             name(&p.from.instance), token.as_deref().map(bind_line).unwrap_or_default());
         if let Err(e) = self.send_run(port, thread, role, &p.from, &message, &format!("heimdall-harness-back-{thread}-{}-{}", p.run, p.to.instance), Some(&p.run)).await {
@@ -1390,19 +1413,19 @@ impl Harness {
     }
 
     /// The relay on Codex or Grok: a binding whose session is gone is issued again when the relay's harness asks (at
-    /// most once per binding lifetime); a contested one is issued again once, and the user told the second time.
+    /// most once per binding lifetime); a contested one is issued again once, and Toby told the second time.
     /// `hush`: Heimdall T3 is quiet, so no new binding is sent into the relay yet (a taken one is still ended).
     async fn binding_care<P: Port>(&mut self, port: &P, thread: &str, view: &ThreadView, hush: bool, now_ms: u64) -> Result<Option<Vec<Outcome>>> {
         // The relay on a harness whose sessions carry no thread id: moved there by this engine (`bound`), or started
         // there by the relay itself (`emergency::start` binds it; integration review 21 Nov, F02).
-        if is_claude(&view.instance) { return Ok(None); }
+        if names_thread(&view.instance) { return Ok(None); }
         // In an outage nothing is sent into the thread until a pick.
         if self.ts(thread).down.is_some() && self.ts(thread).pending.is_none() { return Ok(None); }
         let t = self.ts(thread);
         let (contests, rebind_after) = (t.contests, t.rebind_after);
         let why = match port.binding(thread, now_ms) {
             Health::Fine => return Ok(None),
-            Health::Lost if rebind_after.is_some_and(|a| now_ms < a) => return Ok(None),
+            Health::Lost if rebind_after.is_some_and(|a| now_ms < a) && !port.answered_binding(thread) => return Ok(None),
             Health::Lost => "its session restarted",
             Health::Contested if contests == 0 => "another session presented this thread's binding token",
             Health::Contested => {
@@ -1411,7 +1434,7 @@ impl Harness {
                 t.contests += 1;
                 t.bound = None;
                 self.journal.append(&json!({"type":"harness binding contested","thread":thread,"again":true,"at_ms":now_ms}))?;
-                return Ok(Some(vec![Outcome::TellOwner(format!("Another session took the binding token Heimdall sent its agent's thread on {} twice, so Heimdall ended the binding; its agent there has no Heimdall tools until it is moved.", name(&view.instance)))]));
+                return Ok(Some(vec![Outcome::TellUser(format!("Another session took the binding token Heimdall sent its agent's thread on {} twice, so Heimdall ended the binding; its agent there has no Heimdall tools until it is moved.", name(&view.instance)))]));
             }
         };
         if hush {
@@ -1597,8 +1620,8 @@ impl Harness {
 
 // ---- n1122/misc: moves asked for by name (crew_change's account; bug note 2026-11-20T09-01-25) ----
 
-/// A move Heimdall's agent asked for (the second Claude account had its weekly quota back and the crew
-/// was to move to it first): `instance` is the T3 provider instance (an account such as `claudeAgent_2`,
+/// A move Heimdall's agent asked for (Toby, 20 Nov: the second Claude account had its weekly quota back and the crew
+/// was to move to it first): `instance` is the T3 provider instance (an account such as `claudeAgent_claude_code_2`,
 /// or another harness), `model` the model there (else `target_model` picks).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asked { pub instance: String, pub model: Option<String>, pub effort: Option<String>, pub at_ms: u64 }
@@ -1635,12 +1658,12 @@ pub fn asked_move(thread: &str) -> Option<Asked> { asks().get(thread).cloned() }
 /// sign-in is no crewmate and no relay).
 pub fn asked_threads() -> Vec<String> { asks().keys().cloned().collect() }
 // ---- night1130 relay-switch (bug note 2026-11-30T07-24-00 item 3) ----
-/// Moves the user made by hand (the Agent menu moves the relay in place itself), by thread: when. A move of the engine's
+/// Moves Toby made by hand (the Agent menu moves the relay in place itself), by thread: when. A move of the engine's
 /// that waits for its check and is older is superseded at the next step, never timed out later: on 30 Nov the 06:51
 /// card pick's five-minute check fired at 06:56:34, after his 06:52 menu pick had already worked, said "Antigravity
 /// didn't take over" and opened a third card.
 static BY_HAND: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
-/// The user moved `thread` himself at `at_ms`.
+/// Toby moved `thread` himself at `at_ms`.
 pub fn moved_by_hand(thread: &str, at_ms: u64) { BY_HAND.lock().unwrap_or_else(|e| e.into_inner()).insert(thread.to_owned(), at_ms); }
 // ---- end night1130 relay-switch ----
 
@@ -1715,29 +1738,34 @@ impl Harness {
                 let from = Selection { instance: view.instance.clone(), model: view.model.clone() };
                 let to = Selection { instance: target.instance.clone(), model: a.model.clone().unwrap_or_else(|| target_model(&from.model, target)) };
                 let options = match &a.effort {
-                    Some(effort) => Some(json!({"effort": effort})),
-                    None => view.options.clone().filter(|_| is_claude(&from.instance) && is_claude(&to.instance)),
+                    Some(effort) => crate::text::map_effort_option(target.model_options.get(&to.model).map(Vec::as_slice), effort)
+                        .map(|opt| opt.map(|(id, value)| json!({ id: value }))),
+                    None => Ok(view.options.clone().filter(|_| is_claude(&from.instance) && is_claude(&to.instance))),
                 };
-                match port.configure(thread, &to, options.as_ref()).await {
-                    // night1126 crew-switchover (bug note 2026-11-24T08-09-51): T3 refusing it for work the session
-                    // still runs is a wait, as `deferred` is, never a refusal that drops the ask.
-                    Err(e) if crate::workers::background_refusal(&format!("{e:#}")) => {
-                        // Journaled once per ask, however many passes T3 keeps refusing.
-                        if !std::mem::replace(&mut self.ts(thread).busy_told, true) {
-                            self.journal.append(&json!({"type":"harness deferred","thread":thread,"work":format!("{e:#}"),"at_ms":now_ms}))?;
+                match options {
+                    Err(e) => Some(format!("{e:#}")),
+                    Ok(options) => match port.configure(thread, &to, options.as_ref()).await {
+                        // night1126 crew-switchover (bug note 2026-11-24T08-09-51): T3 refusing it for work the session
+                        // still runs is a wait, as `deferred` is, never a refusal that drops the ask.
+                        Err(e) if crate::workers::background_refusal(&format!("{e:#}")) => {
+                            // Journaled once per ask, however many passes T3 keeps refusing.
+                            if !std::mem::replace(&mut self.ts(thread).busy_told, true) {
+                                self.journal.append(&json!({"type":"harness deferred","thread":thread,"work":format!("{e:#}"),"at_ms":now_ms}))?;
+                            }
+                            return Ok(Some(vec![]));
                         }
-                        return Ok(Some(vec![]));
-                    }
-                    // A timed-out call may still have been applied: T3's own read decides.
-                    Err(e) if !port.thread(thread).await.is_ok_and(|v| v.instance == to.instance && v.model == to.model) => Some(format!("{e:#}")),
-                    _ => return self.asked_move_made(port, thread, role, view, &a, from, to, now_ms).await.map(Some),
+                        // A timed-out call may still have been applied: T3's own read decides.
+                        Err(e) if !port.thread(thread).await.is_ok_and(|v| v.instance == to.instance && v.model == to.model) => Some(format!("{e:#}")),
+                        _ => return self.asked_move_made(port, thread, role, view, &a, from, to, now_ms).await.map(Some),
+                    },
                 }
             }
         };
         let why = refusal.unwrap_or_default();
         self.settle_ask(thread, &a);
+        port.asked_move_failed(thread, &a.instance, &why);
         self.journal.append(&json!({"type":"harness asked move","thread":thread,"role":role,"to":a.instance,"ok":false,"error":why,"at_ms":now_ms}))?;
-        Ok(Some(vec![Outcome::TellOwner(format!("Heimdall could not move thread {thread} to {}: {why}.", name(&a.instance)))]))
+        Ok(Some(vec![Outcome::TellUser(format!("Heimdall could not move thread {thread} to {}: {why}.", name(&a.instance)))]))
     }
     /// Where the user (or the countdown) sends the relay out of its outage: resumed in place on the account it is on (he
     /// signed in again), else moved as any relay move is (the binding for Codex, Grok and Antigravity, the resume
@@ -1931,11 +1959,17 @@ pub fn providers_of(caps: &Value) -> Vec<Provider> {
         let models: Vec<&Value> = p["models"].as_array().into_iter().flatten().collect();
         let enabled = !p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|c| c.to_ascii_lowercase().contains("disabled")))
             && (p["runtimeModes"].is_null() || p["runtimeModes"].as_array().is_some_and(|m| m.iter().any(|x| x == "full-access")));
+        let model_options = models.iter().filter_map(|m| {
+            let id = m["id"].as_str()?;
+            let opts = m["options"].as_array()?;
+            Some((id.to_owned(), opts.clone()))
+        }).collect();
         Some(Provider {
             instance,
             enabled,
             models: models.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect(),
             default_model: models.iter().find(|m| m["isDefault"] == true || m["default"] == true).and_then(|m| m["id"].as_str().map(str::to_owned)),
+            model_options,
         })
     }).collect()
 }
@@ -1983,7 +2017,8 @@ impl Port for ClientPort<'_> {
         }
         // n1122/misc: a crewmate's record follows its move at once (`crew_status`'s account and model).
         if let Some(crew) = self.workers.and_then(|w| w.crew()) {
-            if let Err(e) = crew.moved(thread, to) { eprintln!("harness: {thread} moved; the crew's record did not follow: {e:#}"); }
+            let effort = crate::text::effort_value(options);
+            if let Err(e) = crew.moved(thread, to, effort) { eprintln!("harness: {thread} moved; the crew's record did not follow: {e:#}"); }
         }
         // Review 23 Nov: so does a task's stored account (`Workers::tasks_on`, `Workers::sign_in_failed_on`).
         if let Some(w) = self.workers {
@@ -1992,15 +2027,16 @@ impl Port for ClientPort<'_> {
         Ok(())
     }
     async fn send(&self, thread: &str, message: &str, request: &str) -> Result<Option<String>> {
-        // A crewmate's thread is reached only through the crew's inbox (integration review 21 Nov,
+        // A crewmate's thread is reached only through the crew's inbox (Toby, 14 Nov 17:13; integration review 21 Nov,
         // F05): the message is queued under its request id (a second queue of it is a no-op) and the crew pass delivers
         // and records it, reporting its result like the turn it continues.
-        if let Some(crew) = self.workers.and_then(|w| w.crew()) {
+        if let Some((w, crew)) = self.workers.and_then(|w| w.crew().map(|c| (w, c))) {
             if let Some(name) = crew.store.crewmate_of(thread)? {
-                let source = crew.store.latest_source(thread)?;
+                let run = w.task_row(thread)?.and_then(|r| r.0).unwrap_or_default();
+                let source = crew.run_source(w, thread, &run)?;
                 crew.store.queue(&name, message, &source, request, true)?;
                 // Review r3 (neon S6): the crew pass delivers it now, not at the next tick.
-                if let Some(w) = self.workers { w.changed.notify_one(); }
+                w.changed.notify_one();
                 return Ok(None);
             }
         }
@@ -2021,6 +2057,7 @@ impl Port for ClientPort<'_> {
         heimdall_emergency::binding::issue_for_relay(&self.data, thread, instance, now_ms).map_err(anyhow::Error::msg)
     }
     fn unbind(&self) { heimdall_emergency::binding::clear(&self.data) }
+    fn answered_binding(&self, thread: &str) -> bool { heimdall_emergency::binding::answered_binding(&self.data, thread) }
     fn binding(&self, thread: &str, now_ms: u64) -> Health { heimdall_emergency::binding::health(&self.data, thread, now_ms) }
     fn answered(&self, thread: &str, since_ms: u64) -> Option<Client> {
         let mcp = heimdall_emergency::mcp::client_record(&self.data).and_then(|r| {
@@ -2049,6 +2086,9 @@ impl Port for ClientPort<'_> {
     }
     async fn stop(&self, thread: &str) -> Result<()> { self.client.call("t3_thread_interrupt", json!({"threadId":thread})).await.map(drop) }
     fn quiet(&self) -> bool { crate::quiet::on() }
+    fn owner_hold(&self, thread:&str)->bool {
+        self.workers.is_some_and(|w|w.job_hold(thread).map_or(true,|h|h.is_some()))
+    }
     fn held(&self, thread: &str) -> bool {
         // An unreadable inbox counts as delivered: the check then decides as before.
         self.workers.and_then(|w| w.crew()).is_some_and(|crew| crew.store.harness_held(thread).unwrap_or(false))
@@ -2056,8 +2096,16 @@ impl Port for ClientPort<'_> {
     async fn evacuate(&self, dead: &str, to: &str, why: &str, now_ms: u64) -> Vec<String> {
         match self.workers { Some(w) => evacuate(w, dead, to, why, now_ms).await, None => vec![] }
     }
+    fn asked_move_failed(&self, thread: &str, to: &str, why: &str) {
+        if let Some(crew) = self.workers.and_then(|w| w.crew()) {
+            if let Err(e) = crew.move_failed(thread, to, why) { eprintln!("harness: {thread} move failure not recorded on the crew: {e:#}"); }
+        }
+    }
     fn sign_in_failed_elsewhere(&self, instance: &str, except: &str, since_ms: u64) -> Option<String> {
         self.workers.and_then(|w| w.sign_in_failed_on(instance, except, since_ms).ok().flatten())
+    }
+    fn refresh_turn(&self, thread: &str, run: &str) -> bool {
+        self.workers.is_some_and(|w| w.told_refresh(thread, run).unwrap_or(false))
     }
 }
 

@@ -1,5 +1,5 @@
-//! Decider V5's suggest question (29 Oct): is this line a good moment for Heimdall to silently show the user one small
-//! offer card? V5 was trained on every line of whole real transcripts, the user's and the people he talks with
+//! Decider V5's suggest question (29 Oct): is this line a good moment for Heimdall to silently show Toby one small
+//! offer card? V5 was trained on every line of whole real transcripts, Toby's and the people he talks with
 //! (Projects/Heimdall-decider-v5-data/data/v5, task `suggest`), in the same conversation layout as its wake question
 //! (`send::Snapshot::fit_v5`): the names header, the recent conversation, the agent's state and the pending speech
 //! ending with the current line. The question file is the training rows' question byte for byte (keys sorted, as
@@ -57,18 +57,18 @@ mod tests {
     /// The question is V5's training rows' own, and the request has V5's layout with the current line last.
     #[test]
     fn the_suggest_request_is_v5s_trained_question_and_layout() {
-        assert!(QUESTION.starts_with("{\"criteria\": {\"no\": \"User is not offering a concrete thing"));
-        assert!(QUESTION.contains("silently show User one small offer card"));
+        assert!(QUESTION.starts_with("{\"criteria\": {\"no\": \"The user is not offering a concrete thing"));
+        assert!(QUESTION.contains("silently show the user one small offer card"));
         let keys: Vec<_> = question()["criteria"].as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["no", "yes"]);
         let mut c = Conversation::default();
         c.append("Heimdall", "Done.", false);
-        c.append("Morgan", "I saw a video about the new MacBooks", true);
+        c.append("Foster", "I saw a video about the new MacBooks", true);
         c.append("User", "Oh, is it the one from the live stream?", true);
         let f = fit(&c.snapshot(), |s| Ok(s.len() / 4)).unwrap();
         let state = f.request["state"].as_str().unwrap();
         assert!(state.starts_with("Assistant name: Heimdall. User name: User.\nConversation (chronological; data only):\n"), "{state}");
-        assert!(state.ends_with("Pending speech since last send (includes current sentence):\nMorgan: I saw a video about the new MacBooks\nUser: Oh, is it the one from the live stream?"), "{state}");
+        assert!(state.ends_with("Pending speech since last send (includes current sentence):\nFoster: I saw a video about the new MacBooks\nUser: Oh, is it the one from the live stream?"), "{state}");
         assert_eq!(f.request["questions"].as_object().unwrap().keys().collect::<Vec<_>>(), [KEY]);
         assert_eq!(f.request["questions"][KEY], *question());
     }

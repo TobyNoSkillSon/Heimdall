@@ -93,7 +93,7 @@ fn heard(service: &Service, voices: &mut Voices2, line: &str) -> Result<Vec<(Str
                 assert!(last.1.is_empty() || last.1 == voice, "one voice per sentence: {heard:?}");
                 last.1 = voice;
             }
-            // Like the app's playback while the user is talking (nothing played yet): a restart drops every unplayed
+            // Like the app's playback while Toby is talking (nothing played yet): a restart drops every unplayed
             // packet of the line, so only a request's own cut first sentence may ever be before it (review 24 Oct).
             crate::SpeechPacket::RestartFirst => heard.clear(),
         }
@@ -235,7 +235,7 @@ fn an_earlier_better_take_is_said_when_the_last_one_is_cut() {
     assert!(!service.events().iter().any(|e| e["event"] == "voice_switch"));
     service.stop();
 }
-/// Bug note 2026-11-27T13-08-22 ("the drama voice is still switching to the lighter voice"):
+/// Bug note 2026-11-27T13-08-22 (Toby, 27 Nov 13:08: "the drama voice is still switching to the lighter voice"):
 /// Drama 3 speaks every sentence and the voice never changes mid-reply. A sentence no take of which is `keepable` is
 /// still said in Jarvis's voice, by his closest take (`coverage::last_resort_score`), and the line goes on in his voice;
 /// the take is logged with its faults. Before: "This one is truly broken." went to the lighter voice.
@@ -294,7 +294,7 @@ fn a_jarvis_that_stops_mid_line_hands_the_rest_to_the_lighter_voice_visibly() {
     assert!(!service.ready());
     assert_eq!(switches(&service), [("Crash here. After the crash.".to_string(), NOTICE_STOPPED.to_string())]);
 }
-/// Voice-drop sweep 14 Nov, 09:23:03: the user chose Phonon in the menu while Jarvis spoke; the unload cut the line and
+/// Voice-drop sweep 14 Nov, 09:23:03: Toby chose Phonon in the menu while Jarvis spoke; the unload cut the line and
 /// was logged `cause=sidecar_crash` with "Jarvis stopped". A chosen switch is no fallback; a real crash still is.
 #[test]
 fn a_voice_chosen_mid_line_is_a_switch_not_a_crash() {
@@ -372,7 +372,7 @@ fn every_line_path_is_said_by_jarvis_while_he_is_loaded() {
         "Ready.",
         "First sentence. Second one, with a comma! Third?",
         "A circle around Opus 5.5 in my window. Version 1.2.3 shipped.",
-        "Dzień dobry, User. Wszystko gotowe.",
+        "Dzień dobry, Toby. Wszystko gotowe.",
         "[calm] Tagged <emphasis>words</emphasis> too.",
     ] {
         let heard = heard(&service, &mut voices, line).unwrap();
@@ -470,4 +470,89 @@ fn a_give_way_mid_line_leaves_the_rest_of_the_line_to_the_memory_voice() {
     let notices: Vec<_> = switches(&service).into_iter().map(|(_, n)| n).collect();
     assert_eq!(notices.iter().filter(|n| *n == NOTICE_MEMORY).count(), 1, "{notices:?}");
     service.stop();
+}
+
+#[test]
+fn retry_reserve_only_committed_audio_reaches_playback_during_three_failed_checks() {
+    let (_dir, service) = worker(RETRY_WORKER);
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (seen, checks) = (delivered.clone(), calls.clone());
+    service.set_verifier(Some(Arc::new(move |_, _, _| {
+        if checks.fetch_add(1, Ordering::Relaxed) > 0 {
+            assert_eq!(seen.load(Ordering::Relaxed), 64, "only the first sentence should be queued");
+        }
+        Ok(json!({"accepted":false,"reason":"synthetic verification failure"}))
+    })));
+    service.configure(true);
+    assert!(service.wait_ready(Duration::from_secs(5), &|| false));
+    let mut voices = Voices2::default();
+    let mut labels = Vec::new();
+    let audio = speak_line(&service, &mut voices, "First. Reject. Last.", &|| false, &mut |packet| {
+        match packet {
+            crate::SpeechPacket::Audio(a) => { delivered.fetch_add(a.samples.len(), Ordering::Relaxed); }
+            crate::SpeechPacket::Sentence(s) => labels.push(s),
+            crate::SpeechPacket::RestartFirst => panic!("committed speech restarted"),
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(labels, ["First.", "Reject.", "Last."]);
+    assert_eq!(voices.lighter, ["Reject."]);
+    assert_eq!(audio.samples.len(), 64 + 10 + 64);
+    assert_eq!(delivered.load(Ordering::Relaxed), audio.samples.len());
+    service.stop();
+}
+
+#[test]
+fn slow_check_drains_only_committed_continuations_in_order() -> Result<()> {
+    let chunk = |value| Audio {
+        samples: vec![value; 4410], sample_rate: 44100, first_audio_ms: 0., synthesis_ms: 0.,
+    };
+    let mut queue = (1..=6).map(|i| crate::SpeechPacket::Audio(chunk(i as f32))).collect();
+    let (tx, rx) = mpsc::channel();
+    let rx = Mutex::new(rx);
+    let verify = move |_: &str, candidate: &Audio, _: &dyn Fn() -> bool| {
+        assert_eq!(candidate.samples[0], -1.);
+        for i in 1..=6 {
+            assert_eq!(rx.lock().unwrap().recv_timeout(Duration::from_secs(2))?, (i as f32, 4410));
+        }
+        Ok(json!({"accepted":false}))
+    };
+    let mut error = None;
+    let mut committed = Vec::new();
+    let verdict = verify_draining(&verify, "next", &chunk(-1.), &|| false, &mut queue, &mut |packet| {
+        let crate::SpeechPacket::Audio(audio) = packet else { panic!("unexpected packet") };
+        tx.send((audio.samples[0], audio.samples.len()))?;
+        committed.push(audio.samples);
+        Ok(())
+    }, &mut error)?;
+    assert_eq!(verdict["accepted"], false);
+    assert!(error.is_none() && queue.is_empty());
+    crate::playback::assert_continuation_playback(committed);
+    Ok(())
+}
+
+#[test]
+fn draining_forwards_cancellation_and_stops_on_output_failure() -> Result<()> {
+    for fail in [false, true] {
+        let mut queue = VecDeque::from([crate::SpeechPacket::Sentence("one".into()), crate::SpeechPacket::Sentence("two".into())]);
+        let candidate = Audio { samples: vec![0.], sample_rate: 44100, first_audio_ms: 0., synthesis_ms: 0. };
+        let sent = std::cell::Cell::new(0);
+        let mut error = None;
+        verify_draining(&|_, _, cancelled| {
+            let start = Instant::now();
+            while !cancelled() {
+                ensure!(start.elapsed() < Duration::from_secs(2), "cancellation lost");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(json!({"accepted":false}))
+        }, "next", &candidate, &|| !fail && sent.get() > 0, &mut queue, &mut |_| {
+            sent.set(sent.get() + 1);
+            ensure!(!fail, "output failed");
+            Ok(())
+        }, &mut error)?;
+        assert_eq!((sent.get(), queue.len(), error.is_some()), (1, 1, fail));
+    }
+    Ok(())
 }

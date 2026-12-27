@@ -161,7 +161,7 @@ impl Series {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Plain,
-    /// Waiting on the user: orange, as the island's dot.
+    /// Waiting on Toby: orange, as the island's dot.
     Waiting,
     /// A result's value: full white.
     Value,

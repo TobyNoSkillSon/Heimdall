@@ -1,6 +1,6 @@
 //! Heimdall T3's journal: everything Heimdall hears, decides, sends, shows and speaks, and everything its agents write
 //! back (messages, reasoning, tool calls and their full results), as typed records in one append-only JSONL file per
-//! local day, `<data>/journal/YYYY/MM/DD.jsonl`. Never compressed, never pruned ("we want to store
+//! local day, `<data>/journal/YYYY/MM/DD.jsonl`. Never compressed, never pruned (Toby, 19 Nov: "we want to store
 //! everything… tool calls and reasoning… it's okay if we are going to double the data"; "we don't have to compress it").
 //!
 //! The public surface other lanes code against is in this file: [`Record`], [`Kind`], [`Query`] and the
@@ -9,7 +9,7 @@
 //!
 //! Layout of a line (one JSON object, `\n`-terminated, field order fixed by [`Record`]):
 //! `{"v":1,"key":"t3:<thread>:<item>[:call|:result]" | "hd:<uuid>","t":<wall ms>,"host_ns":<screen recorder clock>,
-//!   "kind":"…","actor":"the user|heimdall|agent|crew:<name>|tool|t3","thread":"…","run":"…","pos":<T3 position>,
+//!   "kind":"…","actor":"toby|heimdall|agent|crew:<name>|tool|t3","thread":"…","run":"…","pos":<T3 position>,
 //!   "harness":"…","account":"…","model":"…","text":"…","data":{…},"refs":[{"img":"<sha256>","mime":"…","bytes":n}]}`
 //! Absent optional fields are left out. Base64 images never sit in a line: they go to the archive's image store and
 //! the line keeps an `img` ref (see [`images`]). Reasoning a provider only returns encrypted is a `reasoning` record
@@ -46,7 +46,7 @@ pub enum Kind {
     Wake,
     /// Anything Heimdall sent into a thread (mode queue/steer, client request id, delivery id).
     Sent,
-    /// A user-role message in a T3 thread: the user typing in T3 (actor `the user`), or what Heimdall (`heimdall`) or another
+    /// A user-role message in a T3 thread: Toby typing in T3 (actor `toby`), or what Heimdall (`heimdall`) or another
     /// thread (`agent`) put there. What Heimdall sends is also its own `sent` record, from Heimdall's side.
     UserMessage,
     /// An agent's message.
@@ -155,7 +155,7 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ns: Option<u64>,
     pub kind: Kind,
-    /// `the user`, `heimdall`, `agent`, `crew:<name>`, `tool`, `t3`.
+    /// `toby`, `heimdall`, `agent`, `crew:<name>`, `tool`, `t3`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

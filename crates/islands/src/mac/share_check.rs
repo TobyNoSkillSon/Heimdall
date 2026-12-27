@@ -1,4 +1,4 @@
-//! Lab: the viewer's drag handle end to end, offscreen (no window is ordered in, the user's pointer and clipboard are never
+//! Lab: the viewer's drag handle end to end, offscreen (no window is ordered in, Toby's pointer and clipboard are never
 //! touched).
 //!   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --share-check <out dir> <page.html> <plain file>
 //! 1. The page and its shared copy drawn by the viewer's own web view (`page/original.png`, `page/bundled.png`), and
@@ -198,7 +198,7 @@ fn island_checks(out: PathBuf, lines: Lines, page: PathBuf, plain: PathBuf, bund
 /// A real drag session from the handle, begun and ended off every display; the drag pasteboard read back as a drop
 /// target reads it, here and from another process.
 fn drag(c: &Rc<Ctl>, h: &Rc<share::Handle>, lines: &Lines, tag: &str, then: Box<dyn FnOnce()>) {
-    // A session follows the real pointer until its button is up: with the user's button down it could carry the file
+    // A session follows the real pointer until its button is up: with Toby's button down it could carry the file
     // where he points, so the lab drag runs only with every button up, and ends at once (below).
     if NSEvent::pressedMouseButtons() != 0 {
         log(lines, format!("drag {tag}: SKIPPED (a mouse button is down)"));
@@ -272,13 +272,13 @@ fn plain_checks(out: PathBuf, lines: Lines, plain: PathBuf) {
 }
 
 // ---- night1203 islands (bug note 2026-12-02T11-09-23) ----
-// The island's copy button did not put the report on the clipboard (2 Dec). The share check above
+// Toby, 2 Dec 11:09: "copy the report to my clipboard, the button on the island doesn't work". The share check above
 // presses the handle in code (`press`/`released`), past the window's hit test; this one clicks it as AppKit would.
 //   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --share-click-check <out dir> <page.html>
 // A real viewer island on the page (offscreen); mouse down and up made at the handle's centre and handed to the view
 // the window's hit test finds there (a window never ordered in drops events in `sendEvent`). Three clicks: cold (no
 // hover, nothing built yet), right after the page changes on disk (the viewer reloads; the copy is stale), and after
-// a hover. Each reads the lab pasteboard back (never the user's). Lines go to `<out>/click-report.txt`; exit 1 on a miss.
+// a hover. Each reads the lab pasteboard back (never Toby's). Lines go to `<out>/click-report.txt`; exit 1 on a miss.
 
 /// The view the window's hit test finds at a window point, and the click handed to it.
 fn click_at(c: &Ctl, p: CGPoint) -> String {
@@ -373,11 +373,11 @@ fn click_steps(steps: Rc<Vec<(&'static str, bool, bool)>>, i: usize, out: PathBu
 // ---- end night1203 islands ----
 
 // ---- bug note 2026-12-07T15-36-29 ----
-// "Napraw to, żeby to rzeczywiście skopiowało cały dokument do clipboarda." The copy button on a page
-// a script draws (the Atlas job report: spec.js and its rows) must copy the words the script drew, as HTML, RTF and
+// Toby, 7 Dec 15:36: "Napraw to, żeby to rzeczywiście skopiowało cały dokument do clipboarda." The copy button on a page
+// a script draws (the Konin job report: spec.js and its rows) must copy the words the script drew, as HTML, RTF and
 // plain text, never only the file.
 //   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --share-text-check <out dir> <page.html> <needles.txt>
-// A real viewer island on the page (offscreen); the handle clicked in code; the lab pasteboard (never the user's) read
+// A real viewer island on the page (offscreen); the handle clicked in code; the lab pasteboard (never Toby's) read
 // back. Writes `<out>/copied.txt`, `<out>/copied.html` and `<out>/text-report.txt`; every line of the needles file must
 // be in the plain text and the HTML (`text: …` in the text only, `html: …` in the HTML only, `not: …` in neither), and no file URL may be beside it. Exit 1 on a miss.
 

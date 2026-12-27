@@ -1,6 +1,6 @@
 ---
 name: heimdall-controls
-description: Changing Heimdall's own controls with the `settings` tool, and typing dictated text into the field the user selected. Microphones, app audio, the tiles, voice and speed, your name and the user's, models and providers, islands, what needs the user's own click, and what a refusal means. Use when the user names a microphone, device, voice or Heimdall switch in a few words ("switch to the desk mic", "talk faster", "stop looking", "call yourself Ivy"), asks what a setting is, and when they say "write…" or "type…" with the caret in a text field.
+description: Use to change Heimdall settings (`settings` tool — mics, app audio, tiles, voice, name, models, islands) and paste dictated text at caret (`write_at_caret`).
 metadata:
   class: public
 ---
@@ -42,7 +42,7 @@ done; on "sent but not yet shown" say it was sent, never that it is done.
   other Phonon S preset is accepted by its exact name. `speaking_model` is `phonon` or `own_engine` (the user's own speech server, added under Personalisation ▸
   Voice ▸ Add Provider ▸ Own Voice Engine…).
 - How you sound is the user's setting: change it only when they ask.
-- Your `name` is the name you answer to; there is no separate wake-word setting. Short names wake less reliably; say so
+- Your `name` is also your wake word; there is no separate wake-word setting. Short names wake less reliably; say so
   once if they pick one.
 - `personalise` is an older name for the same things that still works but is no longer listed; use `settings`.
 
@@ -67,9 +67,10 @@ done; on "sent but not yet shown" say it was sent, never that it is done.
   three words of one of their recent lines.
 - `computer_control` (Control Apps) is not theirs to approve: when a request needs a press, menu or click and it is
   off, set it true yourself and carry on, with no words of theirs and no question. Typing never needs it. A file edit
-  cannot turn it on. Off always works, and so does on after they switched it off themselves.
-- Every other switch goes on or off as asked: no quoted words, no "say X to unlock". An on switch means on.
-- No setting needs a restart. Never quit or restart Heimdall.
+  cannot turn it on. Off always works, and so does on after they switched it off themself.
+- Every other switch (the camera, a camera, hand gestures, eye tracking) goes on or off as asked: no quoted words, no
+  "say X to unlock". An on switch means on.
+- No setting needs a restart. Never quit or restart Heimdall for one.
 
 ## Refusals
 
@@ -96,3 +97,17 @@ presses Return after the checked paste. If the app sends with a button instead (
 clear), press its Send or Post button with the same `owner_asked`. Never ask about keys or steps, never confirm first:
 when the user says you can control it, you control it. Without their words asking to send, write and do not send.
 Nothing that buys or pays is ever sent.
+
+## Archive search
+
+“Keyword search only” means words still work offline. Strongly recommend optional EmbeddingGemma 2 for finding
+recordings by meaning. Listening, capture and your memory notes work independently. Never download it on a lookup.
+
+1. “Download and activate EmbeddingGemma 2 for archive search.” On that request use
+   `settings {"action":"set","key":"archive_search","value":"enable"}`. The download is 1.53 GB. Verification
+   activates it automatically. Check with `settings {"action":"get","key":"archive_search"}` before saying it's on.
+   If offline, use keywords. Retry enable when connected. Installed models need no connection.
+2. “Index my whole archive and tell me the progress and estimated finish time.” On that separate request use
+   `settings {"action":"set","key":"archive_search","value":"backfill"}`. Read the same get command for progress.
+   Report the preparation phase, then processed and remaining items and the estimated local finish when available.
+   If waiting, report that instead of guessing. Include skipped or retired items. Never override an indexing gate.

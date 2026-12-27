@@ -125,7 +125,7 @@ fn list_shows_due_over_when() {
     let d = due_of(&lab.island("scheduled"), 0).unwrap();
     let label = Due::label(d, time::now(), &Cal::current()).0;
     let out = lab.run(&["plan", "scheduled"]);
-    assert_eq!(out.stdout, format!("Scheduled (scheduled)\n  1. [ ] Both · {label}  (both)\n  2. [ ] Only when · Sat  (only-when)\n"));
+    assert_eq!(out.stdout, format!("Schedule (scheduled)\n  1. [ ] Both · {label}  (both)\n  2. [ ] Only when · Sat  (only-when)\n"));
     assert!(!items(&lab.island("scheduled"))[0].contains_key("when"), "a due replaces when");
     // An item written with both (by hand or an older writer) still shows the due.
     std::fs::write(
@@ -219,7 +219,7 @@ fn plan_goals_lists_asks_and_goals_compactly() {
     let out = lab.run(&["plan", "goals"]);
     assert_eq!(
         out.stdout,
-        "Goals (goals)\n  1. [ ] Approve caches · proposal  (approve-caches)\n  Goals\n  - Ship Heimdall publicly · 1/3 tasks · moved 2 h ago  (g-ship)\n      Opening film nearly final · now: Privacy scan\n  - Get a job · done  (g-done)\n"
+        "Goals (goals)\n  1. [ ] Approve caches · proposal  (approve-caches)\n"
     );
     // `islands plan` lists Goals first and no empty To do once To do is gone.
     let all = lab.run(&["plan"]).stdout;

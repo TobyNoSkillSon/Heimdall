@@ -87,6 +87,11 @@ pub(crate) fn set_action(action: fn(u32, MainThreadMarker)) {
     KEYS.with(|k| k.borrow_mut().action = Some(action));
 }
 
+/// Lab and render hosts have no shortcut dispatcher. Never take keys they cannot answer.
+pub(crate) fn has_action() -> bool {
+    KEYS.with(|k| k.try_borrow().is_ok_and(|keys| keys.action.is_some()))
+}
+
 fn install_handler(k: &mut Keys) -> Result<(), String> {
     if k.handler {
         return Ok(());

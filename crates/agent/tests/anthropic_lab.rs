@@ -28,36 +28,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod lab_support;
+use lab_support::{serve, Host, Lab, Search};
+
 const LAB_KEY: &str = "sk-ant-api03-lab-0123456789abcdefghijklmnop";
 /// Production's tool set and system prompt (every Heimdall MCP tool, `prompt/heimdall.md`): the real cache measurement.
 const PRODUCTION: &[&str] = &["*"];
 
-struct Host;
-#[async_trait::async_trait]
-impl agent::mcp::ToolHost for Host {
-    fn speak(&self, _: &str, _: &str, _: &agent::delivery::DeliveryPermit) -> Result<u64> {
-        anyhow::bail!("speech unavailable in lab")
-    }
-}
-struct Search;
-#[async_trait::async_trait]
-impl agent::mcp::TranscriptSearch for Search {
-    async fn timeline(&self, _: Value, _: &agent::delivery::DeliveryPermit) -> Result<Value> {
-        // Tool results reach the model as plain lines (`plain::timeline`): the marker is a hit's text.
-        Ok(json!({"hits":[{"id":"lab-1","text":"TIMELINE_LAB_RESULT"}]}))
-    }
-}
-
 fn lab_base() -> Result<PathBuf> {
-    let base = PathBuf::from(std::env::var("HEIMDALL_ANTHROPIC_LAB").context("HEIMDALL_ANTHROPIC_LAB")?);
-    ensure!(base.is_absolute() && base.to_string_lossy().contains("/target/anthropic-lab"), "isolated lab path required");
-    Ok(base)
-}
-
-struct Lab {
-    config: PiConfig,
-    server: agent::mcp::McpServer,
-    gate: Arc<agent::delivery::DeliveryGate>,
+    lab_support::lab_base("HEIMDALL_ANTHROPIC_LAB", "/target/anthropic-lab")
 }
 
 /// One case's config, session and MCP server. `fake`: the local stand-in for api.anthropic.com (`None`: the real API).
@@ -75,7 +54,7 @@ async fn lab(base: &Path, case: &str, model: &ApiModel, fake: Option<std::net::S
     let workspace = std::env::var(p.workspaces.unwrap().env).ok();
     let dir = agent::runtime::configure_api(&data, model, catalog.as_ref(), &agent::runtime::PiAuth::Key { workspace, api_key: format!("${}", p.key_env) })?;
     let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
-    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search), gate.clone()).await?;
+    let server = agent::mcp::McpServer::start(Arc::new(Host), Arc::new(Search::lab_hit()), gate.clone()).await?;
     let mut config = PiConfig::owned(&runtime, &data, dir, server.url.clone(), server.token.clone());
     config.api_model = Some(model.clone());
     config.engine = None;
@@ -147,12 +126,6 @@ async fn turns(lab: Lab, texts: &[&str], deadline: Duration) -> Result<(Vec<(boo
     Ok((out, frames))
 }
 
-async fn serve(app: Router) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    Ok((addr, tokio::spawn(async move { let _ = axum::serve(listener, app).await; })))
-}
-
 /// Anthropic Messages streaming, as `/v1/messages` sends it, with the cache fields of `usage`.
 fn anthropic_sse(model: &str, blocks: &[Value], stop: &str, usage: Value) -> Response {
     let mut out = String::new();
@@ -205,14 +178,10 @@ fn cache_markers(body: &Value) -> Vec<(String, Value)> {
     out
 }
 
-fn receipt(base: &Path, case: &str, mut v: Value) -> Result<()> {
-    v["date_unix_ms"] = json!(agent::now_ms());
-    let text = serde_json::to_vec_pretty(&v)?;
-    ensure!(!String::from_utf8_lossy(&text).contains(LAB_KEY), "receipt must not contain the key");
-    if let Ok(real) = std::env::var("ANTHROPIC_API_KEY") { ensure!(real.len() < 8 || !String::from_utf8_lossy(&text).contains(&real), "receipt must not contain the key"); }
-    agent::runtime::atomic_write(&base.join(format!("{case}-receipt.json")), &text)?;
-    println!("{case}: {v}");
-    Ok(())
+fn receipt(base: &Path, case: &str, v: Value) -> Result<()> {
+    let real = std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| k.len() >= 8);
+    let secrets: Vec<&str> = std::iter::once(LAB_KEY).chain(real.as_deref()).collect();
+    lab_support::write_receipt(base, case, v, &secrets)
 }
 
 /// Claude Opus 5.5 on Pi's built-in Anthropic provider: the key goes in `x-api-key` (no Authorization), the request
@@ -398,7 +367,7 @@ fn idle_session(path: &Path, idle: Duration, prompt: u64) -> Result<()> {
     Ok(())
 }
 
-/// Night pass H1 (19 Oct 18:12: the user's first words after Agent on waited 45 s for a cold-cache compaction inside their
+/// Night pass H1 (19 Oct 18:12: Toby's first words after Agent on waited 45 s for a cold-cache compaction inside their
 /// prompt): the extension never compacts in front of a message. A message after an hour idle on a 120K-token history
 /// goes out as is, like one on a warm cache; Heimdall compacts a cold cache while the agent is idle instead
 /// (`maintenance`, `Bridge::maintain`, sim `n1_…`).
@@ -441,7 +410,7 @@ async fn a_message_never_waits_for_a_compaction_whatever_the_cache() -> Result<(
     receipt(&base, "idle-compaction", Value::Object(receipts))
 }
 
-/// The user's key (18 Oct) is not scoped to a workspace: Anthropic refuses every request without
+/// Toby's key (18 Oct) is not scoped to a workspace: Anthropic refuses every request without
 /// `anthropic-workspace-id`. With the workspace the app found, every request Pi makes carries it, the compaction
 /// summary included; the key still travels only as `x-api-key`.
 #[tokio::test]

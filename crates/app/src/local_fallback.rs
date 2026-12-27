@@ -1,10 +1,10 @@
 //! ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58, point 3) A local relay never goes to the cloud by
-//! itself. morgen, 6 Dec: "its using some random models in open code": when his local Qwen through OpenCode stalled,
+//! itself. fosta, 6 Dec: "its using some random models in open code": when his local Qwen through OpenCode stalled,
 //! the relay could quietly start on another T3 harness (Claude, Codex) or on the instance's first model (an OpenCode
 //! cloud or free model). Heimdall's background jobs already refuse this for a Custom model
 //! (`background_fallback::falls_back`); the relay did not.
 //!
-//! The user's rule, 6 Dec 13:16–13:26: with a local model chosen, never go to the cloud automatically. Ask once whether to
+//! Toby's rule, 6 Dec 13:16–13:26: with a local model chosen, never go to the cloud automatically. Ask once whether to
 //! use a cloud model or keep waiting for the local one. A yes is remembered (`Settings::local_cloud_fallback`) and from
 //! then on the relay falls back by itself without asking; a wait keeps waiting, with no second ask for the same stall.
 //!

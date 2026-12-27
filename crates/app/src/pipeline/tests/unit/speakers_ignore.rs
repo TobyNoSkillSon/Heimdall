@@ -1,6 +1,6 @@
     //! Don't ask again (bug note 2026-10-21T23-35-54): the prompt's third answer and its undo in the Speakers window.
     use super::*;
-    /// The list after the user's own row (always first, listened to: `listen_to_tests`).
+    /// The list after Toby's own row (always first, listened to: `listen_to_tests`).
     fn speakers(a: &Pipeline) -> Vec<ui::KnownSpeaker> {
         let list = a.hooks.ui.lock().unwrap().iter().rev().find_map(|u| match u { ui::UiUpdate::Speakers(l) => Some(l.clone()), _ => None }).unwrap_or_default();
         list.into_iter().filter(|k| k.listen != ui::Listen::Always).collect()
@@ -13,13 +13,13 @@
         let (_t, mut a) = app();
         let path = a.data.join("speakers.json");
         let mut store = EnrollmentStore::default();
-        store.enroll("Dave", voice()).unwrap();
+        store.enroll("Kuba", voice()).unwrap();
         let id = store.ignore(vec![voice()], "Discord", "Subscribe for more videos like this one every single week", 1_792_600_000_000).unwrap();
         store.save(&path).unwrap();
         a.send_speakers();
         let list = speakers(&a);
         assert_eq!(list.len(), 2, "{list:?}");
-        assert!(!list[0].ignored && list[0].name == "Dave");
+        assert!(!list[0].ignored && list[0].name == "Kuba");
         let ignored = &list[1];
         assert!(ignored.ignored && ignored.id == id && ignored.heard_in == "Discord");
         assert!(ignored.name.starts_with('\u{201c}') && ignored.name.ends_with("\u{2026}\u{201d}"), "short and quoted: {}", ignored.name);
@@ -27,7 +27,7 @@
         // Ask Again: gone from the store and the list; the named voice stays.
         a.action(ui::UiAction::UnignoreSpeaker { id: id.clone() }).unwrap();
         let back = EnrollmentStore::load(&path).unwrap();
-        assert!(back.ignored.is_empty() && back.names.contains_key("Dave"));
+        assert!(back.ignored.is_empty() && back.names.contains_key("Kuba"));
         assert_eq!(speakers(&a).len(), 1);
         // Again for an id already gone: nothing changes, no error.
         a.action(ui::UiAction::UnignoreSpeaker { id }).unwrap();
@@ -57,7 +57,7 @@
         let (_t, mut a) = app();
         let path = a.data.join("speakers.json");
         let mut store = EnrollmentStore::default();
-        store.enroll("Dave", voice()).unwrap();
+        store.enroll("Kuba", voice()).unwrap();
         store.save(&path).unwrap();
         let sent = |a: &Pipeline| a.hooks.ui.lock().unwrap().iter().filter(|u| matches!(u, ui::UiUpdate::Speakers(_))).count();
         a.speaker_events(vec![]).unwrap();
@@ -73,7 +73,7 @@
         assert_eq!(speakers(&a).len(), 2);
         a.speaker_events(vec![]).unwrap();
         assert_eq!(sent(&a), 2);
-        // Measured: a ~800 KB store (the user's is 785 KB) parsed per frame before, one stat per frame now.
+        // Measured: a ~800 KB store (Toby's is 785 KB) parsed per frame before, one stat per frame now.
         for i in 0..185 {
             store.enroll(&format!("Guest {i}"), voice()).unwrap();
         }

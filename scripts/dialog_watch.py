@@ -5,18 +5,18 @@
 that stood all night, nobody saw it until 23:13, and the installed Heimdall stalled behind it. This watcher sees such a
 dialog within 20 s:
 
-  scripts/dialog_watch.py --check              can this process read the dialogs? (run it before User sleeps: the
+  scripts/dialog_watch.py --check              can this process read the dialogs? (run it before Toby sleeps: the
                                                first run may raise macOS's own Accessibility/Automation prompt)
   scripts/dialog_watch.py --once               one look, recorded, exit
   scripts/dialog_watch.py [--hours 12]         every 20 s until stopped (hard lifetime: --hours, at most 24)
 
 Every --interval seconds it reads the windows of SecurityAgent (Keychain and password prompts), UserNotificationCenter
 (privacy and notification alerts) and CoreServicesUIAgent (Gatekeeper alerts) through System Events, read-only, and
-records each new dialog once into the status file (default ~/Work/Assistant/night-pass-status.md, appended): the time,
+records each new dialog once into the status file (default ~/.heimdall/dialog-watch.md, appended): the time,
 the window's text, the requesting process and what was done.
 
 It presses a button only on a dialog whose requester is a process our own task started: every running process with
-that name runs from a worktree or target/ folder in ~/Work/Projects or a task's scratch folder (/tmp/claude-…,
+that name runs from a worktree or target/ folder in ~/Projects (or HEIMDALL_PROJECTS_DIR) or a task's scratch folder (/tmp/claude-…,
 /tmp/Heimdall…), and none from /Applications or ~/Applications. The press re-reads the dialogs first and presses only
 when exactly one window still shows the same text and buttons.
 Then it presses Deny, Don't Allow or Cancel, never Allow, Always Allow, OK or Open. A dialog for the installed Heimdall,
@@ -46,11 +46,11 @@ OURS_SCRATCH = ("/private/tmp/claude-", "/tmp/claude-", "/private/tmp/Heimdall",
 
 
 def ours_path(p: str, home: str) -> bool:
-    vault = os.path.join(home, "Work/Projects") + "/"
-    return (p.startswith(vault) and any(m in p for m in OURS_IN_VAULT)) or p.startswith(OURS_SCRATCH)
+    projects = os.environ.get("HEIMDALL_PROJECTS_DIR", os.path.join(home, "Projects")).rstrip("/") + "/"
+    return (p.startswith(projects) and any(m in p for m in OURS_IN_VAULT)) or p.startswith(OURS_SCRATCH)
 INTERVAL_S = 20
 MAX_HOURS = 24
-STATUS = Path.home() / "Work/Assistant/night-pass-status.md"
+STATUS = Path(os.environ.get("HEIMDALL_DIALOG_STATUS", str(Path.home() / ".heimdall/dialog-watch.md")))
 
 Q = "[\"“”']"  # straight or curly quotes
 PATTERNS = [

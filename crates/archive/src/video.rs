@@ -16,7 +16,7 @@ pub const SEGMENT_NS: u64 = 60_000_000_000;
 /// `video_segments`, so the one `screen` forget cuts them the same way and the compactor tiers them; readers of the
 /// screen (search's screen states, frames, clips) skip it. No CoreGraphics display has this number.
 pub const CAMERA_DISPLAY: u32 = 0xFFFF_FFF0;
-// The camera's footage is kept as it was recorded, for good: its size, its frame rate, its encoded bytes. The user, 1 Dec
+// The camera's footage is kept as it was recorded, for good: its size, its frame rate, its encoded bytes. Toby, 1 Dec
 // 22:10: "let's just store the camera resolution fully from now on. Let's not compact it after some time, let's not
 // lower the resolution… keep it fully in the archive. And then if the disk on the Mac is going to run full, then we'll
 // think about doing something." This replaces his 17 Nov 22:45 rule (1080p 30 fps for a day, then 720p at 10 fps);
@@ -31,7 +31,7 @@ pub struct Geometry {
     pub width: u32,
     pub height: u32,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Format {
     pub width: u32,
     pub height: u32,
@@ -99,14 +99,183 @@ pub(crate) fn bump_forget_generation(root: &Path) {
 /// full-sync one. The screen callback waits for a batch's commit at most `live::COMMIT_WAIT`, once a second and only
 /// while the writer keeps up; an epoch's first row waits at most `BEGIN_WAIT`. Readers in this process (`at`, `range`,
 /// `samples`, `live::settle`) hand the batch over first, so they see every frame recorded so far.
+/// Operation counters for offline regression fixtures (relaxed atomics; zero I/O or lock overhead).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteCounters {
+    pub writer_opens: u64,
+    pub sample_hashes: u64,
+    pub sample_inserts: u64,
+    pub sample_updates: u64,
+    pub segment_end_updates: u64,
+    pub segment_format_parses: u64,
+    pub extend_db_ops: u64,
+    pub hvs_file_opens: u64,
+    pub timeline_relation_rewrites: u64,
+    pub moment_refreshes: u64,
+    pub image_hashes: u64,
+    pub hevc_format_extractions: u64,
+    pub tier_rgb_copies: u64,
+    pub screen_event_json_parses: u64,
+    pub project_sample_rows_scanned: u64,
+    pub detector_grid_allocs: u64,
+    pub backfill_rgb_copies: u64,
+    pub frames_index_opens: u64,
+    pub tier_420_fallbacks: u64,
+}
+impl WriteCounters {
+    pub fn delta(self, before: Self) -> Self {
+        Self {
+            writer_opens: self.writer_opens.saturating_sub(before.writer_opens),
+            sample_hashes: self.sample_hashes.saturating_sub(before.sample_hashes),
+            sample_inserts: self.sample_inserts.saturating_sub(before.sample_inserts),
+            sample_updates: self.sample_updates.saturating_sub(before.sample_updates),
+            segment_end_updates: self.segment_end_updates.saturating_sub(before.segment_end_updates),
+            segment_format_parses: self.segment_format_parses.saturating_sub(before.segment_format_parses),
+            extend_db_ops: self.extend_db_ops.saturating_sub(before.extend_db_ops),
+            hvs_file_opens: self.hvs_file_opens.saturating_sub(before.hvs_file_opens),
+            timeline_relation_rewrites: self.timeline_relation_rewrites.saturating_sub(before.timeline_relation_rewrites),
+            moment_refreshes: self.moment_refreshes.saturating_sub(before.moment_refreshes),
+            image_hashes: self.image_hashes.saturating_sub(before.image_hashes),
+            hevc_format_extractions: self.hevc_format_extractions.saturating_sub(before.hevc_format_extractions),
+            tier_rgb_copies: self.tier_rgb_copies.saturating_sub(before.tier_rgb_copies),
+            screen_event_json_parses: self.screen_event_json_parses.saturating_sub(before.screen_event_json_parses),
+            project_sample_rows_scanned: self.project_sample_rows_scanned.saturating_sub(before.project_sample_rows_scanned),
+            detector_grid_allocs: self.detector_grid_allocs.saturating_sub(before.detector_grid_allocs),
+            backfill_rgb_copies: self.backfill_rgb_copies.saturating_sub(before.backfill_rgb_copies),
+            frames_index_opens: self.frames_index_opens.saturating_sub(before.frames_index_opens),
+            tier_420_fallbacks: self.tier_420_fallbacks.saturating_sub(before.tier_420_fallbacks),
+        }
+    }
+}
+mod metrics {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static WRITER_OPENS: AtomicU64 = AtomicU64::new(0);
+    pub static SAMPLE_HASHES: AtomicU64 = AtomicU64::new(0);
+    pub static SAMPLE_INSERTS: AtomicU64 = AtomicU64::new(0);
+    pub static SAMPLE_UPDATES: AtomicU64 = AtomicU64::new(0);
+    pub static SEGMENT_END_UPDATES: AtomicU64 = AtomicU64::new(0);
+    pub static SEGMENT_FORMAT_PARSES: AtomicU64 = AtomicU64::new(0);
+    pub static EXTEND_DB_OPS: AtomicU64 = AtomicU64::new(0);
+    pub static HVS_FILE_OPENS: AtomicU64 = AtomicU64::new(0);
+    pub static TIMELINE_RELATION_REWRITES: AtomicU64 = AtomicU64::new(0);
+    pub static MOMENT_REFRESHES: AtomicU64 = AtomicU64::new(0);
+    pub static IMAGE_HASHES: AtomicU64 = AtomicU64::new(0);
+    pub static HEVC_FORMAT_EXTRACTIONS: AtomicU64 = AtomicU64::new(0);
+    pub static TIER_RGB_COPIES: AtomicU64 = AtomicU64::new(0);
+    pub static SCREEN_EVENT_JSON_PARSES: AtomicU64 = AtomicU64::new(0);
+    pub static PROJECT_SAMPLE_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
+    pub static DETECTOR_GRID_ALLOCS: AtomicU64 = AtomicU64::new(0);
+    pub static BACKFILL_RGB_COPIES: AtomicU64 = AtomicU64::new(0);
+    pub static FRAMES_INDEX_OPENS: AtomicU64 = AtomicU64::new(0);
+    pub static TIER_420_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    pub static VIDEO_IDLE_PREPARE_SKIPS: AtomicU64 = AtomicU64::new(0);
+    #[inline]
+    pub fn bump(c: &AtomicU64) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    #[inline]
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+    #[inline]
+    pub fn get(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+}
+#[doc(hidden)]
+pub fn write_counters() -> WriteCounters {
+    WriteCounters {
+        writer_opens: metrics::get(&metrics::WRITER_OPENS),
+        sample_hashes: metrics::get(&metrics::SAMPLE_HASHES),
+        sample_inserts: metrics::get(&metrics::SAMPLE_INSERTS),
+        sample_updates: metrics::get(&metrics::SAMPLE_UPDATES),
+        segment_end_updates: metrics::get(&metrics::SEGMENT_END_UPDATES),
+        segment_format_parses: metrics::get(&metrics::SEGMENT_FORMAT_PARSES),
+        extend_db_ops: metrics::get(&metrics::EXTEND_DB_OPS),
+        hvs_file_opens: metrics::get(&metrics::HVS_FILE_OPENS),
+        timeline_relation_rewrites: metrics::get(&metrics::TIMELINE_RELATION_REWRITES),
+        moment_refreshes: metrics::get(&metrics::MOMENT_REFRESHES),
+        image_hashes: metrics::get(&metrics::IMAGE_HASHES),
+        hevc_format_extractions: metrics::get(&metrics::HEVC_FORMAT_EXTRACTIONS),
+        tier_rgb_copies: metrics::get(&metrics::TIER_RGB_COPIES),
+        screen_event_json_parses: metrics::get(&metrics::SCREEN_EVENT_JSON_PARSES),
+        project_sample_rows_scanned: metrics::get(&metrics::PROJECT_SAMPLE_ROWS_SCANNED),
+        detector_grid_allocs: metrics::get(&metrics::DETECTOR_GRID_ALLOCS),
+        backfill_rgb_copies: metrics::get(&metrics::BACKFILL_RGB_COPIES),
+        frames_index_opens: metrics::get(&metrics::FRAMES_INDEX_OPENS),
+        tier_420_fallbacks: metrics::get(&metrics::TIER_420_FALLBACKS),
+    }
+}
+/// A row write of the batched screen writer, counted in the process-wide counters and, in tests, by index file.
+#[derive(Clone, Copy)]
+enum RowWrite {
+    SampleInsert,
+    SampleUpdate,
+    SegmentEndUpdate,
+    Extend,
+}
+/// Counts one row write in transaction `tx` (`write_counters`). Tests also read it by the index file it went to
+/// (`tx_counts`), so a test's counts are its own store's while other tests write theirs in parallel.
+fn count_row_write(tx: &rusqlite::Connection, write: RowWrite) {
+    metrics::bump(match write {
+        RowWrite::SampleInsert => &metrics::SAMPLE_INSERTS,
+        RowWrite::SampleUpdate => &metrics::SAMPLE_UPDATES,
+        RowWrite::SegmentEndUpdate => &metrics::SEGMENT_END_UPDATES,
+        RowWrite::Extend => &metrics::EXTEND_DB_OPS,
+    });
+    #[cfg(test)]
+    if let Some(path) = tx.path() {
+        let mut all = TX_COUNTS.lock().unwrap();
+        let c = all.entry(path.to_owned()).or_default();
+        match write {
+            RowWrite::SampleInsert => c.sample_inserts += 1,
+            RowWrite::SampleUpdate => c.sample_updates += 1,
+            RowWrite::SegmentEndUpdate => c.segment_end_updates += 1,
+            RowWrite::Extend => c.extend_db_ops += 1,
+        }
+    }
+    #[cfg(not(test))]
+    let _ = tx;
+}
+/// Tests only: `count_row_write`'s counts by index file (`Connection::path`).
+#[cfg(test)]
+static TX_COUNTS: std::sync::Mutex<std::collections::BTreeMap<String, WriteCounters>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Tests only: the row writes made in the index under `root` so far.
+#[cfg(test)]
+fn tx_counts(root: &Path) -> WriteCounters {
+    let index = root.join(store::INDEX);
+    let names: Vec<String> = [Some(index.clone()), index.canonicalize().ok()].into_iter().flatten().filter_map(|p| p.to_str().map(str::to_owned)).collect();
+    TX_COUNTS.lock().unwrap().iter().filter(|(k, _)| names.iter().any(|n| n == *k)).fold(WriteCounters::default(), |mut sum, (_, c)| {
+        sum.sample_inserts += c.sample_inserts;
+        sum.sample_updates += c.sample_updates;
+        sum.segment_end_updates += c.segment_end_updates;
+        sum.extend_db_ops += c.extend_db_ops;
+        sum
+    })
+}
+pub(crate) fn count_sample_hash() { metrics::bump(&metrics::SAMPLE_HASHES); }
+pub(crate) fn count_hvs_file_open() { metrics::bump(&metrics::HVS_FILE_OPENS); }
+pub(crate) fn count_timeline_relation_rewrite() { metrics::bump(&metrics::TIMELINE_RELATION_REWRITES); }
+pub(crate) fn count_moment_refresh() { metrics::bump(&metrics::MOMENT_REFRESHES); }
+pub(crate) fn count_image_hash() { metrics::bump(&metrics::IMAGE_HASHES); }
+#[cfg(target_os = "macos")]
+pub(crate) fn count_hevc_format_extraction() { metrics::bump(&metrics::HEVC_FORMAT_EXTRACTIONS); }
+pub(crate) fn count_screen_event_json_parse() { metrics::bump(&metrics::SCREEN_EVENT_JSON_PARSES); }
+pub(crate) fn count_project_sample_rows(n: u64) { metrics::add(&metrics::PROJECT_SAMPLE_ROWS_SCANNED, n); }
+pub(crate) fn count_detector_grid_alloc() { metrics::bump(&metrics::DETECTOR_GRID_ALLOCS); }
+pub(crate) fn count_backfill_rgb_copy() { metrics::bump(&metrics::BACKFILL_RGB_COPIES); }
+pub(crate) fn count_frames_index_open() { metrics::bump(&metrics::FRAMES_INDEX_OPENS); }
+
 pub struct Writer {
     root: PathBuf,
+    canonical_root: PathBuf,
     session: i64,
     queue: crate::live::Queue,
 }
 /// Host time a batch spans before it is handed over (or `BATCH_WALL` of wall time, or `BATCH_BYTES` of samples).
-pub const BATCH_NS: u64 = 1_000_000_000;
-pub const BATCH_WALL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Raised from 1 s to 5 s (audit 25 Dec 2026) to reduce index WAL write amplification 5x while keeping memory bounded.
+pub const BATCH_NS: u64 = 5_000_000_000;
+pub const BATCH_WALL: std::time::Duration = std::time::Duration::from_secs(5);
 pub const BATCH_BYTES: usize = 16 << 20;
 type BatchJob = Box<dyn FnMut(&rusqlite::Connection) -> Result<()> + Send>;
 /// Whose write a batched job is: an epoch's ID, or a display's gap (`gap_owner`). A hand-over returns an error only to
@@ -115,12 +284,39 @@ type Owner = i64;
 fn gap_owner(display: u32) -> Owner {
     -1 - display as i64
 }
+struct AppendItem {
+    segment: i64,
+    session: i64,
+    host_ns: u64,
+    end_ns: u64,
+    keyframe: bool,
+    sha: String,
+    job_blob: String,
+    job_data: std::sync::Arc<Vec<u8>>,
+    at: std::sync::Arc<std::sync::OnceLock<String>>,
+    generation: u64,
+    observation: Option<crate::timeline::recording::Observation>,
+}
+struct ExtendItem {
+    segment: i64,
+    session: i64,
+    max_end_ns: u64,
+    observations: Vec<(u64, Option<u64>, crate::timeline::recording::Observation)>,
+}
+enum BatchItem {
+    Append(AppendItem),
+    Extend(ExtendItem),
+    Job(BatchJob),
+}
 /// One store's screen writes not yet handed to the writer, in order.
 #[derive(Default)]
 struct Batch {
     blobs: Vec<Pending>,
     bytes: usize,
-    jobs: Vec<(Owner, BatchJob)>,
+    jobs: Vec<(Owner, BatchItem)>,
+    /// Index in `jobs` of the trailing `BatchItem::Extend` for each segment, so consecutive idle
+    /// extensions for the same segment coalesce even when multiple displays interleave.
+    trailing_extend: std::collections::HashMap<i64, usize>,
     first_ns: Option<u64>,
     since: Option<std::time::Instant>,
     /// Hand-overs of this batch the writer refused so far (kept for at most `REQUEUE_TRIES`).
@@ -160,6 +356,9 @@ fn drop_appender(root: &Path, segment: i64) -> Option<String> {
 /// transaction that commits their rows). A sample whose epoch has no file, or whose append failed, stays unplaced and
 /// goes into the hot pack as before.
 fn place(root: &Path, pending: &[Pending]) {
+    if pending.is_empty() {
+        return;
+    }
     let key = store_key(root);
     let mut by_epoch: std::collections::BTreeMap<i64, Vec<&Pending>> = std::collections::BTreeMap::new();
     for p in pending.iter().filter(|p| p.at.get().is_none()) {
@@ -168,10 +367,10 @@ fn place(root: &Path, pending: &[Pending]) {
     let mut all = appenders().lock().unwrap();
     for (segment, samples) in by_epoch {
         let Some(appender) = all.get_mut(&(key.clone(), segment)) else { continue };
-        match appender.append(&samples.iter().map(|p| p.data.as_slice()).collect::<Vec<_>>()) {
+        match appender.append_raw(&samples.iter().map(|p| p.data.as_slice()).collect::<Vec<_>>()) {
             Ok(placed) => {
-                for (p, at) in samples.iter().zip(&placed) {
-                    let _ = p.at.set(crate::video_file::location(appender.name(), at));
+                for (p, &(offset, len)) in samples.iter().zip(&placed) {
+                    let _ = p.at.set(crate::video_file::location_raw(appender.name(), offset, len));
                 }
             }
             Err(e) => eprintln!("Screen recording: epoch {segment}'s samples not appended to its file ({e:#}); they go to the hot pack"),
@@ -193,45 +392,89 @@ fn all_batches() -> &'static AllBatches {
     static ALL: std::sync::OnceLock<AllBatches> = std::sync::OnceLock::new();
     ALL.get_or_init(Default::default)
 }
+fn batching_canonical(key: &Path) -> std::sync::Arc<Batching> {
+    let mut all = all_batches().lock().unwrap();
+    if let Some(b) = all.get(key) {
+        return b.clone();
+    }
+    all.entry(key.to_path_buf()).or_default().clone()
+}
 fn batching(root: &Path) -> std::sync::Arc<Batching> {
     let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    all_batches().lock().unwrap().entry(key).or_default().clone()
+    batching_canonical(&key)
 }
 /// A batch this old is handed over by the flusher thread even when no frame, close, reader or settle comes (a capture
 /// stall, the Mac going to sleep mid-batch): a crash loses at most about this much, and other processes see the frames.
 pub const FLUSH_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Fallback retry delay only if spawning the store flush helper thread fails transiently.
 const FLUSH_STEP: std::time::Duration = std::time::Duration::from_millis(250);
-/// Whether any batch may hold writes; the flusher thread sleeps on it while none does (no wakes at rest).
-fn flusher() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
-    static FLUSHER: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> = std::sync::OnceLock::new();
+#[derive(Default)]
+struct FlusherState {
+    pending: bool,
+    epoch: u64,
+}
+/// Whether any batch may hold writes; the flusher thread sleeps on it while none does (no wakes at rest), and sleeps
+/// until the earliest batch's `FLUSH_AGE` deadline while active instead of polling every 250 ms.
+fn flusher() -> &'static (std::sync::Mutex<FlusherState>, std::sync::Condvar) {
+    static FLUSHER: std::sync::OnceLock<(std::sync::Mutex<FlusherState>, std::sync::Condvar)> = std::sync::OnceLock::new();
     FLUSHER.get_or_init(|| {
         std::thread::Builder::new()
             .name("heimdall-video-flush".into())
             .spawn(flush_loop)
             .expect("video batch flusher thread");
-        (std::sync::Mutex::new(false), std::sync::Condvar::new())
+        (std::sync::Mutex::new(FlusherState::default()), std::sync::Condvar::new())
     })
 }
-/// Called after a write enters a batch: wakes the flusher.
+/// Called after a write remains in a batch: wakes the flusher if it was parked.
 fn pending_now() {
-    let (pending, wake) = flusher();
-    let mut p = pending.lock().unwrap();
-    if !*p {
-        *p = true;
+    let (state, wake) = flusher();
+    let mut s = state.lock().unwrap();
+    if !s.pending {
+        s.pending = true;
+        s.epoch = s.epoch.wrapping_add(1);
         wake.notify_all();
     }
 }
-fn flush_loop() {
-    let (pending, wake) = flusher();
-    loop {
-        {
-            let mut p = pending.lock().unwrap();
-            while !*p {
-                p = wake.wait(p).unwrap();
-            }
+/// Wakes the flusher after a store flush thread finishes so any newly queued batch is timed promptly.
+fn wake_flusher() {
+    let (state, wake) = flusher();
+    let mut s = state.lock().unwrap();
+    s.epoch = s.epoch.wrapping_add(1);
+    wake.notify_all();
+}
+/// Exact duration until the earliest pending non-flushing batch reaches `FLUSH_AGE`, or `None` when idle.
+fn next_flush_wait(batches: &[(Option<std::time::Instant>, bool)], now: std::time::Instant) -> Option<std::time::Duration> {
+    let mut earliest: Option<std::time::Duration> = None;
+    let mut any_flushing = false;
+    for &(since, flushing) in batches {
+        if flushing {
+            any_flushing = true;
+            continue;
         }
-        std::thread::sleep(FLUSH_STEP);
+        if let Some(t) = since {
+            let left = FLUSH_AGE.saturating_sub(now.saturating_duration_since(t));
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(left),
+                None => left,
+            });
+        }
+    }
+    earliest.or_else(|| any_flushing.then_some(FLUSH_AGE))
+}
+fn flush_loop() {
+    let (state, wake) = flusher();
+    loop {
+        let seen_epoch = {
+            let mut s = state.lock().unwrap();
+            while !s.pending {
+                s = wake.wait(s).unwrap();
+            }
+            s.epoch
+        };
         let stores: Vec<(PathBuf, std::sync::Arc<Batching>)> = all_batches().lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut states: Vec<(Option<std::time::Instant>, bool)> = Vec::with_capacity(stores.len());
+        let mut spawn_failed = false;
+        let now = std::time::Instant::now();
         for (root, b) in &stores {
             if !root.exists() {
                 // The store is gone (a removed folder): nothing of its batch can be written.
@@ -239,23 +482,52 @@ fn flush_loop() {
                 all_batches().lock().unwrap().remove(root);
                 continue;
             }
-            let old = b.batch.lock().unwrap().since.is_some_and(|t| t.elapsed() >= FLUSH_AGE);
+            let since = b.batch.lock().unwrap().since;
+            let old = since.is_some_and(|t| now.saturating_duration_since(t) >= FLUSH_AGE);
             if old && !b.flushing.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 let (root, mine) = (root.clone(), b.clone());
                 let spawned = std::thread::Builder::new().name("heimdall-video-flush-store".into()).spawn(move || {
                     flush_pending(&root);
                     mine.flushing.store(false, std::sync::atomic::Ordering::Release);
+                    wake_flusher();
                 });
                 if spawned.is_err() {
                     b.flushing.store(false, std::sync::atomic::Ordering::Release);
+                    spawn_failed = true;
+                    states.push((since, false));
+                } else {
+                    states.push((since, true));
+                }
+            } else if old {
+                states.push((since, true));
+            } else {
+                let flushing = b.flushing.load(std::sync::atomic::Ordering::Acquire);
+                states.push((since, flushing));
+            }
+        }
+        if let Some(mut wait) = next_flush_wait(&states, std::time::Instant::now()) {
+            if spawn_failed {
+                wait = wait.max(FLUSH_STEP);
+            }
+            if !wait.is_zero() {
+                let s = state.lock().unwrap();
+                if s.epoch == seen_epoch {
+                    let _ = wake.wait_timeout(s, wait).unwrap();
                 }
             }
+            continue;
         }
         // Asleep again only when every batch is empty, decided under the flag's lock (a write entering a batch sets
         // the flag under it after the write is in).
-        let mut p = pending.lock().unwrap();
-        if all_batches().lock().unwrap().values().all(|b| b.batch.lock().unwrap().jobs.is_empty()) {
-            *p = false;
+        let mut s = state.lock().unwrap();
+        if s.epoch == seen_epoch
+            && all_batches()
+                .lock()
+                .unwrap()
+                .values()
+                .all(|b| b.batch.lock().unwrap().jobs.is_empty() && !b.flushing.load(std::sync::atomic::Ordering::Acquire))
+        {
+            s.pending = false;
         }
     }
 }
@@ -276,6 +548,7 @@ pub fn flush_pending(root: &Path) {
 /// error is logged. A batch the writer refused (its queue full, or stopped) goes back to the front of the store's batch.
 fn hand_over(root: &Path, queue: &crate::live::Queue, b: &Batching, owner: Option<Owner>) -> Result<()> {
     if crate::live::on_writer() || crate::live::in_turn() {
+        pending_now();
         return Ok(());
     }
     let _handing = b.handing.lock().unwrap();
@@ -283,43 +556,36 @@ fn hand_over(root: &Path, queue: &crate::live::Queue, b: &Batching, owner: Optio
     if batch.jobs.is_empty() {
         return Ok(());
     }
+    let has_blobs = !batch.blobs.is_empty();
     let blobs = std::sync::Arc::new(batch.blobs);
-    let r = root.to_path_buf();
-    let prepared = blobs.clone();
     // One durable pack transaction for the batch's blobs, before the index transaction (a failure leaves each job to
-    // write its own blob).
-    let prepare: crate::live::Prepare = Box::new(move |_db| {
-        // Each sample written once, to its epoch's file (`video_file`); only what has no file goes to the hot pack.
-        place(&r, &prepared);
-        let items: Vec<(String, &[u8])> = prepared.iter().filter(|p| p.at.get().is_none()).map(|p| (p.key.clone(), p.data.as_slice())).collect();
-        if let Err(e) = store::put(&r, store::HOT, &items) {
-            eprintln!("Screen recording: batch blobs not written ahead ({e:#}); each sample writes its own");
-        }
-    });
+    // write its own blob). Idle-only batches (`Extend`/`Job` with no new blobs) skip preparation entirely.
+    let prepare: Option<crate::live::Prepare> = if has_blobs {
+        let r = root.to_path_buf();
+        let prepared = blobs.clone();
+        Some(Box::new(move |_db| {
+            // Each sample written once, to its epoch's file (`video_file`); only what has no file goes to the hot pack.
+            place(&r, &prepared);
+            let items: Vec<(String, &[u8])> = prepared.iter().filter(|p| p.at.get().is_none()).map(|p| (p.key.clone(), p.data.as_slice())).collect();
+            if let Err(e) = store::put(&r, store::HOT, &items) {
+                eprintln!("Screen recording: batch blobs not written ahead ({e:#}); each sample writes its own");
+            }
+        }))
+    } else {
+        metrics::bump(&metrics::VIDEO_IDLE_PREPARE_SKIPS);
+        None
+    };
     // Each write's own error, by owner, from the run that committed.
     let failed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Owner, String)>::new()));
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let jobs = std::sync::Arc::new(std::sync::Mutex::new(batch.jobs));
-    let (errors, started, held) = (failed.clone(), ran.clone(), jobs.clone());
-    let written = queue.write_relaxed_prepared(Some(prepare), move |tx| {
+    let (errors, started, held, run_root) = (failed.clone(), ran.clone(), jobs.clone(), root.to_path_buf());
+    let written = queue.write_relaxed_prepared(prepare, move |tx| {
         started.store(true, std::sync::atomic::Ordering::Release);
         let mut errors = errors.lock().unwrap();
         errors.clear();
-        for (owner, job) in held.lock().unwrap().iter_mut() {
-            tx.execute_batch("SAVEPOINT video_item")?;
-            match job(tx) {
-                Ok(()) => tx.execute_batch("RELEASE video_item")?,
-                // A held lock or a full disk: the whole group runs again later.
-                Err(e) if crate::live::transient(&e) => return Err(e),
-                // One write's own error (a sample for an epoch closed meanwhile, or regressed): it alone is dropped,
-                // as before, and said.
-                Err(e) => {
-                    tx.execute_batch("ROLLBACK TO video_item; RELEASE video_item")?;
-                    errors.push((*owner, format!("{e:#}")));
-                }
-            }
-        }
-        Ok(())
+        let mut items = held.lock().unwrap();
+        run_batch_items(tx, &run_root, &mut items, &mut errors)
     });
     let written = match written {
         Ok(w) => w,
@@ -329,17 +595,21 @@ fn hand_over(root: &Path, queue: &crate::live::Queue, b: &Batching, owner: Optio
             let kept = b.batch.lock().unwrap().bytes + blobs.iter().map(|p| p.data.len()).sum::<usize>();
             if !ran.load(std::sync::atomic::Ordering::Acquire) && kept <= REQUEUE_BYTES && batch.refused < REQUEUE_TRIES {
                 // Refused before it ran: nothing is lost; the writes go back, ahead of any batched since.
-                let mut back = std::mem::take(&mut *jobs.lock().unwrap());
-                let mut batch_now = b.batch.lock().unwrap();
-                back.append(&mut batch_now.jobs);
-                batch_now.jobs = back;
-                let mut blobs_back = std::sync::Arc::try_unwrap(blobs).unwrap_or_else(|a| (*a).clone());
-                blobs_back.append(&mut batch_now.blobs);
-                batch_now.bytes = blobs_back.iter().map(|p| p.data.len()).sum();
-                batch_now.blobs = blobs_back;
-                batch_now.first_ns = batch.first_ns.or(batch_now.first_ns);
-                batch_now.since = batch.since.or(batch_now.since);
-                batch_now.refused = batch.refused + 1;
+                {
+                    let mut back = std::mem::take(&mut *jobs.lock().unwrap());
+                    let mut batch_now = b.batch.lock().unwrap();
+                    back.append(&mut batch_now.jobs);
+                    batch_now.jobs = back;
+                    batch_now.trailing_extend.clear();
+                    let mut blobs_back = std::sync::Arc::try_unwrap(blobs).unwrap_or_else(|a| (*a).clone());
+                    blobs_back.append(&mut batch_now.blobs);
+                    batch_now.bytes = blobs_back.iter().map(|p| p.data.len()).sum();
+                    batch_now.blobs = blobs_back;
+                    batch_now.first_ns = batch.first_ns.or(batch_now.first_ns);
+                    batch_now.since = batch.since.or(batch_now.since);
+                    batch_now.refused = batch.refused + 1;
+                }
+                pending_now();
             } else if !ran.load(std::sync::atomic::Ordering::Acquire) {
                 crate::live::lost_write();
                 eprintln!("Screen recording: the writer refused {kept} bytes of batched frames; they are dropped ({e:#})");
@@ -362,6 +632,383 @@ fn hand_over(root: &Path, queue: &crate::live::Queue, b: &Batching, owner: Optio
     }
     Ok(())
 }
+/// Per-segment state cached within one writer transaction attempt (never persisted across retries). Cloned before each
+/// item so an item that fails alone (its savepoint rolled back) puts back exactly what the earlier items left, their
+/// pending segment end included.
+#[derive(Clone)]
+struct SegCache {
+    session: i64,
+    start_ns: u64,
+    wall_ns: u64,
+    fps: u32,
+    closed: bool,
+    hot: bool,
+    format_json: String,
+    decodes_alone: Option<bool>,
+    /// Last committed `(host_ns, end_ns)` in `video_samples` for this segment.
+    last_sample: Option<(u64, u64)>,
+    /// Current `video_segments.end_ns` in memory; flushed once per batch (or before observe/close/gap).
+    seg_end_ns: u64,
+    seg_end_dirty: bool,
+    /// When an intra-batch sample was pre-clipped to the next sample's `host_ns` to avoid an immediate
+    /// `UPDATE video_samples` overwrite, store `(host_ns, original_end_ns)` so it is restored if the
+    /// following sample fails or is dropped.
+    deferred_unclip: Option<(u64, u64)>,
+}
+
+fn load_seg<'a>(
+    tx: &rusqlite::Connection,
+    segs: &'a mut std::collections::HashMap<i64, Option<SegCache>>,
+    segment: i64,
+) -> Result<Option<&'a mut SegCache>> {
+    if !segs.contains_key(&segment) {
+        let meta: Option<(i64, u64, u64, u64, u32, String, bool, String)> = tx
+            .prepare_cached("SELECT session,start_ns,end_ns,wall_ns,fps,tier,closed,format FROM video_segments WHERE id=?1")?
+            .query_row([segment], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .optional()?;
+        let entry = match meta {
+            Some((session, start_ns, end_ns, wall_ns, fps, tier, closed, format_json)) => {
+                let last_sample: Option<(u64, u64)> = tx
+                    .prepare_cached("SELECT host_ns,end_ns FROM video_samples WHERE segment=?1 ORDER BY host_ns DESC LIMIT 1")?
+                    .query_row([segment], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))
+                    .optional()?;
+                Some(SegCache {
+                    session,
+                    start_ns,
+                    wall_ns,
+                    fps,
+                    closed,
+                    hot: tier == "hot",
+                    format_json,
+                    decodes_alone: None,
+                    last_sample,
+                    seg_end_ns: end_ns,
+                    seg_end_dirty: false,
+                    deferred_unclip: None,
+                })
+            }
+            None => None,
+        };
+        segs.insert(segment, entry);
+    }
+    Ok(segs.get_mut(&segment).and_then(|o| o.as_mut()))
+}
+
+fn flush_seg_end(tx: &rusqlite::Connection, seg: &mut SegCache, segment: i64) -> Result<()> {
+    if seg.seg_end_dirty {
+        count_row_write(tx, RowWrite::SegmentEndUpdate);
+        tx.prepare_cached("UPDATE video_segments SET end_ns=?2 WHERE id=?1")?
+            .execute(params![segment, seg.seg_end_ns as i64])?;
+        seg.seg_end_dirty = false;
+    }
+    Ok(())
+}
+
+fn flush_all_seg_ends(
+    tx: &rusqlite::Connection,
+    segs: &mut std::collections::HashMap<i64, Option<SegCache>>,
+) -> Result<()> {
+    for (&segment, entry) in segs.iter_mut() {
+        if let Some(seg) = entry.as_mut() {
+            flush_seg_end(tx, seg, segment)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_unclip_sql(tx: &rusqlite::Connection, segment: i64, prev_host: u64, orig_end: u64) -> Result<()> {
+    count_row_write(tx, RowWrite::SampleUpdate);
+    tx.prepare_cached("UPDATE video_samples SET end_ns=?3 WHERE segment=?1 AND host_ns=?2")?
+        .execute(params![segment, prev_host as i64, orig_end as i64])?;
+    count_row_write(tx, RowWrite::SegmentEndUpdate);
+    tx.prepare_cached("UPDATE video_segments SET end_ns=max(end_ns,?2) WHERE id=?1")?
+        .execute(params![segment, orig_end as i64])?;
+    Ok(())
+}
+
+fn seg_decodes_alone(seg: &mut SegCache) -> bool {
+    *seg.decodes_alone.get_or_insert_with(|| {
+        metrics::bump(&metrics::SEGMENT_FORMAT_PARSES);
+        serde_json::from_str::<Format>(&seg.format_json).is_ok_and(|f| f.parameters.is_empty())
+    })
+}
+
+fn forgotten_from_origin(
+    tx: &rusqlite::Connection,
+    start: u64,
+    wall: u64,
+    from: u64,
+    to: u64,
+) -> Result<Option<u64>> {
+    let lo = wall.saturating_add(from.saturating_sub(start));
+    let hi = wall.saturating_add(to.saturating_sub(start));
+    if hi <= lo {
+        return Ok(None);
+    }
+    let ranges = crate::input::forgotten_screen_ranges_between(tx, lo, hi - 1)?;
+    Ok(ranges
+        .iter()
+        .filter(|(a, b)| *a < hi && *b > lo)
+        .map(|(a, _)| start.saturating_add((*a).max(lo) - wall))
+        .min())
+}
+
+fn next_append_host(items: &[(Owner, BatchItem)], after_idx: usize, segment: i64, cur_host: u64) -> Option<u64> {
+    for (owner, item) in &items[after_idx + 1..] {
+        if matches!(item, BatchItem::Job(_)) {
+            return None;
+        }
+        if *owner != segment {
+            continue;
+        }
+        return match item {
+            BatchItem::Append(next) if next.host_ns > cur_host => Some(next.host_ns),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn run_batch_items(
+    tx: &rusqlite::Connection,
+    root: &Path,
+    items: &mut [(Owner, BatchItem)],
+    errors: &mut Vec<(Owner, String)>,
+) -> Result<()> {
+    let has_screen_forgets = crate::input::has_forgotten_screen_ranges(tx)?;
+    let mut segs: std::collections::HashMap<i64, Option<SegCache>> = std::collections::HashMap::new();
+    let len = items.len();
+    for idx in 0..len {
+        let owner = items[idx].0;
+        let is_job = matches!(items[idx].1, BatchItem::Job(_));
+        if is_job {
+            flush_all_seg_ends(tx, &mut segs)?;
+            segs.clear();
+            tx.execute_batch("SAVEPOINT video_item")?;
+            let outcome = match &mut items[idx].1 {
+                BatchItem::Job(job) => job(tx),
+                _ => unreachable!(),
+            };
+            match outcome {
+                Ok(()) => tx.execute_batch("RELEASE video_item")?,
+                Err(e) if crate::live::transient(&e) => return Err(e),
+                Err(e) => {
+                    tx.execute_batch("ROLLBACK TO video_item; RELEASE video_item")?;
+                    errors.push((owner, format!("{e:#}")));
+                }
+            }
+            continue;
+        }
+        let next_host = match &items[idx].1 {
+            BatchItem::Append(a) if a.observation.is_none() && !has_screen_forgets => {
+                next_append_host(items, idx, a.segment, a.host_ns)
+            }
+            _ => None,
+        };
+        // What the earlier items of this batch left for the segment (its rows are in the transaction; its pending end
+        // only here): put back as it was if this item fails alone.
+        let before = segs.get(&owner).cloned();
+        tx.execute_batch("SAVEPOINT video_item")?;
+        let outcome = match &items[idx].1 {
+            BatchItem::Append(item) => run_append_item(tx, root, item, next_host, has_screen_forgets, &mut segs),
+            BatchItem::Extend(item) => run_extend_item(tx, item, has_screen_forgets, &mut segs),
+            BatchItem::Job(_) => unreachable!(),
+        };
+        match outcome {
+            Ok(()) => tx.execute_batch("RELEASE video_item")?,
+            Err(e) if crate::live::transient(&e) => return Err(e),
+            Err(e) => {
+                tx.execute_batch("ROLLBACK TO video_item; RELEASE video_item")?;
+                // The rollback undid this item's rows: the segment's cached state goes back to what the earlier items
+                // left (its pending end is still written at the batch's end: a failed frame never loses the coverage
+                // the frames before it committed). A predecessor pre-clipped to this item's start gets its own end back.
+                match before {
+                    Some(entry) => {
+                        segs.insert(owner, entry);
+                    }
+                    None => {
+                        segs.remove(&owner);
+                    }
+                }
+                if let Some(seg) = segs.get_mut(&owner).and_then(|o| o.as_mut()) {
+                    if let Some((prev_host, orig_end)) = seg.deferred_unclip.take() {
+                        restore_unclip_sql(tx, owner, prev_host, orig_end)?;
+                        if seg.last_sample.is_some_and(|(h, _)| h == prev_host) {
+                            seg.last_sample = Some((prev_host, orig_end));
+                        }
+                        seg.seg_end_ns = seg.seg_end_ns.max(orig_end);
+                    }
+                }
+                errors.push((owner, format!("{e:#}")));
+            }
+        }
+    }
+    flush_all_seg_ends(tx, &mut segs)?;
+    Ok(())
+}
+
+fn run_append_item(
+    tx: &rusqlite::Connection,
+    root: &Path,
+    item: &AppendItem,
+    next_host: Option<u64>,
+    has_screen_forgets: bool,
+    segs: &mut std::collections::HashMap<i64, Option<SegCache>>,
+) -> Result<()> {
+    let pack = match item.at.get() {
+        Some(location) => location.clone(),
+        None => {
+            store::ensure_blob(root, store::HOT, &item.job_blob, &item.job_data)?;
+            store::HOT.to_owned()
+        }
+    };
+    let mut seg = load_seg(tx, segs, item.segment)?;
+    if forget_generation(root) != item.generation
+        && seg.as_ref().is_none_or(|s| s.session != item.session || s.closed)
+    {
+        if let Some((prev_host, orig_end)) = seg.as_mut().and_then(|s| s.deferred_unclip.take()) {
+            restore_unclip_sql(tx, item.segment, prev_host, orig_end)?;
+        }
+        store::queue_gc(tx, &pack, &item.job_blob)?;
+        return Ok(());
+    }
+    if has_screen_forgets {
+        if let Some(s) = seg.as_mut() {
+            if forgotten_from_origin(tx, s.start_ns, s.wall_ns, item.host_ns, item.end_ns.max(item.host_ns + 1))?.is_some() {
+                if let Some((prev_host, orig_end)) = s.deferred_unclip.take() {
+                    restore_unclip_sql(tx, item.segment, prev_host, orig_end)?;
+                }
+                store::queue_gc(tx, &pack, &item.job_blob)?;
+                let alone = seg_decodes_alone(s);
+                if !alone && !s.closed {
+                    if tx.prepare_cached("UPDATE video_segments SET closed=1 WHERE id=?1 AND closed=0")?.execute([item.segment])? > 0 {
+                        s.closed = true;
+                        bump_forget_generation(root);
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    let Some(s) = seg else {
+        anyhow::bail!("video segment closed or sample regressed");
+    };
+    let empty = s.last_sample.is_none();
+    ensure!(
+        s.session == item.session
+            && !s.closed
+            && s.hot
+            && s.last_sample.is_none_or(|(h, _)| h < item.host_ns),
+        "video segment closed or sample regressed"
+    );
+    let keyframe = item.keyframe || (empty && seg_decodes_alone(s));
+    ensure!(!empty || keyframe, "a video epoch must begin with a keyframe");
+    #[cfg(test)]
+    {
+        let mine = BEFORE_VIDEO_WRITE
+            .lock()
+            .unwrap()
+            .take_if(|(path, _)| tx.path().is_some_and(|p| std::path::Path::new(p) == path.as_path()));
+        if let Some((_, hook)) = mine {
+            hook();
+        }
+    }
+    if let Some((prev_host, prev_end)) = s.last_sample {
+        if prev_end > item.host_ns {
+            count_row_write(tx, RowWrite::SampleUpdate);
+            tx.prepare_cached("UPDATE video_samples SET end_ns=?3 WHERE segment=?1 AND host_ns=?2")?
+                .execute(params![item.segment, prev_host as i64, item.host_ns as i64])?;
+        }
+    }
+    let (insert_end, next_unclip) = match next_host {
+        Some(nh) if nh < item.end_ns => (nh, Some((item.host_ns, item.end_ns))),
+        _ => (item.end_ns, None),
+    };
+    count_row_write(tx, RowWrite::SampleInsert);
+    tx.prepare_cached("INSERT INTO video_samples VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(params![item.segment, item.host_ns as i64, insert_end as i64, keyframe, item.sha, pack])?;
+    s.last_sample = Some((item.host_ns, insert_end));
+    s.deferred_unclip = next_unclip;
+    s.seg_end_ns = item.end_ns;
+    s.seg_end_dirty = true;
+    if let Some(o) = &item.observation {
+        flush_seg_end(tx, s, item.segment)?;
+        crate::timeline::recording::observe(tx, item.segment, item.host_ns, o)?;
+    }
+    Ok(())
+}
+
+fn run_extend_item(
+    tx: &rusqlite::Connection,
+    item: &ExtendItem,
+    has_screen_forgets: bool,
+    segs: &mut std::collections::HashMap<i64, Option<SegCache>>,
+) -> Result<()> {
+    let Some(s) = load_seg(tx, segs, item.segment)? else {
+        return Ok(());
+    };
+    if s.session != item.session || s.closed {
+        return Ok(());
+    }
+    if let Some((prev_host, orig_end)) = s.deferred_unclip.take() {
+        restore_unclip_sql(tx, item.segment, prev_host, orig_end)?;
+        if s.last_sample.is_some_and(|(h, _)| h == prev_host) {
+            s.last_sample = Some((prev_host, orig_end));
+        }
+        // Still flushed at the batch's end: a pending end past `orig_end` is never dropped here.
+        s.seg_end_ns = s.seg_end_ns.max(orig_end);
+    }
+    count_row_write(tx, RowWrite::Extend);
+    let reach = s.last_sample.map_or(s.seg_end_ns, |(_, e)| e);
+    let end = if has_screen_forgets {
+        match forgotten_from_origin(tx, s.start_ns, s.wall_ns, reach, item.max_end_ns)? {
+            Some(cut) => item.max_end_ns.min(cut),
+            None => item.max_end_ns,
+        }
+    } else {
+        item.max_end_ns
+    };
+    if let Some((last_host, last_end)) = s.last_sample {
+        if end > last_end {
+            count_row_write(tx, RowWrite::SampleUpdate);
+            tx.prepare_cached("UPDATE video_samples SET end_ns=?3 WHERE segment=?1 AND host_ns=?2")?
+                .execute(params![item.segment, last_host as i64, end as i64])?;
+            s.last_sample = Some((last_host, end));
+        }
+    }
+    if end > s.seg_end_ns {
+        s.seg_end_ns = end;
+        s.seg_end_dirty = true;
+    }
+    if !item.observations.is_empty() {
+        flush_seg_end(tx, s, item.segment)?;
+        let fps = s.fps.max(1) as u64;
+        let (start_ns, wall_ns) = (s.start_ns, s.wall_ns);
+        let mut kept = Vec::with_capacity(item.observations.len());
+        for (obs_end, obs_host, o) in &item.observations {
+            let at = obs_host.unwrap_or_else(|| obs_end.saturating_sub(1_000_000_000 / fps));
+            if !has_screen_forgets || forgotten_from_origin(tx, start_ns, wall_ns, at, at + 1)?.is_none() {
+                kept.push((at, o));
+            }
+        }
+        if !kept.is_empty() {
+            crate::timeline::recording::observe_many(tx, item.segment, &kept)?;
+        }
+    }
+    Ok(())
+}
+
 /// The most batched sample bytes kept in memory while the writer refuses hand-overs.
 const REQUEUE_BYTES: usize = 4 * BATCH_BYTES;
 /// The most hand-overs of one batch the writer may refuse before it goes (a writer stopped for good).
@@ -408,11 +1055,20 @@ const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 pub const BEGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 impl Writer {
     pub fn open(session: &Path) -> Result<Self> {
+        metrics::bump(&metrics::WRITER_OPENS);
         let (root, name) = store::locate(session)?;
         let queue = crate::live::Queue::shared(&root)?;
         let db = store::open(&root)?;
         let session = store::ensure_session(&db, &name)?;
-        Ok(Self { root, session, queue })
+        let canonical_root = store_key(&root);
+        Ok(Self { root, canonical_root, session, queue })
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    /// This store's forget generation using the writer's cached canonical root (no `canonicalize` syscall).
+    pub fn forget_generation(&self) -> u64 {
+        forgotten().lock().unwrap().get(&self.canonical_root).copied().unwrap_or(0)
     }
     pub fn recover_previous(&self) -> Result<()> {
         let db = store::open(&self.root)?;
@@ -502,61 +1158,72 @@ impl Writer {
             "invalid encoded video sample"
         );
         // After a forget in this process, a closed epoch refuses its next sample at once, as an unbatched write did.
-        if !open_after_forget(&self.root, segment, self.session)? {
+        let generation = self.forget_generation();
+        if generation != 0 && !open_after_forget(&self.root, &self.canonical_root, segment, self.session, generation)? {
             anyhow::bail!("video segment closed by a forget");
         }
+        metrics::bump(&metrics::SAMPLE_HASHES);
         let sha = hash(&sample.data);
         let blob = key(&sha);
-        let (root, session, data) = (self.root.clone(), self.session, std::sync::Arc::new(sample.data.clone()));
-        let (host_ns, end_ns, keyframe) = (sample.host_ns, sample.end_ns, sample.key);
-        let observation = observation.cloned();
-        // A forget since this frame was taken closes its epoch; its rows are then not written (`append_rows`).
-        let generation = forget_generation(&self.root);
+        let data = std::sync::Arc::new(sample.data.clone());
         let pending = Pending { segment, key: blob.clone(), data: data.clone(), at: Default::default() };
         let at = pending.at.clone();
-        let (job_blob, job_data) = (blob, data);
-        self.batch(segment, Some(pending), host_ns, Box::new(move |tx| {
-            // In its epoch's file when the batch's preparation put it there (synced before this transaction); otherwise
-            // in the hot pack, written ahead by the preparation (the collector may have removed an identical blob since).
-            let pack = match at.get() {
-                Some(location) => location.clone(),
-                None => {
-                    store::ensure_blob(&root, store::HOT, &job_blob, &job_data)?;
-                    store::HOT.to_owned()
-                }
-            };
-            if forget_generation(&root) != generation && !open_epoch(tx, segment, session)? {
-                // The forget closed this epoch after the frame was taken: nothing of it is kept.
-                store::queue_gc(tx, &pack, &job_blob)?;
-                return Ok(());
-            }
-            append_rows(tx, segment, session, host_ns, end_ns, keyframe, &sha, &pack, observation.as_ref())
-        }))
+        let item = AppendItem {
+            segment,
+            session: self.session,
+            host_ns: sample.host_ns,
+            end_ns: sample.end_ns,
+            keyframe: sample.key,
+            sha,
+            job_blob: blob,
+            job_data: data,
+            at,
+            generation,
+            observation: observation.cloned(),
+        };
+        self.batch_item(segment, Some(pending), sample.host_ns, BatchItem::Append(item))
     }
     /// Adds one write to the store's batch, and hands the batch over once it spans `BATCH_NS` of host time,
     /// `BATCH_WALL` or `BATCH_BYTES`.
-    fn batch(&self, owner: Owner, blob: Option<Pending>, ns: u64, job: BatchJob) -> Result<()> {
-        let b = batching(&self.root);
+    fn batch_item(&self, owner: Owner, blob: Option<Pending>, ns: u64, item: BatchItem) -> Result<()> {
+        let b = batching_canonical(&self.canonical_root);
         let due = {
             let mut batch = b.batch.lock().unwrap();
             if let Some(p) = blob {
                 batch.bytes += p.data.len();
                 batch.blobs.push(p);
             }
-            batch.jobs.push((owner, job));
+            match &item {
+                BatchItem::Extend(_) => {
+                    let idx = batch.jobs.len();
+                    batch.trailing_extend.insert(owner, idx);
+                }
+                BatchItem::Append(_) => {
+                    batch.trailing_extend.remove(&owner);
+                }
+                BatchItem::Job(_) => {
+                    if owner < 0 {
+                        batch.trailing_extend.clear();
+                    } else {
+                        batch.trailing_extend.remove(&owner);
+                    }
+                }
+            }
+            batch.jobs.push((owner, item));
             let first = *batch.first_ns.get_or_insert(ns);
             let since = *batch.since.get_or_insert_with(std::time::Instant::now);
             ns.saturating_sub(first) >= BATCH_NS || since.elapsed() >= BATCH_WALL || batch.bytes >= BATCH_BYTES
         };
-        pending_now();
         if due {
             self.hand_over(Some(owner))?;
+        } else {
+            pending_now();
         }
         Ok(())
     }
     /// Hands this store's batch to the writer now; with `owner`, returns the first error of that owner's writes.
     fn hand_over(&self, owner: Option<Owner>) -> Result<()> {
-        hand_over(&self.root, &self.queue, &batching(&self.root), owner)
+        hand_over(&self.root, &self.queue, &batching_canonical(&self.canonical_root), owner)
     }
     /// An idle SCK sample extends coverage, without another encode or blob.
     pub fn extend(&self, segment: i64, end_ns: u64) -> Result<()> {
@@ -571,20 +1238,50 @@ impl Writer {
         self.extend_screen_at(segment,end_ns,observation,None)
     }
     pub fn extend_screen_at(&self,segment:i64,end_ns:u64,observation:Option<&crate::timeline::recording::Observation>,host_ns:Option<u64>)->Result<()> {
-        let (session, observation) = (self.session, observation.cloned());
-        self.batch(segment, None, host_ns.unwrap_or(end_ns), Box::new(move |tx| {
-            tx.execute("UPDATE video_samples SET end_ns=max(end_ns,?2) WHERE segment=?1 AND host_ns=(SELECT max(host_ns) FROM video_samples WHERE segment=?1) AND EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND session=?3 AND closed=0)",params![segment,end_ns as i64,session])?;
-            tx.execute("UPDATE video_segments SET end_ns=max(end_ns,?2) WHERE id=?1 AND session=?3 AND closed=0",params![segment,end_ns as i64,session])?;
-            if let Some(o) = &observation {
-                // Only an open epoch of this session takes the observation: one a forget closed or removed meanwhile
-                // (`forget.rs`) has nothing to project and must not fail the recorder.
-                let fps: Option<u32> = tx.query_row("SELECT fps FROM video_segments WHERE id=?1 AND session=?2 AND closed=0", params![segment, session], |r| r.get(0)).optional()?;
-                if let Some(fps) = fps {
-                    crate::timeline::recording::observe(tx, segment, host_ns.unwrap_or_else(||end_ns.saturating_sub(1_000_000_000 / fps as u64)), o)?;
-                }
+        let ns = host_ns.unwrap_or(end_ns);
+        let b = batching_canonical(&self.canonical_root);
+        let due = {
+            let mut batch = b.batch.lock().unwrap();
+            // Coalesced only into this segment's own trailing extension; anything else (an index that no longer names
+            // one) is a new extension, never a dropped one.
+            let merged = match batch.trailing_extend.get(&segment).copied() {
+                Some(idx) => match batch.jobs.get_mut(idx) {
+                    Some((owner, BatchItem::Extend(ext))) if *owner == segment && ext.segment == segment => {
+                        ext.max_end_ns = ext.max_end_ns.max(end_ns);
+                        if let Some(o) = observation {
+                            ext.observations.push((end_ns, host_ns, o.clone()));
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                None => false,
+            };
+            if !merged {
+                let idx = batch.jobs.len();
+                batch.jobs.push((
+                    segment,
+                    BatchItem::Extend(ExtendItem {
+                        segment,
+                        session: self.session,
+                        max_end_ns: end_ns,
+                        observations: observation
+                            .map(|o| vec![(end_ns, host_ns, o.clone())])
+                            .unwrap_or_default(),
+                    }),
+                ));
+                batch.trailing_extend.insert(segment, idx);
             }
-            Ok(())
-        }))
+            let first = *batch.first_ns.get_or_insert(ns);
+            let since = *batch.since.get_or_insert_with(std::time::Instant::now);
+            ns.saturating_sub(first) >= BATCH_NS || since.elapsed() >= BATCH_WALL || batch.bytes >= BATCH_BYTES
+        };
+        if due {
+            self.hand_over(Some(segment))?;
+        } else {
+            pending_now();
+        }
+        Ok(())
     }
     pub fn close(&self, segment: i64) -> Result<()> {
         self.close_at(segment,i64::MAX as u64)
@@ -593,51 +1290,51 @@ impl Writer {
     pub fn close_at(&self,segment:i64,end_ns:u64)->Result<()> {
         let (session, root) = (self.session, self.root.clone());
         // After the epoch's batched samples, and handed over now: a closed epoch is never left waiting in memory.
-        self.batch(segment, None, 0, Box::new(move |tx| {
+        self.batch_item(segment, None, 0, BatchItem::Job(Box::new(move |tx| {
             // Every sample of the epoch was placed before this job (batches keep their order): its file takes no more.
             // An epoch that kept no sample leaves no file (its header alone).
             if let Some(file) = drop_appender(&root, segment) {
-                let empty: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM video_samples WHERE segment=?1)", [segment], |r| r.get(0))?;
+                let empty: bool = tx.prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM video_samples WHERE segment=?1)")?.query_row([segment], |r| r.get(0))?;
                 if empty {
                     crate::video_file::discard_empty(&root, &file);
                 }
             }
-            tx.execute("UPDATE video_samples SET end_ns=min(end_ns,?3) WHERE segment=?1 AND EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND session=?2 AND closed=0)",params![segment,session,end_ns as i64])?;
-            tx.execute("UPDATE video_segments SET end_ns=min(end_ns,?3) WHERE id=?1 AND session=?2 AND closed=0",params![segment,session,end_ns as i64])?;
-            tx.execute("UPDATE video_segments SET closed=1 WHERE id=?1 AND session=?2", params![segment, session])?;
-            let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM video_screen_events WHERE segment=?1)", [segment], |r| r.get(0))?;
+            tx.prepare_cached("UPDATE video_samples SET end_ns=min(end_ns,?3) WHERE segment=?1 AND end_ns>?3 AND EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND session=?2 AND closed=0)")?.execute(params![segment,session,end_ns as i64])?;
+            tx.prepare_cached("UPDATE video_segments SET end_ns=min(end_ns,?3) WHERE id=?1 AND session=?2 AND closed=0 AND end_ns>?3")?.execute(params![segment,session,end_ns as i64])?;
+            tx.prepare_cached("UPDATE video_segments SET closed=1 WHERE id=?1 AND session=?2")?.execute(params![segment, session])?;
+            let known: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM video_screen_events WHERE segment=?1)")?.query_row([segment], |r| r.get(0))?;
             if known {
                 crate::timeline::recording::project(tx, segment)?;
             }
             Ok(())
-        }))?;
+        })))?;
         self.hand_over(Some(segment))
     }
     pub fn gap(&self, display: u32, host_ns: u64, reason: &str) -> Result<()> {
         let (session, reason) = (self.session, reason.to_owned());
-        self.batch(gap_owner(display), None, 0, Box::new(move |tx| {
-            tx.execute("UPDATE video_samples SET end_ns=min(end_ns,?3) WHERE segment IN (SELECT id FROM video_segments WHERE session=?1 AND display=?2 AND closed=0)",params![session,display,host_ns as i64])?;
-            tx.execute("UPDATE video_segments SET end_ns=min(end_ns,?3) WHERE session=?1 AND display=?2 AND closed=0",params![session,display,host_ns as i64])?;
-            let ids:Vec<i64>=tx.prepare("SELECT id FROM video_segments s WHERE session=?1 AND display=?2 AND EXISTS(SELECT 1 FROM video_screen_events WHERE segment=s.id) ORDER BY start_ns DESC LIMIT 1")?.query_map(params![session,display],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        self.batch_item(gap_owner(display), None, 0, BatchItem::Job(Box::new(move |tx| {
+            tx.prepare_cached("UPDATE video_samples SET end_ns=min(end_ns,?3) WHERE end_ns>?3 AND segment IN (SELECT id FROM video_segments WHERE session=?1 AND display=?2 AND closed=0)")?.execute(params![session,display,host_ns as i64])?;
+            tx.prepare_cached("UPDATE video_segments SET end_ns=min(end_ns,?3) WHERE session=?1 AND display=?2 AND closed=0 AND end_ns>?3")?.execute(params![session,display,host_ns as i64])?;
+            let ids:Vec<i64>=tx.prepare_cached("SELECT id FROM video_segments s WHERE session=?1 AND display=?2 AND EXISTS(SELECT 1 FROM video_screen_events WHERE segment=s.id) ORDER BY start_ns DESC LIMIT 1")?.query_map(params![session,display],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
             for id in ids {
                 crate::timeline::recording::project(tx, id)?;
             }
-            crate::timeline::recording::stop(tx, session, display)?;
-            tx.execute("INSERT INTO video_gaps(session,display,host_ns,reason) VALUES(?1,?2,?3,?4)", params![session, display, host_ns as i64, reason])?;
+            // The state ends at the gap even when a projection already published coverage past it.
+            crate::timeline::recording::stop_at(tx, session, display, Some(host_ns))?;
+            tx.prepare_cached("INSERT INTO video_gaps(session,display,host_ns,reason) VALUES(?1,?2,?3,?4)")?.execute(params![session, display, host_ns as i64, reason])?;
             Ok(())
-        }))?;
+        })))?;
         self.hand_over(Some(gap_owner(display)))
     }
 }
 /// Whether `segment` may take samples as far as forgets go: true until a forget runs in this process, then read once
 /// per epoch and forget (one indexed read, not a write).
-fn open_after_forget(root: &Path, segment: i64, session: i64) -> Result<bool> {
+fn open_after_forget(root: &Path, canonical_root: &Path, segment: i64, session: i64, generation: u64) -> Result<bool> {
     static CHECKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, i64), u64>>> = std::sync::OnceLock::new();
-    let generation = forget_generation(root);
     if generation == 0 {
         return Ok(true);
     }
-    let key = (root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), segment);
+    let key = (canonical_root.to_path_buf(), segment);
     let checked = CHECKED.get_or_init(Default::default);
     if checked.lock().unwrap().get(&key) == Some(&generation) {
         return Ok(true);
@@ -651,10 +1348,12 @@ fn open_after_forget(root: &Path, segment: i64, session: i64) -> Result<bool> {
 }
 /// Whether `segment` is an open epoch of `session`.
 fn open_epoch(tx: &rusqlite::Connection, segment: i64, session: i64) -> Result<bool> {
-    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND session=?2 AND closed=0)", params![segment, session], |r| r.get(0))?)
+    Ok(tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND session=?2 AND closed=0)")?
+        .query_row(params![segment, session], |r| r.get(0))?)
 }
-/// A sample's rows, in the writer's transaction: the epoch must be open and hot, the sample must follow the last one,
-/// and an epoch begins with a keyframe.
+/// A sample's rows, in the writer's transaction (used by the per-frame lab baseline test).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn append_rows(tx: &rusqlite::Connection, segment: i64, session: i64, host_ns: u64, end_ns: u64, keyframe: bool, sha: &str, pack: &str, observation: Option<&crate::timeline::recording::Observation>) -> Result<()> {
     {
@@ -736,12 +1435,13 @@ pub fn samples(root: &Path, segment: i64, through_ns: u64) -> Result<Vec<Sample>
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut packs = std::collections::BTreeMap::new();
+    let mut hvs_files = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     let mut bytes = 0;
     for (host_ns, end_ns, key, sha, pack) in rows {
         // Retrieval never initializes/schema-writes a content pack. Keep one
-        // read-only connection per pack for the entire bounded codec epoch.
-        let data = sample_blob(&mut packs, root, &pack, &sha)?;
+        // read-only connection per pack and one open handle per `.hvs` file for the bounded epoch.
+        let data = sample_blob(&mut packs, &mut hvs_files, root, &pack, &sha)?;
         bytes += data.len();
         ensure!(
             bytes <= 128 << 20,
@@ -778,20 +1478,32 @@ pub fn at(session: &Path, display: u32, host_ns: u64) -> Result<Option<(Segment,
 pub fn representative_png(root:&Path,session:i64,id:i64,host:u64,path:&Path,more:&mut dyn FnMut()->bool)->Result<()> {
     Frames::default().png(root,session,id,host,path,more)
 }
-/// Bytes of one committed sample from its pack, checked against its hash. `packs` keeps one read-only connection per
-/// pack for the caller's bounded read.
-fn sample_blob(packs:&mut std::collections::BTreeMap<String,rusqlite::Connection>,root:&Path,pack:&str,sha:&str)->Result<Vec<u8>> {
+/// Bytes of one committed sample from its pack or `.hvs` file, checked against its hash. `packs` and `hvs_files` keep
+/// one read-only handle per pack/file for the caller's bounded read.
+fn sample_blob(
+    packs: &mut std::collections::BTreeMap<String, rusqlite::Connection>,
+    hvs_files: &mut std::collections::BTreeMap<String, std::fs::File>,
+    root: &Path,
+    pack: &str,
+    sha: &str,
+) -> Result<Vec<u8>> {
     if crate::video_file::is_location(pack) {
-        return crate::video_file::read(root,pack,sha)?.with_context(||format!("archive video sample {pack} missing"));
+        return crate::video_file::read_cached(hvs_files, root, pack, sha)?
+            .with_context(|| format!("archive video sample {pack} missing"));
     }
     if !packs.contains_key(pack) {
-        let reader=rusqlite::Connection::open_with_flags(store::pack_path(root,pack)?,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let reader = rusqlite::Connection::open_with_flags(
+            store::pack_path(root, pack)?,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         reader.busy_timeout(store::BUSY)?;
-        packs.insert(pack.to_owned(),reader);
+        packs.insert(pack.to_owned(), reader);
     }
-    let data:Vec<u8>=packs[pack].query_row("SELECT data FROM blobs WHERE key=?1",[key(sha)],|r|r.get(0))
-        .optional()?.with_context(||format!("archive blob {pack}/{} missing",key(sha)))?;
-    ensure!(hash(&data)==sha,"archive blob {pack}/{} checksum mismatch",key(sha));
+    let data: Vec<u8> = packs[pack]
+        .query_row("SELECT data FROM blobs WHERE key=?1", [key(sha)], |r| r.get(0))
+        .optional()?
+        .with_context(|| format!("archive blob {pack}/{} missing", key(sha)))?;
+    ensure!(hash(&data) == sha, "archive blob {pack}/{} checksum mismatch", key(sha));
     Ok(data)
 }
 /// Representative frames for one embedding job (a group of screen states, or one moment's screens). An HEVC frame
@@ -803,10 +1515,30 @@ fn sample_blob(packs:&mut std::collections::BTreeMap<String,rusqlite::Connection
 /// samples in the same order, and resumes only while the epoch still holds the very samples it decoded.
 #[derive(Default)]
 pub struct Frames {
+    /// Cached read-only index connection for `root`, avoiding repeated SQLite open/prepare across multi-frame reads.
+    /// Reused only while it is still the same index: the same root, the same file (`IndexFile`) and no forget since.
+    index_db: Option<(IndexFile, rusqlite::Connection)>,
     #[cfg(target_os="macos")]
     open: Option<OpenEpoch>,
+    /// Last decoded synthetic/PNG sample `(segment, sha256, image)`, avoiding re-decoding identical static samples.
+    png_cache: Option<(i64, String, image::RgbImage)>,
     /// Compressed samples read and decoded so far.
     pub decoded: usize,
+}
+/// Which index a kept connection reads: its root, the index file's identity (device and inode: a file replaced at
+/// the same path is another index, which a kept connection would never see) and this process's forget generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexFile {
+    root: PathBuf,
+    file: (u64, u64),
+    forgotten: u64,
+}
+impl IndexFile {
+    fn of(root: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(root.join(store::INDEX))?;
+        Ok(Self { root: root.to_path_buf(), file: (meta.dev(), meta.ino()), forgotten: forget_generation(root) })
+    }
 }
 #[cfg(target_os="macos")]
 struct OpenEpoch {
@@ -817,6 +1549,8 @@ struct OpenEpoch {
     shas: Vec<String>,
     /// Pixels of the last sample decoded, when it was a wanted frame.
     rgb: Option<Vec<u8>>,
+    /// Open `.hvs` handles for this epoch, closed when the epoch changes or `Frames` drops.
+    hvs_files: std::collections::BTreeMap<String, std::fs::File>,
 }
 impl Frames {
     /// Writes the representative frame of epoch `id` at `host` to `path` as PNG (lab tools and tests; the embedder
@@ -829,21 +1563,69 @@ impl Frames {
     /// The representative frame of epoch `id` at `host`, full resolution, as decoded RGB in memory: the pixels the
     /// PNG of `png` holds (SSD-write bug note 2026-12-08T00-06-09 item 2: no temporary file per frame).
     pub fn rgb(&mut self,root:&Path,session:i64,id:i64,host:u64,more:&mut dyn FnMut()->bool)->Result<image::RgbImage> {
+        self.rgb_with_sample(root, session, id, host, more).map(|(img, _, _)| img)
+    }
+    /// Like `rgb`, also returning the covering sample's `(host_ns, end_ns)` so multi-frame readers (`screen_frames`)
+    /// can advance one decoder forward across ascending timestamps in the same epoch without re-decoding from sample 0.
+    pub fn rgb_with_sample(
+        &mut self,
+        root: &Path,
+        session: i64,
+        id: i64,
+        host: u64,
+        more: &mut dyn FnMut() -> bool,
+    ) -> Result<(image::RgbImage, u64, u64)> {
         // The recorder's batched second committed first (`visible`): a frame of the open epoch is found.
         visible_segment(root, id);
-        let _reader=compact::reader_lock(root)?;
-        let db=store::read_index(root)?;
-        let segment=db.query_row("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE id=?1 AND session=?2",params![id,session],row)?;
-        let rows:Vec<(u64,u64,bool,String,String)>=db.prepare("SELECT host_ns,end_ns,keyframe,sha256,pack FROM video_samples WHERE segment=?1 AND host_ns<=?2 ORDER BY host_ns")?
-            .query_map(params![id,host as i64],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64,r.get(2)?,r.get(3)?,r.get(4)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let _reader = compact::reader_lock(root)?;
+        // A kept connection is reused only on the very index it opened: another root, an index file replaced at the
+        // same path, or a forget since, opens it again, and nothing decoded through the old one is reused.
+        let file = IndexFile::of(root);
+        let current = matches!((&self.index_db, &file), (Some((kept, _)), Ok(now)) if kept == now);
+        if !current {
+            if self.index_db.take().is_some() {
+                *self = Frames { decoded: self.decoded, ..Frames::default() };
+            }
+            count_frames_index_open();
+            let db = store::read_index(root)?;
+            self.index_db = Some((file?, db));
+        }
+        let (segment, rows) = {
+            let db = &self.index_db.as_ref().unwrap().1;
+            let segment = db
+                .prepare_cached("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE id=?1 AND session=?2")?
+                .query_row(params![id, session], row)?;
+            let rows: Vec<(u64, u64, bool, String, String)> = db
+                .prepare_cached("SELECT host_ns,end_ns,keyframe,sha256,pack FROM video_samples WHERE segment=?1 AND host_ns<=?2 ORDER BY host_ns")?
+                .query_map(params![id, host as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            (segment, rows)
+        };
         let last=rows.last().context("representative video frame missing")?;
         ensure!(host<last.1,"representative video frame outside coverage");
+        let (sample_host, sample_end) = (last.0, last.1);
         let mut packs=std::collections::BTreeMap::new();
         let image=if segment.format.parameters.is_empty() {
-            let data=sample_blob(&mut packs,root,&last.4,&last.3)?;
+            if let Some((cached_seg, cached_sha, cached_img)) = &self.png_cache {
+                if *cached_seg == id && *cached_sha == last.3 {
+                    ensure!(more(), "embedding video preparation cancelled");
+                    return Ok((cached_img.clone(), sample_host, sample_end));
+                }
+            }
+            let mut hvs_files = std::collections::BTreeMap::new();
+            let data=sample_blob(&mut packs, &mut hvs_files, root, &last.4, &last.3)?;
             self.decoded+=1;
-            image::load_from_memory(&data)?.to_rgb8()
+            let img = image::load_from_memory(&data)?.to_rgb8();
+            self.png_cache = Some((id, last.3.clone(), img.clone()));
+            img
         } else {
             #[cfg(target_os="macos")]
             {
@@ -853,11 +1635,11 @@ impl Frames {
                     && (o.shas.len()<rows.len() || o.rgb.is_some()));
                 let mut open=match resume {
                     Some(open)=>open,
-                    None=>OpenEpoch{segment:id,parameters:segment.format.parameters.clone(),decoder:native::Decoder::new(&segment.format)?,shas:vec![],rgb:None},
+                    None=>OpenEpoch{segment:id,parameters:segment.format.parameters.clone(),decoder:native::Decoder::new(&segment.format)?,shas:vec![],rgb:None,hvs_files:std::collections::BTreeMap::new()},
                 };
                 for (i,(host_ns,end_ns,key,sha,pack)) in rows.iter().enumerate().skip(open.shas.len()) {
                     ensure!(more(),"embedding video preparation cancelled");
-                    let data=sample_blob(&mut packs,root,pack,sha)?;
+                    let data=sample_blob(&mut packs, &mut open.hvs_files, root, pack, sha)?;
                     // One sample is held at a time (the decoder keeps pictures, never compressed bytes), so the bound
                     // is per sample. Until 8 Dec it counted every byte streamed since the epoch's first sample, and a
                     // busy 60 s epoch (300 samples, 162 MB, keyframes only at its ends) failed for ever from its
@@ -877,7 +1659,7 @@ impl Frames {
             anyhow::bail!("HEVC representative requires macOS");
         };
         ensure!(more(),"embedding video preparation cancelled");
-        Ok(image)
+        Ok((image, sample_host, sample_end))
     }
 }
 /// Close abandoned epochs at startup; their committed samples remain reconstructible.
@@ -1078,7 +1860,7 @@ enum Epoch {
     Stopped,
 }
 /// What an epoch older than a day is re-encoded to: the screen at its own size, one frame a second, quality 0.5. The
-/// camera is never re-encoded (`None`): its samples move to the month pack as recorded.
+/// camera is never re-encoded (`None`): its samples move to the month pack as recorded (Toby, 1 Dec 22:10).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Kept {
     pub width: u32,
@@ -1172,14 +1954,22 @@ fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue
             Some((cold, format)) => (cold, format, kept.fps),
             None => return Ok(Epoch::Stopped),
         },
-        // The camera, as recorded: the same bytes, size and rate, in the month pack.
+        // The camera, as recorded (Toby, 1 Dec 22:10): the same bytes, size and rate, in the month pack.
         None => (old, seg.format.clone(), seg.fps),
     };
     if !more() {return Ok(Epoch::Stopped);}
     let pack = store::month(seg.wall_ns);
+    let cold_shas: Vec<String> = cold
+        .iter()
+        .map(|s| {
+            metrics::bump(&metrics::SAMPLE_HASHES);
+            hash(&s.data)
+        })
+        .collect();
     let items: Vec<_> = cold
         .iter()
-        .map(|s| (key(&hash(&s.data)), s.data.as_slice()))
+        .zip(&cold_shas)
+        .map(|(s, sha)| (key(sha), s.data.as_slice()))
         .collect();
     store::put(root, &pack, &items)?;
     let (cold_keys, cold_pack): (Vec<String>, String) = (items.iter().map(|(k, _)| k.clone()).collect(), pack.clone());
@@ -1188,12 +1978,22 @@ fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue
     // The reference swap is one writer job. It runs only while no reader holds the archive (a pinned command
     // keeps its frames hot), re-checks the epoch, and queues the hot blobs for collection. A reader met at the swap
     // is waited out (`HELD_WAIT`) and the job sent again, outside the writer, so live writes never wait for a reader.
-    let (format, cold) = (serde_json::to_string(&format)?, std::sync::Arc::new(cold));
+    let (format, cold, cold_shas) = (
+        serde_json::to_string(&format)?,
+        std::sync::Arc::new(cold),
+        std::sync::Arc::new(cold_shas),
+    );
     let swap_started = std::time::Instant::now();
     let swapped = loop {
-        let (r, format, cold, pack) = (root.to_path_buf(), format.clone(), cold.clone(), pack.clone());
+        let (r, format, cold, shas, pack) = (
+            root.to_path_buf(),
+            format.clone(),
+            cold.clone(),
+            cold_shas.clone(),
+            pack.clone(),
+        );
         let span = (seg.start_ns, seg.end_ns);
-        let swapped = queue.background(move |tx| swap(tx, &r, id, span, &pack, &format, &cold, fps))?;
+        let swapped = queue.background(move |tx| swap(tx, &r, id, span, &pack, &format, &cold, &shas, fps))?;
         if let Some(swapped) = swapped {
             break Some(swapped);
         }
@@ -1244,7 +2044,52 @@ fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue
 /// decode; `None` when `more()` refused on the way.
 #[cfg(target_os = "macos")]
 fn reencode(seg: &Segment, old: &[Sample], kept: Kept, more: &mut dyn FnMut() -> bool) -> Result<Option<(Vec<Sample>, Format)>> {
-    let mut decoder = native::Decoder::new(&seg.format)?;
+    let same_size = (kept.width, kept.height) == (seg.format.width, seg.format.height);
+    let direct_420 = same_size && seg.format.width % 2 == 0 && seg.format.height % 2 == 0;
+    if direct_420 {
+        match reencode_pass(seg, old, kept, more, true) {
+            Ok(done) => return Ok(done),
+            // The 4:2:0 hand-off failed, at its decoder or midway through the epoch: the epoch is transcoded again from
+            // its first sample on the 32BGRA path that worked before it, with a fresh decoder, encoder and output, so
+            // nothing of the failed pass is kept twice. A refusal (`more`) is never a failure: it stops both passes.
+            Err(e) => {
+                metrics::bump(&metrics::TIER_420_FALLBACKS);
+                #[cfg(test)]
+                TEST_420_FALLBACKS.with(|n| n.set(n.get() + 1));
+                eprintln!("Video tiering: epoch {} not transcoded in 4:2:0 ({e:#}); transcoded on the 32BGRA path", seg.id);
+            }
+        }
+    }
+    reencode_pass(seg, old, kept, more, false)
+}
+/// Tests only: the 4:2:0 transcode fails at `step` (0: creating its decoder; n: its n-th decoder call, a decode or an
+/// advance), as hardware without that output, or one that refuses it midway, would.
+#[cfg(all(test, target_os = "macos"))]
+thread_local!(static TEST_FAIL_420_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) });
+/// Tests only: transcodes done again on the 32BGRA path after the 4:2:0 one failed.
+#[cfg(all(test, target_os = "macos"))]
+thread_local!(static TEST_420_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(target_os = "macos")]
+fn fault_420(step: usize) -> Result<()> {
+    #[cfg(test)]
+    if TEST_FAIL_420_AT.with(|f| f.get()) == Some(step) {
+        anyhow::bail!("test: no 4:2:0 output at step {step}");
+    }
+    let _ = step;
+    Ok(())
+}
+/// One transcode of the epoch: `direct_420` decodes straight to the encoder's 4:2:0 input, otherwise to 32BGRA (the
+/// path before 15 Dec).
+#[cfg(target_os = "macos")]
+fn reencode_pass(seg: &Segment, old: &[Sample], kept: Kept, more: &mut dyn FnMut() -> bool, direct_420: bool) -> Result<Option<(Vec<Sample>, Format)>> {
+    let same_size = (kept.width, kept.height) == (seg.format.width, seg.format.height);
+    let mut calls = 0usize;
+    let mut decoder = if direct_420 {
+        fault_420(calls)?;
+        native::Decoder::new_420(&seg.format)?
+    } else {
+        native::Decoder::new(&seg.format)?
+    };
     let mut encoder = native::Encoder::new(kept.width, kept.height, kept.fps, kept.quality)?;
     let mut cold = vec![];
     let mut format = None;
@@ -1253,21 +2098,37 @@ fn reencode(seg: &Segment, old: &[Sample], kept: Kept, more: &mut dyn FnMut() ->
         if !more() {
             return Ok(None);
         }
+        if direct_420 {
+            calls += 1;
+            fault_420(calls)?;
+        }
         if sample.host_ns >= next || cold.last().is_none_or(|s: &Sample|sample.host_ns>s.end_ns) {
-            let rgb = decoder.decode(sample)?;
-            let rgb = if (kept.width, kept.height) == (seg.format.width, seg.format.height) {
-                rgb
+            let mut s = if same_size {
+                // Direct CVPixelBuffer hand-off: zero CPU BGRA->RGB->BGRA conversion per tiered frame.
+                let pixel = decoder.decode_pixel_buffer(sample)?;
+                native::untag(&pixel);
+                if format.is_none() {
+                    let (f, s) = encoder.encode_pixels(&pixel, sample.host_ns, sample.end_ns)?;
+                    format = Some(f);
+                    s
+                } else {
+                    encoder.encode_pixels_sample(&pixel, sample.host_ns, sample.end_ns)?
+                }
             } else {
-                scale_rgb(&rgb, seg.format.width, seg.format.height, kept.width, kept.height)
+                metrics::bump(&metrics::TIER_RGB_COPIES);
+                let rgb = decoder.decode(sample)?;
+                let rgb = scale_rgb(&rgb, seg.format.width, seg.format.height, kept.width, kept.height);
+                metrics::bump(&metrics::TIER_RGB_COPIES);
+                let (f, s) = encoder.encode(&rgb, sample.host_ns, sample.end_ns)?;
+                format = Some(f);
+                s
             };
-            let (f, mut s) = encoder.encode(&rgb, sample.host_ns, sample.end_ns)?;
             if let Some(prev) = cold.last_mut() {
                 let prev: &mut Sample = prev;
                 prev.end_ns = prev.end_ns.min(s.host_ns);
             }
             s.end_ns = sample.end_ns;
             cold.push(s);
-            format = Some(f);
             // A tenth of slack: a 30 fps frame lands a hair before each tenth of a second (33,333,333 ns steps).
             let step = 1_000_000_000 / kept.fps as u64;
             next = sample.host_ns + step - step / 10;
@@ -1280,11 +2141,8 @@ fn reencode(seg: &Segment, old: &[Sample], kept: Kept, more: &mut dyn FnMut() ->
     let mut check = native::Decoder::new(&format)?;
     for s in &cold {
         if !more() {return Ok(None);}
-        let rgb = check.decode(s)?;
-        ensure!(
-            rgb.len() == (format.width as usize * format.height as usize * 3),
-            "archival video verification failed"
-        );
+        // Hardware-decode every cold frame and verify its coded geometry without allocating/copying RGB.
+        check.verify(s, format.width, format.height)?;
     }
     Ok(Some((cold, format)))
 }
@@ -1292,7 +2150,7 @@ fn reencode(seg: &Segment, old: &[Sample], kept: Kept, more: &mut dyn FnMut() ->
 /// epoch changed meanwhile, `Some(true)` once its samples point at the cold blobs.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
-fn swap(tx: &rusqlite::Connection, root: &Path, id: i64, span: (u64, u64), pack: &str, format: &str, cold: &[Sample], fps: u32) -> Result<Option<bool>> {
+fn swap(tx: &rusqlite::Connection, root: &Path, id: i64, span: (u64, u64), pack: &str, format: &str, cold: &[Sample], shas: &[String], fps: u32) -> Result<Option<bool>> {
     let Some(_lock) = compact::exclusive_lock(root)? else { return Ok(None) };
     // The epoch's span as it was decoded: a forget that cut it meanwhile (`forget.rs`) changed its end, and the cold
     // samples would bring the forgotten frames back.
@@ -1308,10 +2166,9 @@ fn swap(tx: &rusqlite::Connection, root: &Path, id: i64, span: (u64, u64), pack:
         store::queue_gc(tx, &p, &key(&sha))?;
     }
     tx.execute("DELETE FROM video_samples WHERE segment=?1", [id])?;
-    for s in cold {
-        let sha = hash(&s.data);
-        ensure!(store::has(root, pack, &key(&sha))?, "archival video blob missing");
-        tx.execute("INSERT INTO video_samples VALUES(?1,?2,?3,?4,?5,?6)", params![id, s.host_ns as i64, s.end_ns as i64, s.key, sha, pack])?;
+    for (s, sha) in cold.iter().zip(shas) {
+        ensure!(store::has(root, pack, &key(sha))?, "archival video blob missing");
+        tx.prepare_cached("INSERT INTO video_samples VALUES(?1,?2,?3,?4,?5,?6)")?.execute(params![id, s.host_ns as i64, s.end_ns as i64, s.key, sha, pack])?;
     }
     tx.execute("UPDATE video_segments SET tier='archive',fps=?3,format=?2 WHERE id=?1", params![id, format, fps])?;
     Ok(Some(true))
@@ -1687,7 +2544,7 @@ mod tests {
         writer.close(id).unwrap();
         id
     }
-    /// (bug note 2026-12-01T22-11-07): "let's just store the camera resolution fully from now on.
+    /// Toby, 1 Dec 22:10 (bug note 2026-12-01T22-11-07): "let's just store the camera resolution fully from now on.
     /// Let's not compact it after some time, let's not lower the resolution". Two seconds of camera footage at 1080p
     /// 30 fps, older than a day, come out of tiering in the month pack byte for byte: 1080p, 30 frames a second, every
     /// sample, decodable; a screen epoch beside it keeps its own rule. Before, it came out at 720p and 10 fps.
@@ -2079,8 +2936,9 @@ mod tests {
         let request = crate::forget::Request::new(wall + 5 * S, wall + 10 * S, &[], "test").unwrap();
         let report = crate::forget::run(root, &request, false).unwrap();
         assert_eq!(report.rows("video_samples"), 5);
-        let (r, p, c) = (root.to_path_buf(), pack.clone(), std::sync::Arc::new(cold));
-        let swapped = queue.background(move |tx| swap(tx, &r, id, span, &p, "{}", &c, 1)).unwrap();
+        let shas: std::sync::Arc<Vec<String>> = std::sync::Arc::new(cold.iter().map(|s| hash(&s.data)).collect());
+        let (r, p, c, s) = (root.to_path_buf(), pack.clone(), std::sync::Arc::new(cold), shas);
+        let swapped = queue.background(move |tx| swap(tx, &r, id, span, &p, "{}", &c, &s, 1)).unwrap();
         assert_eq!(swapped, Some(false), "the epoch changed since it was read");
         let rows: Vec<(i64, String)> = store::open(root).unwrap()
             .prepare("SELECT host_ns,pack FROM video_samples WHERE segment=?1 ORDER BY host_ns").unwrap()
@@ -2089,5 +2947,306 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), (0..5).map(|i| (i * S) as i64).collect::<Vec<_>>(), "only the hot frames before the range");
         assert!(rows.iter().all(|r| r.1.starts_with(&format!("hvs:{id}-"))), "{rows:?}");
         assert_eq!(tier_of(root, id), "hot");
+    }
+
+    // ---- Capture to the index (campaign 15 Dec, "Mac capture to database"): the batched writer's rows by count and
+    // by content. Each runs one batch in its own transaction on its own store, so its counts are its own
+    // (`tx_counts`), whatever other tests write meanwhile. ----
+    const MS: u64 = 1_000_000;
+    /// One frame of epoch `segment` as the batch holds it: `[host_ms, end_ms)`, a keyframe or not, of `session`.
+    fn frame_item(writer: &Writer, segment: i64, session: i64, (host_ms, end_ms): (u64, u64), keyframe: bool) -> (Owner, BatchItem) {
+        let data = std::sync::Arc::new(vec![(host_ms / 100) as u8, 7, 7, 7]);
+        let sha = hash(&data);
+        (segment, BatchItem::Append(AppendItem {
+            segment, session, host_ns: host_ms * MS, end_ns: end_ms * MS, keyframe, job_blob: key(&sha), sha, job_data: data,
+            at: Default::default(), generation: forget_generation(&writer.root), observation: None,
+        }))
+    }
+    /// Runs `items` as the writer runs one hand-over: one transaction, each item alone on failure.
+    fn run_one_batch(root: &Path, items: &mut [(Owner, BatchItem)]) -> Vec<(Owner, String)> {
+        let mut db = store::open(root).unwrap();
+        let tx = db.transaction().unwrap();
+        let mut errors = vec![];
+        run_batch_items(&tx, root, items, &mut errors).unwrap();
+        tx.commit().unwrap();
+        errors
+    }
+    /// The epoch's samples `[host, end)` in ms, and its end in ms, as committed.
+    fn committed(root: &Path, segment: i64) -> (Vec<(u64, u64)>, u64) {
+        let db = store::open(root).unwrap();
+        let rows: Vec<(u64, u64)> = db.prepare("SELECT host_ns,end_ns FROM video_samples WHERE segment=?1 ORDER BY host_ns").unwrap()
+            .query_map([segment], |r| Ok((r.get::<_, i64>(0)? as u64 / MS, r.get::<_, i64>(1)? as u64 / MS))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        let end: i64 = db.query_row("SELECT end_ns FROM video_segments WHERE id=?1", [segment], |r| r.get(0)).unwrap();
+        (rows, end as u64 / MS)
+    }
+    /// Five 5 fps frames whose coverage overlaps the next by 100 ms, then an idle extension, in one batch: every frame
+    /// kept, each ending where the next begins, the last reaching the extension. Counted: five inserts, no update of a
+    /// frame for its successor (pre-clipped in the batch), one update for the extension, one segment end for the
+    /// whole batch. A change that writes per frame again shows here.
+    #[test]
+    fn a_batch_of_frames_writes_each_row_once_and_keeps_every_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let (writer, id) = fixture(root.path());
+        let session = writer.session;
+        let mut items: Vec<(Owner, BatchItem)> = (0..5u64).map(|i| frame_item(&writer, id, session, (1000 + i * 200, 1300 + i * 200), i == 0)).collect();
+        items.push((id, BatchItem::Extend(ExtendItem { segment: id, session, max_end_ns: 2500 * MS, observations: vec![] })));
+        let before = tx_counts(root.path());
+        assert!(run_one_batch(root.path(), &mut items).is_empty());
+        let counts = tx_counts(root.path()).delta(before);
+        assert_eq!(committed(root.path(), id), (vec![(1000, 1200), (1200, 1400), (1400, 1600), (1600, 1800), (1800, 2500)], 2500));
+        assert_eq!((counts.sample_inserts, counts.sample_updates, counts.segment_end_updates, counts.extend_db_ops), (5, 1, 1, 1), "{counts:?}");
+    }
+    /// One frame of a batch fails alone (its epoch's session is not this writer's: "closed or regressed"). The frames
+    /// before it stay exactly as committed, never cut short to the failed frame's start nor left without their epoch's
+    /// end; a frame after it is kept too. Before this fix (15 Dec) a failure dropped the epoch's pending end, so an epoch
+    /// whose last kept frame was followed by a failed one kept the end it had before the batch (here its start, 1000 ms,
+    /// not 1400).
+    #[test]
+    fn a_frame_that_fails_alone_loses_nothing_of_the_frames_around_it() {
+        // (case, the failed frame, a good frame after it, the samples kept, the epoch's end, inserts, sample updates,
+        // segment end updates)
+        type Case = (&'static str, (u64, u64), Option<(u64, u64)>, Vec<(u64, u64)>, u64, (u64, u64, u64));
+        let cases: [Case; 3] = [
+            ("after a pause", (1600, 1800), None, vec![(1000, 1200), (1200, 1400)], 1400, (2, 0, 1)),
+            ("overlapping its predecessor", (1400, 1700), None, vec![(1000, 1200), (1200, 1500)], 1500, (2, 1, 2)),
+            ("then a good frame", (1400, 1700), Some((1600, 1900)), vec![(1000, 1200), (1200, 1500), (1600, 1900)], 1900, (3, 1, 2)),
+        ];
+        for (case, failed, next, want, end, (inserts, updates, ends)) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let (writer, id) = fixture(root.path());
+            let session = writer.session;
+            let b_end = if case == "after a pause" { 1400 } else { 1500 };
+            let mut items = vec![
+                frame_item(&writer, id, session, (1000, 1300), true),
+                frame_item(&writer, id, session, (1200, b_end), false),
+                frame_item(&writer, id, session + 1000, failed, false),
+            ];
+            items.extend(next.map(|n| frame_item(&writer, id, session, n, false)));
+            let before = tx_counts(root.path());
+            let errors = run_one_batch(root.path(), &mut items);
+            let counts = tx_counts(root.path()).delta(before);
+            assert_eq!(errors.len(), 1, "{case}: {errors:?}");
+            assert!(errors[0].0 == id && errors[0].1.contains("closed or sample regressed"), "{case}: {errors:?}");
+            assert_eq!(committed(root.path(), id), (want, end), "{case}");
+            assert_eq!((counts.sample_inserts, counts.sample_updates, counts.segment_end_updates), (inserts, updates, ends), "{case}: {counts:?}");
+        }
+    }
+    /// Idle callbacks for one epoch while its batch waits become one extension, whatever the batch holds besides; a
+    /// trailing index that no longer names that extension starts a new one and never drops the callback's coverage.
+    #[test]
+    fn idle_extensions_coalesce_and_none_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let (writer, id) = fixture(root.path());
+        writer.append(id, &Sample { host_ns: 1000 * MS, end_ns: 1300 * MS, key: true, data: vec![1, 2, 3] }).unwrap();
+        for i in 1..=4u64 {
+            writer.extend_screen_at(id, (1300 + i * 100) * MS, None, Some((1000 + i * 100) * MS)).unwrap();
+        }
+        let b = batching(&writer.canonical_root);
+        let extensions = |b: &Batching| b.batch.lock().unwrap().jobs.iter().filter(|(o, j)| *o == id && matches!(j, BatchItem::Extend(_))).count();
+        // At most one per batch (a hand-over the second's batch or the flusher made meanwhile may have taken some).
+        assert!(extensions(&b) <= 1);
+        b.batch.lock().unwrap().trailing_extend.insert(id, usize::MAX);
+        writer.extend_screen_at(id, 1900 * MS, None, Some(1600 * MS)).unwrap();
+        flush_pending(root.path());
+        assert!(crate::live::Queue::shared(root.path()).unwrap().settle(std::time::Duration::from_secs(10)));
+        assert_eq!(committed(root.path(), id), (vec![(1000, 1900)], 1900), "the last callback's coverage is kept");
+    }
+
+    // ---- Capture correctness after the 4:2:0 transcode and the kept index connection (15 Dec) ----
+    /// The tiering transcode's 4:2:0 hand-off failing (no such output on this hardware, or refused midway) never costs
+    /// the epoch: it is transcoded again whole on the 32BGRA path that worked before, with the same cold frames as a
+    /// clean pass and none twice. A refusal is not a failure: during the 4:2:0 pass it stops without a second pass,
+    /// during the second pass it stops that one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failing_420_transcode_is_redone_whole_on_the_bgra_path_and_a_refusal_still_stops_it() {
+        let root = tempfile::tempdir().unwrap();
+        let session = root.path().join("session-420-fallback");
+        let writer = Writer::open(&session).unwrap();
+        let mut encoder = native::Encoder::new(64, 32, 5, 0.8).unwrap();
+        let mut id = None;
+        for i in 0..10u64 {
+            let rgb: Vec<u8> = (0..64 * 32u64).flat_map(|p| [((p * 7 + i * 29) % 251) as u8, ((p * 3 + i * 11) % 241) as u8, 120]).collect();
+            let (format, sample) = encoder.encode(&rgb, 1_000_000_000 + i * 200_000_000, 1_200_000_000 + i * 200_000_000).unwrap();
+            let id = *id.get_or_insert_with(|| writer.begin(&Geometry { display: 1, x: 0., y: 0., width: 64, height: 32 }, &format, sample.host_ns, 1, 5).unwrap());
+            writer.append(id, &sample).unwrap();
+        }
+        let id = id.unwrap();
+        writer.close(id).unwrap();
+        let (seg, old) = at(&session, 1, 2_800_000_000).unwrap().unwrap();
+        assert_eq!(old.len(), 10);
+        let kept = Kept::of(&seg).unwrap();
+        assert_eq!((kept.width, kept.height), (64, 32), "a screen epoch keeps its size: the 4:2:0 path is taken");
+        // (fault, refuse after this many asks) -> (result, asks, second passes)
+        let run = |fault: Option<usize>, refuse_after: Option<usize>| {
+            TEST_FAIL_420_AT.with(|f| f.set(fault));
+            TEST_420_FALLBACKS.with(|n| n.set(0));
+            let mut asked = 0usize;
+            let out = reencode(&seg, &old, kept, &mut || {
+                asked += 1;
+                refuse_after.is_none_or(|n| asked <= n)
+            });
+            TEST_FAIL_420_AT.with(|f| f.set(None));
+            (out.unwrap(), asked, TEST_420_FALLBACKS.with(|n| n.get()))
+        };
+        let frames = |cold: &[Sample]| cold.iter().map(|s| (s.host_ns, s.end_ns, s.key)).collect::<Vec<_>>();
+        let (clean, _, second) = run(None, None);
+        let (clean, clean_format) = clean.expect("a clean pass");
+        assert_eq!(second, 0, "a clean 4:2:0 pass is the only pass");
+        assert_eq!(clean.len(), 2, "one second of frames at 1 fps over 1.0-3.0 s");
+        // At the decoder, at the first frame, and midway (the 6th decoder call: the 2.0 s frame, after the 1.0 s frame
+        // was already encoded and four frames advanced).
+        for fault in [0, 1, 6] {
+            let (out, _, second) = run(Some(fault), None);
+            let (cold, format) = out.unwrap_or_else(|| panic!("fault {fault}: transcoded"));
+            assert_eq!(second, 1, "fault {fault}: one second pass");
+            assert_eq!(frames(&cold), frames(&clean), "fault {fault}: the clean pass's frames, none twice");
+            assert_eq!((format.width, format.height), (clean_format.width, clean_format.height), "fault {fault}");
+            let mut check = native::Decoder::new(&format).unwrap();
+            for s in &cold {
+                assert_eq!(check.decode(s).unwrap().len(), 64 * 32 * 3, "fault {fault}: decodable");
+            }
+        }
+        // Refused at the 4th ask, before the fault at the 6th frame: stopped, no second pass.
+        let (out, asked, second) = run(Some(6), Some(3));
+        assert!(out.is_none() && asked == 4 && second == 0, "{asked} {second}");
+        // The fault at the 6th frame, then refused at the second pass's second ask: the second pass stops too.
+        let (out, asked, second) = run(Some(6), Some(7));
+        assert!(out.is_none() && asked == 8 && second == 1, "{asked} {second}");
+        // Through tiering: the epoch tiers once, with the clean pass's cold rows.
+        TEST_FAIL_420_AT.with(|f| f.set(Some(6)));
+        let t = tier_while(root.path(), DAY_NS + 5_000_000_000, PASS_EPOCHS, &mut || true).unwrap();
+        TEST_FAIL_420_AT.with(|f| f.set(None));
+        assert_eq!((t.tiered, t.errors.len()), (1, 0), "{t:?}");
+        assert_eq!(tier_of(root.path(), id), "archive");
+        let cold = samples(root.path(), id, u64::MAX >> 1).unwrap();
+        assert_eq!(frames(&cold), frames(&clean));
+    }
+    /// One closed 8x8 PNG epoch of four one-second frames (grey 40, 90, 140, 190) in archive `root`, recorded 10 min
+    /// ago: (session, epoch, wall start).
+    fn grey_epoch(root: &Path) -> (i64, i64, u64) {
+        const S: u64 = 1_000_000_000;
+        let png = |v: u8| {
+            let mut c = std::io::Cursor::new(vec![]);
+            image::RgbImage::from_pixel(8, 8, image::Rgb([v; 3])).write_to(&mut c, image::ImageFormat::Png).unwrap();
+            c.into_inner()
+        };
+        let writer = Writer::open(&root.join("session-frames-kept")).unwrap();
+        let wall = crate::wall_ns() - 600 * S;
+        let format = Format { width: 8, height: 8, hvcc: vec![], parameters: vec![] };
+        let id = writer.begin(&Geometry { display: 1, x: 0., y: 0., width: 8, height: 8 }, &format, 0, wall, 5).unwrap();
+        for i in 0..4u64 {
+            writer.append(id, &Sample { host_ns: i * S, end_ns: (i + 1) * S, key: true, data: png(40 + i as u8 * 50) }).unwrap();
+        }
+        writer.close(id).unwrap();
+        visible(root);
+        let session = store::find_session(&store::read_index(root).unwrap(), "session-frames-kept").unwrap().unwrap();
+        (session, id, wall)
+    }
+    /// The grey a `Frames` reads at `host`, or its error; and the same read by a fresh `Frames` (a new connection), which
+    /// must agree: the kept connection never sees an index a fresh reader does not.
+    fn kept_and_fresh(frames: &mut Frames, root: &Path, session: i64, id: i64, host: u64) -> std::result::Result<u8, String> {
+        let read = |f: &mut Frames| f.rgb(root, session, id, host, &mut || true).map(|i| i.get_pixel(0, 0).0[0]).map_err(|e| format!("{e:#}"));
+        let (kept, fresh) = (read(frames), read(&mut Frames::default()));
+        assert_eq!(kept, fresh, "the kept connection and a fresh reader at {host}");
+        kept
+    }
+    /// A `Frames` keeps its index connection across frames, but never reads through it once the archive's index is
+    /// another one. The replacement is a valid one: the whole archive moves aside with its index's WAL and
+    /// shared-memory sidecars (and the files its live writer holds open), and another archive's index takes its path.
+    /// (Renaming only `heimdall.sqlite` over a live WAL index is not: SQLite opens a `-wal` it finds beside any file,
+    /// so every reader, fresh or kept, read the old WAL's pages; the 15 Dec fixture failed so, not by the kept
+    /// connection.) Before, a connection kept by path read the moved archive's file through its open descriptor.
+    #[test]
+    fn frames_never_read_a_replaced_index_through_a_kept_connection() {
+        const S: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        let (session, id, _) = grey_epoch(&root);
+        let mut frames = Frames::default();
+        let at = 3 * S + S / 2;
+        assert_eq!(kept_and_fresh(&mut frames, &root, session, id, at), Ok(190), "read once, the connection kept");
+        std::fs::rename(&root, dir.path().join("moved-aside")).unwrap();
+        crate::private_dir(&root).unwrap();
+        {
+            let db = rusqlite::Connection::open(root.join(store::INDEX)).unwrap();
+            db.execute_batch("PRAGMA journal_mode=DELETE;
+                CREATE TABLE video_segments(id INTEGER PRIMARY KEY,session INTEGER,geometry TEXT,format TEXT,start_ns INTEGER,end_ns INTEGER,wall_ns INTEGER,fps INTEGER,tier TEXT,closed INTEGER);
+                CREATE TABLE video_samples(segment INTEGER,host_ns INTEGER,end_ns INTEGER,keyframe INTEGER,sha256 TEXT,pack TEXT);").unwrap();
+        }
+        let sidecars: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains("-wal") || n.contains("-shm")).collect();
+        assert!(sidecars.is_empty(), "the replacement carries no sidecar of the old index: {sidecars:?}");
+        let epochs: i64 = store::read_index(&root).unwrap().query_row("SELECT count(*) FROM video_segments", [], |r| r.get(0)).unwrap();
+        assert_eq!(epochs, 0, "a fresh connection sees the replacement");
+        let err = kept_and_fresh(&mut frames, &root, session, id, at).unwrap_err();
+        assert!(err.contains("no rows"), "the replaced index has no such epoch: {err}");
+    }
+    /// A frame a forget took is gone for a `Frames` that read it before (never served from its decoded image or its
+    /// kept connection), and the frames the forget kept still read, as a fresh reader sees them.
+    #[test]
+    fn frames_never_serve_a_forgotten_frame_through_a_kept_connection() {
+        const S: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        let (session, id, wall) = grey_epoch(&root);
+        let mut frames = Frames::default();
+        let at = 3 * S + S / 2;
+        assert_eq!(kept_and_fresh(&mut frames, &root, session, id, at), Ok(190), "read once, the connection kept");
+        let request = crate::forget::Request::new(wall + 3 * S, wall + 4 * S, &[], "test").unwrap();
+        crate::forget::run(&root, &request, false).unwrap();
+        assert!(kept_and_fresh(&mut frames, &root, session, id, at).is_err(), "the forgotten frame is gone");
+        assert_eq!(kept_and_fresh(&mut frames, &root, session, id, 2 * S + S / 2), Ok(140), "the kept frames still read");
+    }
+    #[test]
+    fn next_flush_wait_schedules_exact_earliest_deadline_without_polling() {
+        let base = std::time::Instant::now();
+        let now = base + std::time::Duration::from_secs(10);
+        assert_eq!(next_flush_wait(&[], now), None);
+        assert_eq!(next_flush_wait(&[(None, false), (None, false)], now), None);
+        let young = now - std::time::Duration::from_millis(300);
+        assert_eq!(next_flush_wait(&[(Some(young), false)], now), Some(FLUSH_AGE - std::time::Duration::from_millis(300)));
+        let older = now - std::time::Duration::from_millis(1_200);
+        assert_eq!(
+            next_flush_wait(&[(Some(young), false), (Some(older), false)], now),
+            Some(FLUSH_AGE - std::time::Duration::from_millis(1_200))
+        );
+        let expired = now - FLUSH_AGE - std::time::Duration::from_millis(50);
+        assert_eq!(next_flush_wait(&[(Some(young), false), (Some(expired), false)], now), Some(std::time::Duration::ZERO));
+        assert_eq!(next_flush_wait(&[(Some(expired), true)], now), Some(FLUSH_AGE));
+        assert_eq!(
+            next_flush_wait(&[(Some(expired), true), (Some(young), false)], now),
+            Some(FLUSH_AGE - std::time::Duration::from_millis(300))
+        );
+    }
+    #[test]
+    fn idle_extend_batches_skip_blob_preparation_and_preserve_coverage() {
+        const S: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        let writer = Writer::open(&root.join("session-idle-skip")).unwrap();
+        let format = Format { width: 8, height: 8, hvcc: vec![], parameters: vec![] };
+        let id = writer
+            .begin(&Geometry { display: 1, x: 0., y: 0., width: 8, height: 8 }, &format, 0, crate::wall_ns(), 5)
+            .unwrap();
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbImage::from_pixel(8, 8, image::Rgb([70; 3]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        writer
+            .append(id, &Sample { host_ns: 0, end_ns: S / 5, key: true, data: png.into_inner() })
+            .unwrap();
+        visible(&root);
+        let skips_before = metrics::get(&metrics::VIDEO_IDLE_PREPARE_SKIPS);
+        writer.extend(id, S / 2).unwrap();
+        writer.extend(id, 2 * S).unwrap();
+        visible(&root);
+        assert!(
+            metrics::get(&metrics::VIDEO_IDLE_PREPARE_SKIPS) > skips_before,
+            "idle-only batch skipped blob preparation"
+        );
+        let rows = samples(&root, id, u64::MAX >> 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].end_ns, 2 * S);
     }
 }

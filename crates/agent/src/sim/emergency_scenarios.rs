@@ -14,7 +14,7 @@ fn prompts(sim: &Sim) -> usize {
     sim.inputs().iter().filter(|i| i.kind == InputKind::Prompt).count()
 }
 
-/// E1: the 26 Oct 23:33 outage replayed. A wake fails on the quota; emergency mode holds turns. The user's words, the
+/// E1: the 26 Oct 23:33 outage replayed. A wake fails on the quota; emergency mode holds turns. Toby's words, the
 /// failed wake's words, a typed message and a task's result each reach the conversation once as held context and the
 /// cover agent once, and none starts a turn. Off again, his next words get a turn of their own and nothing held is
 /// sent twice.
@@ -69,9 +69,9 @@ fn e1_held_input_is_context_for_the_agent_and_a_message_for_the_cover_agent_neve
 }
 
 /// E2: a held input is context even while the provider side blocks turns, and work waiting for an answer is what the
-/// no-answer check counts: a queued wake is, a question waiting for the user is not.
+/// no-answer check counts: a queued wake is, a question waiting for Toby is not.
 #[test]
-fn e2_waiting_for_an_answer_counts_owner_s_words_not_notices() {
+fn e2_waiting_for_an_answer_counts_toby_s_words_not_notices() {
     let mut sim = Sim::new(EVENING_MS);
     sim.advance(MIN);
     sim.settle();
@@ -133,13 +133,13 @@ fn e4_a_stale_hand_back_is_dropped_and_late_input_still_wakes() {
     assert!(sim.inputs().iter().all(|i| !i.text.contains("While you were down")));
     let turns = prompts(&sim);
     sim.advance(MIN);
-    assert!(sim.notice("emergency-late-w9", "[Arrived while emergency mode was ending; nobody answered it] User said: hello?"));
+    assert!(sim.notice("emergency-late-w9", "[Arrived while emergency mode was ending; nobody answered it] Toby said: hello?"));
     sim.settle();
     assert_eq!(prompts(&sim), turns + 1, "late input wakes the agent");
     assert!(got.lock().unwrap().iter().all(|r| !r.text.contains("hello?")));
 }
 
-/// The user, 20:44: in relay mode Pi's session mirrors the relay thread for as long as it acts, so a long relay grows it.
+/// Toby, 20:44: in relay mode Pi's session mirrors the relay thread for as long as it acts, so a long relay grows it.
 /// It is compacted as usual, never cut: idle compaction runs under a relay-mode hold, and still waits in emergency mode
 /// (its provider is down).
 #[test]
@@ -171,10 +171,10 @@ fn e6_each_relay_envelope_kind_says_only_what_is_new() {
     sim.rt.block_on(sim.bridge.hold_turns(Some(relay))).unwrap();
     sim.pump();
     let wake = |sim: &mut Sim, words: &str, instruction: &str| {
-        let o = sim.observation("User", words);
+        let o = sim.observation("Toby", words);
         let (id, at) = (o.id.clone(), o.timestamp_ms);
         sim.rt.block_on(sim.bridge.observe(o)).unwrap();
-        sim.rt.block_on(sim.bridge.wake_keyed_through(None, instruction, &[], true, None, Some(&id), crate::Speaker::Owner)).unwrap();
+        sim.rt.block_on(sim.bridge.wake_keyed_through(None, instruction, &[], true, None, Some(&id), crate::Speaker::Toby)).unwrap();
         sim.pump();
         crate::notice::timed(&format!("[Mic · User] {words}"), at)
     };
@@ -187,9 +187,9 @@ fn e6_each_relay_envelope_kind_says_only_what_is_new() {
     sim.typed("schedule website work tomorrow");
     for (id, text) in [
         ("terminal:mcp:w:run:1:completed", "Task 'Report' (mcp:w) completed. Final reply:\n\nnothing new"),
-        ("ask-2", "Question ask-2: User clicked Install now. Question: Install now?"),
+        ("ask-2", "Question ask-2: Toby clicked Install now. Question: Install now?"),
         ("selfwake:wake-a37a21", "Scheduled wake wake-a37a21: you set it at 23:35 yesterday for 02:05."),
-        ("presence:ea22", "Phone bridge: User left home at 16:28."),
+        ("presence:ea22", "Phone bridge: Toby left home at 16:28."),
         ("t3-restarted:1795285532148", "Heimdall restarted. T3 work you still follow (its results still arrive as notices):\n- task mcp:e6f2 · 'Market research' · working"),
     ] {
         sim.advance(S);
@@ -201,13 +201,50 @@ fn e6_each_relay_envelope_kind_says_only_what_is_new() {
         vec![
             voice,
             format!("{noted}\n\nYour question \"Install now?\" (ask-1) stays open."),
-            format!("{unusual}\n\nOwner's wake instruction:\nHeard and never answered by Heimdall's failing agent (each line names its speaker):"),
+            format!("{unusual}\n\nUser's wake instruction:\nHeard and never answered by Heimdall's failing agent (each line names its speaker):"),
             "[typed] schedule website work tomorrow".to_owned(),
             "[result] Task 'Report' (mcp:w) completed. Final reply:\n\nnothing new".to_owned(),
-            "[answer] Question ask-2: User clicked Install now. Question: Install now?".to_owned(),
+            "[answer] Question ask-2: Toby clicked Install now. Question: Install now?".to_owned(),
             "[scheduled] Scheduled wake wake-a37a21: you set it at 23:35 yesterday for 02:05.".to_owned(),
-            "[event] Phone bridge: User left home at 16:28.".to_owned(),
+            "[event] Phone bridge: Toby left home at 16:28.".to_owned(),
             "[event] Heimdall restarted. T3 work you still follow (its results still arrive as notices):\n- task mcp:e6f2 · 'Market research' · working".to_owned(),
         ]
     );
+}
+
+/// E7 (integrated review, 15 Dec): Pi coalesced a worker update and a task's result into the update's delivery (the
+/// carrier, which took the result's kind), Pi could not take it, and then the relay took over. As one relay input it
+/// was a "result" named by the update alone, so a reply about either settled the update's id as that result heard
+/// (`t3::told`). Now each notice reaches the relay as itself: the update as an event under its own id, the result as
+/// the result under its own, each with only its own words; nothing is left queued for Pi.
+#[test]
+fn e7_a_coalesced_delivery_reaches_the_relay_as_its_own_notices() {
+    let mut sim = Sim::new(EVENING_MS);
+    sim.say("start the night pass");
+    sim.settle();
+    sim.world.lock().unwrap().replies.push_back(vec![Step::Think(10 * S)]);
+    sim.say("and check the build");
+    let (update, result) = ("t3:mcp:w:r:done", "terminal:mcp:night:run-25:completed");
+    assert!(sim.notice(update, "T3 update:\n- 'w' (yours) completed: the update"));
+    assert!(sim.notice(result, "Task 'Night pass' (mcp:night) completed. Final reply:\n\nRebuilt, installed and verified."));
+    sim.world.lock().unwrap().unavailable_prompts = u32::MAX;
+    sim.advance(11 * S);
+    sim.pump();
+    // The update's delivery carries both, queued, as a result.
+    let carrier: serde_json::Value = serde_json::from_str(&sim.bridge.db.query_row("SELECT wire FROM deliveries WHERE id=?1 AND state='queued'", [update], |r| r.get::<_, String>(0)).unwrap()).unwrap();
+    assert_eq!(carrier["coalesced_notices"], serde_json::json!([update, result]), "{carrier:#}");
+    assert_eq!(carrier["notice"], "result");
+    sim.world.lock().unwrap().unavailable_prompts = 0;
+    let (relay, got) = relay();
+    sim.rt.block_on(sim.bridge.hold_turns(Some(relay))).unwrap();
+    sim.pump();
+    let got = got.lock().unwrap().clone();
+    let notices: Vec<&Relayed> = got.iter().filter(|r| r.text.contains("[Heimdall notice: ")).collect();
+    let ids: Vec<(&str, &str)> = notices.iter().map(|r| (r.id.as_str(), r.kind.as_str())).collect();
+    let (update_held, result_held) = (format!("{update}:held"), format!("{result}:held"));
+    assert_eq!(ids, [(update_held.as_str(), "event"), (result_held.as_str(), "result")], "{got:#?}");
+    assert!(notices[0].text.contains("the update") && !notices[0].text.contains("Rebuilt"), "{}", notices[0].text);
+    assert!(notices[1].text.starts_with(&format!("[Heimdall notice: {result}]")) && notices[1].text.contains("Rebuilt") && !notices[1].text.contains("the update"), "{}", notices[1].text);
+    let left: i64 = sim.bridge.db.query_row("SELECT COUNT(*) FROM deliveries WHERE id IN (?1,?2) AND state IN ('queued','coalesced')", [update, result], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0, "both went to the relay, neither waits for Pi");
 }

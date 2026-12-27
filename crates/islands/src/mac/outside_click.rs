@@ -1,7 +1,7 @@
 //! Whether a click in another app counts as a click outside an open viewer (bug note 2026-11-04T21-56-52).
 //!
 //! An open viewer closes on a click outside it (a global mouse-down monitor). Heimdall's drawing mode puts a
-//! transparent overlay over the whole display, one level above pop-up menus, and the user draws on it, over the viewer
+//! transparent overlay over the whole display, one level above pop-up menus, and Toby draws on it, over the viewer
 //! too: those presses are ink, not clicks outside, so while the overlay is up the viewer stays open (and the capture
 //! Heimdall sends includes it and what he marked on it). The overlay is found in the window list by its owner and
 //! level; window titles of other apps need Screen Recording, which FloatingIslands does not have.

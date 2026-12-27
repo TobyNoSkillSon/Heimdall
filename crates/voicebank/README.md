@@ -14,11 +14,11 @@ Code: `crates/voicebank/src/`, `crates/app/src/voice_bank.rs`.
 - `lines.json`, `lines.rs` (`LineSet`, `Line`): the 52 reply lines.
 - `acks.json`, `acks.rs`, `ack_gate.rs`: the acknowledgement set and its gate. The public edition plays no
   acknowledgements ([editions.md](../../docs/editions.md)).
-- `fill.rs`: `tick`, `tick_languages`, `next_missing`, `Conditions` (the in-app fill gate), `TAKES` = 3.
-- `drama3.rs`: the personal edition's offline fill backend; it never stores Supertonic audio under its own id.
+- `fill.rs`: `tick`, `tick_languages`, `next_missing`, `Conditions`, `TAKES` = 3.
+- `drama3.rs`: the personal edition's offline fill backend.
 - `import.rs`: validated import of a lab bank into a data folder; `ensure_lab_path` refuses a lab bank inside the live
   profile or with `..` components.
-- `src/bin/heimdall-voicebank.rs`: `fill`, `stats`, `curate`, `import`. `fill --backend cpu|metal|auto` uses Supertonic;
+- `src/bin/heimdall-voicebank.rs`: `fill`, `stats`, `curate`, `import`.
   `--backend drama3` uses `drama3.rs`.
 
 Depends on `speak`, `heimdall-archive`.

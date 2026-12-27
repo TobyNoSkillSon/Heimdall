@@ -11,12 +11,12 @@
 use std::path::Path;
 
 /// The part Heimdall's own process holds: what runs inside it rather than in a helper (listening and transcription,
-/// the decider, Supertonic, screen and audio capture, the archive, the menu; docs/resilience.md). Named for that, not "Heimdall", so it no longer reads
-/// as the total of the parts beside it ("not clear whether Heimdall is something separate or a
+/// the decider, speech synthesis, screen and audio capture, the archive, the menu; docs/resilience.md). Named for that, not "Heimdall", so it no longer reads
+/// as the total of the parts beside it (Toby, 3 Nov 18:35: "not clear whether Heimdall is something separate or a
 /// combination of all of those"); the Memory row's value and the submenu's Total row are the sum.
 pub const CORE_LABEL: &str = "Listening & Decider";
 /// Its tooltip: everything the part holds.
-pub const CORE_DETAIL: &str = "Heimdall's own processes: listening and transcription (Parakeet, Smart Turn), the decider, Supertonic's voice, screen and audio capture, the archive and the menu";
+pub const CORE_DETAIL: &str = "Heimdall's own processes: listening and transcription (Parakeet, Smart Turn), the decider, speech synthesis, screen and audio capture, the archive and the menu";
 
 /// One process as read: its parent, executable path and physical footprint in bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn heimdalls_own_process_is_named_for_what_it_holds() {
-        // a "Heimdall" row beside the others read as the total.
+        // Toby, 3 Nov 18:35: a "Heimdall" row beside the others read as the total.
         let report = MemoryReport::of_tree(100, EXE, &evening());
         assert!(report.parts.iter().all(|p| p.label != "Heimdall"));
         assert!(report.parts.iter().any(|p| p.label == CORE_LABEL));

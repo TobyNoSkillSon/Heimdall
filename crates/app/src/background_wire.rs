@@ -96,7 +96,7 @@ pub fn first_turn(w: Wire, c: &Call) -> Vec<Value> {
 /// The Responses user turn: one message per stretch of the prompt, the same text in the same order. GPT-5.6 and later
 /// look a cached prefix up only at message ends (the latest and up to 20 earlier; OpenAI's prompt-caching guide), so
 /// one message holding the conversation and the clock had one lookup point, and it moved every pass: Luna's plan
-/// passes read 0 or 8,448 tokens (the instructions) of byte-identical prefixes (27 Oct, the user: "we have to cache Luna
+/// passes read 0 or 8,448 tokens (the instructions) of byte-identical prefixes (27 Oct, Toby: "we have to cache Luna
 /// prompts"). With each stable stretch its own message, the newest chunk a pass shares with the last one ends a
 /// message. No breakpoint fields: Sign in with ChatGPT rejects the cache options (Pi 1.4.0).
 fn responses_turns(p: &super::Prompt) -> Vec<Value> {
@@ -118,20 +118,29 @@ pub fn effort_mask(efforts: &[String]) -> u16 {
 
 /// The effort a request asks for. With the model's own list (audit 27 Oct, F11: ChatGPT's Sol, Terra and Luna take
 /// "max", which every job's "max" was clipped to "high" before): the job's effort, else the nearest the model lists
-/// above it, else below. Without one: "minimal" to "high" as they are, anything more as "high", the most every
-/// Responses or chat-completions model takes.
+/// above it, else below. Without one: chat completions preserve "none" through "high" (local Splash/OpenAI-compat),
+/// while Responses never sends "none" ("none" → "low") and keeps "minimal" through "high"; anything more clamps to "high".
 fn responses_effort(l: &Loop, effort: &str) -> &'static str {
     let at = EFFORT_ORDER.iter().position(|e| *e == effort);
     if l.efforts == 0 {
-        return match at { Some(i @ 1..=4) => EFFORT_ORDER[i], _ => "high" };
+        return match (l.wire, at) {
+            (Wire::Responses, Some(0)) => "low",
+            (_, Some(i @ 0..=4)) => EFFORT_ORDER[i],
+            _ => "high",
+        };
     }
     let at = at.unwrap_or(4);
     (at..EFFORT_ORDER.len()).chain((0..at).rev()).find(|i| l.efforts & (1 << i) != 0).map_or("high", |i| EFFORT_ORDER[i])
 }
 
+/// The resolved `reasoning_effort` that will be sent on a chat-completions request (`None` for non-reasoning models).
+fn resolved_chat_effort(l: &Loop, effort: &str) -> Option<&'static str> {
+    l.reasoning.then(|| responses_effort(l, effort))
+}
+
 /// The job's effort on a chat-completions request, when the model reasons (`Loop::reasoning`).
 fn chat_effort(l: &Loop, c: &Call, mut b: Value) -> Value {
-    if l.reasoning { b["reasoning_effort"] = json!(responses_effort(l, c.effort)) }
+    if let Some(e) = resolved_chat_effort(l, c.effort) { b["reasoning_effort"] = json!(e) }
     b
 }
 
@@ -167,7 +176,8 @@ pub fn body(l: &Loop, c: &Call, tools: &[Tool], history: &[Value], max_tokens: u
 
 /// A job's structured answer (`background_call::ask`) off Anthropic's prices: the job's schema as the format's JSON
 /// schema output (chat completions: `response_format`; Responses: `text.format`), not strict (the jobs' schemas were
-/// written for Messages and need not meet OpenAI's strict subset).
+/// written for Messages and need not meet OpenAI's strict subset). `max_tokens` is sent on the Messages format only
+/// (it requires one); chat completions and Responses omit output caps so local servers default to the rest of context.
 pub fn answer_body(l: &Loop, c: &Call, max_tokens: u64) -> Value {
     match l.wire {
         Wire::Anthropic => super::body(c, max_tokens),

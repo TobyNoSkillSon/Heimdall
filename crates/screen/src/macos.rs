@@ -12,7 +12,7 @@ use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceScre
 use objc2_core_graphics::*;
 use objc2_core_media::{CMClock, CMSampleBuffer, CMSyncConvertTime, CMTime, CMTimeFlags};
 use objc2_core_video::*;
-use objc2_foundation::{NSArray, NSError, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSDistributedNotificationCenter, NSString};
+use objc2_foundation::{ns_string, NSArray, NSError, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSDistributedNotificationCenter, NSString};
 use objc2_screen_capture_kit::*;
 use std::{
     collections::BTreeMap,
@@ -181,13 +181,15 @@ impl ScreenCapture {
                             }
                             data.lock().unwrap().expire(capture::host_now_ns());
                             if let Some(reason) = capture_pause_reason() {
-                                if paused != Some(reason) {
-                                    let _ = event_tx.send(ScreenEvent::Paused { reason: reason.into() });
+                                if paused != Some(reason) || session.is_some() {
+                                    if paused != Some(reason) {
+                                        let _ = event_tx.send(ScreenEvent::Paused { reason: reason.into() });
+                                    }
+                                    data.lock().unwrap().finish(reason)?;
+                                    objc2::rc::autoreleasepool(|_| drop(session.take()));
                                 }
                                 paused = Some(reason);
-                                data.lock().unwrap().finish(reason)?;
-                                data.lock().unwrap().set_displays(vec![]);
-                                drop(session.take()); retry=None; attempts=0; continue;
+                                retry=None; attempts=0; continue;
                             }
                             paused = None;
                             // Review 1203 #4: a filter made before the gaze marker's window existed takes it in now.
@@ -395,6 +397,31 @@ fn excluded_windows(content: &SCShareableContent) -> Retained<NSArray<SCWindow>>
 /// is live the marker stays unshared (`gaze_window_excluded`, read by `ui`'s gaze marker), and the owner's next pass
 /// (at most 30 s) rebuilds that session's filter once the window exists (`Session::refilter_gaze`).
 static GAZE_UNEXCLUDED: AtomicUsize = AtomicUsize::new(0);
+
+// A recording may predate the pairing panel. NSWindow sharing flags alone
+// cannot protect against ScreenCaptureKit. Reject pixels before buffering or
+// archiving, including callbacks arriving after the QR has been cleared.
+static PAIRING_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn pairing_visible(visible: bool) {
+    let end = if visible { u64::MAX } else { capture::host_now_ns().saturating_add(500_000_000) };
+    PAIRING_UNTIL.store(end, Ordering::Release);
+}
+fn pairing_private(host_ns: u64) -> bool {
+    host_ns <= PAIRING_UNTIL.load(Ordering::Acquire)
+}
+#[cfg(test)]
+#[test]
+fn pairing_rejects_late_frames_and_in_flight_stills() {
+    let before = capture::host_now_ns();
+    pairing_visible(true);
+    let shown = capture::host_now_ns();
+    assert!(pairing_private(shown));
+    pairing_visible(false);
+    assert!(pairing_private(before));
+    assert!(pairing_private(shown));
+    assert!(!pairing_private(capture::host_now_ns() + 1_000_000_000));
+}
+
 /// Whether every running Heimdall recording leaves the gaze marker's window out, so the marker may show in other apps'
 /// captures (his streams) without reaching Heimdall's own.
 pub fn gaze_window_excluded() -> bool {
@@ -441,6 +468,23 @@ struct Session {
     /// Its filter lacks the gaze marker's window: counted in `GAZE_UNEXCLUDED` while held (review 1203 #4).
     gaze_missing: Option<Unexcluded>,
 }
+// Shared with VScreenMac/Displays.swift. A work screen is for transient
+// inspection only, including while ScreenCaptureKit rebuilds after hotplug.
+fn recordable_hardware(vendor: u32, model: u32) -> bool {
+    (vendor, model) != (0x4844, 0x5653)
+}
+
+fn recordable_display(id: u32) -> bool {
+    recordable_hardware(CGDisplayVendorNumber(id), CGDisplayModelNumber(id))
+}
+
+#[test]
+fn work_screen_is_excluded_without_hiding_other_displays() {
+    let displays = [(1, 0x4844, 2), (2, 0x4844, 0x5653), (3, 5, 0x5653)];
+    let kept: Vec<_> = displays.into_iter().filter(|&(_, v, m)| recordable_hardware(v, m)).map(|d| d.0).collect();
+    assert_eq!(kept, [1, 3]);
+}
+
 impl Session {
     /// Review 1203 #4: a filter built before the gaze marker's window existed is rebuilt once it exists, on every
     /// stream; then the session leaves `GAZE_UNEXCLUDED`. A display gone or an update refused waits for the next pass.
@@ -451,6 +495,7 @@ impl Session {
         if !holds_gaze(&excluded) { return; }
         let displays = unsafe { content.displays() };
         for (id, owner) in &self.streams {
+            if !recordable_display(*id) { return }
             let Some(display) = displays.iter().find(|d| unsafe { d.displayID() } == *id) else { return };
             let filter = unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
             let (tx, rx) = mpsc::sync_channel(1);
@@ -521,16 +566,19 @@ impl Session {
     ) -> Result<Self> {
         ensure!(capture_available(), "screen recording paused: asleep, dark or locked");
         let content = content()?;
-        let displays = unsafe { content.displays() };
+        let displays: Vec<_> = unsafe { content.displays() }.iter()
+            .filter(|d| recordable_display(unsafe { d.displayID() })).collect();
         let mut infos = vec![];
         for d in displays.iter() {
+            let id = unsafe { d.displayID() };
             let rect = unsafe { d.frame() };
+            let (width, height) = native_display_size(id)?;
             infos.push(DisplayInfo {
-                id: unsafe { d.displayID() },
+                id,
                 x: rect.origin.x,
                 y: rect.origin.y,
-                width: native_display_size(unsafe { d.displayID() })?.0,
-                height: native_display_size(unsafe { d.displayID() })?.1,
+                width,
+                height,
             });
         }
         ensure!(!infos.is_empty(), "no displays available");
@@ -549,7 +597,7 @@ impl Session {
         // One list for every display's filter, so the gaze check below is about the filters it built.
         let excluded = excluded_windows(&content);
         if !holds_gaze(&excluded) { session.gaze_missing = Some(Unexcluded::new()); }
-        for (display, info) in displays.iter().zip(infos) {
+        for (display, info) in displays.into_iter().zip(infos) {
             unsafe {
                 let filter = SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
@@ -712,6 +760,12 @@ impl Output {
         let host = CMClock::host_time_clock();
         let time = CMSyncConvertTime(pts, clock.as_ref(), host.as_ref());
         let ns = time_ns(time).context("invalid frame timestamp")?;
+        if pairing_private(ns) {
+            *seen = Seen::Refused;
+            let mut buffer = self.ivars().buffer.lock().unwrap();
+            if buffer.is_capture_generation(self.ivars().generation) { buffer.invalidate_display(self.ivars().display.id); }
+            return Ok(());
+        }
         if status == Some(1) {
             // Reuse only pixels still owned by the bounded history, without a second cache.
             let mut buffer = self.ivars().buffer.lock().unwrap();
@@ -770,10 +824,12 @@ unsafe fn frame_from_sample(
     let base = CVPixelBufferGetBaseAddress(pixel);
     ensure!(!base.is_null(), "null screen pixels");
     let bytes = std::slice::from_raw_parts(base as *const u8, stride * h);
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for row in bytes.chunks_exact(stride).take(h) {
-        for pixel in row[..w * 4].as_chunks::<4>().0 {
-            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    let mut rgb = vec![0u8; w * h * 3];
+    for (dst_row, row) in rgb.chunks_exact_mut(w * 3).zip(bytes.chunks_exact(stride).take(h)) {
+        for (dst, pixel) in dst_row.chunks_exact_mut(3).zip(row[..w * 4].chunks_exact(4)) {
+            dst[0] = pixel[2];
+            dst[1] = pixel[1];
+            dst[2] = pixel[0];
         }
     }
     Frame::new(display, ns, w as u32, h as u32, rgb)
@@ -822,11 +878,13 @@ fn screenshot<T: Send + 'static>(
     read: fn(&CMSampleBuffer, DisplayInfo, (usize, usize)) -> Result<T>,
 ) -> Result<T> {
     objc2::rc::autoreleasepool(|_| unsafe {
+        let requested = capture::host_now_ns();
+        ensure!(!pairing_private(requested), "screen capture paused for pairing");
         let content = content()?;
         let display = content
             .displays()
             .iter()
-            .find(|d| d.displayID() == id)
+            .find(|d| d.displayID() == id && recordable_display(id))
             .context("display disappeared before full-resolution grab")?;
         let rect = display.frame();
         let info = DisplayInfo {
@@ -866,6 +924,7 @@ fn screenshot<T: Send + 'static>(
                 let result = (|| -> Result<T> {
                     let sample = sample.as_ref().context("empty screenshot sample")?;
                     ensure!(sample.is_valid(), "invalid screenshot sample");
+                    ensure!(!pairing_private(requested), "screen capture paused for pairing");
                     read(sample, info.clone(), (w, h))
                 })();
                 result.map_err(|e| format!("{e:#}"))
@@ -941,11 +1000,11 @@ fn session_unlocked()->bool {
     let Some(session)=CGSessionCopyCurrentDictionary() else {return false};
     unsafe {
         let dict=&*(&*session as *const _ as *const AnyObject);
-        let locked:Option<Retained<AnyObject>>=msg_send![dict,objectForKey:&*NSString::from_str("CGSSessionScreenIsLocked")];
-        let console:Option<Retained<AnyObject>>=msg_send![dict,objectForKey:&*NSString::from_str("kCGSSessionOnConsoleKey")];
+        let locked:Option<Retained<AnyObject>>=msg_send![dict,objectForKey:ns_string!("CGSSessionScreenIsLocked")];
+        let console:Option<Retained<AnyObject>>=msg_send![dict,objectForKey:ns_string!("kCGSSessionOnConsoleKey")];
         let locked=locked.is_some_and(|v|msg_send![&*v,boolValue]);
         let console=console.is_some_and(|v|msg_send![&*v,boolValue]);
-        let login:Option<Retained<AnyObject>>=msg_send![dict,objectForKey:&*NSString::from_str("kCGSessionLoginDoneKey")];
+        let login:Option<Retained<AnyObject>>=msg_send![dict,objectForKey:ns_string!("kCGSessionLoginDoneKey")];
         let login=login.is_some_and(|v|msg_send![&*v,boolValue]);
         console && login && !locked
     }
@@ -978,7 +1037,7 @@ fn recovery_allowed(has_session: bool, has_retry: bool, attempts: u32) -> bool {
 }
 
 fn capture_available()->bool { capture_pause_reason().is_none() }
-/// Why no screen can be captured right now, in the user's words, or `None` when nothing blocks it: Screen Recording
+/// Why no screen can be captured right now, in Toby's words, or `None` when nothing blocks it: Screen Recording
 /// permission off, the session locked, or every display asleep or dark. Read-only; never prompts.
 pub fn capture_blocker()->Option<String> {
     if !screen_permission_granted(){return Some("Screen Recording permission is off for Heimdall".into())}
@@ -989,7 +1048,7 @@ pub fn capture_blocker()->Option<String> {
     })
 }
 // ---- night1203 islands (bug note 2026-12-02T01-59-42) ----
-/// Why nothing Heimdall draws can be seen right now, in the user's words, or `None` when a display is awake and lit and the
+/// Why nothing Heimdall draws can be seen right now, in Toby's words, or `None` when a display is awake and lit and the
 /// session unlocked. The same displays `look` refuses to capture (2 Dec 02:02: islands_list said "open on screen" while
 /// look answered "the display is asleep or dark"). Screen Recording permission plays no part. Read-only.
 pub fn displays_dark()->Option<String> {
@@ -1061,17 +1120,20 @@ pub(crate) fn frontmost_context() -> heimdall_archive::timeline::recording::Cont
         for i in 0..windows.count() {
             let dict = &*(windows.value_at_index(i) as *const AnyObject);
             let number: Option<Retained<AnyObject>> =
-                msg_send![dict, objectForKey: &*NSString::from_str("kCGWindowOwnerPID")];
+                msg_send![dict, objectForKey: ns_string!("kCGWindowOwnerPID")];
             let owner: i32 = number.map(|n| msg_send![&*n, intValue]).unwrap_or(-1);
+            if owner != pid {
+                continue;
+            }
             let layer: Option<Retained<AnyObject>> =
-                msg_send![dict,objectForKey:&*NSString::from_str("kCGWindowLayer")];
+                msg_send![dict,objectForKey:ns_string!("kCGWindowLayer")];
             let layer: i32 = layer.map(|n| msg_send![&*n, intValue]).unwrap_or(-1);
-            if owner == pid && layer == 0 {
+            if layer == 0 {
                 let name: Option<Retained<NSString>> =
-                    msg_send![dict,objectForKey:&*NSString::from_str("kCGWindowName")];
+                    msg_send![dict,objectForKey:ns_string!("kCGWindowName")];
                 context.window_title = name.map(|s| s.to_string()).unwrap_or_default();
                 let number: Option<Retained<AnyObject>> =
-                    msg_send![dict,objectForKey:&*NSString::from_str("kCGWindowNumber")];
+                    msg_send![dict,objectForKey:ns_string!("kCGWindowNumber")];
                 context.window_id = number.map(|n| msg_send![&*n, unsignedIntValue]);
                 break;
             }

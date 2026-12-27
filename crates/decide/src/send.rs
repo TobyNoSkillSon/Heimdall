@@ -62,40 +62,57 @@ pub enum Trigger {
     /// "Okay, give me a sec" woke Heimdall inside it). Never produced now.
     FollowUp,
     Typed,
-    /// The user spoke just after Heimdall's question card appeared and d1 gave send a lower score than its top choice but
+    /// Toby spoke just after Heimdall's question card appeared and d1 gave send a lower score than its top choice but
     /// above the card's bar (the host decides it, app/src/bridge/questions.rs; 19 Oct 18:45:00 "Yes, but let's keep it
     /// as a separate project" scored send 0.41, not_for_heimdall 0.51).
     OpenQuestion,
-    /// The user dropped something onto the notch while saying this, or just before he started (app/src/pipeline/drops.rs).
+    /// Toby dropped something onto the notch while saying this, or just before he started (app/src/pipeline/drops.rs).
     Dropped,
-    /// A call guest the user listens to addressed Heimdall by name (`addressed_by_name`). The host decides it from the
-    /// speaker's listen switch (app/src/pipeline/listen_to.rs), never d1: d1 learned only the user's wakes.
+    /// A call guest Toby listens to addressed Heimdall by name (`addressed_by_name`). The host decides it from the
+    /// speaker's listen switch (app/src/pipeline/listen_to.rs), never d1: d1 learned only Toby's wakes.
     Guest,
-    /// The user's first line on a live phone stream he started with a press (13 Nov: streaming is the phone's only way to
+    /// Toby's first line on a live phone stream he started with a press (13 Nov: streaming is the phone's only way to
     /// talk): addressed to Heimdall as a push-to-talk press is, whatever d1 would say (app/src/phone_mic.rs).
     PhonePress,
-    /// The user's line within his turn still open after a decider send (night1206 silentsend, bug note
+    /// Toby's line within his turn still open after a decider send (night1206 silentsend, bug note
     /// 2026-12-06T21-17-24; app/src/bridge/hold.rs `open_turn`): his further words steer the run that send started,
     /// whatever d1 says about them alone. The host decides it, never d1.
     OpenTurn,
 }
 pub fn explicit_trigger(
     text: &str,
-    owner: bool,
+    toby: bool,
     at_ns: u64,
     finished_ns: Option<u64>,
 ) -> Option<Trigger> {
-    explicit_trigger_for(&crate::names::current(), text, owner, at_ns, finished_ns)
+    explicit_trigger_for(&crate::names::current(), text, toby, at_ns, finished_ns)
 }
+/// 17 Dec ASR misses. Only a verified owner final can use these ambiguous
+/// standalone forms. Never extend the guest, partial or call address vocabulary.
+pub fn isolated_owner_wake(n: &Names, text: &str, verified_owner: bool) -> Option<Trigger> {
+    if !verified_owner || n.assistant != crate::names::DEFAULT_ASSISTANT {
+        return None;
+    }
+    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+        .map(str::to_lowercase).collect::<Vec<_>>();
+    matches!(words.join(" ").as_str(), "haimdol" | "hi my toll" | "time doll").then_some(Trigger::Name)
+}
+
+/// Keep the final-only, verified vocabulary out of partial and guest detection.
+pub fn final_trigger_for(n: &Names, text: &str, eligible: bool, verified_owner: bool, at_ns: u64, finished_ns: Option<u64>) -> Option<Trigger> {
+    explicit_trigger_for(n, text, eligible, at_ns, finished_ns)
+        .or_else(|| isolated_owner_wake(n, text, eligible && verified_owner))
+}
+
 /// `explicit_trigger` for these names: the assistant's configured name wakes it (`crate::names`).
 pub fn explicit_trigger_for(
     n: &Names,
     text: &str,
-    owner: bool,
+    toby: bool,
     at_ns: u64,
     finished_ns: Option<u64>,
 ) -> Option<Trigger> {
-    if !owner {
+    if !toby {
         return None;
     }
     let words: Vec<_> = text
@@ -339,8 +356,8 @@ fn imperative_verb(w: &str) -> bool {
 }
 /// d1's `not_for_heimdall` probability at or above which a line said during a call is part of the call: 0.5 is a
 /// majority of d1's probability mass. Night review D3, 20 Oct Discord call: the follow-up window woke the agent on
-/// "It's more." (0.59) and "Oh yeah … talking with Alex…" (0.70), "send it" on "Yo, send it, send me, send me." to
-/// Morgan (0.70), the name on "…remember Heimdall? Like the thing I was doing?" (0.76) — all NO_REPLY. Outside calls
+/// "It's more." (0.59) and "Oh yeah … talking with Kanan…" (0.70), "send it" on "Yo, send it, send me, send me." to
+/// Foster (0.70), the name on "…remember Heimdall? Like the thing I was doing?" (0.76) — all NO_REPLY. Outside calls
 /// the same overrides are often right ("that live dashboard page looks absolutely disgusting", follow-up at 0.68,
 /// answered), so the rule holds only during a call.
 pub const CALL_NOT_FOR: f32 = 0.5;
@@ -350,11 +367,11 @@ pub const CALL_ACTIVE_NS: u64 = 120_000_000_000;
 /// A call line ending this soon after a goodbye is the call's own goodbye ("See ya." after his "See ya, sir"), not the
 /// call going on.
 pub const FAREWELL_SLACK_NS: u64 = 5_000_000_000;
-/// A goodbye ends the call (29 Oct 22:27: the user said "See ya, sir", Skyline "See ya.", he left Discord; for the next two
+/// A goodbye ends the call (29 Oct 22:27: Toby said "See ya, sir", Skyline "See ya.", he left Discord; for the next two
 /// minutes his lines to Heimdall, sent by V5 at 0.93, 0.82 and 0.72, were held as call chatter). A farewell, English or
 /// Polish, ends the line, followed by at most one word ("See ya, sir", "Bye, man"): "na razie nie wiem" ("so far") and
 /// "I gotta go check the logs" are not goodbyes (review 29 Oct). An unambiguous goodbye ending any sentence of the line
-/// counts too (bug 2026-11-04T17-48-24: Robin's "Sorry, bro, take care. Good luck." and the user's "Okay man, I gotta go. I
+/// counts too (bug 2026-11-04T17-48-24: Angel's "Sorry, bro, take care. Good luck." and Toby's "Okay man, I gotta go. I
 /// will probably come back later. …" closed nothing, and Heimdall held his replies for two more minutes); "see you" and
 /// "na razie" only end the line ("Nice to see you. So, about the build", "Nie wiem na razie. Ale…").
 pub fn farewell(text: &str) -> bool {
@@ -371,7 +388,7 @@ pub fn farewell(text: &str) -> bool {
 fn call_words(text: &str) -> Vec<String> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’')).filter(|w| !w.is_empty()).map(|w| w.to_lowercase().replace('’', "'")).collect()
 }
-/// The user tells Heimdall he is out of the call, or that it may talk to him again (bug 2026-11-04T17-48-24, 17:46-17:47:
+/// Toby tells Heimdall he is out of the call, or that it may talk to him again (bug 2026-11-04T17-48-24, 17:46-17:47:
 /// "you can talk to me now", "you can talk to me right now. I am off the call."): his line ends the call like a
 /// goodbye. A phrase anywhere in the line, unless "not" (or a "n't") comes just before it ("I'm not off the call yet")
 /// or it is a condition ("tell me when I'm off the call", "wait till I'm off the call"). Talk with "me" only: "I can
@@ -387,7 +404,7 @@ pub fn off_call(text: &str) -> bool {
     PHRASES.iter().any(|p| (0..words.len().saturating_sub(p.len() - 1))
         .any(|i| words[i..i + p.len()].iter().zip(*p).all(|(a, b)| a == b) && !negated(i) && !conditional(i)))
 }
-/// The user says he is back ("I'm back", "I am back for sure now", "jestem z powrotem", "wróciłem"): with his address by
+/// Toby says he is back ("I'm back", "I am back for sure now", "jestem z powrotem", "wróciłem"): with his address by
 /// name it ends a call even right after his own call lines (review of the night pass, 13 Nov, non-blocker 2; bug note
 /// 2026-11-12T17-36-58: "Okay, Hanggal, I'm back." began 0.1 s after his last line to the call). Not negated ("I'm
 /// not back yet") nor a condition ("tell me when I'm back").
@@ -411,7 +428,7 @@ pub fn call_active_within(last_call_line: Option<u64>, farewell_at: Option<u64>,
     // The goodbye's own line is still the call's (review 29 Oct): it ends the call only after it.
     last_call_line.is_some_and(|t| now.saturating_sub(t) <= window_ns && !farewell_at.is_some_and(|f| now > f && f.saturating_add(FAREWELL_SLACK_NS) >= t))
 }
-/// The user addresses Heimdall by name: the name opens its sentence, after at most interjections ("Yo, Heimdall, …",
+/// Toby addresses Heimdall by name: the name opens its sentence, after at most interjections ("Yo, Heimdall, …",
 /// "Oh, Heimdall animation is bugged", "Yeah, Heimdal, we are not doing this"), or is set off by a comma ("…, Heimdall?").
 /// Talking about Heimdall is not: "…like like remember Heimdall? Like the thing I was doing?" (20 Oct 18:39:10).
 pub fn addressed_by_name(text: &str) -> bool {
@@ -442,7 +459,7 @@ pub fn addressed_by_name_for(n: &Names, text: &str) -> bool {
     false
 }
 /// The name at `i` is the subject of a statement about Heimdall, not an address: no punctuation after it and a
-/// third-person verb next ("Yeah, Heimdall is searching already.", the user to Robin in a call, bug 2026-11-05T02-32-17,
+/// third-person verb next ("Yeah, Heimdall is searching already.", Toby to Angel in a call, bug 2026-11-05T02-32-17,
 /// 00:13:07: it woke the agent at once though d1 said not_for_heimdall 0.99). An inverted question stays an address
 /// ("Heimdall is it done?", "Heimdall did you see that"): a subject pronoun right after the verb. Modals ("Heimdall can
 /// you…") are never read as a statement.
@@ -456,10 +473,10 @@ fn name_is_subject(tokens: &[&str], norm: &[String], i: usize) -> bool {
     norm.get(i + 1).is_some_and(|v| VERBS.contains(&v.as_str()))
         && !norm.get(i + 2).is_some_and(|s| SUBJECTS.contains(&s.as_str()))
 }
-/// Not used by the app since night 1115 (no reduced reactivity on a call): his name, "send it" and
+/// Not used by the app since night 1115 (Toby 14 Nov 19:03: no reduced reactivity on a call): his name, "send it" and
 /// his other lines are received the same in a call. Kept for older records' meaning and tests.
 /// During a call, whether `trigger` must wait for d1's verdict instead of waking at once: the follow-up window, "send
-/// it", and the name when it is not an address. The user's own address by name wakes at once, as do typed lines.
+/// it", and the name when it is not an address. Toby's own address by name wakes at once, as do typed lines.
 pub fn call_trigger_waits(trigger: Trigger, text: &str) -> bool {
     match trigger {
         Trigger::FollowUp | Trigger::SendIt => true,
@@ -536,7 +553,7 @@ fn opens_with_name_spelling(sentence: &str) -> bool {
         .collect();
     // "yo", "ok" and "okay" lead a spelling too (night pass 10 Nov, failed wakes: on 9 Nov 14:16 and 14:23, in a call,
     // "Yo, Hypdal, can you…" and "Okay, Hamdol, do it." got no name trigger, so d1's send, 0.96 and 0.88, was held
-    // as call chatter and the user pressed the wake key). Not "hi": "Hi Mdal" is a two-word spelling.
+    // as call chatter and Toby pressed the wake key). Not "hi": "Hi Mdal" is a two-word spelling.
     let skip = words
         .iter()
         .take(2)
@@ -567,7 +584,7 @@ fn opens_with_wake(n: &Names, sentence: &str) -> bool {
         .take(8)
         .map(str::to_owned)
         .collect();
-    // Morgan item 5 (3 Dec): his "Uh, hei Kuza" never woke Kuzia; a filler and the greeting as other languages spell
+    // Foster item 5 (3 Dec): his "Uh, hei Kuza" never woke Kuzia; a filler and the greeting as other languages spell
     // it ("hei", "hej", "hallo") lead the name too, three words at most.
     let skip = words
         .iter()
@@ -744,8 +761,16 @@ impl Conversation {
     /// Discard only history that this exact fitted snapshot dropped. Pending
     /// delivery text and turns arriving during inference retain their ownership.
     pub fn trim_history(&mut self, snapshot: &Snapshot, dropped: usize) {
-        let ids: std::collections::BTreeSet<_> =
-            snapshot.turns.iter().take(dropped).map(|t| t.seq).collect();
+        // The fitted request never counts unsent speech as history, so a pending turn
+        // inside the dropped prefix keeps its place in the conversation.
+        let pending: std::collections::BTreeSet<_> = snapshot.pending.iter().map(|t| t.seq).collect();
+        let ids: std::collections::BTreeSet<_> = snapshot
+            .turns
+            .iter()
+            .take(dropped)
+            .map(|t| t.seq)
+            .filter(|seq| !pending.contains(seq))
+            .collect();
         self.turns.retain(|t| !ids.contains(&t.seq));
     }
     pub fn has_pending_through(&self, through: u64) -> bool {
@@ -814,7 +839,7 @@ impl Snapshot {
         crate::send_v3::fit_v5(self, tokens)
     }
     /// Decider v5's request (its training rows' layout): the names header always, the speakers labelled with the
-    /// names, and the question exactly as given. v5 learned its questions with Heimdall and the user in their words
+    /// names, and the question exactly as given. v5 learned its questions with Heimdall and Toby in their words
     /// whatever the header says, so they are never renamed. Counts the complete serialized state and reserves the
     /// fixed question plus the native template envelope (the native receipt supplies the executed count).
     pub fn fit_v5(&self, n: &Names, question: &Value, tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
@@ -837,7 +862,68 @@ impl Snapshot {
         };
         let original = history.len();
         let mut state = render(&history, &pending);
-        if tokens(&state)? > budget {
+        // V11 retains the last assistant reply and the pending block. Remove
+        // whole old turns only. Non-prefix removals must never prune the archive
+        // or the rolling conversation through trim_history.
+        let v11_non_prefix = cfg!(feature = "t3native") && window.tokens == MAX_WINDOW && !window.question_overhead;
+        let mut trimmed_assistant: Option<TextTurn> = None;
+        if v11_non_prefix {
+            let last = history.iter().rposition(|t| n.label(&t.speaker) == n.assistant);
+            let first = history.len().saturating_sub(16);
+            history = history.into_iter().enumerate()
+                .filter(|(i, _)| Some(*i) == last || *i >= first + usize::from(last.is_some_and(|j| j < first)))
+                .map(|(_, t)| t).collect();
+            loop {
+                state = render(&history, &pending);
+                let count = tokens(&state)?;
+                if count <= budget {
+                    return Ok(Fitted { request: json!({"state":state,"questions":{"dispatch":question}}),
+                        context_tokens: count, dropped_turns: 0, pending_truncated: false });
+                }
+                let protected = history.iter().rposition(|t| n.label(&t.speaker) == n.assistant);
+                let index = usize::from(protected == Some(0));
+                if index >= history.len() {
+                    // Only the protected last assistant reply (or empty history) remains and still exceeds budget.
+                    // Keep pending intact and trim the oversized assistant reply to a UTF-8 suffix that fits; if
+                    // pending alone exceeds budget, drop history and fall through to pending suffix truncation.
+                    if let Some(reply) = history.first().copied() {
+                        if tokens(&render(&[], &pending))? <= budget {
+                            let boundaries: Vec<_> = reply
+                                .text
+                                .char_indices()
+                                .map(|(i, _)| i)
+                                .chain(std::iter::once(reply.text.len()))
+                                .collect();
+                            let (mut lo, mut hi) = (0, boundaries.len() - 1);
+                            while lo < hi {
+                                let mid = (lo + hi) / 2;
+                                let mut cand = reply.clone();
+                                cand.text = reply.text[boundaries[mid]..].into();
+                                if tokens(&render(&[&cand], &pending))? > budget {
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            let mut cand = reply.clone();
+                            cand.text = reply.text[boundaries[lo]..].into();
+                            if !cand.text.is_empty() && tokens(&render(&[&cand], &pending))? <= budget {
+                                trimmed_assistant = Some(cand);
+                            }
+                        }
+                        history.clear();
+                    }
+                    break;
+                }
+                history.remove(index);
+            }
+            if let Some(ref cand) = trimmed_assistant {
+                history.push(cand);
+            }
+            state = render(&history, &pending);
+        }
+        let mut count = tokens(&state)?;
+        if count > budget {
             let (mut lo, mut hi) = (0, history.len());
             while lo < hi {
                 let mid = (lo + hi) / 2;
@@ -849,9 +935,10 @@ impl Snapshot {
             }
             history.drain(..lo);
             state = render(&history, &pending);
+            count = tokens(&state)?;
         }
         let mut truncated = false;
-        if tokens(&state)? > budget {
+        if count > budget {
             truncated = true;
             // Binary search a UTF-8 suffix, then verify with the real tokenizer.
             let boundaries: Vec<_> = pending
@@ -870,13 +957,13 @@ impl Snapshot {
             }
             pending = pending[boundaries[lo]..].into();
             state = render(&history, &pending);
+            count = tokens(&state)?;
         }
-        let count = tokens(&state)?;
         ensure!(count <= budget, "send state exceeds window");
         Ok(Fitted {
             request: json!({"state":state,"questions":{"dispatch":question}}),
             context_tokens: count,
-            dropped_turns: original - history.len(),
+            dropped_turns: if v11_non_prefix { 0 } else { original - history.len() },
             pending_truncated: truncated,
         })
     }
@@ -894,6 +981,71 @@ pub struct Prediction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_assistant_reply_and_pending_never_hard_fail_v11_window() {
+        let n = Names::default();
+        let q = json!({"question": "dispatch"});
+        let window = Window { tokens: MAX_WINDOW, question_overhead: false, reserve: 0 };
+        let tokens = |s: &str| Ok(s.split_whitespace().count());
+        let big_reply = (0..MAX_WINDOW + 500).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let mut conv = Conversation::default();
+        conv.append("User", "earlier turn", false);
+        conv.append("Heimdall", &big_reply, false);
+        conv.append("User", "Hey Heimdall, check that.", true);
+        let snap = conv.snapshot();
+        let fitted = snap.fit_in(&n, &q, window, tokens).expect("must trim oversized reply instead of erroring");
+        let state = fitted.request["state"].as_str().unwrap();
+        assert!(state.contains("Hey Heimdall, check that."), "pending turn stays intact");
+        assert!(!fitted.pending_truncated, "pending turn was not truncated");
+        assert!(fitted.context_tokens <= window.budget(&q, &mut |s| Ok(s.split_whitespace().count())).unwrap());
+
+        // When pending alone exceeds window, falls through cleanly to suffix truncation.
+        let big_pending = (0..MAX_WINDOW + 500).map(|i| format!("p{i}")).collect::<Vec<_>>().join(" ");
+        let mut conv2 = Conversation::default();
+        conv2.append("Heimdall", &big_reply, false);
+        conv2.append("User", &big_pending, true);
+        let snap2 = conv2.snapshot();
+        let fitted2 = snap2.fit_in(&n, &q, window, tokens).expect("must truncate oversized pending cleanly");
+        assert!(fitted2.pending_truncated);
+        assert!(fitted2.context_tokens <= window.budget(&q, &mut |s| Ok(s.split_whitespace().count())).unwrap());
+    }
+
+    #[test]
+    fn isolated_dec17_wakes_require_owner_and_default_name() {
+        let n = Names::default();
+        for text in ["Haimdol.", "Hi my toll!", "Time doll?"] {
+            assert_eq!(isolated_owner_wake(&n, text, true), Some(Trigger::Name), "{text}");
+            assert_eq!(isolated_owner_wake(&n, text, false), None);
+            assert_eq!(isolated_owner_wake(&Names::new("Nova", "Ada"), text, true), None);
+        }
+        for text in ["Handel", "Haimdal."] {
+            assert_eq!(explicit_trigger_for(&n, text, true, 0, None), Some(Trigger::Name));
+            assert_eq!(explicit_trigger_for(&n, text, false, 0, None), None);
+        }
+        for text in ["Time doll is a song.", "I said hi my toll was paid.", "I love Handel."] {
+            assert_eq!(isolated_owner_wake(&n, text, true), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn fit_in_normal_turn_avoids_redundant_tokenization_calls() {
+        let mut c = Conversation::default();
+        c.append("User", "Check the weather.", false);
+        c.append("Heimdall", "It is sunny.", false);
+        c.append("User", "Great, open my calendar.", true);
+        let q = crate::send_v3::question_v5();
+        let mut calls = 0usize;
+        let fitted = c
+            .snapshot()
+            .fit_in(&Names::default(), q, Window::D1, |s| {
+                calls += 1;
+                Ok(s.split_whitespace().count())
+            })
+            .unwrap();
+        // 1 call for question budget + 1 call for state (previously 4 calls).
+        assert_eq!(calls, 2, "expected 2 token calls on a normal turn, got {calls}");
+        assert!(fitted.context_tokens > 0 && fitted.dropped_turns == 0 && !fitted.pending_truncated);
+    }
     #[test]
     fn transcript_revision_keeps_sent_and_pending_ownership() {
         let mut c=Conversation::default();
@@ -922,6 +1074,18 @@ mod tests {
         after.trim_history(&snapshot,2);
         assert_eq!(after.snapshot().turns[0].text,"after reboot");
         assert_eq!(after.pending_text(),"User: after reboot");
+    }
+    #[test]
+    fn trimming_history_never_removes_unsent_speech() {
+        let mut c = Conversation::default();
+        c.append_at("User", "unsent request", true, 100);
+        c.append_at("Heimdall", "later answer", false, 200);
+        let snapshot = c.snapshot();
+        assert_eq!(snapshot.turns[0].text, "unsent request");
+        c.trim_history(&snapshot, 2);
+        let after = c.snapshot();
+        assert_eq!(after.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["unsent request"]);
+        assert_eq!(c.pending_text(), "User: unsent request");
     }
     #[test]
     fn delayed_playback_receipts_keep_capture_order() {
@@ -977,6 +1141,26 @@ mod tests {
             }
         }
         assert_eq!(context.pending_text(), "User: A new thought");
+    }
+    #[cfg(feature = "t3native")]
+    #[test]
+    fn v11_fits_without_truncating_the_last_reply_or_pending_speech() {
+        let mut c = Conversation::default();
+        c.append("Heimdall", "kept", false);
+        for _ in 0..24 { c.append("Guest", &"word ".repeat(250), false); }
+        c.append("User", "continue", true);
+        let win = Window { tokens: MAX_WINDOW, ..Window::ENCODER };
+        let q = crate::send_v3::question_v5();
+        let fit = c.snapshot().fit_in(&Names::default(), q, win, |s| Ok(s.len())).unwrap();
+        let state = fit.request["state"].as_str().unwrap();
+        assert!(state.contains("Heimdall: kept") && state.ends_with("User: continue"));
+        assert!(state.len() <= MAX_WINDOW && !fit.pending_truncated);
+        assert_eq!(fit.dropped_turns, 0);
+        c.append("User", &"x".repeat(MAX_WINDOW), true);
+        let overflow = c.snapshot().fit_in(&Names::default(), q, win, |s| Ok(s.len())).expect("overflow falls through to suffix truncation instead of hard-failing");
+        assert!(overflow.pending_truncated);
+        assert!(overflow.context_tokens <= MAX_WINDOW);
+        assert_eq!(overflow.dropped_turns, 0);
     }
     /// Decider V9 mmBERT reads the state alone in 3,584 tokens (its training rows' ceiling), so it keeps more of the
     /// conversation than the d1-2B deciders' 2,000 with the question; the layout and the cuts are the same.
@@ -1045,7 +1229,7 @@ mod tests {
         assert!(fit.context_tokens < WINDOW);
     }
     #[test]
-    fn explicit_triggers_are_owner_only_and_follow_up_expires() {
+    fn explicit_triggers_are_toby_only_and_follow_up_expires() {
         for text in ["Heimdall, hi", "Hello Heimdal!", "Heimdell?", "HEMDALL?"] {
             assert_eq!(explicit_trigger(text, true, 0, None), Some(Trigger::Name));
             assert_eq!(explicit_trigger(text, false, 0, None), None);
@@ -1156,7 +1340,7 @@ mod tests {
             None
         );
     }
-    /// Night pass 10 Nov, failed wakes: the user's addresses in a call on 9 Nov (14:16, 14:23) are name triggers that wake
+    /// Night pass 10 Nov, failed wakes: Toby's addresses in a call on 9 Nov (14:16, 14:23) are name triggers that wake
     /// at once in a call, not d1 lines the call gate holds.
     #[test]
     fn an_observed_spelling_after_a_lead_word_is_a_name_trigger() {
@@ -1188,7 +1372,7 @@ mod tests {
         }
         // His sign-off to the call is not a goodbye phrase ("gonna go <verb>" is not, like "I gotta go check the logs"):
         // the address by name ends the call instead (app pipeline, `call_goodbye`).
-        assert!(!farewell("Anyways, Robin, I think I'm gonna go try to figure out something."));
+        assert!(!farewell("Anyways, Angel, I think I'm gonna go try to figure out something."));
         assert!(!farewell("So yeah guys."));
     }
     #[test]
@@ -1229,7 +1413,7 @@ mod tests {
     }
 }
 
-/// Night review 20→21 Oct (listen part): "send it" in sentences (D4) and triggers during calls (D3), on the user's own
+/// Night review 20→21 Oct (listen part): "send it" in sentences (D4) and triggers during calls (D3), on Toby's own
 /// lines from the archive (12–20 Oct) plus a few short variants.
 #[cfg(test)]
 mod night2_listen_tests {
@@ -1237,7 +1421,7 @@ mod night2_listen_tests {
     #[test]
     fn send_it_is_a_command_only_as_its_own_short_clause() {
         for text in ["Okay, send it now.", "Send it.", "send it", "Yeah send it please", "Just send it already!", "Okay. Send it, then.", "Go ahead and send it now.", "send it with the current branch",
-            // 20 Oct 18:14:14, to Morgan on the call: a command in form (the call rule, not the words, keeps it out).
+            // 20 Oct 18:14:14, to Foster on the call: a command in form (the call rule, not the words, keeps it out).
             "Yo, send it, send me, send me."] {
             assert_eq!(explicit_trigger(text, true, 0, None), Some(Trigger::SendIt), "{text}");
         }
@@ -1275,14 +1459,14 @@ mod night2_listen_tests {
         }
         for text in [
             "Oh my god. Oh my god dude. I so I'm running like like remember Heimdall? Like the the thing I was doing? So it passively like I am sending all of the",
-            "I told Morgan about Heimdall yesterday",
+            "I told Foster about Heimdall yesterday",
             "the Heimdall project is huge",
         ] {
             assert!(!addressed_by_name(text), "{text}");
             assert!(call_trigger_waits(Trigger::Name, text), "{text}");
         }
     }
-    /// Bug 2026-11-05T02-32-17. In the call with Robin (00:13:07) the user's "Yeah, Heimdall is searching already." woke the
+    /// Bug 2026-11-05T02-32-17. In the call with Angel (00:13:07) Toby's "Yeah, Heimdall is searching already." woke the
     /// agent at once as an address, though d1 said not_for_heimdall 0.99; it is a statement about Heimdall, so in a call
     /// it now waits for d1. At 02:31:58 "…call you Heimdall like so often" was already a mention (d1 decided it).
     #[test]
@@ -1316,10 +1500,10 @@ mod night2_listen_tests {
         // (text, trigger, d1 not_for_heimdall, wakes) — the 20 Oct Discord call, 18:14–19:04.
         let cases: &[(&str, Trigger, f32, bool)] = &[
             ("It's more.", Trigger::FollowUp, 0.59, false),
-            ("Oh yeah. Oh yeah, like like we when even talking with Alex, there is like 2,000 jobs for for interns", Trigger::FollowUp, 0.70, false),
+            ("Oh yeah. Oh yeah, like like we when even talking with Kanan, there is like 2,000 jobs for for interns", Trigger::FollowUp, 0.70, false),
             ("Yo, send it, send me, send me.", Trigger::SendIt, 0.70, false),
             ("Oh my god dude. I so I'm running like like remember Heimdall? Like the the thing I was doing?", Trigger::Name, 0.76, false),
-            // Kept: below the bar, or the user addressing Heimdall.
+            // Kept: below the bar, or Toby addressing Heimdall.
             ("I feel like Tony Stark right now.", Trigger::FollowUp, 0.42, true),
             ("Do it. Okay.", Trigger::FollowUp, 0.28, true),
             ("So yeah, I wouldn't even look at this. Yeah, Heimdal, we are not doing this.", Trigger::Name, 0.77, true),
@@ -1347,7 +1531,7 @@ mod review_1021_listen_tests {
         for text in [
             "can you send it", "Can you send it?", "let's send it", "Let's send it now.", "you can send it now",
             "You can send it now.", "Heimdall, can you send it please", "Okay so can you just send it?",
-            "I want you to send it", "Yo, could you send it to Morgan?", "Okay, write the reply and send it.",
+            "I want you to send it", "Yo, could you send it to Foster?", "Okay, write the reply and send it.",
             "fix the typo and then send it", "Can you check it and send it?", "Go ahead and send it now.",
         ] {
             // The name, when present, wins as the trigger; "send it" must still count.
@@ -1375,8 +1559,8 @@ mod review_1021_listen_tests {
 
 // ---- Night pass 1022: who d1's own verdict may wake (bug notes 21 Oct 15:40:05 and 00:07:17) ----
 
-/// d1's send and not_for_heimdall this close, outside a call, on the user's own microphone with no question card up, is
-/// a send. Night pass 1022, from the archive of 20–22 Oct: of 741 the user-mic decisions, all 12 within 0.01 were
+/// d1's send and not_for_heimdall this close, outside a call, on Toby's own microphone with no question card up, is
+/// a send. Night pass 1022, from the archive of 20–22 Oct: of 741 Toby-mic decisions, all 12 within 0.01 were
 /// addressed to Heimdall (the 00:04:51 request scored 0.47499 against 0.47497, the "Hi'm dal, hello?" wakes 0.003
 /// apart); the only near-tie asides (within 0.02) were said during Discord calls, where `d1_gate` holds first.
 pub const NEAR_TIE: f32 = 0.01;
@@ -1387,23 +1571,23 @@ pub enum D1Gate {
     /// d1's verdict stands.
     Open,
     /// A line from a call or app audio, not the user's microphone: it stays context, and never wakes the agent by itself.
-    /// Written `not_owner` before 14 Nov: still read.
-    #[serde(alias = "not_owner")]
+    /// Written `not_toby` before 14 Nov: still read.
+    #[serde(alias = "not_toby")]
     NotUser,
-    /// A line held as call context whatever d1 said. Since night 1115 ("Whenever I'm saying
+    /// A line held as call context whatever d1 said. Since night 1115 (Toby 14 Nov 19:03: "Whenever I'm saying
     /// something, it should receive in the same way. You shouldn't be less reactive because we are on the call.") never
-    /// The user's own: only a listened call guest's (the app decides it; d1 learned only his wakes), and older records.
+    /// Toby's own: only a listened call guest's (the app decides it; d1 learned only his wakes), and older records.
     InCall,
     /// Not d1's argmax, but a near-tie of send with not_for_heimdall (`NEAR_TIE`) outside a call: a send.
     NearTie,
 }
-/// Night pass 1022 (bug note 21 Oct 15:40: seven wakes in a row during a Discord call on Atta's, Alex's and the user's
-/// lines to them, all NO_REPLY, each re-reading ~80–100k cached tokens). Whether d1's own send may wake: `the user` is
+/// Night pass 1022 (bug note 21 Oct 15:40: seven wakes in a row during a Discord call on Atta's, Kanan's and Toby's
+/// lines to them, all NO_REPLY, each re-reading ~80–100k cached tokens). Whether d1's own send may wake: `toby` is
 /// his microphone, `no_card` no card is up at all; `answering` (his answer to Heimdall's card) is decided by
-/// bridge/questions.rs. Other voices never wake by d1. Night 1115: his own lines are judged the
+/// bridge/questions.rs. Other voices never wake by d1. Night 1115 (Toby 14 Nov 19:03): his own lines are judged the
 /// same in a call as outside one; the call no longer holds them (`D1Gate::InCall` is not produced).
-pub fn d1_gate(owner: bool, answering: bool, no_card: bool, probabilities: &BTreeMap<String, f32>, argmax_send: bool) -> D1Gate {
-    if !owner {
+pub fn d1_gate(toby: bool, answering: bool, no_card: bool, probabilities: &BTreeMap<String, f32>, argmax_send: bool) -> D1Gate {
+    if !toby {
         return D1Gate::NotUser;
     }
     let _ = answering;
@@ -1439,10 +1623,10 @@ mod farewell_tests {
         assert!(!call_active(Some(see_ya), None, see_ya + 121 * s), "the two minutes still end it");
         assert!(call_active(Some(see_ya - 3 * s), Some(see_ya), see_ya), "the goodbye's own line is still in the call");
     }
-    /// Bug 2026-11-04T17-48-24: the goodbyes of 17:46 sat mid-line, and the user then told Heimdall he was off the call.
+    /// Bug 2026-11-04T17-48-24: the goodbyes of 17:46 sat mid-line, and Toby then told Heimdall he was off the call.
     #[test]
     fn a_goodbye_mid_line_and_his_off_the_call_end_the_call() {
-        assert!(farewell("Sorry, bro, take care. Good luck."), "Robin, 17:46");
+        assert!(farewell("Sorry, bro, take care. Good luck."), "Angel, 17:46");
         assert!(farewell("God damn. Okay man, I gotta go. I will probably come back later. I need to finish this shit because I have six hours to send the fucking CV."), "User, 17:46");
         for t in ["I'll take care of it.", "Take care of the build first, then we talk.", "Bye is a word I said earlier. And then?",
             "Nice to see you. So, about the build.", "Nie wiem na razie. Ale zobaczymy.", "Okay, see ya. Wait, one more thing about the deploy."] {
@@ -1479,7 +1663,37 @@ mod night_1022_gate_tests {
     fn probs(send: f32, wait: f32, not_for: f32) -> BTreeMap<String, f32> {
         [("send".to_string(), send), ("wait".to_string(), wait), ("not_for_heimdall".to_string(), not_for)].into()
     }
-    /// Bug note 21 Oct 15:40: Discord speakers' lines never wake by d1, whatever it says. Night 1115 (the user 14 Nov
+    // Frozen Dec 17 probabilities and model choices in capture order, then label 378.
+    // Replace private sentences with neutral text. The label is an owner-eligible
+    // counterfactual, with no paired mic score. Each row is independent.
+    #[test]
+    fn dec17_frozen_followups_keep_speaker_and_model_gates() {
+        let n = Names::default();
+        for (text, owner, send, wait, against, chosen, expected) in [
+            ("This is a reply", true, 0.1825782060623169, 0.024775249883532524, 0.7926465272903442, false, false),
+            ("hi my toll", true, 0.12767457962036133, 0.022766411304473877, 0.8495590090751648, false, true),
+            ("handel", false, 0.04171034321188927, 0.00901739951223135, 0.9492722749710083, false, false),
+            ("haimdol", true, 0.06304343789815903, 0.009757201187312603, 0.9271993637084961, false, true),
+            ("This is a reply", true, 0.07811154425144196, 0.009857051074504852, 0.9120314121246338, false, false),
+            ("Hi Heimdall", true, 0.9286001324653625, 0.02176392637193203, 0.04963591694831848, true, true),
+            ("This is a reply", true, 0.010476261377334595, 0.0025726365856826305, 0.9869511127471924, false, false),
+            ("This is a reply", true, 0.09421878308057785, 0.015023128129541874, 0.8907580971717834, false, false),
+            ("This is a reply", true, 0.12374154478311539, 0.009961954317986965, 0.8662964701652527, false, false),
+            ("This is a reply", true, 0.04419998452067375, 0.008306135423481464, 0.9474939107894897, false, false),
+            ("This is a reply", true, 0.016878893598914146, 0.0035687515046447515, 0.9795523285865784, false, false),
+            ("haimdal", true, 0.06530660390853882, 0.005944740027189255, 0.9287486672401428, false, true),
+            ("This is a reply", true, 0.01627589389681816, 0.00530161103233695, 0.9784225225448608, false, false),
+        ] {
+            let p = probs(send, wait, against);
+            let name = final_trigger_for(&n, text, owner, owner, 2, Some(1));
+            let gate = d1_gate(owner, false, true, &p, chosen);
+            let wake = name.is_some() || gate == D1Gate::NearTie || (gate == D1Gate::Open && chosen);
+            assert_eq!(wake, expected, "{text} {send}");
+            assert_eq!(final_trigger_for(&n, text, false, true, 2, Some(1)), None);
+            assert_eq!(d1_gate(false, false, true, &p, chosen), D1Gate::NotUser);
+        }
+    }
+    /// Bug note 21 Oct 15:40: Discord speakers' lines never wake by d1, whatever it says. Night 1115 (Toby 14 Nov
     /// 19:03): his own lines in a call get d1's verdict as outside one ("Gangdal, hello.", send 0.97, was held).
     #[test]
     fn other_voices_never_wake_by_d1_and_his_lines_are_judged_the_same_in_a_call() {

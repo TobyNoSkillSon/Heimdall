@@ -10,19 +10,18 @@ name = "heimdall"
 path = "src/main.rs"
 
 [features]
-# Plain `cargo build` and `cargo test` give the public relay-only edition, the one this source release ships. Friends,
+# The source release defaults to the public relay-only edition. Friends,
 # the phone and the camera/gaze sense are not part of this source release (see [lints.rust] below).
 default = ["public", "relay-only"]
-# The public edition (`scripts/bundle.sh --edition public`, the release default; docs/editions.md): Phonon S is the only
-# built-in voice and nothing of the user's ships. It is on by default, with `relay-only`.
-public = ["agent/public", "listen/public", "t3/public", "ui/public", "screen/public", "speak/public"]
+# The public edition (`scripts/bundle.sh --edition public`, the release default; docs/editions.md): ships with relay-only.
+public = ["heimdall-engines/public", "agent/public", "listen/public", "t3/public", "ui/public", "screen/public", "speak/public"]
 # ---- t3native ----
 # The third edition, Heimdall T3 (`scripts/bundle.sh --edition t3`, docs/editions.md): the personal edition's voice and
 # data rules with no built-in agent loop, no local engine and no provider settings; the agent is always the T3 relay
 # thread. Its own bundle ID, data folder, Keychain names, T3 pairing and MCP server name (`heimdall_t3`). Never together
 # with `public` (crates/app/src/edition.rs refuses it). It also turns on the journal's hooks and capture
 # (crates/journal, src/journal_t3n.rs): everything heard, decided, sent, spoken and shown, one JSONL file a day.
-t3native = ["relay-only", "t3-identity", "t3-coexist", "agent/t3native", "t3/t3native", "ui/t3native", "keychain/t3native", "heimdall-emergency/t3native", "heimdall-home/t3native", "heimdall-journal/t3native", "heimdall-computer/hand-bar"]
+t3native = ["decide/t3native", "relay-only", "t3-identity", "t3-coexist", "agent/t3native", "t3/t3native", "ui/t3native", "keychain/t3native", "heimdall-emergency/t3native", "heimdall-home/t3native", "heimdall-journal/t3native", "heimdall-computer/hand-bar"]
 # The three parts of t3native (docs/editions.md, "The parts of t3native"). Heimdall T3 is personal + all three (and
 # its hand motions). The public edition takes only (a): `--features app/public,app/relay-only`
 # (`scripts/bundle.sh --edition public`), keeping Heimdall Alpha's own name, ID, folder, Keychain and MCP names.
@@ -46,6 +45,7 @@ heimdall-journal = { path = "../journal" }
 # In-app updates, public edition only (updates.rs, docs/updates.md).
 heimdall-update = { path = "../update" }
 heimdall-archive = { path = "../archive" }
+heimdall-engines = { path = "../engines" }
 anyhow = "1"
 base64 = "0.22"
 agent = { path = "../agent" }
@@ -105,12 +105,6 @@ libloading = "0.8"
 [[bin]]
 name = "speech-split-replay"
 path = "src/speech-split-replay.rs"
-test = false
-
-[[bin]]
-# Lab only, never bundled: the Goals shadow replayed on a recorded day (src/bin/goals-lab.rs, docs/goals.md).
-name = "goals-lab"
-path = "src/bin/goals-lab.rs"
 test = false
 
 [lints.rust]

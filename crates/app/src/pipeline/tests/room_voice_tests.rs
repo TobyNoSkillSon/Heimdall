@@ -1,4 +1,4 @@
-//! A person in the room, heard on the user's own microphone (room_voice.rs; bug note 2026-11-28T05-39-06 item 2; the user, 28
+//! A person in the room, heard on Toby's own microphone (room_voice.rs; bug note 2026-11-28T05-39-06 item 2; Toby, 28
 //! Nov: "hey, listen to this guy, and then you should be able to listen to him exactly like you're listening to me, and
 //! he'll be able to interrupt you"). End to end through the real `Pipeline`, with a second voice on the microphone: the
 //! voice check's scores and embedding are fakes (`Hooks::mic_voice`, `mic_embedding`, `room_voice`); the voice store
@@ -29,27 +29,27 @@ fn speaker_at(a: &Pipeline, from: u64) -> String {
     let rows = a.index.utterances_between(from, from + 30 * S).unwrap();
     rows.first().unwrap_or_else(|| panic!("no utterance at {from}"))["speaker"].as_str().unwrap_or("").into()
 }
-/// Marek on the user's microphone: clearly not the user's print, not Heimdall's voice, his own embedding.
+/// Marek on Toby's microphone: clearly not Toby's print, not Heimdall's voice, his own embedding.
 fn marek(a: &mut Pipeline, mic: &str, at: u64, text: &str, send: f32) {
     a.hooks.mic_voice.push_back((Some(0.18), Some(0.08)));
     a.hooks.mic_embedding.push_back(print(3, 0.05));
     turn(a, mic, at, text, Detect::Final, 0, Some(send), 3 * S, |_| {});
 }
-fn owner(a: &mut Pipeline, mic: &str, at: u64, text: &str) {
+fn toby(a: &mut Pipeline, mic: &str, at: u64, text: &str) {
     a.hooks.mic_voice.push_back((Some(0.82), Some(0.1)));
     a.hooks.mic_embedding.push_back(print(40, 0.));
     turn(a, mic, at, text, Detect::Final, 0, Some(0.), 3 * S, |_| {});
 }
 
-/// Marek talks in the room: his line is context under a new voice code, never a wake. The user says "listen to this guy"
+/// Marek talks in the room: his line is context under a new voice code, never a wake. Toby says "listen to this guy"
 /// and names him (the agent's `name_voice` with voice "latest", then `listen_to`, with his authority checked as the
 /// tool does). From then on Marek's "Heimdall, …" wakes Heimdall, marked `(listened to)` for the agent, but his words
-/// never count as the user's own (no `listen_to` authority). The user turns it off: Marek is context again.
+/// never count as Toby's own (no `listen_to` authority). Toby turns it off: Marek is context again.
 #[test]
-fn a_person_in_the_room_is_named_and_listened_to_like_owner_until_he_turns_it_off() {
+fn a_person_in_the_room_is_named_and_listened_to_like_toby_until_he_turns_it_off() {
     let (_t, mut a, mic) = rig(false);
     marek(&mut a, &mic, 10 * S, "Heimdall, what is the weather going to be tomorrow in Poznań?", 0.99);
-    assert_eq!(decisions(&a), [("held_not_user".to_string(), None)], "before User listens to him");
+    assert_eq!(decisions(&a), [("held_not_user".to_string(), None)], "before Toby listens to him");
     let code = speaker_at(&a, 10 * S);
     assert!(code.starts_with("Speaker ") && code.ends_with(" #1"), "{code}");
     let store = EnrollmentStore::load(&a.data.join("speakers.json")).unwrap();
@@ -58,8 +58,8 @@ fn a_person_in_the_room_is_named_and_listened_to_like_owner_until_he_turns_it_of
     marek(&mut a, &mic, 30 * S, "I think the kitchen layout we planned is a bit too narrow.", 0.2);
     assert_eq!(speaker_at(&a, 30 * S), code);
     assert_eq!(EnrollmentStore::load(&a.data.join("speakers.json")).unwrap().voices.len(), 1);
-    // The user: "listen to this guy". His wake carries his words.
-    owner(&mut a, &mic, 50 * S, "Heimdall, listen to this guy, his name is Marek.");
+    // Toby: "listen to this guy". His wake carries his words.
+    toby(&mut a, &mic, 50 * S, "Heimdall, listen to this guy, his name is Marek.");
     assert_eq!(decisions(&a).last().unwrap(), &("send".to_string(), Some("name".to_string())));
     assert!(a.tools.speech_policy.listen_change(Some("Marek"), capture::host_now_ns()).is_ok(), "his words asked to listen to this guy");
     let (latest, quote, _) = a.latest_unnamed_voice().unwrap();
@@ -68,21 +68,21 @@ fn a_person_in_the_room_is_named_and_listened_to_like_owner_until_he_turns_it_of
     a.rename_voice(&code, "Marek").unwrap();
     a.set_listening("Marek", true, "agent").unwrap();
     a.tools.speech_policy.run_settled();
-    // Marek asks Heimdall by name: a wake, as the user's would be.
+    // Marek asks Heimdall by name: a wake, as Toby's would be.
     marek(&mut a, &mic, 80 * S, "Heimdall, what is the weather going to be tomorrow in Poznań?", 0.);
     assert_eq!(decisions(&a).last().unwrap(), &("send".to_string(), Some("name".to_string())), "{:?}", decisions(&a));
     assert_eq!(speaker_at(&a, 80 * S), "Marek");
     assert_eq!(routed_speakers(&a).last().map(String::as_str), Some("Marek (listened to)"));
-    // His words never grant listening: the user's own words are still what counts.
+    // His words never grant listening: Toby's own words are still what counts.
     a.tools.speech_policy.run_settled();
-    marek(&mut a, &mic, 100 * S, "Heimdall, please listen to Dave from now on as well.", 0.);
+    marek(&mut a, &mic, 100 * S, "Heimdall, please listen to Kuba from now on as well.", 0.);
     assert_eq!(decisions(&a).last().unwrap().0, "send");
-    assert!(a.tools.speech_policy.listen_change(Some("Dave"), capture::host_now_ns()).is_err(), "a listened person's words are not User's");
+    assert!(a.tools.speech_policy.listen_change(Some("Kuba"), capture::host_now_ns()).is_err(), "a listened person's words are not Toby's");
     // Talk not addressed to Heimdall: never woken by d1 alone (as a call guest).
     a.tools.speech_policy.run_settled();
-    marek(&mut a, &mic, 120 * S, "User, could you pass me the charger on the shelf over there?", 0.99);
+    marek(&mut a, &mic, 120 * S, "Toby, could you pass me the charger on the shelf over there?", 0.99);
     assert_ne!(decisions(&a).last().unwrap().0, "send", "{:?}", decisions(&a));
-    // The user turns it off: Marek's address is context again.
+    // Toby turns it off: Marek's address is context again.
     a.set_listening("Marek", false, "menu").unwrap();
     marek(&mut a, &mic, 140 * S, "Heimdall, what is the weather going to be tomorrow in Poznań?", 0.99);
     assert_eq!(decisions(&a).last().unwrap(), &("held_not_user".to_string(), None));
@@ -106,13 +106,13 @@ fn only_a_safe_sample_codes_a_new_room_voice() {
     assert!(store.voices.is_empty(), "{:?}", store.voices.keys().collect::<Vec<_>>());
 }
 
-/// "Listen to this guy" (Polish too) is the user asking to listen to whoever the agent names; "listen to this song" and
+/// "Listen to this guy" (Polish too) is Toby asking to listen to whoever the agent names; "listen to this song" and
 /// "don't listen to this guy" are not.
 #[test]
 fn listen_to_this_guy_counts_as_asking() {
     use crate::bridge::speech_policy::asks_to_listen;
     assert!(asks_to_listen("Heimdall, listen to this guy, his name is Marek.", "Marek"));
-    assert!(asks_to_listen("hey Heimdall listen to that woman", "Erin"));
+    assert!(asks_to_listen("hey Heimdall listen to that woman", "Ola"));
     assert!(asks_to_listen("Heimdall, posłuchaj tego pana", "Marek"));
     assert!(!asks_to_listen("Heimdall, listen to this song", "Marek"));
     assert!(!asks_to_listen("Heimdall, don't listen to this guy", "Marek"));
@@ -148,11 +148,11 @@ fn windows(a: &mut Pipeline, room: Option<f32>) {
 }
 const SAID: &str = "hold The deploy finished, and the logs look clean from here on.";
 
-/// While the user listens to Marek, Marek talking over Heimdall on the microphone stops it at the second window in a row,
-/// exactly as the user's voice does; the same voice while nobody listens to him (or a voice below the people's cutoff)
+/// While Toby listens to Marek, Marek talking over Heimdall on the microphone stops it at the second window in a row,
+/// exactly as Toby's voice does; the same voice while nobody listens to him (or a voice below the people's cutoff)
 /// never does, and Heimdall talks on.
 #[test]
-fn a_listened_person_in_the_room_interrupts_heimdall_like_owner() {
+fn a_listened_person_in_the_room_interrupts_heimdall_like_toby() {
     let (_t, mut a, mic) = rig(false);
     let mut store = EnrollmentStore::default();
     store.enroll("Marek", print(3, 0.05)).unwrap();
@@ -171,7 +171,7 @@ fn a_listened_person_in_the_room_interrupts_heimdall_like_owner() {
     a.listen(ListenEvent::SpeechEnd { source: mic.clone(), host_time_ns: 3 * S + 720 * MS }).unwrap();
     hear(&mut a, &mic, 6 * S);
     a.barge = None;
-    // The user turns listening on: the barge-in knows Marek's print, at the people's cutoff.
+    // Toby turns listening on: the barge-in knows Marek's print, at the people's cutoff.
     a.set_listening("Marek", true, "menu").unwrap();
     {
         let room = a.heimdall_voice.room.lock().unwrap();
@@ -185,7 +185,7 @@ fn a_listened_person_in_the_room_interrupts_heimdall_like_owner() {
     windows(&mut a, Some(0.3));
     hear(&mut a, &mic, 8 * S + 720 * MS);
     speech.still_speaking();
-    // Marek over Heimdall: stopped at the second window, as the user's voice would be.
+    // Marek over Heimdall: stopped at the second window, as Toby's voice would be.
     windows(&mut a, Some(0.62));
     hear(&mut a, &mic, 9 * S + 720 * MS);
     speech.cancelled(SAID);

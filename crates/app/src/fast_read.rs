@@ -1,15 +1,15 @@
-//! `fast_read`: a message the agent wrote for the user to read word by word in the island (crates/ui `reader`, the
+//! `fast_read`: a message the agent wrote for Toby to read word by word in the island (crates/ui `reader`, the
 //! island's reader), and his reading-speed memory.
 //!
-//! The tool returns at once with a pending receipt; the island shows a ready pill until the user clicks it. When he
+//! The tool returns at once with a pending receipt; the island shows a ready pill until Toby clicks it. When he
 //! clicks "read it" (or closes it), the result reaches the agent as a notice through the action outbox, the same
 //! durable path a confirmation answer takes: "Fast read "<title>": read at 265 wpm." or "…: dismissed".
 //!
 //! Speed memory (docs/research/rsvp-fast-reading.md, section 3): each read message is stored with its EmbeddingGemma 2
-//! embedding (the timeline-search model, through the same shared service), the speed the user settled on and his
+//! embedding (the timeline-search model, through the same shared service), the speed Toby settled on and his
 //! rewinds. The starting speed is the slow default until five messages exist, then the recency-weighted median of
 //! his recent speeds; the topic term (nearest neighbours in embedding space) is used only once it has beaten that
-//! median by at least 10 % on his own last 20 or more messages, replayed in order. The user's manual adjustment stays
+//! median by at least 10 % on his own last 20 or more messages, replayed in order. Toby's manual adjustment stays
 //! primary: this only picks where the dial starts.
 
 use agent::{actions::Actions, delivery::DeliveryPermit};
@@ -23,7 +23,7 @@ use std::{
 };
 use ui::reader::{on_grid, FastRead, FastReadUpdate, ReadOutcome, ReadResult, DEFAULT_WPM};
 
-/// One message the user read, as the speed memory keeps it.
+/// One message Toby read, as the speed memory keeps it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Record {
     pub unix_ms: u64,
@@ -220,7 +220,7 @@ struct Pending {
     embedding: Option<Vec<f32>>,
 }
 
-/// Messages waiting for the user, the island handle and the speed memory.
+/// Messages waiting for Toby, the island handle and the speed memory.
 pub struct Reads {
     pub speeds: Arc<Speeds>,
     pending: Arc<Mutex<HashMap<String, Pending>>>,
@@ -288,7 +288,7 @@ pub fn start(tools: &crate::bridge::Tools, actions: &Actions, args: &serde_json:
     let text = args["text"].as_str().context("INVALID_ARGUMENT: text required")?.to_string();
     let title = args["title"].as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     anyhow::ensure!(!ui::reader::words(&text).is_empty(), "INVALID_ARGUMENT: text has no words");
-    let ui = (*reads.ui.lock().unwrap()).context("UI_UNAVAILABLE: the island is not running; tell User another way")?;
+    let ui = (*reads.ui.lock().unwrap()).context("UI_UNAVAILABLE: the island is not running; tell the user another way")?;
     let id = actions.receipt(op, "fastread", &serde_json::to_string(&(&text, &title))?, None, permit)?;
     let state = actions.state(&id)?;
     if state == "pending" {
@@ -302,7 +302,7 @@ pub fn start(tools: &crate::bridge::Tools, actions: &Actions, args: &serde_json:
         })?;
         actions.set_state(&id, "shown", permit)?;
         // The embedding (for the speed memory, and for the topic term once it has earned its place) is computed
-        // off the tool call; a better starting speed reaches the pill if the user has not clicked yet.
+        // off the tool call; a better starting speed reaches the pill if Toby has not clicked yet.
         let embed = reads.embedder(tools);
         let (pending, speeds, id2) = (reads.pending.clone(), reads.speeds.clone(), id.clone());
         std::thread::Builder::new().name("fast-read-embed".into()).spawn(move || {
@@ -318,7 +318,7 @@ pub fn start(tools: &crate::bridge::Tools, actions: &Actions, args: &serde_json:
     } else if state != "shown" {
         return Ok(format!("Fast read {id} already finished; its result was delivered as a notice."));
     }
-    Ok(format!("Fast read pending: {id}. User clicks the island to start; his result (read at N wpm, or dismissed) arrives as a notice."))
+    Ok(format!("Fast read pending: {id}. The user clicks the island to start; their result (read at N wpm, or dismissed) arrives as a notice."))
 }
 
 /// What the agent hears back.
@@ -331,7 +331,7 @@ pub fn result_text(title: Option<&str>, r: &ReadResult) -> String {
     }
 }
 
-/// The user read (or closed) a message: remember the speed and tell the agent. Off the main thread: the delivery waits
+/// Toby read (or closed) a message: remember the speed and tell the agent. Off the main thread: the delivery waits
 /// for the agent's durable acknowledgement.
 pub fn finish(tools: Arc<crate::bridge::Tools>, result: ReadResult) {
     let spawned = std::thread::Builder::new().name("fast-read-result".into()).spawn(move || {

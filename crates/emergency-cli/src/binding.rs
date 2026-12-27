@@ -118,6 +118,7 @@ pub fn alive(pid: u64) -> bool {
 /// The client family a harness's MCP client names itself with: "codex" (`codex-mcp-client`, recorded 20 Nov), "grok"
 /// (assumed: its client name was never recorded), else the instance's own driver name.
 pub fn family(harness: &str) -> String {
+    if let Some(d) = crate::driver::adapter(harness) { return d.id.to_owned(); }
     let lower = harness.to_ascii_lowercase();
     for f in ["codex", "grok", "opencode", "cursor"] {
         if lower.starts_with(f) { return f.into(); }
@@ -203,7 +204,7 @@ pub fn clear(data: &Path) {
 /// The binding, when it belongs to `thread` (the connection's thread). ---- night1206 relay ---- or when it was issued
 /// for the thread being launched (`mcp::PENDING`) and not yet `adopt`ed: the moment between T3 naming the thread and
 /// the adoption must not refuse a fast first call.
-fn current(data: &Path, thread: &str) -> Option<Value> {
+pub(crate) fn current(data: &Path, thread: &str) -> Option<Value> {
     read(&path(data, FILE)).filter(|b| (b["thread"] == thread || b["thread"] == crate::mcp::PENDING) && b["digest"].is_string())
 }
 fn used(data: &Path, b: &Value) -> Option<Value> { read(&used_path(data, b["digest"].as_str()?)) }
@@ -257,13 +258,45 @@ pub fn consume(data: &Path, thread: &str, token: &str, session: &str, client: Op
         Err(e) => Err(format!("Refused: the binding could not be recorded ({e}).")),
     }
 }
+/// Discovery may request recovery, never a grant. A second directory proxy
+/// must neither evict a live holder nor rotate an unanswered issuance.
+#[cfg(feature = "relay-only")]
+pub(crate) fn discover_replacement(data: &Path, thread: &str, client: Option<&str>, now_ms: u64) {
+    if thread.is_empty() || thread == crate::mcp::PENDING { return; }
+    let Some(b) = current(data, thread) else { return };
+    let harness = b["harness"].as_str().unwrap_or_default();
+    if b["thread"] != thread || harness.is_empty() || !client_fits(harness, client) { return; }
+    let Some(u) = used(data, &b) else { return };
+    // For unrecognized drivers client_fits also admits unnamed driver families.
+    // Require continuity with the initialized client that actually held this grant.
+    let Some(name) = client.filter(|c| !c.trim().is_empty()) else { return };
+    if !u["client"].as_str().is_some_and(|prior| prior.eq_ignore_ascii_case(name)) { return; }
+    if u["digest"] != b["digest"] || !u["pid"].as_u64().is_some_and(|p| p > 0 && p <= i32::MAX as u64 && !alive(p))
+        || contested_path(data, b["digest"].as_str().unwrap()).exists() { return; }
+    if read(&path(data, WANTED)).is_some_and(|w| w["digest"] == b["digest"] && w["thread"] == thread) { return; }
+    request(data, thread, client, now_ms, &b);
+}
+
+/// Only a successful tool answer by this exact holder clears reissue throttling.
+pub fn answered_binding(data: &Path, thread: &str) -> bool {
+    let Some(b) = current(data, thread) else { return false };
+    let Some(u) = used(data, &b) else { return false };
+    let Some(c) = crate::mcp::client_record(data) else { return false };
+    b["thread"] == thread && u["digest"] == b["digest"] && c["thread"] == thread
+        && u["session"].as_str().is_some_and(|s| !s.is_empty() && c["session"] == s)
+        && c["last_ms"].as_u64().zip(b["issued_ms"].as_u64()).is_some_and(|(at, issued)| at >= issued)
+}
+
 /// A refused call from a session of the bound harness (no thread id, a client that fits): the relay's session may have
 /// restarted. Kept for Heimdall, which issues a fresh binding only when no live session holds the current one.
 pub fn want(data: &Path, thread: &str, client: Option<&str>, now_ms: u64) {
     let Some(b) = current(data, thread) else { return };
     if !client_fits(b["harness"].as_str().unwrap_or_default(), client) { return; }
-    if read(&path(data, WANTED)).is_some_and(|w| w["at_ms"].as_u64().is_some_and(|a| now_ms.saturating_sub(a) < 1_000)) { return; }
-    let _ = write_private(&path(data, WANTED), &json!({"thread": thread, "client": client, "at_ms": now_ms}));
+    request(data, thread, client, now_ms, &b);
+}
+fn request(data: &Path, thread: &str, client: Option<&str>, now_ms: u64, b: &Value) {
+    if read(&path(data, WANTED)).is_some_and(|w| w["digest"] == b["digest"] && w["at_ms"].as_u64().is_some_and(|a| now_ms.saturating_sub(a) < 1_000)) { return; }
+    let _ = write_private(&path(data, WANTED), &json!({"digest": b["digest"], "thread": thread, "client": client, "at_ms": now_ms}));
 }
 
 /// The relay's binding as Heimdall's harness watch sees it.
@@ -281,7 +314,7 @@ pub fn health(data: &Path, thread: &str, now_ms: u64) -> Health {
     let b = current(data, thread);
     if b.as_ref().and_then(|b| b["digest"].as_str()).is_some_and(|d| contested_path(data, d).exists()) { return Health::Contested; }
     let issued = b.as_ref().and_then(|b| b["issued_ms"].as_u64()).unwrap_or(0);
-    let wanted = read(&path(data, WANTED)).filter(|w| w["thread"] == thread).and_then(|w| w["at_ms"].as_u64()).is_some_and(|a| a >= issued);
+    let wanted = read(&path(data, WANTED)).filter(|w| w["thread"] == thread && (w.get("digest").is_none() || b.as_ref().is_some_and(|b| b["digest"] == w["digest"]))).and_then(|w| w["at_ms"].as_u64()).is_some_and(|a| a >= issued);
     if !wanted { return Health::Fine; }
     let live = match &b {
         None => false,
@@ -473,5 +506,22 @@ mod tests {
         assert!(client_fits("antigravity", Some("antigravity-language-server")) && client_fits("antigravity", Some("jetski-mcp")));
         assert!(!client_fits("antigravity", Some("claude-code")) && !client_fits("antigravity", Some("codex-mcp-client")) && !client_fits("antigravity", None));
         assert!(!client_fits("grok", Some("jetski-mcp")), "a recorded family still needs its own name");
+    }
+}
+
+#[cfg(all(test, feature="relay-only"))]
+#[test]
+fn discovery_recovery_uses_the_bound_client_across_harnesses() {
+    for (instance, client) in [("opencode","opencode"),("opencode_ultra","opencode"),
+        ("muse","muse"),("codex","codex-mcp-client"),("grok","grok"),("cursor","cursor")] {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        let token = issue(data,"thread",instance,100).unwrap();
+        consume(data,"thread",&token,"original",Some(client),99_999_999,101).unwrap();
+        discover_replacement(data,"thread",Some("unrelated"),102);
+        assert_eq!(health(data,"thread",102),Health::Fine);
+        discover_replacement(data,"thread",Some(client),103);
+        assert_eq!(health(data,"thread",103),Health::Lost, "{instance}");
+        assert!(!holds(data,"thread","other"));
     }
 }

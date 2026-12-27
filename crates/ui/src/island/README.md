@@ -102,7 +102,7 @@ Code: `crates/ui/src/island/object/` (platform-neutral model), `crates/ui/src/is
 - Countdown (`NoticeAction::Ask { countdown: true, .. }`): m:ss rounded up beside a ring of `ASK_RING_D` that empties
   clockwise; each second is a cut. A deadline per second only while such a card is on screen (`countdown_until`). The
   UI never expires it: at `0:00` it stays open for the controller to close or replace.
-- Grants (`GrantItem::Delete`, `LoginItem`, `Keychain`, `LaunchAgent`, `Prune`: trash, power, key, gearshape, archivebox glyphs): a recessed well in `Font::Path`
+- Grants (`GrantItem::Delete`, `LoginItem`, `Keychain`, `LaunchAgent`, `Prune`, `TccReset`: trash, power, key, gearshape, archivebox, lock.shield glyphs): a recessed well in `Font::Path`
   wrapped by `measure::wrap_path`. A click grants only when press and release came from the HID system
   (`click_source`, `Event::HardwareClick`); those picks go out as `by_hand`.
 - An open card has no close X: its lip (`Target::AskTuck`) tucks it away unanswered (picks kept, digit keys gone); the

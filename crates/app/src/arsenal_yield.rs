@@ -1,6 +1,6 @@
 //! Heimdall yields its memory to Arsenal (bug note 2026-11-09T12-43-19; contract: docs/personal/arsenal-yield.md).
 //!
-//! When Arsenal must load a massive model, Heimdall unloads Drama and gives that RAM to Arsenal;
+//! Toby, 9 Nov 12:42: when Arsenal must load a massive model, Heimdall unloads Drama and gives that RAM to Arsenal;
 //! the listener (voice activity), smart-turn, Parakeet and the decider are never unloaded; the embedding model and
 //! search index may be unloaded and catch up later.
 //!
@@ -87,8 +87,12 @@ pub fn start(data: &Path, drama3: Arc<speak::drama3::Service>, embeddings: Arc<e
     let path: PathBuf = data.join(compute_flag::DIR).join(compute_flag::YIELD_FILE);
     let _ = std::thread::Builder::new().name("heimdall-arsenal-yield".into()).spawn(move || {
         let mut last: Option<YieldFile> = None;
+        let gpu_path = crate::gpu_lock::path();
+        let mut gpu_holder = None;
         loop {
             let now = SystemTime::now();
+            // The night pass's GPU lock (bug note 2026-12-13T04-05-43): background work reads `gpu_lock::held`.
+            if let Some(line) = crate::gpu_lock::refresh(gpu_path.as_deref(), now, &mut gpu_holder) { eprintln!("{line}"); }
             let asked_by = needs.asking(now);
             compute_flag::set_yield_asked(!asked_by.is_empty());
             // The memory-search reranker (rerank.rs) is a short-lived helper: it gives its room back at once.

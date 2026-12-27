@@ -1,5 +1,5 @@
-//! One system (`docs/one-system.md`): the facts Goals, Scheduled, Settled and the job islands draw,
-//! read from their files. Nothing enters Goals or Scheduled without the user's yes, so what Heimdall wants there is a
+//! One system (Toby, 2 Nov; `docs/one-system.md`): the facts Goals, Scheduled, Settled and the job islands draw,
+//! read from their files. Nothing enters Goals or Scheduled without Toby's yes, so what Heimdall wants there is a
 //! proposal: one shown per list (the front), the rest "+N", each archived 48 h after it first showed. Running comes
 //! from job islands naming a goal; Scheduled's guarantee line says nothing waits, what waits, or that it is not sure;
 //! Settled counts only what has proof. Every label that reads the clock says when it next changes, so one one-shot
@@ -36,7 +36,7 @@ pub struct Proposal {
     pub icon: Option<String>,
     /// Scheduled: when it would happen.
     pub due: Option<f64>,
-    /// When the user first saw it (the app's `seen`, stamped by Heimdall); absent, it cannot expire.
+    /// When Toby first saw it (the app's `seen`, stamped by Heimdall); absent, it cannot expire.
     pub shown: Option<f64>,
 }
 
@@ -98,9 +98,15 @@ pub struct GoalRef {
     pub symbol: String,
 }
 
-/// Every goal of a Goals file by id (any state: a finished goal still names Settled's rows).
+/// Every goal of a Goals file by id (any state).
 pub fn goal_refs(goals_raw: &Json) -> Vec<GoalRef> {
-    super::Goals::parse(goals_raw).into_iter().map(|g| GoalRef { id: g.id.clone().unwrap_or_else(|| g.key.clone()), title: g.title.clone(), symbol: g.symbol() }).collect()
+    j::arr(goals_raw.get("goals")).into_iter().flatten().enumerate().filter_map(|(i, v)| {
+        let o = v.as_object()?;
+        let title = j::nonempty(o.get("title"))?.to_owned();
+        let id = j::nonempty(o.get("id")).map(str::to_owned).unwrap_or_else(|| format!("g-{i}"));
+        let symbol = j::nonempty(o.get("symbol")).unwrap_or("flag").to_owned();
+        Some(GoalRef { id, title, symbol })
+    }).collect()
 }
 
 /// A job island's goal, when it names one.
@@ -291,7 +297,7 @@ pub fn promises(sched_raw: &Json) -> Vec<super::PlanItem> {
     v
 }
 
-/// The items with no time Scheduled draws after its promises (Morgan item 12: reminders imported without a date), in
+/// The items with no time Scheduled draws after its promises (Foster item 12: reminders imported without a date), in
 /// the order they were added; not done.
 pub fn undated(sched_raw: &Json) -> Vec<super::PlanItem> {
     super::Plan::items(sched_raw).into_iter().filter(|i| i.due.is_none() && !i.done).collect()
@@ -307,6 +313,15 @@ pub struct Proof {
 }
 
 impl Proof {
+    /// A reported test or install without an artifact remains a claim.
+    pub fn evidenced(&self) -> bool {
+        !self.value.trim().is_empty() && matches!(self.kind.as_str(), "commit" | "file" | "quote")
+    }
+    /// The proof click opens the delivered path, never its display label.
+    pub fn file_target(&self) -> Option<&str> {
+        (self.kind == "file" && !self.value.trim().is_empty()).then_some(self.value.as_str())
+    }
+
     /// The chip's symbol for a kind of proof.
     pub fn symbol(kind: &str) -> &'static str {
         match kind {
@@ -352,6 +367,11 @@ pub fn settled_items(raw: &Json, now: f64) -> Vec<SettledItem> {
     out
 }
 
+/// Rows available when expanded, newest first. The caller has already applied the slate.
+pub fn settled_rows(items: &[SettledItem]) -> Vec<&SettledItem> {
+    items.iter().rev().collect()
+}
+
 /// Settled's count: proved items since the slate while it is under a week old, else this week's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettledCount {
@@ -380,7 +400,7 @@ pub fn settled_count(items: &[SettledItem], slate: Option<f64>, now: f64, cal: &
     let since_slate = slate.is_some_and(|s| now - s < 7.0 * 86400.0);
     let from = if since_slate { slate.unwrap_or(0.0) } else { week_starts(now, cal)[0].max(slate.unwrap_or(0.0)) };
     let shown = items.iter().filter(|i| i.at >= from);
-    let (p, c): (Vec<&SettledItem>, Vec<&SettledItem>) = shown.partition(|i| i.proof.is_some());
+    let (p, c): (Vec<&SettledItem>, Vec<&SettledItem>) = shown.partition(|i| i.proof.as_ref().is_some_and(Proof::evidenced));
     SettledCount { proved: p.len(), claimed: c.len(), since_slate }
 }
 
@@ -401,8 +421,8 @@ pub fn day_columns(items: &[SettledItem], slate: Option<f64>, now: f64, cal: &Ca
             let day: Vec<&SettledItem> = items.iter().filter(|i| i.at >= starts[d] && i.at < end && slate.is_none_or(|s| i.at >= s)).collect();
             DayColumn {
                 start: starts[d],
-                proved: day.iter().filter(|i| i.proof.is_some()).count(),
-                claimed: day.iter().filter(|i| i.proof.is_none()).count(),
+                proved: day.iter().filter(|i| i.proof.as_ref().is_some_and(Proof::evidenced)).count(),
+                claimed: day.iter().filter(|i| !i.proof.as_ref().is_some_and(Proof::evidenced)).count(),
                 before_slate: slate.is_some_and(|s| end <= s),
             }
         })
@@ -619,7 +639,37 @@ mod tests {
         assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["Now", "Wed", "Fri", "Mon"]);
         let raw = jobj! {"items": [{"id": "b", "title": "B", "due": now + 2.0 * H}, {"id": "x", "title": "No time"}, {"id": "a", "title": "A", "due": now + H}]};
         assert_eq!(promises(&raw).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(undated(&raw).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["x"], "Morgan item 12: the one with no time");
+        assert_eq!(undated(&raw).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["x"], "Foster item 12: the one with no time");
+    }
+
+    #[test]
+    fn midnight_proof_moves_to_yesterday_and_opens_the_exact_report_after_week_rolloff() {
+        use crate::model::island::{open_request, OpenRoute};
+        let cal = Cal::fixed("Europe/Warsaw", "en_GB");
+        let at = cal.local(2026, 12, 13, 23, 59, 59).unwrap();
+        let path = std::env::temp_dir().join(format!("fi midnight {}.html", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        let file = path.to_str().unwrap();
+        let raw = jobj! {"items": [
+            {"id":"night", "title":"Night report", "at":at, "proof":{"kind":"file", "value":file, "label":"report.html", "thread":"night"}}
+        ]};
+        for (now, column) in [(at, 6), (at + 1.0, 5), (cal.local(2026, 12, 19, 23, 59, 59).unwrap(), 0)] {
+            let items = settled_items(&raw, now);
+            let columns = day_columns(&items, None, now, &cal);
+            assert_eq!(columns[column].proved, 1);
+            let rows = settled_rows(&items);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].key, "night");
+            let target = rows[0].proof.as_ref().unwrap().file_target().unwrap();
+            assert_eq!(open_request(target, "settled", None, None).unwrap().0, OpenRoute::Viewer(file.to_owned()));
+        }
+        let expired = cal.local(2026, 12, 20, 0, 0, 0).unwrap();
+        let items = settled_items(&raw, expired);
+        assert_eq!(settled_count(&items, None, expired, &cal).proved, 0);
+        assert!(day_columns(&items, None, expired, &cal).iter().all(|d| d.proved == 0));
+        let target = settled_rows(&items)[0].proof.as_ref().unwrap().file_target().unwrap();
+        assert_eq!(open_request(target, "settled", None, None).unwrap().0, OpenRoute::Viewer(file.to_owned()));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -637,9 +687,9 @@ mod tests {
         let items = settled_items(&raw, now);
         assert_eq!(items.len(), 4, "an item without `at` is not drawn");
         let c = settled_count(&items, slate(&raw), now, &cal);
-        assert_eq!(c, SettledCount { proved: 2, claimed: 1, since_slate: true });
+        assert_eq!(c, SettledCount { proved: 1, claimed: 2, since_slate: true });
         let cols = day_columns(&items, slate(&raw), now, &cal);
-        assert_eq!(cols.iter().map(|d| (d.proved, d.claimed)).collect::<Vec<_>>(), [(0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (0, 0), (1, 1)]);
+        assert_eq!(cols.iter().map(|d| (d.proved, d.claimed)).collect::<Vec<_>>(), [(0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (0, 0), (0, 2)]);
         assert_eq!(cols.iter().filter(|d| d.before_slate).count(), 4, "29 Oct to 1 Nov");
         // A week past the slate: the count is this week's.
         let later = now + 9.0 * 86400.0;
@@ -647,7 +697,7 @@ mod tests {
         assert!(!c.since_slate && c.proved == 0 && c.claimed == 0);
         // No slate: this week's, and no day is before it.
         let c = settled_count(&items, None, now, &cal);
-        assert_eq!((c.proved, c.since_slate), (3, false));
+        assert_eq!((c.proved, c.since_slate), (2, false));
     }
 
     #[test]

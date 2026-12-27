@@ -487,7 +487,7 @@ pub(crate) mod tests {
         let paths = [
             "~/Backups/T3 Code (Nightly).app",
             "~/Library/Application Support/t3code/very-long-folder-name-without-any-slash-in-it-at-all-1234567890",
-            "/Users/t/Work/Projects/Heimdall/lab/drama3/runs/2026-10-29 night  two spaces/checkpoints/step 4000",
+            "/Users/t/Workspace/Projects/Heimdall/lab/drama3/runs/2026-10-29 night  two spaces/checkpoints/step 4000",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "~/写真/古い バックアップ/2026",
             "swiftpm-testing-helper",
@@ -508,13 +508,13 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(wrap_path(&Approx, "~/Backups/T3 Code (Nightly).app", Font::Path, 456.0), vec!["~/Backups/T3 Code (Nightly).app"]);
-        let narrow = wrap_path(&Approx, "/Users/t/Work/Projects/Heimdall/lab/drama3/runs", Font::Path, 200.0);
+        let narrow = wrap_path(&Approx, "/Users/t/Workspace/Projects/Heimdall/lab/drama3/runs", Font::Path, 200.0);
         assert!(narrow[0].ends_with('/'), "breaks after a slash: {narrow:?}");
     }
 
     #[test]
     fn wraps_long_text_into_three_lines_and_ellipsizes() {
-        let text = "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback. ".repeat(6);
+        let text = "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback. ".repeat(6);
         let (lines, w) = wrap(&Approx, &text, Font::Spoken, 420.0, 3);
         assert_eq!(lines.len(), 3);
         assert!(lines[2].ends_with('…'));
@@ -558,7 +558,7 @@ pub(crate) mod tests {
     /// tail; the words and their order are kept and every line fits.
     #[test]
     fn spoken_sentences_break_evenly() {
-        let text = "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.";
+        let text = "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.";
         let (plain, pw) = wrap(&Approx, text, Font::Spoken, 420.0, 6);
         let (even, ew) = wrap_even(&Approx, text, Font::Spoken, 420.0, 6);
         assert_eq!(even.len(), plain.len());
@@ -613,13 +613,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_long_paragraph_is_wrapped_on_word_widths_not_shaped_line_by_line() {
-        let text = "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback; the tests pass except two timeouts that fail identically on the base commit.".repeat(2);
+        let text = "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback; the tests pass except two timeouts that fail identically on the base commit.".repeat(2);
         let m = Summing::new();
         let (lines, _) = wrap(&m, &text, Font::Spoken, 420.0, usize::MAX);
         assert!(lines.len() >= 3, "{lines:?}");
         assert!(m.lines.get() <= 4, "{} whole lines shaped for {} lines", m.lines.get(), lines.len());
         let m = Summing::new();
-        let (even, _) = wrap_even(&m, "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.", Font::Spoken, 420.0, 6);
+        let (even, _) = wrap_even(&m, "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.", Font::Spoken, 420.0, 6);
         assert!(even.len() >= 2);
         assert!(m.lines.get() <= 4, "{} whole lines shaped", m.lines.get());
         // The same lines as shaping each line whole.

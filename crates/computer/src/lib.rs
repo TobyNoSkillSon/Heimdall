@@ -1,5 +1,5 @@
-//! The agent's `computer` tool (bug note 2026-10-22T19-16-01): act on another app the way the user would, through the
-//! Accessibility API., after Heimdall could not mute a Discord user for him: "Doesn't have computer
+//! The agent's `computer` tool (bug note 2026-10-22T19-16-01): act on another app the way Toby would, through the
+//! Accessibility API. Toby, 22 Oct, after Heimdall could not mute a Discord user for him: "Doesn't have computer
 //! control." Built so it cannot surprise him:
 //!
 //! - Presses, menus, picks and clicks wait for Control Apps (`gate::set_enabled`, the menu's row; settings key
@@ -9,7 +9,7 @@
 //!   a right-click shows), picked, set or typed into through AXUIElement. Nothing moves the pointer or sends keys.
 //! - A pointer click (CGEvent, posted to the app's process so the pointer stays where it is) is the fallback
 //!   (`gate::set_clicks`, the app's `computer_clicks`, on by default since the 19 Nov permission-gates audit), never
-//!   while the user has touched the mouse or keyboard within [`POINTER_IDLE_S`].
+//!   while Toby has touched the mouse or keyboard within [`POINTER_IDLE_S`].
 //! - Refused: Heimdall itself and its islands (the deny list refuses presses on Heimdall), system settings, password
 //!   managers and the Keychain, terminals and script runners (typing there would run commands the deny list judges),
 //!   any window with a password field, a payment form, or a title about passwords or payment, and buttons that buy or
@@ -37,7 +37,7 @@ pub mod mac;
 pub mod controls;
 // ---- end hands ----
 
-/// A pointer click waits until the user has not touched the mouse or keyboard for this long.
+/// A pointer click waits until Toby has not touched the mouse or keyboard for this long.
 pub const POINTER_IDLE_S: f64 = 2.0;
 /// At most this many lines in a `find` answer.
 pub const FIND_LINES: usize = 40;
@@ -70,7 +70,7 @@ pub mod gate {
     pub struct Gate {
         pub enabled: bool,
         pub clicks: bool,
-        /// Seeing (the user's privacy switch, the app's `screen_off`) is on. Off, no window's text is read to the agent:
+        /// Seeing (Toby's privacy switch, the app's `screen_off`) is on. Off, no window's text is read to the agent:
         /// `find` is refused and an answer reads back only the element acted on (review C4, night 10-11 Nov).
         pub seeing: bool,
     }
@@ -82,7 +82,7 @@ pub mod gate {
 pub use gate::Gate;
 
 // ---- Permission gates (bug note 2026-11-12T14-04-13; audit Assistant/Research/permission-gates-audit-2026-11-19.md) ----
-// "when I say you write it, just write it. Why do you have those arbitrary permissions where I never
+// Toby, 18 Nov 17:44: "when I say you write it, just write it. Why do you have those arbitrary permissions where I never
 // asked for them?" Typing needs no switch, phrase or allow step. What stays gated whatever the switch says: a press that
 // sends, posts, deletes, approves or installs (`check_outward`, his own words naming the label), a buy or pay
 // (`spends`, refused), a line break in typed text (a Return that would send), password and payment windows.
@@ -149,7 +149,7 @@ pub trait Backend {
     fn reread(&self, handle: usize) -> Option<Node>;
     /// The app's focused element.
     fn focused(&self, pid: i32) -> Option<Node>;
-    /// Seconds since the user last touched the mouse, trackpad or keyboard.
+    /// Seconds since Toby last touched the mouse, trackpad or keyboard.
     fn idle_seconds(&self) -> f64;
     /// A click at a screen point posted to `pid` only: the pointer does not move.
     fn click(&self, pid: i32, x: f64, y: f64, right: bool) -> Result<()>;
@@ -213,9 +213,9 @@ pub struct Request {
     pub text: Option<String>,
     pub point: Option<(f64, f64)>,
     pub right: bool,
-    /// The user's own recent words naming an outward button or item (Send, Delete, Allow), quoted (review C3).
+    /// Toby's own recent words naming an outward button or item (Send, Delete, Allow), quoted (review C3).
     pub owner_asked: Option<String>,
-    /// `type` only: Return after the text, when `owner_asked` is his words asking to send.
+    /// `type` only: Return after the text, when `owner_asked` is his words asking to send (Toby, 19 Nov 13:13).
     pub send: bool,
     /// Work screen: a target number from `see`.
     pub target: Option<u64>,
@@ -283,7 +283,7 @@ impl Request {
         if r.text.as_deref().is_some_and(|t| t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r'))) {
             bail!("INVALID_ARGUMENT: text: no control characters (tab, escape and the like); use key for keys");
         }
-        // A line break can submit a form or run a command; Return is the user's (review 10 Nov).
+        // A line break can submit a form or run a command; Return is Toby's (review 10 Nov).
         if r.text.as_deref().is_some_and(|t| t.contains(['\n', '\r', '\u{2028}', '\u{2029}'])) {
             bail!("INVALID_ARGUMENT: text: one line only; a line break would send or run it, which stays {{user}}'s");
         }
@@ -352,7 +352,7 @@ const REFUSED_BUNDLES: &[(&str, &str)] = &[
     ("com.openai.", "an agent app (a prompt sent there runs an agent)"),
     ("com.apple.ActivityMonitor", "Activity Monitor (it can quit Heimdall)"),
     ("com.apple.finder", "Finder (it deletes past the deny list)"),
-    // Apps whose ordinary buttons erase, install, run scripts or approve, the user's X browser, and Arsenal (its approval
+    // Apps whose ordinary buttons erase, install, run scripts or approve, Toby's X browser, and Arsenal (its approval
     // window takes his yes only).
     ("com.apple.DiskUtility", "Disk Utility (it erases disks)"),
     ("com.apple.installer", "the installer (installing is {user}'s)"),
@@ -429,7 +429,7 @@ fn sensitive_title(title: &str) -> bool {
     ];
     PHRASES.iter().any(|p| has_phrase(title, p))
 }
-/// A label that buys, pays or subscribes: pressing it spends the user's money.
+/// A label that buys, pays or subscribes: pressing it spends Toby's money.
 fn spends(label: &str) -> bool {
     const PHRASES: &[&[&str]] = &[
         &["buy"], &["purchase"], &["pay"], &["payment"], &["checkout"], &["check", "out"], &["place", "order"],
@@ -441,7 +441,7 @@ fn spends(label: &str) -> bool {
     PHRASES.iter().any(|p| has_phrase(label, p)) || price(label)
 }
 /// A label that sends or posts, deletes, approves or installs: what it does leaves the window or cannot be undone. The
-/// agent may press it only when the user's own recent words name that label (`owner_asked`, checked by
+/// agent may press it only when Toby's own recent words name that label (`owner_asked`, checked by
 /// [`asks::names_label`]); a message read out of the app (`find`) can never ask for it.
 fn outward(label: &str) -> Option<&'static str> {
     const PHRASES: &[(&[&str], &str)] = &[
@@ -459,7 +459,7 @@ fn outward(label: &str) -> Option<&'static str> {
     ];
     PHRASES.iter().find(|(p, _)| has_phrase(label, p)).map(|(_, what)| *what)
 }
-// ---- send on his request ("When I say you can control it, you can fucking control it.") ----
+// ---- send on his request (Toby, 19 Nov 13:13: "When I say you can control it, you can fucking control it.") ----
 /// A Send or Post button pressed on the owner's words asking to send (`asks::asks_to_send`): no label to name, no
 /// confirmation. Deleting, approving and installing still need their words naming the label; buying is refused.
 pub(crate) fn sends_on_request(what: &str, quote: &str, owner_lines: &[String]) -> bool {
@@ -595,7 +595,7 @@ fn label(n: &Node) -> String {
 fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
-/// 3: the whole label; 2: the label starts with it as words ("morgan, online"); 1: it appears as words; 0: no.
+/// 3: the whole label; 2: the label starts with it as words ("foster, online"); 1: it appears as words; 0: no.
 fn score(n: &Node, query: &str) -> u8 {
     let q = norm(query);
     let qw = words(&q);
@@ -783,9 +783,23 @@ fn closeness(query: &str, label: &str) -> f64 {
 pub struct Computer<'a, B: Backend> {
     pub backend: &'a B,
     pub gate: Gate,
-    /// The user's recent lines (the transcript's, newest last): what `owner_asked` must quote (review C3).
+    /// Toby's recent lines (the transcript's, newest last): what `owner_asked` must quote (review C3).
     pub owner_lines: &'a [String],
 }
+
+// Only an empty candidate set can request inspection. Never infer this from an
+// error string (a backend can fail after delivering an action).
+#[derive(Debug)]
+struct EmptySearch {
+    message: String,
+    app: AppInfo,
+}
+impl std::fmt::Display for EmptySearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for EmptySearch {}
 
 struct Target {
     app: AppInfo,
@@ -896,7 +910,7 @@ impl<B: Backend> Computer<'_, B> {
         };
         let where_ = if only_menus { "an open menu of ".to_owned() } else { String::new() };
         match (found.len(), r.index) {
-            (0, _) => bail!("{}", self.not_found(t, flat, r, &what, &where_, only_menus)),
+            (0, _) => Err(self.not_found(t, flat, r, &what, &where_, only_menus)),
             (n, Some(k)) if k == 0 || k > n => bail!("INVALID_ARGUMENT: index: {k}, but {n} match{}", if n == 1 { "es" } else { "" }),
             (_, Some(k)) => Ok(found[k - 1]),
             (1, None) => Ok(found[0]),
@@ -918,7 +932,7 @@ impl<B: Backend> Computer<'_, B> {
         }
     }
 
-    fn not_found(&self, t: &Target, flat: &[Flat], r: &Request, what: &str, where_: &str, only_menus: bool) -> String {
+    fn not_found(&self, t: &Target, flat: &[Flat], r: &Request, what: &str, where_: &str, only_menus: bool) -> anyhow::Error {
         let mut s = format!("NOT_FOUND: no {what} in {where_}{}'s windows", t.app.name);
         if only_menus && !flat.iter().any(|f| f.node.role == "AXMenu") {
             s.push_str("; no menu is open. Open one first with action menu");
@@ -955,7 +969,21 @@ impl<B: Backend> Computer<'_, B> {
             s.push_str(". The tree was too large to read whole; narrow with role");
         }
         s.push('.');
-        s
+        let button = r.role.as_deref().is_none_or(|role| {
+            role_set(role).is_ok_and(|roles| roles.len() == 1 && roles[0] == "AXButton")
+        });
+        if self.gate.enabled && self.gate.seeing && !t.app.active && !t.snapshot.truncated
+            && (r.title.is_some() || r.role.is_some())
+            && matches!(r.action, Action::Find | Action::Press) && button && r.index.is_none()
+            && !flat.iter().any(|f| {
+                let n = f.node;
+                secure(n) || (text_role(n) && labels(n).iter().any(|l| payment_field(l)))
+                    || (matches!(n.role.as_str(), "AXWindow" | "AXSheet") && sensitive_title(&n.title))
+            })
+        {
+            return EmptySearch { message: s, app: t.app.clone() }.into();
+        }
+        anyhow::Error::msg(s)
     }
 
     fn check_target(&self, t: &Target, flat: &[Flat], i: usize) -> Result<()> {
@@ -982,7 +1010,7 @@ impl<B: Backend> Computer<'_, B> {
         Ok(())
     }
 
-    /// An element that sends, posts, deletes, approves or installs is pressed only when the user's own recent words name
+    /// An element that sends, posts, deletes, approves or installs is pressed only when Toby's own recent words name
     /// its label (`owner_asked`). Checked on the element itself and on the pressable elements up to four levels above it
     /// (a click lands on a button's icon or text); an ancestor counts by its own labels, never a descendant's.
     fn check_outward(&self, flat: &[Flat], i: usize, r: &Request) -> Result<()> {
@@ -1031,7 +1059,7 @@ impl<B: Backend> Computer<'_, B> {
         };
         if found.is_empty() {
             let what = r.title.clone().map(|t| format!("“{t}”")).or(r.role.clone()).unwrap_or_else(|| "named control".into());
-            return Err(anyhow::anyhow!(self.not_found(t, &flat, r, &what, "", false)));
+            return Err(self.not_found(t, &flat, r, &what, "", false));
         }
         let mut s = if listing {
             format!("{}: {} named controls{}.", t.app.name, found.len(), if t.app.active { "" } else { " (in the background)" })
@@ -1279,7 +1307,7 @@ impl<B: Backend> Computer<'_, B> {
         })
     }
 
-    // ---- send on his request ----
+    // ---- send on his request (Toby, 19 Nov 13:13) ----
     /// Return after text typed for a send: only once the text was read back in the field (never into a field it did not
     /// reach), then the field is read again: emptied means the app took it as sent.
     fn send_typed(&self, t: &Target, field: &Node, text: &str, typed: bool, now: &str) -> Result<String> {
@@ -1392,14 +1420,55 @@ fn list_or_none(acts: &[String]) -> String {
     if acts.is_empty() { "none".into() } else { acts.join(", ") }
 }
 
-/// One call on the real Mac: the gate as it is now, Seeing as the app holds it, and the user's recent lines (newest last)
+#[cfg(any(test, target_os = "macos"))]
+fn answer_or_inspect(
+    result: Result<String>,
+    request: &Request,
+    owner_lines: &[String],
+    consent: &workscreen::Consent,
+    inspect: impl FnOnce(&AppInfo) -> Result<workscreen::Answer>,
+) -> Result<workscreen::Answer> {
+    // A successful menu open can list items, and errors can include nearby
+    // controls. Never repeat an action whose result is being withheld.
+    if consent.revoked() && request.action != Action::Find {
+        bail!("SEEING_OFF: Seeing changed during this action. Result withheld. The action may have occurred. Do not retry.");
+    }
+    // Even NOT_FOUND can contain nearby labels read during the AX walk.
+    if !consent.seeing() && (request.action == Action::Find || result.as_ref().is_err_and(|e| e.is::<EmptySearch>())) {
+        bail!("{SEEING_OFF}");
+    }
+    let error = match result {
+        Ok(text) => return Ok(workscreen::Answer { text, image: None }),
+        Err(error) => error,
+    };
+    let Some(miss) = error.downcast_ref::<EmptySearch>() else { return Err(error) };
+    if request.action == Action::Press {
+        if let Some(label) = &request.title {
+            workscreen::check_press("button", label, request, owner_lines)?;
+        }
+    }
+    let inspected = inspect(&miss.app);
+    if !consent.seeing() {
+        bail!("{SEEING_OFF}");
+    }
+    let mut answer = inspected.map_err(|why| anyhow::anyhow!("{why} ({error})"))?;
+    answer.text = format!("{} Nothing was pressed. Inspect the work screen before acting. Use done when finished.\n{}", miss.message, answer.text);
+    Ok(answer)
+}
+
+/// One call on the real Mac: the gate as it is now, Seeing as the app holds it, and Toby's recent lines (newest last)
 /// for `owner_asked`.
 pub fn run(args: &Value, owner_lines: &[String], seeing: bool) -> Result<String> {
     run_answer(args, owner_lines, seeing).map(|a| a.text)
 }
 /// The same, with the work screen's picture for `open` and `see`.
-#[cfg(target_os = "macos")]
 pub fn run_answer(args: &Value, owner_lines: &[String], seeing: bool) -> Result<workscreen::Answer> {
+    run_with_consent(args, owner_lines, workscreen::Consent::snapshot(seeing))
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_with_consent(args: &Value, owner_lines: &[String], consent: workscreen::Consent) -> Result<workscreen::Answer> {
+    let seeing = consent.seeing();
     let request = Request::from_args(args)?;
     let gate = gate::now(seeing);
     // The off answer needs no Accessibility call at all; typing works while off (bug note 2026-11-12T14-04-13). The
@@ -1424,12 +1493,13 @@ pub fn run_answer(args: &Value, owner_lines: &[String], seeing: bool) -> Result<
             }
             Err(e) => return Err(e),
         };
-        return workscreen::run(&request, &app, owner_lines, seeing);
+        return workscreen::run_with_consent(&request, &app, owner_lines, &consent);
     }
-    Computer { backend: &backend, gate, owner_lines }.run(&request).map(|text| workscreen::Answer { text, image: None })
+    let result = Computer { backend: &backend, gate, owner_lines }.run(&request);
+    answer_or_inspect(result, &request, owner_lines, &consent, |app| workscreen::inspect(&request, app, owner_lines, &consent))
 }
 #[cfg(not(target_os = "macos"))]
-pub fn run_answer(_: &Value, _: &[String], _: bool) -> Result<workscreen::Answer> {
+pub fn run_with_consent(_: &Value, _: &[String], _: workscreen::Consent) -> Result<workscreen::Answer> {
     bail!("UNAVAILABLE: controlling apps needs macOS")
 }
 
@@ -1444,7 +1514,7 @@ pub fn trusted() -> bool {
         false
     }
 }
-/// Asks macOS for Accessibility when it is not granted (its own prompt, once). Called only when the user turns Control
+/// Asks macOS for Accessibility when it is not granted (its own prompt, once). Called only when Toby turns Control
 /// Apps on.
 pub fn request_access() -> bool {
     #[cfg(target_os = "macos")]

@@ -1,4 +1,4 @@
-//! Where releases come from: GitHub releases of [`REPO`], or the `HEIMDALL_UPDATE_BASE` override.
+//! Where releases come from: GitHub releases of the public repository, or the `HEIMDALL_UPDATE_BASE` override.
 //!
 //! Default: the release list at `https://api.github.com/repos/<REPO>/releases?per_page=20` (the list, not
 //! `releases/latest`, because GitHub's latest skips prereleases and an alpha build must see newer alphas) and assets
@@ -11,7 +11,7 @@
 use crate::{Result, UpdateError};
 
 /// The one place the release repository is named.
-pub const REPO: &str = "TobyNoSkillSon/Heimdall";
+macro_rules! repo { () => { "TobyNoSkillSon/Heimdall" }; }
 pub const ENV_BASE: &str = "HEIMDALL_UPDATE_BASE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct Source {
 
 impl Default for Source {
     fn default() -> Self {
-        Source { list_url: format!("https://api.github.com/repos/{REPO}/releases?per_page=20"), base: None }
+        Source { list_url: concat!("https://api.github.com/repos/", repo!(), "/releases?per_page=20").into(), base: None }
     }
 }
 
@@ -44,7 +44,7 @@ impl Source {
     pub fn asset_url(&self, tag: &str, asset: &str) -> String {
         match &self.base {
             Some(base) => format!("{base}/{tag}/{asset}"),
-            None => format!("https://github.com/{REPO}/releases/download/{tag}/{asset}"),
+            None => format!("{}/{tag}/{asset}", concat!("https://github.com/", repo!(), "/releases/download")),
         }
     }
 }

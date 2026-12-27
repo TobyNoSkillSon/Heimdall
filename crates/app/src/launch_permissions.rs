@@ -84,8 +84,8 @@ pub(crate) fn mic_denied(states: &[(Permission, PermissionState)]) -> bool {
 
 // ---- n1122/misc: macOS's own prompts at launch (bug note 2026-11-21T19-24-49) ----
 
-/// The prompts a launch raises for Screen Recording and Accessibility, so macOS lists Heimdall and the user clicks once
-/// instead of hunting with '+' ("I would actually much prefer if you just give me pop-ups so that I can
+/// The prompts a launch raises for Screen Recording and Accessibility, so macOS lists Heimdall and Toby clicks once
+/// instead of hunting with '+' (Toby, 21 Nov: "I would actually much prefer if you just give me pop-ups so that I can
 /// just, you know, click it.").
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Prompts {
@@ -138,7 +138,7 @@ mod prompt_tests {
 
     /// His own "off" choices: Seeing off asks no Screen Recording; one asked and left off stays his "no".
     #[test]
-    fn owners_off_choices_are_respected() {
+    fn tobys_off_choices_are_respected() {
         assert_eq!(launch_prompts(true, false, &states(Denied, Granted), &[]), Prompts::default(), "Seeing off");
         assert_eq!(launch_prompts(true, true, &states(Denied, Denied), &asked("b0")), Prompts::default(), "declined before");
     }

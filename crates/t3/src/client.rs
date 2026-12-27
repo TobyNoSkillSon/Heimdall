@@ -26,7 +26,7 @@ pub struct Credential {
     pub token: String,
     pub expires_ms: u64,
     pub environment: String,
-    /// T3 rejected this credential (401: the user revoked it in Settings → Connections). Kept across restarts so neither
+    /// T3 rejected this credential (401: Toby revoked it in Settings → Connections). Kept across restarts so neither
     /// renewal nor a relaunch pairs again; only the Connect T3 click replaces it.
     #[serde(default)]
     pub revoked: bool,
@@ -94,10 +94,11 @@ struct Transport {
     catalog: Value,
 }
 pub struct Client {
+    pub(crate) holds: std::sync::RwLock<Option<Arc<std::sync::Mutex<rusqlite::Connection>>>>,
     runtime: PathBuf,
     http: reqwest::Client,
     credentials: Arc<dyn CredentialStore>,
-    transport: Mutex<Option<Transport>>,
+    transport: Mutex<Option<Arc<Transport>>>,
     connect: Mutex<()>,
     counter: AtomicU64,
     auth_required: AtomicBool,
@@ -143,6 +144,7 @@ impl Client {
                 .connect_timeout(Duration::from_secs(3))
                 .build()?,
             credentials,
+            holds: Default::default(),
             transport: Mutex::new(None),
             connect: Mutex::new(()),
             counter: AtomicU64::new(1),
@@ -328,22 +330,14 @@ impl Client {
         *self.transport.lock().await = None;
     }
     pub async fn catalog(&self) -> Result<Value> {
-        self.ensure_connected().await?;
-        Ok(self
-            .transport
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .catalog
-            .clone())
+        Ok(self.ensure_connected().await?.catalog.clone())
     }
     /// Connect when T3 is running, pairing automatically when there is no usable credential or it is about to
     /// expire. `T3_UNAVAILABLE` means T3 Code is not running; `T3_AUTH_REQUIRED` that pairing failed too.
     pub async fn auto_connect(&self) -> Result<()> {
-        self.ensure_connected().await
+        self.ensure_connected().await.map(|_| ())
     }
-    /// The stored credential was revoked by the user (a 401, persisted).
+    /// The stored credential was revoked by Toby (a 401, persisted).
     fn revoked(&self) -> bool {
         self.credentials.load().ok().flatten().is_some_and(|c| c.revoked)
     }
@@ -358,7 +352,7 @@ impl Client {
             })
     }
     /// Automatic pairing, rate limited after a failure. Returns whether a new credential was saved.
-    /// A credential T3 rejected (401: revoked in Settings → Connections) is the user's decision, so it is never
+    /// A credential T3 rejected (401: revoked in Settings → Connections) is Toby's decision, so it is never
     /// replaced automatically; his Connect T3 click pairs again.
     async fn try_pair(&self, origin: &str, environment: &str) -> bool {
         // ---- public-t3 ---- the user's click: one attempt, past the backoff and an earlier refusal. Never set elsewhere.
@@ -487,7 +481,7 @@ impl Client {
             revoked: false,
         })
     }
-    async fn ensure_connected(&self) -> Result<()> {
+    async fn ensure_connected(&self) -> Result<Arc<Transport>> {
         // The same answer as a Mac without T3 Code, so every caller already handles it quietly.
         ensure!(self.consent.load(Ordering::Acquire), "T3_UNAVAILABLE: connect T3 Code in Setup first");
         let _lock = self.connect.lock().await;
@@ -511,7 +505,7 @@ impl Client {
                 t.expires_ms > crate::now_ms(),
                 "T3_AUTH_REQUIRED: Connect T3 · click"
             );
-            return Ok(());
+            return Ok(Arc::clone(t));
         }
         let credential = self
             .credentials
@@ -521,9 +515,6 @@ impl Client {
             credential.expires_ms > crate::now_ms() && !credential.revoked,
             "T3_AUTH_REQUIRED: Connect T3 · click"
         );
-        if self.transport.lock().await.is_some() {
-            return Ok(());
-        }
         let (origin, environment) = self.discover().await?;
         ensure!(
             credential.environment == environment,
@@ -571,15 +562,56 @@ impl Client {
             t.catalog["tools"].is_array(),
             "T3 catalog is invalid; check the installed version"
         );
-        *self.transport.lock().await = Some(t);
+        let t = Arc::new(t);
+        *self.transport.lock().await = Some(Arc::clone(&t));
+        Ok(t)
+    }
+    async fn invalidate_failed(&self, failed: &Arc<Transport>, error: &anyhow::Error) {
+        // Deadlines and application errors leave the shared connection usable.
+        let reason = error.to_string();
+        if reason.starts_with(TIMEOUT) || reason.starts_with("T3_RPC_ERROR") {
+            return;
+        }
+        let mut current = self.transport.lock().await;
+        if current.as_ref().is_some_and(|t| Arc::ptr_eq(t, failed)) {
+            *current = None;
+        }
+    }
+    fn check_hold(&self, name: &str, args: &Value, play: bool) -> Result<()> {
+        let op = crate::orchestrator::operation(name, args);
+        let keys: &[&str] = match op.as_str() {
+            "t3_thread_send" if play => return Ok(()),
+            "t3_thread_send" | "t3_thread_send_attachments" | "t3_pending_request_respond"
+            | "t3_queue_promote_to_steer" => &["threadId"],
+            "t3_thread_merge_back" => &["threadId", "targetThreadId"],
+            _ => return Ok(()),
+        };
+        if let Some(db) = self.holds.read().unwrap().as_ref() {
+            let db = db.lock().unwrap();
+            for key in keys {
+                // T3 can infer these endpoints. Only delegate that choice when
+                // there is no protected thread it could implicitly select.
+                if args.get(*key).is_none() && matches!(op.as_str(), "t3_thread_send_attachments" | "t3_thread_merge_back") {
+                    let any: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM job_holds)", [], |r| r.get(0))?;
+                    ensure!(!any, "Specify {key} so the job hold can be checked");
+                    continue;
+                }
+                let thread = args[*key].as_str().filter(|s| !s.trim().is_empty())
+                    .with_context(|| format!("Cannot verify the job hold without {key}"))?;
+                let mode: Option<String> = db.query_row(
+                    "SELECT (SELECT mode FROM job_holds WHERE thread=?)", [thread], |r| r.get(0))?;
+                ensure!(mode.as_deref() != Some("stopped"), "This job was stopped. Its resume window has closed.");
+                ensure!(mode.is_none(), "Job held by its owner. Only Play can resume it. If the island was closed, use islands_put with thread {thread} to show Play again on request.");
+            }
+        }
         Ok(())
     }
     /// The orchestrator pass-through: the full MCP result envelope of any live tool. A rejected call
     /// returns T3's own message (bounded) so the agent can correct its arguments.
     pub async fn call_raw(&self, name: &str, args: Value, deadline: Duration) -> Result<Value> {
-        self.ensure_connected().await?;
+        let t = self.ensure_connected().await?;
+        self.check_hold(name, &args, false)?;
         self.record_launch(name, &args);
-        let t = self.transport.lock().await.clone().unwrap();
         ensure!(
             t.catalog["tools"].as_array().unwrap().iter().any(|v| v["name"] == name),
             "T3_TOOL_UNKNOWN: {name} is not in the live catalog; list tools with t3_tools"
@@ -590,9 +622,7 @@ impl Client {
         {
             Ok((v, _)) => v,
             Err(e) => {
-                if !e.to_string().starts_with("T3_RPC_ERROR") {
-                    self.invalidate().await;
-                }
+                self.invalidate_failed(&t, &e).await;
                 return Err(e);
             }
         };
@@ -603,7 +633,7 @@ impl Client {
         }
         self.record_launched(name, &envelope["structuredContent"]);
         let mut envelope = envelope;
-        // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread waiting on its own work is no wait on the user.
+        // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread waiting on its own work is no wait on Toby.
         if let Some(v) = envelope.get_mut("structuredContent") { crate::threads::settle_result(name, v) }
         Ok(envelope)
     }
@@ -647,6 +677,38 @@ impl Client {
             }
         }
     }
+    /// Toby, 14 Dec 18:10 (only workers Heimdall manages directly on his surfaces): a task of Heimdall's whose title
+    /// begins like a relay's ("Heimdall relay audit · …") was recorded as a relay by title, so its own sub-agents were
+    /// taken for the relay's jobs. Those ids leave the relay record (`approvals::RELAYS`); the live relay never does.
+    /// Only lines naming a thread in `tasks` are dropped, and the file is rewritten only when one is there.
+    pub fn unrecord_relays(&self, tasks: &std::collections::HashSet<String>) {
+        let Some(data) = &self.launches else { return };
+        let path = data.join(heimdall_emergency::approvals::RELAYS);
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let live = self.live_relay();
+        let wrong = |l: &str| tasks.contains(l.trim()) && live.as_deref() != Some(l.trim());
+        if !text.lines().any(wrong) {
+            return;
+        }
+        let kept: String = text.lines().filter(|l| !wrong(l)).map(|l| format!("{l}\n")).collect();
+        let tmp = path.with_extension("tmp");
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+            f.write_all(kept.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = written {
+            eprintln!("T3 relay record not corrected (Heimdall tasks stay listed as relays): {e}");
+        }
+    }
+    /// The relay thread the live grant names (`heimdall_emergency::relay_thread`): proof by id, not by title. None
+    /// without a data folder (tests, probes) or while no relay is on.
+    pub fn live_relay(&self) -> Option<String> {
+        self.launches.as_ref().and_then(|d| heimdall_emergency::relay_thread(d))
+    }
     /// Whether `thread` is in the record of Heimdall's own threads (`approvals::THREADS`, see `record_threads`): it
     /// outlives every relay session. Without a data folder (tests, probes): false.
     pub fn recorded_thread(&self, thread: &str) -> bool {
@@ -669,9 +731,15 @@ impl Client {
         args: Value,
         deadline: Duration,
     ) -> Result<Value> {
-        self.ensure_connected().await?;
+        self.dispatch(name, args, deadline, false).await
+    }
+    pub(crate) async fn play(&self, args: Value) -> Result<Value> {
+        self.dispatch("t3_thread_send", args, Duration::from_secs(15), true).await
+    }
+    async fn dispatch(&self, name: &str, args: Value, deadline: Duration, play: bool) -> Result<Value> {
+        let t = self.ensure_connected().await?;
+        self.check_hold(name, &args, play)?;
         self.record_launch(name, &args);
-        let t = self.transport.lock().await.clone().unwrap();
         ensure!(t.catalog["tools"].as_array().unwrap().iter().any(|v|v["name"]==name),"T3_CAPABILITY_MISSING: required tool {name} is absent from the installed T3 Code");
         let result = self
             .rpc(
@@ -684,14 +752,7 @@ impl Client {
         let envelope = match result {
             Ok((v, _)) => v,
             Err(e) => {
-                // A deadline the caller chose ran out (`T3_TIMEOUT`): the connection itself is fine, and it is shared
-                // (a background call's short wait must never drop the main agent's connection). Only a real transport
-                // or protocol failure reconnects.
-                // A refused request (`T3_RPC_ERROR`: invalid arguments, a message over T3's length limit) came back as
-                // a well-formed answer on a working connection: dropping it forced a rediscovery for nothing (P0 23 Nov
-                // 23:19, when the rediscovery then found T3's runtime file gone).
-                let e_text = e.to_string();
-                if !e_text.starts_with(TIMEOUT) && !e_text.starts_with("T3_RPC_ERROR") { self.invalidate().await; }
+                self.invalidate_failed(&t, &e).await;
                 return Err(e);
             }
         };
@@ -703,7 +764,7 @@ impl Client {
         if let Some(v) = envelope.get("structuredContent") {
             self.record_launched(name, v);
             let mut v = v.clone();
-            // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread waiting on its own work is no wait on the user.
+            // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread waiting on its own work is no wait on Toby.
             crate::threads::settle_result(name, &mut v);
             return Ok(v);
         }
@@ -745,6 +806,14 @@ impl Client {
         let response=r.send().await.map_err(|e|if e.is_timeout()&&!e.is_connect(){anyhow::anyhow!("{TIMEOUT}: no answer within {} ms. A mutation may have been accepted",deadline.as_millis())}else{anyhow::anyhow!("T3_UNAVAILABLE: transport failed; rediscover before retrying. A mutation may have been accepted")})?;
         let status = response.status().as_u16();
         if status == 401 {
+            // Initialization already holds connect. A delayed tool response must
+            // not revoke credentials installed by a newer connection.
+            let _guard = if method == "tools/call" {
+                let guard = self.connect.lock().await;
+                ensure!(self.transport.lock().await.as_deref().is_some_and(|current| std::ptr::eq(current, t)),
+                    "T3_AUTH_REQUIRED: old connection rejected");
+                Some(guard)
+            } else { None };
             self.auth_required.store(true, Ordering::Release);
             // Persist the revocation for this exact credential (a newer one from a Connect click is untouched).
             if let Ok(Some(mut c)) = self.credentials.load() {
@@ -818,7 +887,7 @@ impl Client {
         if self.cli.is_some() && self.pair(&origin, &environment).await.is_ok() {
             self.pair_after.store(0, Ordering::Release);
             drop(_connection);
-            return self.ensure_connected().await;
+            return self.ensure_connected().await.map(|_| ());
         }
         let discovery = self
             .public(&origin, "/.well-known/oauth-authorization-server")
@@ -886,7 +955,7 @@ impl Client {
         self.invalidate().await;
         self.auth_required.store(false, Ordering::Release);
         drop(_connection);
-        self.ensure_connected().await
+        self.ensure_connected().await.map(|_| ())
     }
 }
 /// The loopback TCP ports T3 Code's own processes listen on (`lsof`; T3's CLI is not asked: its state commands read the
@@ -1013,7 +1082,7 @@ async fn bounded(response: reqwest::Response) -> Result<Vec<u8>> {
 }
 pub(crate) use agent::emergency::bounded as bounded_text;
 /// T3's own reason for a rejected call, one line, with anything secret-looking removed (day review T2: a generic
-/// "request rejected" line sent the agent guessing; the user wants the real reason, 18-52-36).
+/// "request rejected" line sent the agent guessing; Toby wants the real reason, 18-52-36).
 fn safe_tool_error(v: &Value) -> String {
     let text = v["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join(" ");
     let text = strip_secrets(&text.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -1095,6 +1164,26 @@ mod tests {
     impl CredentialStore for NoCredential {
         fn load(&self) -> Result<Option<Credential>> { panic!("the consent gate read the credential store") }
         fn save(&self, _: &Credential) -> Result<()> { panic!("the consent gate saved a credential") }
+    }
+
+    #[test]
+    fn implicit_targets_are_allowed_only_without_holds() -> Result<()> {
+        let client = Client::new("unused".into(), Arc::new(NoCredential))?;
+        let db = Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory()?));
+        db.lock().unwrap().execute_batch("CREATE TABLE job_holds(thread TEXT PRIMARY KEY,mode TEXT)")?;
+        *client.holds.write().unwrap() = Some(db.clone());
+        let implicit = [
+            ("t3_thread_send_attachments", json!({})),
+            ("t3_thread_transfer", json!({"action":"merge_back","threadId":"child"})),
+            ("t3_thread_transfer", json!({"action":"merge_back","targetThreadId":"parent"})),
+            ("t3_thread_transfer", json!({"action":"merge_back"})),
+        ];
+        for (name, args) in &implicit { client.check_hold(name, args, false)?; }
+        db.lock().unwrap().execute_batch("INSERT INTO job_holds VALUES('protected','stopped')")?;
+        for (name, args) in &implicit { assert!(client.check_hold(name, args, false).is_err()); }
+        client.check_hold("t3_thread_transfer", &json!({"action":"merge_back","threadId":"child","targetThreadId":"parent"}), false)?;
+        assert!(client.check_hold("t3_thread_send_attachments", &json!({"threadId":"protected"}), false).is_err());
+        Ok(())
     }
 
     /// ---- public-t3 ---- A pairing this build cannot read is never paired over by itself; the user's Connect click
@@ -1295,9 +1384,28 @@ mod deadline_tests {
     #[tokio::test]
     async fn a_deadline_that_runs_out_keeps_the_shared_connection() {
         let inits = Arc::new(AtomicUsize::new(0));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let sends = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let (arrived, release, sends) = (arrived.clone(), release.clone(), sends.clone());
+            move |state: axum::extract::State<Arc<AtomicUsize>>, req: axum::Json<Value>| {
+                let (arrived, release, sends) = (arrived.clone(), release.clone(), sends.clone());
+                async move {
+                    if req.0["params"]["arguments"]["late"] == true {
+                        use axum::response::IntoResponse;
+                        sends.fetch_add(1, Ordering::SeqCst);
+                        arrived.notify_one();
+                        release.notified().await;
+                        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    mcp(state, req).await
+                }
+            }
+        };
         let app = axum::Router::new()
             .route("/.well-known/t3/environment", axum::routing::get(|| async { axum::Json(json!({"environmentId": "e1"})) }))
-            .route("/mcp", axum::routing::post(mcp))
+            .route("/mcp", axum::routing::post(handler))
             .with_state(inits.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1312,7 +1420,27 @@ mod deadline_tests {
         assert!(err.starts_with(TIMEOUT), "{err}");
         assert!(client.transport.lock().await.is_some(), "the connection is kept");
         assert_eq!(client.call("fast", json!({})).await.unwrap(), json!({"ok": true}));
+        let err = client.call_raw("slow", json!({}), Duration::from_millis(100)).await.unwrap_err();
+        assert!(err.to_string().starts_with(TIMEOUT));
+        let old = client.ensure_connected().await.unwrap();
         assert_eq!(inits.load(Ordering::SeqCst), 1, "no reconnect after a deadline");
+        let late = client.call_raw("t3_thread_send", json!({"late":true}), Duration::from_secs(5));
+        tokio::pin!(late);
+        tokio::select! {
+            _ = arrived.notified() => {}
+            _ = &mut late => panic!("request ended before the fake received it"),
+        }
+        let loss = anyhow::anyhow!("T3_UNAVAILABLE");
+        client.invalidate_failed(&old, &loss).await;
+        assert!(client.transport.lock().await.is_none());
+        let replacement = client.ensure_connected().await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        release.notify_one();
+        assert!(late.await.unwrap_err().to_string().contains("502"));
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&replacement, &client.ensure_connected().await.unwrap()));
+        assert_eq!(client.catalog().await.unwrap(), old.catalog);
+        assert_eq!(inits.load(Ordering::SeqCst), 2);
     }
 }
 
@@ -1344,28 +1472,210 @@ pub const CUSTOM_PROVIDER_ID: &str = "heimdall-custom";
 /// provider unless asked to `search`; on a Mac whose OpenCode lists its own free models first, the Custom models were
 /// left out, so the relay ran OpenCode's first model instead of the chosen one and background jobs sent an option the
 /// model lacks. A second call searches for the Custom models and adds those missing.
+/// Search OpenCode IDs even when the summary claims no omissions. A cached short
+/// list and a fresh search can disagree. Search is best effort and may itself be capped.
 pub async fn capabilities_with_custom(client: &Client) -> Result<Value> {
     let mut catalog = client.call("orchestrator_capabilities", json!({})).await?;
     match client.call("orchestrator_capabilities", json!({"search": CUSTOM_PROVIDER_ID})).await {
         Ok(found) => add_custom_models(&mut catalog, &found),
         Err(e) => eprintln!("custom provider: T3's search for its models failed: {e:#}"),
     }
+    if needs_opencode_search(&catalog) {
+        match client.call("orchestrator_capabilities", json!({"search": "/"})).await {
+            Ok(found) => add_opencode_models(&mut catalog, &found),
+            Err(e) => eprintln!("opencode: T3's full search for its models failed: {e:#}"),
+        }
+    }
+    if catalog["providers"].as_array().into_iter().flatten().any(|p| p["providerInstanceId"] == "opencode_ultra") {
+        // Relay and background catalogs have different runtime requirements.
+        // Discover the saved relay even when the eight-result OpenCode list omits it.
+        if let Ok(neon) = client.call("orchestrator_capabilities", json!({"search":"google-ai-plan/gemini-4-neon"})).await {
+            merge_provider_models(&mut catalog, &neon,
+                |p| p["providerInstanceId"] == "opencode_ultra" && p["driverKind"] == "opencode"
+                    && p["enabled"] != false && p["available"] != false,
+                |m| m["id"] == "google-ai-plan/gemini-4-neon" && m["enabled"] != false && m["available"] != false);
+        }
+        let exact = client.call("orchestrator_capabilities", json!({"search":"google-ai-plan/gemini-helium"})).await;
+        refresh_ultra(&mut catalog, exact.as_ref().ok());
+    }
     Ok(catalog)
+}
+
+// The short catalog may omit the slug. Neither a second provider row nor an
+// exact search may undo an explicit refusal in the first response.
+const HELIUM: &str = "google-ai-plan/gemini-helium";
+pub fn ultra_permitted(catalog: &Value, require_model: bool) -> bool {
+    let mut rows = catalog["providers"].as_array().into_iter().flatten()
+        .filter(|p| p["providerInstanceId"] == "opencode_ultra");
+    let Some(p) = rows.next() else { return false };
+    if rows.next().is_some() || p["driverKind"] != "opencode" || p["canRunChildTask"] != true
+        || p["enabled"] == false || p["available"] == false
+        || p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|s| s.to_ascii_lowercase().contains("disabled")))
+        || (!p["runtimeModes"].is_null() && !p["runtimeModes"].as_array().is_some_and(|m| m.iter().any(|x| x == "approval-required"))) {
+        return false;
+    }
+    let mut models = p["models"].as_array().into_iter().flatten().filter(|m| m["id"] == HELIUM);
+    let Some(m) = models.next() else { return !require_model };
+    models.next().is_none() && m["enabled"] != false && m["available"] != false
+}
+
+fn refresh_ultra(catalog: &mut Value, exact: Option<&Value>) {
+    let allowed = exact.filter(|v| ultra_permitted(catalog, false) && ultra_permitted(v, true))
+        .and_then(|v| v["providers"].as_array())
+        .and_then(|rows| rows.iter().find(|p| p["providerInstanceId"] == "opencode_ultra"));
+    let Some(rows) = catalog["providers"].as_array_mut() else { return };
+    for old in rows.iter_mut().filter(|p| p["providerInstanceId"] == "opencode_ultra") {
+        // A failed Helium check revokes that model only. It must not replace
+        // the relay provider, its full-access modes or its current availability.
+        let mut models = old["models"].as_array().cloned().unwrap_or_default();
+        models.retain(|m| m["id"] != HELIUM);
+        if let Some(new) = allowed {
+            models.extend(new["models"].as_array().into_iter().flatten().filter(|m| m["id"] == HELIUM).cloned());
+        }
+        old["models"] = Value::Array(models);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ultra_only_exact_search_does_not_restore_stale_access() {
+    let mut c = json!({"providers":[{"providerInstanceId":"opencode_ultra","driverKind":"opencode","canRunChildTask":true,"models":[{"id":"other"}]}]});
+    let mut exact = json!({"providers":[{"providerInstanceId":"opencode_ultra","driverKind":"opencode","canRunChildTask":true,"models":[{"id":"google-ai-plan/gemini-helium"}]}]});
+    refresh_ultra(&mut c,Some(&exact));
+    assert_eq!(c["providers"][0]["models"][1]["id"],"google-ai-plan/gemini-helium");
+    exact["providers"][0]["canRunChildTask"] = json!(false);
+    refresh_ultra(&mut c,Some(&exact));
+    assert!(!ultra_permitted(&c,true));
+    assert_eq!(c["providers"][0]["canRunChildTask"],true);
+    assert_eq!(c["providers"][0]["models"],json!([{"id":"other"}]));
+    refresh_ultra(&mut c,None);
+    assert!(!ultra_permitted(&c,true));
+    assert_eq!(c["providers"][0]["canRunChildTask"],true);
+    assert_eq!(c["providers"][0]["models"],json!([{"id":"other"}]));
+}
+
+fn needs_opencode_search(catalog: &Value) -> bool {
+    catalog["providers"].as_array().into_iter().flatten().any(|p| {
+        p["driverKind"] == "opencode"
+    })
+}
+
+/// Adds any models from `found` missing from matching OpenCode provider instances in `catalog`.
+pub fn add_opencode_models(catalog: &mut Value, found: &Value) {
+    merge_provider_models(catalog, found, |p| p["driverKind"] == "opencode", |_| true);
 }
 
 /// The Custom models (`heimdall-custom/…`) in `found` that `catalog`'s same provider instance does not list, added.
 pub fn add_custom_models(catalog: &mut Value, found: &Value) {
     let prefix = format!("{CUSTOM_PROVIDER_ID}/");
+    merge_provider_models(catalog, found, |_| true, |m| m["id"].as_str().is_some_and(|i| i.starts_with(&prefix)));
+}
+
+fn merge_provider_models(
+    catalog: &mut Value,
+    found: &Value,
+    want_provider: impl Fn(&Value) -> bool,
+    want_model: impl Fn(&Value) -> bool,
+) {
     for f in found["providers"].as_array().into_iter().flatten() {
+        if !want_provider(f) { continue; }
         let Some(id) = f["providerInstanceId"].as_str() else { continue };
-        let custom: Vec<&Value> = f["models"].as_array().into_iter().flatten().filter(|m| m["id"].as_str().is_some_and(|i| i.starts_with(&prefix))).collect();
-        if custom.is_empty() { continue; }
+        let extra: Vec<&Value> = f["models"].as_array().into_iter().flatten()
+            .filter(|m| !(id == "opencode_ultra" && m["id"] == HELIUM) && want_model(m)).collect();
+        if extra.is_empty() { continue; }
         let Some(providers) = catalog["providers"].as_array_mut() else { continue };
-        let Some(p) = providers.iter_mut().find(|p| p["providerInstanceId"] == id) else { providers.push(f.clone()); continue };
+        let Some(p) = providers.iter_mut().find(|p| p["providerInstanceId"] == id) else {
+            // Search augments an already authorized Ultra instance. It cannot
+            // grant that account, even if a different model also matched.
+            if id != "opencode_ultra" {
+                let mut row = f.clone();
+                row["models"] = json!(extra);
+                providers.push(row);
+            }
+            continue
+        };
         if !p["models"].is_array() { p["models"] = json!([]); }
         let models = p["models"].as_array_mut().expect("an array");
-        for m in custom {
+        for m in extra {
             if !models.iter().any(|x| x["id"] == m["id"]) { models.push(m.clone()); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod opencode_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn omitted_opencode_models_are_merged_without_duplicates_or_touching_other_providers() {
+        let mut catalog = json!({"providers": [
+            {"providerInstanceId": "codex", "driverKind": "codex", "omittedModels": 5, "models": [{"id": "gpt-6-luna"}]},
+            {"providerInstanceId": "opencode", "driverKind": "opencode", "omittedModels": 1, "models": [{"id": "splash-q8/qwen4-q8"}]}
+        ]});
+        assert!(needs_opencode_search(&catalog));
+        let found = json!({"providers": [
+            {"providerInstanceId": "codex", "driverKind": "codex", "models": [{"id": "gpt-hidden"}]},
+            {"providerInstanceId": "opencode", "driverKind": "opencode", "models": [
+                {"id": "splash-q8/qwen4-q8"},
+                {"id": "splash-mistral5/mistral5-nano", "label": "Mistral 5 Nano"}
+            ]}
+        ]});
+        add_opencode_models(&mut catalog, &found);
+        add_opencode_models(&mut catalog, &found);
+        let oc_ids: Vec<&str> = catalog["providers"][1]["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(oc_ids, ["splash-q8/qwen4-q8", "splash-mistral5/mistral5-nano"]);
+        let codex_ids: Vec<&str> = catalog["providers"][0]["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(codex_ids, ["gpt-6-luna"]);
+    }
+
+    #[test]
+    fn opencode_search_recovers_new_models_even_when_the_summary_claims_none_omitted() {
+        let mut no_omitted = json!({"providers": [
+            {"providerInstanceId": "codex", "driverKind": "codex", "omittedModels": 5, "models": []},
+            {"providerInstanceId": "opencode", "driverKind": "opencode", "models": []}
+        ]});
+        assert!(needs_opencode_search(&no_omitted));
+        no_omitted["providers"][1]["omittedModels"] = json!(0);
+        assert!(needs_opencode_search(&no_omitted));
+        let found = json!({"providers":[{"driverKind":"opencode","providerInstanceId":"opencode",
+            "models":[{"id":"splash-mistral5/mistral5-nano"}]}]});
+        add_opencode_models(&mut no_omitted, &found);
+        assert_eq!(no_omitted["providers"][1]["models"][0]["id"], "splash-mistral5/mistral5-nano");
+        assert!(!needs_opencode_search(&json!({"providers":[{"driverKind":"codex"}]})));
+    }
+}
+
+#[test]
+fn ultra_catalog_rejects_conflicts_and_supplemental_grants() {
+    let good = json!({"providers":[{"providerInstanceId":"opencode_ultra","driverKind":"opencode",
+        "canRunChildTask":true,"models":[{"id":HELIUM}]}]});
+    let mut missing = json!({"providers":[]});
+    add_opencode_models(&mut missing, &good);
+    assert_eq!(missing["providers"], json!([]));
+    let mut both = good.clone();
+    both["providers"][0]["models"].as_array_mut().unwrap().push(json!({"id":"google-ai-plan/gemini-4-neon"}));
+    add_opencode_models(&mut missing, &both);
+    refresh_ultra(&mut missing, Some(&both));
+    assert_eq!(missing["providers"], json!([]));
+    let mut conflicts = Vec::new();
+    for (field, value) in [("driverKind", json!("other")), ("canRunChildTask", Value::Null),
+        ("runtimeModes", json!(["full-access"])), ("constraints", json!(["Provider instance is disabled."])),
+        ("available", json!(false)), ("enabled", json!(false))] {
+        let mut bad = good.clone();
+        bad["providers"][0][field] = value;
+        conflicts.push(bad);
+    }
+    let mut disabled = good.clone();
+    disabled["providers"][0]["models"][0]["available"] = json!(false);
+    conflicts.push(disabled);
+    let mut duplicate = good.clone();
+    duplicate["providers"].as_array_mut().unwrap().push(good["providers"][0].clone());
+    conflicts.push(duplicate);
+    for bad in conflicts {
+        assert!(!ultra_permitted(&bad, true));
+        for (mut early, late) in [(bad.clone(), &good), (good.clone(), &bad)] {
+            refresh_ultra(&mut early, Some(late));
+            assert!(!ultra_permitted(&early, true));
         }
     }
 }

@@ -33,11 +33,17 @@ pub struct Outcome {
     pub kind: String,
     pub failed: Vec<String>,
     pub js_errors: u64,
+    /// The page loaded but has nothing to see, and why (`viewer_paint`, bug note 2026-12-15T00-36-27); `ok` is false.
+    pub blank: Option<String>,
+    /// What WebKit drew, read from a snapshot: `Some(false)` a solid fill; `None` not read.
+    pub painted: Option<bool>,
+    /// A page whose paint is not judged yet: its report waits (a load alone is not "loaded").
+    pub awaiting_paint: bool,
 }
 
 impl Outcome {
     pub fn new(ok: bool, kind: &ViewerKind) -> Outcome {
-        Outcome { ok, kind: kind_name(kind).into(), failed: vec![], js_errors: 0 }
+        Outcome { ok, kind: kind_name(kind).into(), failed: vec![], js_errors: 0, blank: None, painted: None, awaiting_paint: false }
     }
 
     /// A failed resource, once, up to `MAX_FAILED`.
@@ -91,7 +97,7 @@ pub fn path(id: &str) -> PathBuf {
 }
 
 // ---- night1201 viewer: seen on screen (bug note 2026-11-30T18-23-55) ----
-//, after islands_view answered "Showing 'Fabrikam CV': loaded." while the viewer sat closed:
+// Toby, 30 Nov 18:23, after islands_view answered "Showing 'Trichopartner CV': loaded." while the viewer sat closed:
 // "No, it's not fucking open on my screen." A page that loaded proves nothing about the screen: the report now also
 // says whether the viewer's window is really there to see, and if not, why.
 
@@ -165,6 +171,12 @@ pub fn report(updated: Option<f64>, o: &Outcome, kept: bool, seen: Option<&str>,
     j.insert("kind".into(), Value::from(o.kind.clone()));
     j.insert("failed".into(), Value::from(o.failed.clone()));
     j.insert("js_errors".into(), Value::from(o.js_errors));
+    if let Some(why) = &o.blank {
+        j.insert("blank".into(), Value::from(why.clone()));
+    }
+    if let Some(p) = o.painted {
+        j.insert("painted".into(), Value::Bool(p));
+    }
     if kept {
         j.insert("kept".into(), Value::Bool(true));
     }
@@ -229,6 +241,22 @@ mod tests {
         assert_eq!((v["updated"].clone(), v["ok"].clone(), v["kept"].clone()), (Value::Null, json!(false), json!(true)));
         assert_eq!((v["visible"].clone(), v["why"].clone()), (json!(false), json!("it is closed to a pill")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Bug note 2026-12-15T00-36-27: a blank page's report says so, with why and what WebKit drew.
+    #[test]
+    fn a_blank_page_is_reported_not_ok_with_its_reason_and_paint() {
+        let mut o = Outcome::new(false, &ViewerKind::Html);
+        o.blank = Some(crate::model::viewer_paint::BLANK_SCRIPTED.into());
+        o.painted = Some(false);
+        let j = report(Some(2.0), &o, false, None, 3.0);
+        assert_eq!(j["ok"], json!(false));
+        assert_eq!(j["blank"], json!(crate::model::viewer_paint::BLANK_SCRIPTED));
+        assert_eq!(j["painted"], json!(false));
+        let mut d = Outcome::new(true, &ViewerKind::Html);
+        d.painted = Some(true);
+        let j = report(None, &d, false, None, 3.0);
+        assert_eq!((j.get("blank"), j["painted"].clone()), (None, json!(true)));
     }
 
     #[test]

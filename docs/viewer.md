@@ -89,6 +89,43 @@ its box (`max-width: 100%`), as Chromium sizes it. Bug note 2026-11-30T09-58-03:
   (`crates/app/src/islands/supervisor.rs` `REPORT_DIRS`). The helper refuses a root that is `/`, the home folder or
   above it, or a Downloads or temporary folder (`trusted_root`).
 - Why: a downloaded page must not be able to read its folder and send it out.
+- Page scripts run only for pages under those trusted folders (`script_access`); anywhere else a page renders as
+  static HTML.
+
+### A page that draws nothing
+
+A page can finish loading and still appear blank when its script cannot run. After a page loads the viewer checks it twice before reporting (`model/viewer_paint.rs`).
+
+- What the page has visible: the viewer's own probe (`PROBE_SCRIPT`, which works with page scripts off) counts visible
+  text, pictures and controls, canvases and script elements. With page scripts off WebKit keeps no script elements,
+  so an empty page's own file is read for its `<script` tags instead (`scripts_in_source`). Only counts leave the page.
+- What WebKit drew: a snapshot of the view, read as pixels in memory (128 × 128) and dropped. A solid fill is no paint.
+
+A page with nothing visible is blank at once (with page scripts on it gets a second look a second later, since its
+script may build it late); a page with content but no paint is blank only after the second look. A blank page shows
+"Nothing to show" and why on a small dark card at its top. The card is see-through around its edges and takes no clicks,
+scrolls or focus, so the page under it stays reachable. Its load report says `ok: false`, `blank: <why>` and
+`painted`, and `islands_view` answers "Not shown: '<title>' opened blank: <why>." Offline rules that fail to compile
+show the same recovery instead of a black view. Heimdall waits up to 4 s for the report.
+
+- Late paint: a page judged blank can still paint, for example with a fade, a late script or a slow picture. Over a
+  blank page the viewer arms a watch (`watch_script`) in its own isolated script world (`WKContentWorld`
+  `fi-viewer-paint`). Page scripts can neither see the watch nor post to its handler (`heimdallPaint`), and the page
+  gains no script or network rights. The watch reacts only to what can bring paint: DOM changes, pictures, video or
+  fonts arriving, CSS animations and transitions, and resizes. It posts its generation once, then the viewer looks
+  again. A drawn page loses the card and is reported `ok`; a page still blank is watched again. The wait before
+  each post doubles from 0.3 s up to 15 s, so a page that keeps changing without painting costs ever fewer looks.
+  Nothing runs while nothing changes. A canvas drawn later by a script, with no other change, is not seen by the
+  watch, but it shows through the card.
+- Hidden windows: WebKit need not draw a viewer off the current Space, minimised, covered or ordered out. A snapshot
+  that comes back as a solid fill counts as "nothing drawn" only when the view is really on screen, both before and
+  after the snapshot (`pixels_seen`); otherwise the probe decides alone. Paint seen in a snapshot is proof anywhere.
+- Order and reloads: every main-frame navigation (`didStartProvisionalNavigation`: the first load, the app's own
+  reload, a link to another file) holds its report from the start. A load-script message that arrives before
+  `didFinish` therefore cannot report "loaded" before the look. Checks, timers and watch posts left from the page
+  before carry an older generation and are dropped. A navigation that fails before showing anything leaves the page
+  before on screen, and that page is looked at again with the failure named. Any other failure is reported at once,
+  not ok.
 
 ## Make a page open at a given size
 
@@ -219,6 +256,53 @@ An HTML page in the viewer has `window.heimdall.send(action, value, label)`, def
   (`model/onesys.rs` `save_name_ok`). The response's value then carries `saved` (the path) or `refused`. A comparison
   page's picks persist this way.
 
+### Refresh straight to the report's owner
+
+A page's Refresh (`action` `refresh`, any case, or the CV tracker's `applications.refresh`) goes one of two ways
+(`crates/app/src/islands/refresh.rs`; V10 request 1797299792697018000, 15 Dec: the busy owner rewrote the page in
+27 s and the request stayed open about 13 minutes behind the relay).
+
+- **Bound page.** `islands_view` with only `path` and `owner` (a T3 thread id) binds that exact canonical file's
+  Refresh to that worker. It is accepted only for a task Heimdall started or a crewmate's current thread, confirmed a
+  direct worker, and it writes nothing on the card: it works on a viewer already open and never opens, reloads, shows
+  or focuses one. `owner: ""` removes it. The binding and each request live in the host's own store
+  (`<data>/islands-report-refresh.json`), never in the page, the islands folder or a file name.
+- A click on a bound page is recorded there, then the card's receipt turns `queued` at once. One dispatch per request
+  checks the owner is still bound, active, direct, unheld and unarchived, then sends one message into its thread (a
+  steer into a running turn, a turn of its own in an idle one; a crewmate only through `Crew::deliver_exact`, into
+  that very body). Busy owners and running sub-jobs are not waited on. The page's own payload never reaches the owner.
+- The message carries a one-use key and three exact shell lines that write the owner's receipt
+  (`kind: refreshReceipt`) into `responses/`. The owner refreshes the file in place (the viewer reloads it, keeping
+  its place), checks it, and writes `accepted`, then `done` or `failed`. A receipt with another key, for another
+  request or card, or after the request ended changes nothing; the relay's `islands_view` acknowledgement of such a
+  request is refused. The relay hears only context lines. A crewmate's history, `crew_status` and the Crew island
+  keep only a summary of the message (request, report, path), never the key or the lines; the crew store drops the
+  sent text once it is delivered.
+- Owner gone: an owner found no longer there to take it before anything could have been sent (not Heimdall's task
+  or no crewmate's current body, a nested worker, a retired crewmate, an archived crewmate body, gone from T3) hands
+  the request to the relay once, with the line an unbound page gets; the relay acknowledges it as usual. Nothing is
+  sent to another thread. A held task or a paused crewmate is respected: nothing is sent, the request fails, and the
+  relay hears why. An archived task Heimdall started is reopened by the workers' archived resend and gets its one
+  message, never repeated (its resend goes under a key of its own).
+- Duplicates: every send of a request is the same operation (`report-refresh:<island>:<request>`, the workers'
+  operation record and T3's `clientRequestId`; a crewmate's `crew-send:<row>`). An unknown outcome is tried again
+  under it, at most twice and only while the owner is as it was, then left open, never failed; a restart resumes only
+  requests whose send may not have happened. Only a definite refusal of a first try or the owner's `failed` ends one
+  as failed. Once a send may have gone, a rebind, unbind, retargeted file, refused repeat or changed owner leaves it
+  open until its owner answers or it expires: no click can start a second request meanwhile.
+- Expiry: with no word from its owner a request closes after 10 minutes (sent, or its send unknown), 30 minutes while
+  held behind the owner's background work, or 30 minutes after the owner's `accepted`. The card shows `failed`, the
+  relay hears it as context, a late receipt is ignored, and nothing is sent again; the next click is a new request.
+  The host's own timer does this, sleeping until the next deadline; nothing polls the relay or T3.
+- **Unbound page.** The relay gets the line it always did and acknowledges with `islands_view` `request` and
+  `status`.
+- What T3 allows (T3 Code read 15 Dec): a send steers a running turn and starts a turn at once in an idle thread,
+  even while that session's background agents or commands run. T3 refuses that only when the turn needs a fresh
+  provider session or another provider (the thread was moved); the workers then hold the message until that work ends
+  (`Held`, or a hold after the send), and the request expires meanwhile. An archived thread takes no message, and a run
+  waiting on a question takes no steer.
+- Tests: `cargo test -p app islands::refresh_tests`, `cargo test -p t3 --test tasks crew_exact_delivery`.
+
 ## Proposed actions and the drag handle
 
 - `actions` (or `--action`) are buttons on top of the open viewer, at most three a row, the first one white. A click
@@ -233,15 +317,15 @@ An HTML page in the viewer has `window.heimdall.send(action, value, label)`, def
 - It is made off the main thread: a click before it is done copies when it is (the icon pulses; a copy he made
   meanwhile is left alone), a drag starts at the first move after it is, and a drag let go earlier copies nothing.
   One document's scripts and data make at most 5,000 file lookups (`MAX_LOOKUPS`).
-- The copy leaves the Mac, so it carries less than a Vault page may read (`model/share_bounds.rs`):
-  - Not bundled (the page's file goes alone): a page in the home folder, the Vault or a folder directly in either, the
+- The copy leaves the Mac, so it carries less than a local page may read (`model/share_bounds.rs`):
+  - Not bundled (the page's file goes alone): a page in the home folder, the workspace or a folder directly in either, the
     disk's and system roots, `Library` or an app's data folder, a hidden folder of the home.
   - Scripts, documents and data: from a report's own folder and the sidecar folders beside it (`../data/`,
     `../assets/`). In a folder that holds many things (`Assistant/Research`, `Projects/<name>`, a `lab`, a checkout)
     only the page's own by name (`<page>-data.json`, `<page>_files/`; scripts also from `assets`, `js`, `lib`,
     `vendor`; a page shown in a frame also). Never through a symlink out of the page's folder.
   - Pictures, audio and video: from the page's folder and its project (`Projects/<name>`). Styles and fonts: from the
-    whole Vault.
+    whole workspace.
   - Never inlined: hidden files, names that say secret (`secrets/`, `credentials`, `connection.json`, `remote.json`;
     `key`, `token`, `auth` in a script's, data's or document's name), text that holds a credential, files of the
     wrong kind for their element.
@@ -256,7 +340,11 @@ nice -n 19 cargo build --release -p islands --features lab -j 2
 
 - `FloatingIslands --viewer-shots <out> islands/lab/fixtures`: offscreen renders of every kind at real size, no window
   shown and no lab folder needed. It includes `html-asks-wide` (fixture `wide.html`), the report bridge (fixture
-  `report-bridge.html`, `viewer-bridge` lines) and a live-refresh check (`viewer-refresh` lines) in `report.txt`.
+  `report-bridge.html`, `viewer-bridge` lines), a live-refresh check (`viewer-refresh` lines) and the paint check
+  (`viewer-paint` lines, a hidden page the lab shows later by a DOM change among them, and `paint-blank.png`,
+  [lab/viewer-paint-1215](../lab/viewer-paint-1215/README.md)) in `report.txt`. The run sets its own trust: `<out>/trusted`
+  is its one report folder (bridge and load pages), `<out>/untrusted` is under none (`viewer-lab` lines), so `<out>`
+  must not sit in a tmp, Temp or Downloads folder.
   `VIEWER_SHOTS_PAGE=/abs/page.html` adds one real page as `viewer-page.png`. Zoomed cases: `image-100`, `image-300`
   (with the pinch anchor checked: `anchor-drift` of a point off the middle, and AppKit against `zoom::anchored_origin`),
   `html-zoom-150` (⌘+), `html-pinch-200`, `html-pinch-050`, `html-pinch-800` and `image-1600`. `VIEWER_SHOTS_IMAGE=/abs/picture.png` adds a big picture at its fit, 100 %

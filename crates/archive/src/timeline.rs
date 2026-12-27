@@ -159,6 +159,12 @@ fn base_tags(db: &Connection, c: &mut Chunk) -> Result<()> {
     Ok(())
 }
 fn put(db: &Connection, c: &mut Chunk) -> Result<()> {
+    put_with(db, c, true)
+}
+fn put_unchanged_relations(db: &Connection, c: &mut Chunk) -> Result<()> {
+    put_with(db, c, false)
+}
+fn put_with(db: &Connection, c: &mut Chunk, rewrite_relations: bool) -> Result<()> {
     ensure!(
         c.start_ns <= c.end_ns && c.start_wall_ns <= c.end_wall_ns,
         "invalid chunk interval"
@@ -176,22 +182,26 @@ fn put(db: &Connection, c: &mut Chunk) -> Result<()> {
     if old.as_deref() == Some(&c.content_hash) {
         return Ok(());
     }
-    for table in ["chunk_embeddings", "chunk_embedding_errors"] {
-        db.execute(&format!("DELETE FROM main.{table} WHERE chunk_id=?1"), [&c.id])?;
-    }
+    db.prepare_cached("DELETE FROM main.chunk_embeddings WHERE chunk_id=?1")?
+        .execute([&c.id])?;
+    db.prepare_cached("DELETE FROM main.chunk_embedding_errors WHERE chunk_id=?1")?
+        .execute([&c.id])?;
     db.prepare_cached("INSERT INTO main.timeline_chunks VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO UPDATE SET start_ns=excluded.start_ns,end_ns=excluded.end_ns,start_wall_ns=excluded.start_wall_ns,end_wall_ns=excluded.end_wall_ns,text=excluded.text,details=excluded.details,content_hash=excluded.content_hash")?
         .execute(params![c.id,c.session,c.kind,c.role,c.source,c.start_ns as i64,c.end_ns as i64,c.start_wall_ns as i64,c.end_wall_ns as i64,c.text,c.details.to_string(),c.content_hash])?;
-    db.prepare_cached("DELETE FROM main.chunk_tags WHERE chunk_id=?1")?
-        .execute([&c.id])?;
-    db.prepare_cached("DELETE FROM main.chunk_links WHERE chunk_id=?1")?
-        .execute([&c.id])?;
-    for t in &c.tags {
-        db.prepare_cached("INSERT INTO main.chunk_tags VALUES(?1,?2,?3)")?
-            .execute(params![c.id, t.key, t.value])?;
-    }
-    for l in &c.links {
-        db.prepare_cached("INSERT INTO main.chunk_links VALUES(?1,?2,?3)")?
-            .execute(params![c.id, l.relation, l.target])?;
+    if rewrite_relations || old.is_none() {
+        crate::video::count_timeline_relation_rewrite();
+        db.prepare_cached("DELETE FROM main.chunk_tags WHERE chunk_id=?1")?
+            .execute([&c.id])?;
+        db.prepare_cached("DELETE FROM main.chunk_links WHERE chunk_id=?1")?
+            .execute([&c.id])?;
+        for t in &c.tags {
+            db.prepare_cached("INSERT INTO main.chunk_tags VALUES(?1,?2,?3)")?
+                .execute(params![c.id, t.key, t.value])?;
+        }
+        for l in &c.links {
+            db.prepare_cached("INSERT INTO main.chunk_links VALUES(?1,?2,?3)")?
+                .execute(params![c.id, l.relation, l.target])?;
+        }
     }
     Ok(())
 }
@@ -273,6 +283,25 @@ pub(crate) fn forget_chunk(db: &Connection, id: &str) -> Result<()> {
     db.execute("DELETE FROM main.timeline_ingestion WHERE chunk_id=?1", [id])?;
     Ok(())
 }
+/// Derived audio spans carry no reusable transcript across the cut. Build
+/// fresh references and sound ranges for each surviving half.
+pub(crate) fn retain_sound_edges(db:&Connection,c:&Chunk,from:u64,to:u64)->Result<()> {
+    if c.kind!="other_audio" && !(c.kind=="speech_audio" && c.role=="speaker_turn") {return Ok(())}
+    for (lo,hi) in [(c.start_wall_ns,c.end_wall_ns.min(from)),(c.start_wall_ns.max(to),c.end_wall_ns)] {
+        if hi<=lo {continue}
+        let mut edge=Chunk::new(c.session,&c.kind,&c.role,&c.source,&format!("{}:edge:{lo}:{hi}",c.id),
+            c.start_ns+(lo-c.start_wall_ns),c.start_ns+(hi-c.start_wall_ns),lo);
+        if c.kind=="other_audio" {
+            edge.details=json!({"classification":"sound_except_known_speech","silence":"exact_zero_omitted","sound_ranges_ns":sound_ranges(db,&edge)?});
+        } else {
+            for t in c.tags.iter().filter(|t|t.key=="speaker") {edge.tag(&t.key,&t.value);}
+        }
+        base_tags(db,&mut edge)?;
+        put(db,&mut edge)?;
+        if c.kind=="speech_audio" {moments(db,&edge)?;}
+    }
+    Ok(())
+}
 /// A screen state that began before a forgotten range ends where the range begins (`forget.rs`): closed there, its
 /// representative and title (from its start) kept, its moments re-bucketed and rebuilt. Its embedding goes with the
 /// changed content hash.
@@ -322,7 +351,7 @@ fn project_utterance(db: &Connection, session: i64, id: &str) -> Result<()> {
     // A final's wall_ms is the wall time its speech ended (the pipeline converts its end on the host clock when it
     // finalizes, so a late batch keeps the time it was said). Only a row without one falls back to a clock pair: the
     // capture anchor taken at launch ran 85 minutes early after the Mac slept, because the host clock stops in sleep
-    // (bug note 2026-12-01T15-22-26: Morgan's 14:59 line was searched for at 13:34).
+    // (bug note 2026-12-01T15-22-26: Foster's 14:59 line was searched for at 13:34).
     if wall <= 0 {
         if let Some(at) = wall_at(db, session, c.start_ns)? {
             c.start_wall_ns = at;
@@ -388,13 +417,13 @@ fn project_utterance(db: &Connection, session: i64, id: &str) -> Result<()> {
     // A long silence ends the conversation: the turn starts fresh (bug note 22 Oct 23:57, where a turn joined an
     // utterance from 16 minutes before).
     // Heimdall's own voice on a microphone (its echo through speakers, archived only) never joins a turn of
-    // someone else's words, nor theirs one of its own: the turn glued the echo's last sentence to the user's next one and
+    // someone else's words, nor theirs one of its own: the turn glued the echo's last sentence to Toby's next one and
     // carried its speaker, so his words read as Heimdall's (bug note 2026-10-24T13-35-27).
     let prev = prev.filter(|(_, _, prior_end, prior_speaker)| (start - prior_end) as u64 <= TURN_OVERLAP_MAX_GAP_NS && (prior_speaker == HEIMDALL_SPEAKER) == own_voice);
     if let Some((prior, _, prior_end, _)) = prev {
         // Do not bridge capture discontinuities, source removals or a Listening Off boundary.
         let gap:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.timeline_state WHERE session=?1 AND key='boundary' AND host_ns BETWEEN ?2 AND ?3)",params![session,prior_end,start],|r|r.get(0))?;
-        if !gap {
+        if !gap && !crate::forget::input_overlap(db,c.start_wall_ns.saturating_sub((start-prior_end) as u64),c.start_wall_ns)? {
             let prior_id = format!("{session}:text:utterance:{prior}");
             if let Ok(previous) = load(db, &prior_id) {
                 let sentence = last_sentence(&previous.text);
@@ -698,6 +727,14 @@ pub(crate) fn wall_at(db: &Connection, session: i64, host_ns: u64) -> Result<Opt
     Ok(pair.map(|(wall, host)| (wall as u64).saturating_add(host_ns.saturating_sub(host as u64))))
 }
 
+fn moment_buckets(start_wall_ns: u64, end_wall_ns: u64) -> (u64, u64) {
+    let first = start_wall_ns / MOMENT_NS;
+    let last = end_wall_ns
+        .saturating_sub(u64::from(end_wall_ns > start_wall_ns))
+        / MOMENT_NS;
+    (first, last)
+}
+
 fn moments(db: &Connection, member: &Chunk) -> Result<()> {
     let cut = v2_cut(db); // embedding v2 seam: no moment window from T_cut
     if cut.is_some_and(|t| member.start_wall_ns >= t) { return Ok(()); }
@@ -707,36 +744,42 @@ fn moments(db: &Connection, member: &Chunk) -> Result<()> {
         )?
         .query_map([&member.id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    db.execute(
-        "DELETE FROM main.chunk_links WHERE relation='member' AND target=?1",
-        [&member.id],
-    )?;
-    let first = member.start_wall_ns / MOMENT_NS;
-    let last = member
-        .end_wall_ns
-        .saturating_sub(u64::from(member.end_wall_ns > member.start_wall_ns))
-        / MOMENT_NS;
+    let (first, last) = moment_buckets(member.start_wall_ns, member.end_wall_ns);
+    let mut targets = Vec::new();
     for bucket in first..=last {
         let wall = bucket * MOMENT_NS;
         if cut.is_some_and(|t| wall >= t) { break; } // embedding v2 seam
-        let id = format!("{}:moment:window:{bucket}", member.session);
-        db.execute(
-            "INSERT OR IGNORE INTO main.chunk_links VALUES(?1,'member',?2)",
-            params![id, member.id],
-        )?;
+        targets.push((wall, format!("{}:moment:window:{bucket}", member.session)));
+    }
+    for id in &previous {
+        if !targets.iter().any(|(_, t)| t == id) {
+            db.prepare_cached(
+                "DELETE FROM main.chunk_links WHERE chunk_id=?1 AND relation='member' AND target=?2",
+            )?
+            .execute(params![id, member.id])?;
+        }
+    }
+    for (wall, id) in &targets {
+        if !previous.iter().any(|p| p == id) {
+            db.prepare_cached("INSERT OR IGNORE INTO main.chunk_links VALUES(?1,'member',?2)")?
+                .execute(params![id, member.id])?;
+        }
         refresh_moment(
             db,
-            &id,
+            id,
             member.session,
-            wall,
+            *wall,
             member.start_ns as i128 - member.start_wall_ns as i128,
         )?;
     }
-    for id in previous {
-        if let Ok(c) = load(db, &id) {
+    for id in &previous {
+        if targets.iter().any(|(_, t)| t == id) {
+            continue;
+        }
+        if let Ok(c) = load(db, id) {
             refresh_moment(
                 db,
-                &id,
+                id,
                 c.session,
                 c.start_wall_ns,
                 c.start_ns as i128 - c.start_wall_ns as i128,
@@ -746,6 +789,7 @@ fn moments(db: &Connection, member: &Chunk) -> Result<()> {
     Ok(())
 }
 fn refresh_moment(db: &Connection, id: &str, session: i64, wall: u64, offset: i128) -> Result<()> {
+    crate::video::count_moment_refresh();
     let members:Vec<String>=db.prepare_cached("SELECT t.id FROM main.timeline_chunks t JOIN main.chunk_links l ON l.target=t.id WHERE l.chunk_id=?1 AND l.relation='member' ORDER BY t.start_ns,t.id")?.query_map([id],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
     if members.is_empty() {
         return remove(db, id);
@@ -793,7 +837,7 @@ pub fn audio_span(
     end: u64,
     wall: u64,
 ) -> Result<()> {
-    // The user's microphones, the phone's live microphone included, are speech, not other audio.
+    // Toby's microphones, the phone's live microphone included, are speech, not other audio.
     if end <= start || source == "mic" || source.starts_with("mic:") || source.starts_with("phone:") {
         return Ok(());
     }
@@ -1126,8 +1170,12 @@ fn search_memory(db: &Connection, q: &Search, v: &VectorSearch, stats: &mut Sear
         stats.prepared = prepared.event.clone();
         let mut check = db.prepare(&format!("SELECT c.content_hash FROM main.timeline_chunks c WHERE c.id=?{sql}"))?;
         let mut vector_of = db.prepare_cached("SELECT vector_id FROM main.chunk_embeddings WHERE chunk_id=?1 AND model_id=?2 AND model_version=?3 AND content_hash=?4")?;
+        let norm_q = vector_norm(&v.values)?;
         let mut exact: Vec<(f64, String)> = vec![];
         let mut seen = std::collections::HashSet::new();
+        let mut score_cache: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        let mut other_audio_cache: std::collections::HashMap<String, Chunk> = std::collections::HashMap::new();
+        let mut values_buf: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + args.len());
         // The largest gap between an 8-bit score and its exact cosine seen in this search.
         let mut error = 0f64;
         let mut skip = 0;
@@ -1140,17 +1188,28 @@ fn search_memory(db: &Connection, q: &Search, v: &VectorSearch, stats: &mut Sear
             for c in &candidates {
                 if !seen.insert(c.id.clone()) { continue; }
                 // The current row must pass every filter with a current embedding, exactly as the scan requires.
-                let mut values: Vec<rusqlite::types::Value> = vec![c.id.clone().into()];
-                values.extend(args.iter().cloned());
-                let Some(hash) = check.query_row(rusqlite::params_from_iter(values), |r| r.get::<_, String>(0)).optional()? else { continue };
+                values_buf.clear();
+                values_buf.push(c.id.clone().into());
+                values_buf.extend(args.iter().cloned());
+                let Some(hash) = check.query_row(rusqlite::params_from_iter(values_buf.iter()), |r| r.get::<_, String>(0)).optional()? else { continue };
                 if c.kind == 2 {
-                    let chunk = load(db, &c.id)?;
-                    if sound_ranges(db, &chunk)?.is_empty() { continue; }
+                    let mut chunk = load(db, &c.id)?;
+                    let ranges = sound_ranges(db, &chunk)?;
+                    if ranges.is_empty() { continue; }
+                    chunk.details["sound_ranges_ns"] = json!(ranges);
+                    other_audio_cache.insert(c.id.clone(), chunk);
                 }
                 let id: String = vector_of.query_row(params![c.id, v.model_id, v.model_version, hash], |r| r.get(0))?;
-                let values = crate::records::vector_values(db, &id)?;
-                ensure!(values.len() == v.values.len(), "stored embedding dimension mismatch");
-                let score = cosine(&v.values, &values)?;
+                let score = match score_cache.get(&id) {
+                    Some(&s) => s,
+                    None => {
+                        let values = crate::records::vector_values(db, &id)?;
+                        ensure!(values.len() == v.values.len(), "stored embedding dimension mismatch");
+                        let s = cosine_with_norm_a(&v.values, norm_q, &values)?;
+                        score_cache.insert(id, s);
+                        s
+                    }
+                };
                 error = error.max((score - c.approx as f64).abs());
                 exact.push((score, c.id.clone()));
                 stats.rescored += 1;
@@ -1173,8 +1232,14 @@ fn search_memory(db: &Connection, q: &Search, v: &VectorSearch, stats: &mut Sear
         exact.truncate(q.limit);
         let mut out = Vec::with_capacity(exact.len());
         for (score, id) in exact {
-            let mut c = load(db, &id)?;
-            if c.kind == "other_audio" { c.details["sound_ranges_ns"] = json!(sound_ranges(db, &c)?); }
+            let mut c = match other_audio_cache.remove(&id) {
+                Some(cached) => cached,
+                None => {
+                    let mut c = load(db, &id)?;
+                    if c.kind == "other_audio" { c.details["sound_ranges_ns"] = json!(sound_ranges(db, &c)?); }
+                    c
+                }
+            };
             c.similarity = Some(score);
             out.push(c);
         }
@@ -1239,13 +1304,44 @@ impl VectorSearch {
         Ok(())
     }
 }
-pub fn cosine(a:&[f32],b:&[f32]) -> Result<f64> {
-    ensure!(a.len()==b.len() && !a.is_empty() && a.iter().chain(b).all(|v|v.is_finite()),"invalid cosine vectors");
-    let dot:f64=a.iter().zip(b).map(|(a,b)|*a as f64 * *b as f64).sum();
-    let norm=|v:&[f32]|v.iter().map(|v|(*v as f64).powi(2)).sum::<f64>().sqrt();
-    let denominator=norm(a)*norm(b);
-    ensure!(denominator>0.,"zero embedding vector");
-    Ok((dot/denominator).clamp(-1.,1.))
+pub fn cosine(a: &[f32], b: &[f32]) -> Result<f64> {
+    ensure!(a.len() == b.len() && !a.is_empty(), "invalid cosine vectors");
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        ensure!(x.is_finite() && y.is_finite(), "invalid cosine vectors");
+        let (xf, yf) = (x as f64, y as f64);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denominator = na.sqrt() * nb.sqrt();
+    ensure!(denominator > 0., "zero embedding vector");
+    Ok((dot / denominator).clamp(-1., 1.))
+}
+pub(crate) fn vector_norm(a: &[f32]) -> Result<f64> {
+    ensure!(!a.is_empty(), "invalid cosine vectors");
+    let mut na = 0.0f64;
+    for &x in a {
+        ensure!(x.is_finite(), "invalid cosine vectors");
+        let xf = x as f64;
+        na += xf * xf;
+    }
+    let norm = na.sqrt();
+    ensure!(norm > 0., "zero embedding vector");
+    Ok(norm)
+}
+pub(crate) fn cosine_with_norm_a(a: &[f32], norm_a: f64, b: &[f32]) -> Result<f64> {
+    ensure!(a.len() == b.len() && !a.is_empty(), "invalid cosine vectors");
+    let (mut dot, mut nb) = (0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        ensure!(y.is_finite(), "invalid cosine vectors");
+        let (xf, yf) = (x as f64, y as f64);
+        dot += xf * yf;
+        nb += yf * yf;
+    }
+    let denominator = norm_a * nb.sqrt();
+    ensure!(denominator > 0., "zero embedding vector");
+    Ok((dot / denominator).clamp(-1., 1.))
 }
 
 // Native capture is buffered for one second independently of speaker evidence. Do not
@@ -1301,23 +1397,55 @@ fn repair_speaker_samples(root: &Path, more: &mut impl FnMut() -> bool) -> Resul
 const BATCH: usize = 32;
 /// Live jobs waiting this long stop the backfill's replay (it resumes from its checkpoint on the next pass).
 const LIVE_FIRST: std::time::Duration = std::time::Duration::from_millis(250);
+/// Whether a session's backfill checkpoint has reached every evidence, utterance and capture row it has. The cold
+/// chunk lookups start from the session's segments (`CROSS JOIN` fixes SQLite's join order; the store has no `ANALYZE`
+/// statistics, see `snapshot::SPAN_BACKFILL_PENDING`): the plain join walked every cold block chunk of the archive
+/// for every session, every pass (bug note 2026-12-13T04-05-43: 176 sessions x 403,041 chunks, 4.8 s of CPU a pass,
+/// with the installed app at 85-90% of a core from 03:45 to past 04:15 while Neon's GPU bench ran).
+pub(crate) const BACKFILL_DONE: &str = "SELECT EXISTS(SELECT 1 FROM main.timeline_backfill b WHERE session=?1 AND evidence_id>=max(coalesce((SELECT max(id) FROM main.evidence WHERE session=?1),0),coalesce((SELECT max(last_id) FROM main.cold_chunks WHERE kind='evidence' AND scope=?1),0)) AND utterance_rowid>=coalesce((SELECT max(rowid) FROM main.utterances WHERE session=?1),0) AND block_id>=max(coalesce((SELECT max(b.id) FROM main.segments s CROSS JOIN main.blocks b WHERE s.session=?1 AND b.segment=s.id),0),coalesce((SELECT max(c.last_id) FROM main.segments s CROSS JOIN main.cold_chunks c WHERE s.session=?1 AND c.kind='blocks' AND c.scope=s.id),0)))";
+/// The first capture row after a session's block checkpoint, live or packed (join order as `BACKFILL_DONE`).
+pub(crate) const BACKFILL_NEXT_BLOCK: &str = "SELECT min(n) FROM (SELECT min(b.id) n FROM main.segments s CROSS JOIN main.blocks b WHERE s.session=?1 AND b.segment=s.id AND b.id>?2 UNION ALL SELECT min(max(c.first_id,?2+1)) FROM main.segments s CROSS JOIN main.cold_chunks c WHERE s.session=?1 AND c.kind='blocks' AND c.scope=s.id AND c.last_id>?2)";
+/// A session's last evidence id, live or packed.
+const EVIDENCE_TAIL: &str = "SELECT max(coalesce((SELECT max(id) FROM main.evidence WHERE session=?1),0),coalesce((SELECT max(last_id) FROM main.cold_chunks WHERE kind='evidence' AND scope=?1),0))";
+/// The highest capture row id that may still need projecting for a session: the store's last live block (its rowid,
+/// O(1); a later session's rows only make this conservative) or the session's last packed one.
+const BLOCK_TAIL: &str = "SELECT max(coalesce((SELECT max(id) FROM main.blocks),0),coalesce((SELECT max(c.last_id) FROM main.segments s CROSS JOIN main.cold_chunks c WHERE s.session=?1 AND c.kind='blocks' AND c.scope=s.id),0))";
+/// What one backfill call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Records, rows and buckets projected (as `backfill` returns).
+    pub count: usize,
+    /// Work is known to remain beyond this call: it stopped on its budget or gate, or a window ended short of what
+    /// was already stored. False when it only caught up the tail of the live session, whose rows the live writer
+    /// projects as they arrive: the compactor then waits its normal interval instead of re-running every 250 ms
+    /// (bug note 2026-12-13T04-05-43: chasing the live session's growing tail kept the pass running back to back).
+    pub backlog: bool,
+}
 pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
+    Ok(backfill_progress(root, more)?.count)
+}
+/// `backfill`, saying whether work remains (`Progress::backlog`).
+pub fn backfill_progress(root: &Path, more: &mut impl FnMut() -> bool) -> Result<Progress> {
     // Old HAC3 capture containers predate source/time catalogues. Index their geometry
     // once, in bounded batches, so an embedding read never reconstructs a whole session.
     let indexed=crate::chunks::backfill_capture_spans(root,more)?;
-    if indexed>0 {return Ok(indexed);}
+    if indexed>0 {return Ok(Progress { count: indexed, backlog: true });}
     let repaired = repair_speaker_samples(root, more)?;
-    if repaired > 0 { return Ok(repaired); }
+    if repaired > 0 { return Ok(Progress { count: repaired, backlog: true }); }
     let mut count = 0;
-    for name in store::sessions(root)? {
+    let sessions = store::sessions(root)?;
+    let last_session = sessions.len().saturating_sub(1);
+    for (position, name) in sessions.into_iter().enumerate() {
+        // Sessions after this one have not been looked at: a return from here leaves them for the next pass.
+        let later = position < last_session;
         let index = store::open(root)?;
         let session = store::find_session(&index, &name)?.unwrap();
-        let done:bool=index.query_row("SELECT EXISTS(SELECT 1 FROM main.timeline_backfill b WHERE session=?1 AND evidence_id>=max(coalesce((SELECT max(id) FROM main.evidence WHERE session=?1),0),coalesce((SELECT max(last_id) FROM main.cold_chunks WHERE kind='evidence' AND scope=?1),0)) AND utterance_rowid>=coalesce((SELECT max(rowid) FROM main.utterances WHERE session=?1),0) AND block_id>=max(coalesce((SELECT max(b.id) FROM main.blocks b JOIN main.segments s ON b.segment=s.id WHERE s.session=?1),0),coalesce((SELECT max(c.last_id) FROM main.cold_chunks c JOIN main.segments s ON c.scope=s.id WHERE c.kind='blocks' AND s.session=?1),0)))",[session],|r|r.get(0))?;
+        let done:bool=index.query_row(BACKFILL_DONE,[session],|r|r.get(0))?;
         if done {
             continue;
         }
         if !more() {
-            break;
+            return Ok(Progress { count, backlog: true });
         }
         let view = crate::View::session(&root.join(name))?;
         let db = &view.db;
@@ -1388,12 +1516,13 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
         replay
         })?;
         if !open {
-            break;
+            return Ok(Progress { count, backlog: true });
         }
         // Finish evidence before transcript projection, so state/language/turn boundaries
         // are replayed in order. New evidence will be picked up on the next pass.
         if next.is_some() {
-            return Ok(count);
+            let tail: i64 = db.query_row(EVIDENCE_TAIL, [session], |r| r.get(0))?;
+            return Ok(Progress { count, backlog: later || evidence_through < tail });
         }
         let checkpoint: i64 = db.query_row(
             "SELECT utterance_rowid FROM main.timeline_backfill WHERE session=?1",
@@ -1435,14 +1564,14 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
             })?;
         }
         if !open {
-            break;
+            return Ok(Progress { count, backlog: true });
         }
         let checkpoint: i64 = db.query_row(
             "SELECT block_id FROM main.timeline_backfill WHERE session=?1",
             [session],
             |r| r.get(0),
         )?;
-        let next_block:Option<i64>=db.query_row("SELECT min(n) FROM (SELECT min(b.id) n FROM main.blocks b JOIN main.segments s ON b.segment=s.id WHERE s.session=?1 AND b.id>?2 UNION ALL SELECT min(max(c.first_id,?2+1)) FROM main.cold_chunks c JOIN main.segments s ON c.scope=s.id WHERE c.kind='blocks' AND s.session=?1 AND c.last_id>?2)",params![session,checkpoint],|r|r.get(0))?;
+        let next_block:Option<i64>=db.query_row(BACKFILL_NEXT_BLOCK,params![session,checkpoint],|r|r.get(0))?;
         let Some(next_block) = next_block else {
             continue;
         };
@@ -1481,7 +1610,7 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
             })?;
         }
         if !open {
-            break;
+            return Ok(Progress { count, backlog: true });
         }
         let seen: Option<i64> =
             db.query_row("SELECT max(id) FROM temp.blocks", [], |r| r.get(0))?;
@@ -1492,10 +1621,11 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
             )?)
         })?;
         count += 1;
-        return Ok(count);
+        let tail: i64 = db.query_row(BLOCK_TAIL, [session], |r| r.get(0))?;
+        return Ok(Progress { count, backlog: later || block_through < tail });
     }
-    count += recording::backfill(root, more)?;
-    Ok(count)
+    let screens = recording::backfill(root, more)?;
+    Ok(Progress { count: count + screens, backlog: screens > 0 })
 }
 /// One atomic projection write. Outermost, it takes the write lock first (`BEGIN IMMEDIATE`):
 /// a deferred transaction that reads before writing must upgrade a read snapshot, and SQLite
@@ -1882,7 +2012,7 @@ fn capture_passed(db: &Connection, id: &str) -> Result<bool> {
 const RETRY_AFTER_NS: u64 = 300_000_000_000;
 /// Current-content failures survive retry backoff and successful work on other chunks.
 /// Stale revisions/model versions cannot keep index health red, and neither can audio
-/// that was never captured (waiting for a flush, or retired): the user cannot act on either.
+/// that was never captured (waiting for a flush, or retired): Toby cannot act on either.
 /// A memory pause ("embedding paused": the worker refuses work while free memory is low)
 /// is not a fault and never health (4 Nov: red 2 h 42 min as "the search model is not
 /// responding correctly" while every pass embedded with 0 failures). A model-wide failure
@@ -2061,5 +2191,79 @@ mod slice_tests {
         by_slices(&db, floor, |lo, _| { lowest = lowest.min(lo); Ok(true) }).unwrap();
         assert_eq!(lowest, floor);
         assert_eq!(scan_floor(None), i64::MIN);
+    }
+}
+
+#[cfg(test)]
+mod backfill_plan_tests {
+    /// Bug note 2026-12-13T04-05-43: every backfill lookup of a session's cold block chunks starts from the session's
+    /// segments and reaches `cold_chunks` by kind and scope, never by kind alone (the plain join walked all 403,041
+    /// cold block chunks for each of 176 sessions, 4.8 s of CPU a pass, back to back all night).
+    #[test]
+    fn backfill_lookups_reach_cold_chunks_through_the_sessions_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(dir.path()).unwrap();
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
+                .query_map(params, |r| r.get::<_, String>(3)).unwrap()
+                .collect::<rusqlite::Result<_>>().unwrap()
+        };
+        for (name, plan) in [
+            ("done", plan(super::BACKFILL_DONE, &[&1])),
+            ("next block", plan(super::BACKFILL_NEXT_BLOCK, &[&1, &0])),
+            ("block tail", plan(super::BLOCK_TAIL, &[&1])),
+            ("evidence tail", plan(super::EVIDENCE_TAIL, &[&1])),
+        ] {
+            let cold: Vec<&String> = plan.iter().filter(|l| l.contains(" c USING") || l.contains("cold_chunks")).collect();
+            assert!(!cold.is_empty(), "{name}: {plan:?}");
+            for l in cold {
+                assert!(l.starts_with("SEARCH") && l.contains("(kind=? AND scope=?)"), "{name}: {l} in {plan:?}");
+            }
+            assert!(!plan.iter().any(|l| l.starts_with("SCAN") && !l.contains("CONSTANT ROW")), "{name}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn search_memory_caches_shared_vectors_and_matches_search_scan_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(dir.path()).unwrap();
+        let vals = [0.6f32, 0.8, 0.0, 0.0];
+        let bytes = crate::audio::pcm_bytes(&vals);
+        let vid = crate::hash(&bytes);
+        let compressed = zstd::bulk::compress(&bytes, 1).unwrap();
+        db.execute("INSERT INTO main.vectors VALUES(?1,4,?2)", rusqlite::params![vid, compressed]).unwrap();
+        for i in 0..40i64 {
+            let cid = format!("1:screen:state:s{i:03}");
+            db.execute(
+                "INSERT INTO main.timeline_chunks VALUES(?1,1,'screen','state','1',?2,?3,?2,?3,'','{}','h1')",
+                rusqlite::params![cid, i * 1000, i * 1000 + 500],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO main.chunk_embeddings VALUES(?1,'m','1',4,?2,'h1',1)",
+                rusqlite::params![cid, vid],
+            ).unwrap();
+        }
+        let vs = super::VectorSearch { model_id: "m".into(), model_version: "1".into(), values: vec![0.6, 0.8, 0.0, 0.0] };
+        let q = super::Search {
+            start_wall_ns: None,
+            end_wall_ns: None,
+            session: None,
+            text: None,
+            kinds: vec!["screen".into()],
+            tags: vec![],
+            limit: 10,
+            vector: Some(serde_json::to_value(&vs).unwrap()),
+        };
+        let baseline = super::search_scan(&db, &q, Some(&vs)).unwrap();
+        let _ = crate::records::take_vector_values_calls();
+        let (got, stats) = super::search_with_stats(&db, &q).unwrap();
+        let reads = crate::records::take_vector_values_calls();
+        assert_eq!(stats.path, "memory");
+        assert_eq!(reads, 1, "40 chunks sharing 1 vector_id read vector_values once (40x reduction)");
+        assert_eq!(got.len(), baseline.len());
+        for (a, b) in got.iter().zip(&baseline) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.similarity.unwrap().to_bits(), b.similarity.unwrap().to_bits());
+        }
     }
 }

@@ -4,7 +4,7 @@ fn state(r: &ui::ReadyRow) -> &ui::ReadyState {
     &r.state
 }
 
-/// 5 Nov: the agent's row is green only after a real request answered; no agent says Choose…; a refused
+/// Toby, 5 Nov 02:36: the agent's row is green only after a real request answered; no agent says Choose…; a refused
 /// sign-in sends back to the provider step; anything else retries.
 #[test]
 fn the_agent_row_waits_for_a_real_answer() {
@@ -77,7 +77,7 @@ fn microphone_and_listening_never_wait_on_each_other() {
     }
 }
 
-/// System audio is optional. Its ask out, failed, or denied (read from its silent taps: VM run 5
+/// Toby, 5 Nov 07:45: system audio is optional. Its ask out, failed, or denied (read from its silent taps: VM run 5
 /// Nov 08:36 left no trace) is a grey note that never holds Start; off offers Allow…; asked and running, or never
 /// asked, says nothing.
 #[test]
@@ -112,7 +112,7 @@ fn the_microphone_row_hears_only_the_chosen_input() {
 #[test]
 fn the_memory_search_row_says_whether_it_can_run() {
     use crate::embeddings::Search;
-    assert!(memory_row(false, Search::Running, None).is_none(), "the download row stands until the model is in");
+    assert_eq!(state(&memory_row(false, Search::Running, None).unwrap()), &ui::ReadyState::Optional { why: "Keyword search only".into(), fix: None });
     assert_eq!(state(&memory_row(true, Search::Running, Some(1)).unwrap()), &ui::ReadyState::Ready);
     let no_memory = ui::ReadyState::Optional { why: "Needs 6 GB free memory".into(), fix: None };
     assert_eq!(state(&memory_row(true, Search::NoMemory, Some(64 << 30)).unwrap()), &no_memory, "the worker's refusal");
@@ -124,7 +124,7 @@ fn the_memory_search_row_says_whether_it_can_run() {
     assert!(rows.ready(), "memory search is not needed to start");
 }
 
-/// 5 Nov: the decider is its own row, its download first, then loaded and answering.
+/// Toby, 5 Nov 04:11: the decider is its own row, its download first, then loaded and answering.
 #[test]
 fn the_decider_row_is_its_download_then_its_load() {
     use crate::model_store::{Row, State};
@@ -139,7 +139,7 @@ fn the_decider_row_is_its_download_then_its_load() {
     assert!(matches!(state(&decider_row(&decider::Phase::Loading, "V6 4-bit".into(), Some(&dl(State::Done, 1)))), ui::ReadyState::Working { .. }), "downloaded, not loaded yet");
 }
 
-/// 5 Nov: the microphone is required. Green only once sound arrives from it; no input at all is a red
+/// Toby, 5 Nov 04:11: the microphone is required. Green only once sound arrives from it; no input at all is a red
 /// row that says so and offers Choose…, and silence turns red after a while instead of spinning forever.
 #[test]
 fn the_microphone_row_is_green_only_when_sound_arrives() {
@@ -218,12 +218,15 @@ fn a_denied_microphone_says_so_instead_of_no_sound() {
 /// rows and status file exist; its agent is the T3 thread (green once the relay acts) and its voice has nothing to learn.
 #[test]
 fn heimdall_t3s_agent_and_voice_rows_follow_its_relay_and_speaking() {
-    assert_eq!(state(&t3native_agent_row(true, true)), &ui::ReadyState::Ready);
-    assert!(matches!(state(&t3native_agent_row(false, true)), ui::ReadyState::Working { .. }));
-    assert!(matches!(state(&t3native_agent_row(false, false)), ui::ReadyState::Problem { fix: Some(ui::ReadyFix::Step { step: ui::SetupStep::T3, .. }), .. }));
+    assert!(matches!(state(&t3native_agent_row(true, true, false)), ui::ReadyState::Working { .. }));
+    assert!(!ui::SetupReadiness{rows:vec![t3native_agent_row(true,true,false)]}.ready());
+    assert!(ui::SetupReadiness{rows:vec![t3native_agent_row(true,true,true)]}.ready());
+    assert_eq!(state(&t3native_agent_row(true, true, true)), &ui::ReadyState::Ready);
+    assert!(matches!(state(&t3native_agent_row(false, true, false)), ui::ReadyState::Working { .. }));
+    assert!(matches!(state(&t3native_agent_row(false, false, false)), ui::ReadyState::Problem { fix: Some(ui::ReadyFix::Step { step: ui::SetupStep::T3, .. }), .. }));
     assert_eq!(state(&t3native_voice_row(true)), &ui::ReadyState::Ready);
     assert!(matches!(state(&t3native_voice_row(false)), ui::ReadyState::Problem { .. }));
-    assert_eq!(t3native_agent_row(true, true).key, "agent", "the guide reads the ready:agent line");
+    assert_eq!(t3native_agent_row(true, true, true).key, "agent", "the guide reads the ready:agent line");
 }
 
 // ---- public-t3 (t3pub/edition, 28 Nov) ----
@@ -234,12 +237,12 @@ fn public_t3_agent_row_never_holds_start() {
     let optional = |r: &ui::ReadyRow| match &r.state { ui::ReadyState::Optional { why, fix: Some(ui::ReadyFix::Step { step: ui::SetupStep::T3, .. }) } => Some(why.clone()), _ => None };
     for (covering, answered, no_account, want) in [(false, false, false, "T3 Code isn\u{2019}t connected yet"), (false, true, false, "Starting its thread in T3 Code\u{2026}"),
         (false, false, true, "No agent signed in to T3 Code")] {
-        let r = public_t3_agent_row(t3native_agent_row(covering, answered), no_account);
+        let r = public_t3_agent_row(t3native_agent_row(covering, answered, false), no_account);
         assert_eq!(optional(&r).as_deref(), Some(want));
         assert_eq!(r.key, "agent");
         assert!(ui::SetupReadiness { rows: vec![r] }.ready(), "Start never waits on it");
     }
-    assert_eq!(public_t3_agent_row(t3native_agent_row(true, true), false), t3native_agent_row(true, true), "ready stays ready");
-    let unreadable = agent_key_problem(t3native_agent_row(false, false), Some(keychain::Cause::Unreadable), true);
+    assert_eq!(public_t3_agent_row(t3native_agent_row(true, true, true), false), t3native_agent_row(true, true, true), "ready stays ready");
+    let unreadable = agent_key_problem(t3native_agent_row(false, false, false), Some(keychain::Cause::Unreadable), true);
     assert_eq!(optional(&public_t3_agent_row(unreadable, true)).as_deref(), Some("This build can\u{2019}t read the T3 pairing: connect T3 Code again"));
 }

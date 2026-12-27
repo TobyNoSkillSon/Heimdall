@@ -3,7 +3,7 @@
 //! AirPods fix (a Bluetooth default device or mic; capture/src/macos/vpio.rs); this decides when it is wanted:
 //!
 //! - Heimdall's speech is queued or synthesizing (the unit's 1-3 s start overlaps the synthesis), an ack waits out
-//!   The user's quiet before it plays (the same head start: an ack lasts about a second, so a unit asked for only once it
+//!   Toby's quiet before it plays (the same head start: an ack lasts about a second, so a unit asked for only once it
 //!   plays came up after it ended; review 23 Oct, finding 3), a bank line or ack plays, or a sentence played through
 //!   speakers less than `ECHO_CANCEL_TAIL` ago (`SpeechPolicy::echo_cancel_wanted`). Not on a wake alone: a text-only reply never starts it (review 23 Oct), and
 //! - the default output is speakers (`output_route`, read only while it is wanted).
@@ -89,10 +89,9 @@ mod tests {
         assert_eq!(next_tick(false, true, false), TICK);
         assert_eq!(next_tick(false, false, true), TICK, "a unit still running is followed down");
     }
-    /// Review 23 Oct, finding 3: an ack waiting out the user's 2.5 s already wants the unit, so it is up when the ack
+    /// Review 23 Oct, finding 3: an ack waiting out Toby's 2.5 s already wants the unit, so it is up when the ack
     /// plays, not after it ended. Echo cancellation switched off (settings `echo_cancel_off`, the shipped default
     /// tonight): never.
-    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_waiting_ack_warms_the_unit_unless_echo_cancellation_is_off() {
         use crate::voice_bank::tests::{add_clip, probe, tools, wait_idle};

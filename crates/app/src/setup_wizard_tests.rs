@@ -231,14 +231,15 @@ fn wizard_a_relaunch_mid_setup_reopens_it_where_it_was() {
 }
 
 /// Review 5 Nov (merge): quit on Voice or Allow and relaunch, and the downloads never started (only Allow All's
-/// launch flag resumed them). Past the listening page, whose Continue starts them, a launch resumes them too.
+/// launch flag resumed them). Past the page whose Continue starts them, a launch resumes them too.
 #[test]
-fn a_launch_past_the_listening_page_resumes_the_downloads() {
+fn a_launch_past_model_consent_resumes_the_downloads() {
     let at = |step: Option<&str>| crate::settings::Settings { setup_requested: false, setup_step: step.map(Into::into), ..Default::default() };
     assert!(!downloads_wanted(&at(None)) && !downloads_wanted(&at(Some("welcome"))) && !downloads_wanted(&at(Some("decider"))));
-    for step in ["voice", "permissions", "microphone", "models"] { assert!(downloads_wanted(&at(Some(step))), "{step}"); }
+    assert_eq!(downloads_wanted(&at(Some("voice"))), !crate::edition::PUBLIC);
+    for step in ["permissions", "microphone", "models"] { assert!(downloads_wanted(&at(Some(step))), "{step}"); }
     assert!(downloads_wanted(&crate::settings::Settings { setup_requested: true, ..at(None) }), "after Allow All");
-    assert!(!past_listening(Some("not-a-step")));
+    assert!(!past_model_consent(Some("not-a-step")));
 }
 
 // ---- t3native ----
@@ -261,7 +262,7 @@ fn the_relays_harness_is_the_picked_accounts_else_the_first_in_relay_order() {
     assert_eq!(relay_harness(Some("codex"), &order(), &[]), Some("codex"));
     assert_eq!(relay_harness(Some("codex"), &order(), &ids(&["claudeAgent", "codex"])), Some("codex"));
     assert_eq!(relay_harness(Some("codex"), &order(), &ids(&["claudeAgent"])), Some("claude"), "a picked account T3 no longer lists");
-    // The user's own order, a driver left out.
+    // Toby's own order, a driver left out.
     assert_eq!(relay_harness(None, &ids(&["-claude", "*"]), &ids(&["claudeAgent", "grok"])), Some("grok"));
 }
 
@@ -318,7 +319,7 @@ fn the_entrys_folder_is_judged_without_this_runs_data_dir_and_a_build_never_writ
     assert!(write_harness_mcp_with(user.path(), &user.path().join("data"), "grok", setup.mcp.clone().unwrap()).is_err_and(|e| e.contains("not installed")));
 }
 
-/// Morgan item 8 (3 Dec): while Homebrew installs, Setup shows its steps (updating itself, downloading with its share,
+/// Foster item 8 (3 Dec): while Homebrew installs, Setup shows its steps (updating itself, downloading with its share,
 /// installing, moving into Applications), not one fixed line.
 #[test]
 fn homebrews_steps_show_while_it_installs() {
@@ -352,7 +353,7 @@ fn tool(dir: &Path, name: &str) {
     fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Setup picks up the coding agents already installed, the way T3 Code finds them: each driver's default
+/// Toby, 4 Dec: Setup picks up the coding agents already installed, the way T3 Code finds them: each driver's default
 /// instance and those in `providerInstances`, unless off, whose binary runs (its `binaryPath`, else the driver's own
 /// command on T3's cached login PATH or the given PATH); Antigravity and managed Codex are T3's own downloads.
 #[test]
@@ -509,9 +510,10 @@ fn public_t3_pairing_line_says_why_connect_is_asked_again() {
 
 /// Connect T3 Code comes before the listening page in the public relay-only order, so reaching it starts no download.
 #[test]
-fn public_t3_downloads_start_after_the_listening_page_in_this_editions_order() {
-    if crate::edition::PUBLIC && crate::edition::RELAY_ONLY { assert!(!past_listening(Some("t3"))); }
-    assert!(!past_listening(Some("decider")) && past_listening(Some("voice")));
+fn public_t3_downloads_start_after_model_consent_in_this_editions_order() {
+    if crate::edition::PUBLIC && crate::edition::RELAY_ONLY { assert!(!past_model_consent(Some("t3"))); }
+    assert!(!past_model_consent(Some("decider")));
+    assert_eq!(past_model_consent(Some("voice")), !crate::edition::PUBLIC);
 }
 
 /// Review of the 0.2.0 merge (4 Dec): an alpha.2 profile carries `t3_connect_allowed`, so the update's Connect page was
@@ -551,4 +553,14 @@ fn an_agent_install_keeps_its_fresh_home() {
     assert_eq!(heimdall_home::read_pointer(&env).map(|p| p.home), Some(dir.path().to_path_buf()));
     let chosen = heimdall_home::resolve_in(&env);
     assert!(!chosen.needs_choice() && !agent_keeps_home(&s, &env, &chosen), "chosen now: nothing more");
+}
+
+#[cfg(feature = "public")]
+#[test]
+fn silent_skip_defers_downloads_until_listening_is_requested() {
+    let mut settings = crate::settings::Settings { setup_step: Some("permissions".into()), setup_requested: false, ..Default::default() };
+    settings.speech_voice.apply(&ui::speech_voice::SpeechVoiceAction::SetLocal(ui::speech_voice::LocalVoice::None));
+    assert!(!downloads_wanted(&settings));
+    settings.setup_requested = true;
+    assert!(downloads_wanted(&settings));
 }

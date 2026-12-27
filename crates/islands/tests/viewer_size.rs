@@ -63,7 +63,7 @@ fn the_size_is_kept_per_file() {
     let d = std::env::temp_dir().join(format!("viewer-size-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let store = d.join("viewer-size.json");
-    let map = std::path::Path::new("/Users/t/Work/mind-map.html");
+    let map = std::path::Path::new("/Users/t/Workspace/mind-map.html");
     assert_eq!(remembered(&store, map), None, "nothing kept yet: the content's size");
     assert!(remember(&store, map, Size::new(1200.0, 800.0)).unwrap());
     assert!(!remember(&store, map, Size::new(1200.0, 800.0)).unwrap(), "the same size again writes nothing");
@@ -82,7 +82,7 @@ fn the_size_is_kept_per_file() {
 
 // ---- a page's own size (13 Nov: a job ad beside a CV, unreadable in a 920 pt viewer) ----
 
-/// The user's MacBook: the display, its room for a viewer under the menu bar (8 pt in), the island's chrome around the
+/// Toby's MacBook: the display, its room for a viewer under the menu bar (8 pt in), the island's chrome around the
 /// page (16 pt each side; a 48 pt title row and 16 pt under the page), the smallest a viewer gets.
 const SCREEN: Size = Size::new(1728.0, 1117.0);
 const ROOM: Size = Size::new(1712.0, 1117.0 - 38.0 - 6.0 - 8.0);
@@ -168,7 +168,7 @@ fn a_page_asking_less_than_the_minimum_gets_the_minimum() {
 }
 
 #[test]
-fn owners_own_resize_wins_over_the_request_it_was_made_against() {
+fn tobys_own_resize_wins_over_the_request_it_was_made_against() {
     let a = ask(Some(1500.0), Some(1000.0));
     let dragged = Kept { size: Size::new(1100.0, 800.0), asked: a };
     assert_eq!(hand_size_stands(Some(&dragged), a), Some(Size::new(1100.0, 800.0)), "same request: his size");
@@ -182,9 +182,9 @@ fn owners_own_resize_wins_over_the_request_it_was_made_against() {
     let d = std::env::temp_dir().join(format!("viewer-size-ask-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let store = d.join("viewer-size.json");
-    let page = std::path::Path::new("/Users/t/Work/review.html");
+    let page = std::path::Path::new("/Users/t/Workspace/review.html");
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(&store, br#"{"files":[{"path":"/Users/t/Work/review.html","width":924,"height":974}]}"#).unwrap();
+    std::fs::write(&store, br#"{"files":[{"path":"/Users/t/Workspace/review.html","width":924,"height":974}]}"#).unwrap();
     assert_eq!(remembered_kept(&store, page), Some(before), "an entry from before requests were kept");
     assert!(remember_asked(&store, page, Size::new(1400.0, 900.0), a).unwrap());
     assert!(!remember_asked(&store, page, Size::new(1400.0, 900.0), a).unwrap(), "unchanged: nothing written");

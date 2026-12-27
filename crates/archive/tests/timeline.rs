@@ -60,7 +60,7 @@ fn count(db: &Connection, table: &str) -> i64 {
     db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap()
 }
-/// Bug note 22 Oct 23:57: turn 125 joined an echo from 23:40:42 with the user's words from 23:56:56. A turn reaches back
+/// Bug note 22 Oct 23:57: turn 125 joined an echo from 23:40:42 with Toby's words from 23:56:56. A turn reaches back
 /// only across a short pause; after a long silence it starts fresh.
 #[test]
 fn a_turn_after_a_long_silence_does_not_join_the_utterance_before_it() -> Result<()> {
@@ -71,7 +71,7 @@ fn a_turn_after_a_long_silence_does_not_join_the_utterance_before_it() -> Result
         ("b", 10 * S, "Short pause, same talk."),
         ("c", later, "Hey Heimdall, I was watching a video."),
     ] {
-        final_row(&db, sid, id, "process:call", start, start + 2 * S, text, "User")?;
+        final_row(&db, sid, id, "process:call", start, start + 2 * S, text, "Toby")?;
         timeline::transaction(&db, || timeline::utterance_language(&db, sid, id, "en"))?;
     }
     let turns = by_role(&db, "turn")?;
@@ -84,27 +84,27 @@ fn a_turn_after_a_long_silence_does_not_join_the_utterance_before_it() -> Result
     Ok(())
 }
 /// Bug note 2026-10-24T13-35-27: Heimdall's reply heard through the speakers was archived as its own voice, and the
-/// next turn on the same microphone glued the echo's last sentence to the user's words and took Heimdall's speaker. The user's
+/// next turn on the same microphone glued the echo's last sentence to Toby's words and took Heimdall's speaker. Toby's
 /// turn keeps only his words and his label; his own turns still overlap each other.
 #[test]
-fn a_turn_never_joins_heimdalls_echo_with_owners_words() -> Result<()> {
+fn a_turn_never_joins_heimdalls_echo_with_tobys_words() -> Result<()> {
     let (_t, db, _j, sid, _) = setup();
     for (id, start, text, speaker) in [
         ("echo", S, "Run it twice. On the second run, interrupt me halfway.", "Heimdall"),
-        ("owner", 4 * S, "Okay, the speaker was open and it worked.", "User"),
-        ("more", 8 * S, "I used the Shure microphone.", "User"),
+        ("toby", 4 * S, "Okay, the speaker was open and it worked.", "Toby"),
+        ("more", 8 * S, "I used the Shure microphone.", "Toby"),
     ] {
         final_row(&db, sid, id, "mic:shure", start, start + 2 * S, text, speaker)?;
         timeline::transaction(&db, || timeline::utterance_language(&db, sid, id, "en"))?;
     }
     let turns = by_role(&db, "turn")?;
     let turn = |id: &str| turns.iter().find(|c| c.id.ends_with(&format!(":text:turn:{id}"))).unwrap();
-    let owner = turn("owner");
-    assert_eq!(owner.text, "Okay, the speaker was open and it worked.");
-    assert_eq!(owner.start_ns, 4 * S);
-    assert!(!owner.links.iter().any(|l| l.relation == "overlap_chunk"));
-    let speakers: Vec<_> = owner.tags.iter().filter(|t| t.key == "speaker").map(|t| t.value.as_str()).collect();
-    assert_eq!(speakers, ["User"]);
+    let toby = turn("toby");
+    assert_eq!(toby.text, "Okay, the speaker was open and it worked.");
+    assert_eq!(toby.start_ns, 4 * S);
+    assert!(!toby.links.iter().any(|l| l.relation == "overlap_chunk"));
+    let speakers: Vec<_> = toby.tags.iter().filter(|t| t.key == "speaker").map(|t| t.value.as_str()).collect();
+    assert_eq!(speakers, ["Toby"]);
     // His next utterance still reaches back to his own last sentence.
     assert!(turn("more").text.starts_with("Okay, the speaker was open"), "{}", turn("more").text);
     Ok(())
@@ -204,10 +204,10 @@ fn gap_does_not_overlap_and_partial_or_silence_never_becomes_text() -> Result<()
         json!({"event":"partial_transcript","text":"not final"}),
     )?;
     assert_eq!(count(&db, "timeline_chunks"), 0);
-    final_row(&db, sid, "a", "mic", S, 2 * S, "hello.", "User")?;
+    final_row(&db, sid, "a", "mic", S, 2 * S, "hello.", "Toby")?;
     timeline::utterance(&db, sid, "a")?;
     event(&j, "gap", "mic", 3 * S, json!({"reason":"gap"}))?;
-    final_row(&db, sid, "b", "mic", 4 * S, 5 * S, "later.", "User")?;
+    final_row(&db, sid, "b", "mic", 4 * S, 5 * S, "later.", "Toby")?;
     timeline::utterance(&db, sid, "b")?;
     assert_eq!(
         by_role(&db, "turn")?
@@ -373,7 +373,7 @@ fn model_free_backfill_reads_cold_evidence_resumes_and_is_idempotent() -> Result
             json!({"phase":"chain","transcript":format!("command {i}")}),
         )?;
     }
-    final_row(&db, sid, "a", "mic", S, 2 * S, "actual words", "User")?;
+    final_row(&db, sid, "a", "mic", S, 2 * S, "actual words", "Toby")?;
     // Nonzero and exact-zero app ranges; no raw bytes need decoding to build the index.
     for (host, codec) in [(0, "zero"), (S, "f32-zstd"), (40 * S, "f32-zstd")] {
         db.execute("INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,wall_ns) VALUES(?1,'process:call',?2,16000,1,16000,?3,0,?4)",params![seg,host as i64,codec,(WALL+host) as i64])?;
@@ -429,7 +429,7 @@ fn on() -> BackfillGate {
 #[test]
 fn embedding_interface_is_gated_resumable_versioned_and_invalidated() -> Result<()> {
     let (t, db, _j, sid, _) = setup();
-    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "User")?;
+    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "Toby")?;
     timeline::utterance(&db, sid, "a")?;
     let mut p = Fake {
         model: Model {
@@ -476,7 +476,7 @@ fn embedding_interface_is_gated_resumable_versioned_and_invalidated() -> Result<
 #[test]
 fn gate_closing_during_inference_discards_the_result() -> Result<()> {
     let (t, db, _j, sid, _) = setup();
-    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "User")?;
+    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "Toby")?;
     timeline::utterance(&db, sid, "a")?;
     let mut p = Fake {
         model: Model {
@@ -504,9 +504,9 @@ fn gate_closing_during_inference_discards_the_result() -> Result<()> {
 #[test]
 fn live_last_hour_and_cosine_search_preserve_revision_filters_and_dimensions() -> Result<()> {
     let (t,db,_j,sid,_) = setup();
-    final_row(&db,sid,"old","mic",S,2*S,"old words","User")?;
+    final_row(&db,sid,"old","mic",S,2*S,"old words","Toby")?;
     timeline::utterance(&db,sid,"old")?;
-    final_row(&db,sid,"recent","mic",4000*S,4001*S,"recent words","User")?;
+    final_row(&db,sid,"recent","mic",4000*S,4001*S,"recent words","Toby")?;
     timeline::utterance(&db,sid,"recent")?;
     let mut p=Fake {model:Model{id:"gate-test".into(),version:"1".into(),dimensions:2},calls:0,values:vec![1.,0.]};
     let now=WALL+4500*S;
@@ -516,7 +516,7 @@ fn live_last_hour_and_cosine_search_preserve_revision_filters_and_dimensions() -
     assert_eq!(timeline::embed_live(t.path(),&mut p,100,now,&mut ||true)?,expected as usize);
     assert_eq!(timeline::embed_live(t.path(),&mut p,100,now,&mut ||true)?,0);
     let vector=json!({"model_id":"gate-test","model_version":"1","values":[0.6,0.8]});
-    let q=Search {vector:Some(vector.clone()),kinds:vec!["text".into()],tags:vec![Tag{key:"speaker".into(),value:"User".into()}],text:Some("recent".into()),limit:100,..Default::default()};
+    let q=Search {vector:Some(vector.clone()),kinds:vec!["text".into()],tags:vec![Tag{key:"speaker".into(),value:"Toby".into()}],text:Some("recent".into()),limit:100,..Default::default()};
     let rows=timeline::search(&db,&q)?;
     assert!(!rows.is_empty());
     assert!(rows.iter().all(|c| (c.similarity.unwrap()-0.6).abs()<1e-6 && c.text.contains("recent")));
@@ -536,7 +536,7 @@ fn live_last_hour_and_cosine_search_preserve_revision_filters_and_dimensions() -
 fn embedding_loader_preserves_stereo_mix_clipping_and_capture_gaps() -> Result<()> {
     use heimdall_archive::{audio,embedding::{prepare_chunk,Part}};
     let (t,db,_j,sid,seg)=setup();
-    final_row(&db,sid,"media","process:call",S,4*S,"a recorded phrase","User")?;
+    final_row(&db,sid,"media","process:call",S,4*S,"a recorded phrase","Toby")?;
     timeline::utterance(&db,sid,"media")?;
     for (host,left,right) in [(S,0.25_f32,0.75_f32),(3*S,-0.75_f32,-0.25_f32)] {
         let pcm=[left,right].repeat(16000);
@@ -558,7 +558,7 @@ fn embedding_loader_preserves_stereo_mix_clipping_and_capture_gaps() -> Result<(
 #[test]
 fn failed_projection_rolls_back_and_time_filters_are_capture_time() -> Result<()> {
     let (_t, db, _j, sid, _) = setup();
-    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "User")?;
+    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "Toby")?;
     let error: Result<()> = timeline::transaction(&db, || {
         timeline::utterance(&db, sid, "a")?;
         anyhow::bail!("injected failure")
@@ -590,7 +590,7 @@ fn failed_projection_rolls_back_and_time_filters_are_capture_time() -> Result<()
     );
     Ok(())
 }
-/// Bug note 2026-12-01T15-22-26: Morgan's line said at 14:59 was searched for at 13:34. The capture anchor was taken
+/// Bug note 2026-12-01T15-22-26: Foster's line said at 14:59 was searched for at 13:34. The capture anchor was taken
 /// at launch and the host clock stops while the Mac sleeps, so after 85 minutes of sleep the anchor put every line 85
 /// minutes early. A line keeps the wall time it was said (its own `wall_ms`), and chunks without one use the nearest
 /// clock pair (a screen video segment started after the sleep), never the launch anchor.
@@ -602,14 +602,14 @@ fn a_line_after_the_mac_slept_keeps_the_time_it_was_said() -> Result<()> {
     db.execute("INSERT INTO video_segments(session,display,geometry,format,start_ns,end_ns,wall_ns,fps,tier) VALUES(?1,1,'{}','{}',?2,?2,?3,5,'hot')",
         params![sid, (100 * S) as i64, (WALL + 100 * S + SLEPT) as i64])?;
     // A line spoken at host 200-210 s, its wall_ms stamped with the time its speech ended.
-    let words=json!([{"text":"Question,","start_ns":200*S,"end_ns":205*S},{"text":"User.","start_ns":205*S,"end_ns":210*S}]);
-    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'late',?2,'process:call','Morgan',?3,?4,'Question, User.',?5)",
+    let words=json!([{"text":"Question,","start_ns":200*S,"end_ns":205*S},{"text":"Toby.","start_ns":205*S,"end_ns":210*S}]);
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'late',?2,'process:call','Foster',?3,?4,'Question, Toby.',?5)",
         params![sid, ((WALL + 210 * S + SLEPT) / 1_000_000) as i64, (200 * S) as i64, (210 * S) as i64, words.to_string()])?;
     timeline::utterance(&db, sid, "late")?;
     let text = all(&db)?.into_iter().find(|c| c.kind == "text" && c.role == "utterance").expect("the line's chunk");
     assert_eq!(text.start_wall_ns, WALL + 200 * S + SLEPT, "the line sits at the time it was said, not 85 minutes early");
     // A row that carries no wall time of its own uses the clock pair after the sleep, not the launch anchor.
-    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'old',0,'process:call','Morgan',?2,?3,'Huge dataset.','[]')",
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'old',0,'process:call','Foster',?2,?3,'Huge dataset.','[]')",
         params![sid, (300 * S) as i64, (305 * S) as i64])?;
     timeline::utterance(&db, sid, "old")?;
     let old = all(&db)?.into_iter().find(|c| c.kind == "text" && c.role == "utterance" && c.text == "Huge dataset.").expect("the stampless line");
@@ -661,7 +661,7 @@ fn bounded_audio_backfill_never_skips_or_starves_interleaved_sources() -> Result
 fn audio_interval_links_resolve_after_callback_rows_are_packed() -> Result<()> {
     let (t, db, _j, sid, seg) = setup();
     db.execute("INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,wall_ns) VALUES(?1,'mic',?2,16000,1,16000,'zero',0,1)",params![seg,S as i64])?;
-    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "User")?;
+    final_row(&db, sid, "a", "mic", S, 2 * S, "hello", "Toby")?;
     timeline::utterance(&db, sid, "a")?;
     let chunk = by_role(&db, "utterance")?
         .into_iter()
@@ -761,7 +761,7 @@ fn chunk_backfill_requires_idle_ac_and_cancels_when_activity_resumes() -> Result
 #[test]
 fn embedding_retry_failures_remain_health_until_repaired_and_ignore_stale_revisions() -> Result<()> {
     let (t,db,_j,sid,_)=setup();
-    final_row(&db,sid,"a","mic",S,2*S,"hello","User")?;
+    final_row(&db,sid,"a","mic",S,2*S,"hello","Toby")?;
     timeline::utterance(&db,sid,"a")?;
     struct Fails;
     impl Embedder for Fails {
@@ -862,7 +862,7 @@ fn speaker_turn_indexing_waits_for_committed_samples_and_backfill_repairs_old_er
 #[test]
 fn embedding_inference_holds_no_archive_reader() -> Result<()> {
     let (t,db,_j,sid,_)=setup();
-    final_row(&db,sid,"free","mic",S,2*S,"hello","User")?;
+    final_row(&db,sid,"free","mic",S,2*S,"hello","Toby")?;
     timeline::utterance(&db,sid,"free")?;
     struct Probe { free: Vec<bool> }
     impl Embedder for Probe {
@@ -883,7 +883,7 @@ fn embedding_inference_holds_no_archive_reader() -> Result<()> {
 #[test]
 fn embedding_database_contention_retries_without_persistent_health_error() -> Result<()> {
     let (t,db,_j,sid,_)=setup();
-    final_row(&db,sid,"busy","mic",S,2*S,"hello","User")?;
+    final_row(&db,sid,"busy","mic",S,2*S,"hello","Toby")?;
     timeline::utterance(&db,sid,"busy")?;
     struct Busy;
     impl Embedder for Busy {
@@ -982,7 +982,7 @@ fn sound_chunks_in_capture_holes_embed_present_audio_and_retire_missing_audio() 
 #[test]
 fn chunks_retracted_during_inference_are_skipped_quietly() -> Result<()> {
     let (t,db,_j,sid,_)=setup();
-    final_row(&db,sid,"gone","mic",S,2*S,"hello there","User")?;
+    final_row(&db,sid,"gone","mic",S,2*S,"hello there","Toby")?;
     timeline::utterance(&db,sid,"gone")?;
     struct Retracts { root:std::path::PathBuf, sid:i64, fail:bool, calls:usize }
     impl Embedder for Retracts {
@@ -1001,7 +1001,7 @@ fn chunks_retracted_during_inference_are_skipped_quietly() -> Result<()> {
     assert_eq!(count(&db,"chunk_embeddings"),0);
     assert_eq!(count(&db,"chunk_embedding_errors"),0);
     // The failure came from the vanished content (e.g. a moment's retracted member).
-    final_row(&db,sid,"gone","mic",S,2*S,"hello again","User")?;
+    final_row(&db,sid,"gone","mic",S,2*S,"hello again","Toby")?;
     timeline::utterance(&db,sid,"gone")?;
     let mut p=Retracts{root:t.path().into(),sid,fail:true,calls:0};
     assert_eq!(timeline::embed_live(t.path(),&mut p,100,WALL,&mut ||true)?,0);
@@ -1015,7 +1015,7 @@ fn chunks_retracted_during_inference_are_skipped_quietly() -> Result<()> {
 #[test]
 fn embedding_pause_is_no_health_and_model_failure_clears_once_the_model_works() -> Result<()> {
     let (t,db,_j,sid,_)=setup();
-    final_row(&db,sid,"a","mic",S,2*S,"hello","User")?;
+    final_row(&db,sid,"a","mic",S,2*S,"hello","Toby")?;
     timeline::utterance(&db,sid,"a")?;
     struct Fails(&'static str);
     impl Embedder for Fails {
@@ -1061,7 +1061,7 @@ fn embedding_failure_status_is_one_plain_menu_sentence() {
     assert_eq!(timeline::embedding_failure_status("EmbeddingGemma 2: embedding paused: low free memory"),"Search indexing is paused while memory is low.");
 }
 
-/// "We shouldn't embed from second to second ... a 10 or 15 minute buffer
+/// Toby, 3 Nov: "We shouldn't embed from second to second ... a 10 or 15 minute buffer
 /// and then do it all at once." Live work waits until its oldest chunk is a buffer old.
 #[test]
 fn live_buffer_waits_for_the_oldest_pending_chunk_then_drains_every_group() -> Result<()> {
@@ -1072,7 +1072,7 @@ fn live_buffer_waits_for_the_oldest_pending_chunk_then_drains_every_group() -> R
     assert_eq!(timeline::oldest_pending_live(t.path(),&model,now)?,None,"nothing pending");
     for (i,id) in ["a","b","c"].iter().enumerate() {
         let start=4000*S+i as u64*20*S;
-        final_row(&db,sid,id,"mic",start,start+5*S,&format!("buffered words {id}"),"User")?;
+        final_row(&db,sid,id,"mic",start,start+5*S,&format!("buffered words {id}"),"Toby")?;
         timeline::utterance(&db,sid,id)?;
     }
     let oldest:i64=db.query_row("SELECT min(end_wall_ns) FROM timeline_chunks",[],|r|r.get(0))?;
@@ -1110,11 +1110,11 @@ fn live_buffer_waits_for_the_oldest_pending_chunk_then_drains_every_group() -> R
 fn pending_literal_finds_recent_unembedded_text_only() -> Result<()> {
     let (t,db,_j,sid,_) = setup();
     let model=Model{id:"pending-test".into(),version:"1".into(),dimensions:2};
-    final_row(&db,sid,"old","mic",S,2*S,"Gemma overhaul planned","User")?;
+    final_row(&db,sid,"old","mic",S,2*S,"Gemma overhaul planned","Toby")?;
     timeline::utterance(&db,sid,"old")?;
-    final_row(&db,sid,"new","mic",4000*S,4001*S,"the GEMMA overhaul landed","User")?;
+    final_row(&db,sid,"new","mic",4000*S,4001*S,"the GEMMA overhaul landed","Toby")?;
     timeline::utterance(&db,sid,"new")?;
-    final_row(&db,sid,"other","mic",4002*S,4003*S,"unrelated chatter","User")?;
+    final_row(&db,sid,"other","mic",4002*S,4003*S,"unrelated chatter","Toby")?;
     timeline::utterance(&db,sid,"other")?;
     let since=WALL+3000*S;
     let words=timeline::literal_words("when did the gemma overhaul land?");
@@ -1151,7 +1151,7 @@ fn live_buffer_zero_embeds_whenever_pending() -> Result<()> {
         Ok(total)
     };
     assert!(!buffer.due(t.path(),&model,WALL+4500*S)?,"nothing pending");
-    final_row(&db,sid,"first","mic",4000*S,4005*S,"zero buffer first","User")?;
+    final_row(&db,sid,"first","mic",4000*S,4005*S,"zero buffer first","Toby")?;
     timeline::utterance(&db,sid,"first")?;
     let stored:i64=db.query_row("SELECT max(end_wall_ns) FROM timeline_chunks",[],|r|r.get(0))?;
     let stored=stored as u64;
@@ -1160,7 +1160,7 @@ fn live_buffer_zero_embeds_whenever_pending() -> Result<()> {
     assert!(first>=1);
     assert!(!buffer.flushing());
     assert_eq!(timeline::oldest_pending_live(t.path(),&model,stored)?,None);
-    final_row(&db,sid,"second","mic",4010*S,4015*S,"zero buffer second","User")?;
+    final_row(&db,sid,"second","mic",4010*S,4015*S,"zero buffer second","Toby")?;
     timeline::utterance(&db,sid,"second")?;
     let stored:i64=db.query_row("SELECT max(end_wall_ns) FROM timeline_chunks",[],|r|r.get(0))?;
     assert!(drain(&mut buffer,stored as u64)?>=1,"the next chunk is due at once");
@@ -1193,7 +1193,7 @@ fn live_screen_states_wait_until_settled_and_pace_per_window_without_losing_any(
     let doc_11 = timeline::screen_frame(&db, sid, &frame(11 * S, "com.apple.Preview", "Doc", ScreenChange::Scroll))?;
     let doc_35 = timeline::screen_frame(&db, sid, &frame(35 * S, "com.apple.Preview", "Doc", ScreenChange::Scroll))?;
     let mail_50 = timeline::screen_frame(&db, sid, &frame(50 * S, "com.apple.mail", "Mail", ScreenChange::AppSwitch))?;
-    final_row(&db, sid, "said", "mic", 40 * S, 42 * S, "spoken while reading", "User")?;
+    final_row(&db, sid, "said", "mic", 40 * S, 42 * S, "spoken while reading", "Toby")?;
     timeline::utterance(&db, sid, "said")?;
     let embedded = |kind: &str| -> Result<Vec<String>> {
         let mut ids: Vec<String> = db.prepare("SELECT c.id FROM chunk_embeddings e JOIN timeline_chunks c ON c.id=e.chunk_id AND c.content_hash=e.content_hash WHERE c.kind=?1")?
@@ -1223,7 +1223,7 @@ fn live_screen_states_wait_until_settled_and_pace_per_window_without_losing_any(
 #[test]
 fn an_unreadable_screenshot_is_skipped_not_health() -> Result<()> {
     let (t,db,_j,sid,_)=setup();
-    final_row(&db,sid,"a","mic",S,2*S,"hello","User")?;
+    final_row(&db,sid,"a","mic",S,2*S,"hello","Toby")?;
     timeline::utterance(&db,sid,"a")?;
     struct Unreadable;
     impl Embedder for Unreadable {
@@ -1236,5 +1236,40 @@ fn an_unreadable_screenshot_is_skipped_not_health() -> Result<()> {
     assert_eq!(timeline::embedding_error_status(t.path(),&unreadable.model())?,None,"skipped, not failing");
     db.execute("UPDATE chunk_embedding_errors SET error='broken recording'",[])?;
     assert_eq!(timeline::embedding_error_status(t.path(),&unreadable.model())?.as_deref(),Some("Search indexing is failing because some items cannot be read."));
+    Ok(())
+}
+
+/// Bug note 2026-12-13T04-05-43: the compactor re-ran its pass every 250 ms while the backfill had anything to do, and
+/// the live session always has a few new rows, so the pass never rested. A call that only catches up the live tail
+/// reports no backlog; one whose window ends short of what is stored does.
+#[test]
+fn backfill_reports_a_backlog_only_while_stored_rows_remain_beyond_its_window() -> Result<()> {
+    let (t, db, j, _sid, seg) = setup();
+    event(&j, "command_decision", "mic", S, json!({"phase":"candidate"}))?;
+    while timeline::backfill(t.path(), &mut || true)? > 0 {}
+    // The live tail: one new record and one new capture row.
+    event(&j, "command_decision", "mic", 2 * S, json!({"phase":"chain"}))?;
+    let p = timeline::backfill_progress(t.path(), &mut || true)?;
+    assert!(p.count > 0 && !p.backlog, "evidence tail: {p:?}");
+    db.execute("INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,wall_ns) VALUES(?1,'process:call',?2,16000,1,16000,'f32-zstd',0,?3)",params![seg,(3*S) as i64,(WALL+3*S) as i64])?;
+    let p = timeline::backfill_progress(t.path(), &mut || true)?;
+    assert!(p.count > 0 && !p.backlog, "capture tail: {p:?}");
+    assert_eq!(timeline::backfill_progress(t.path(), &mut || true)?, timeline::Progress { count: 0, backlog: false });
+    // More capture rows than one window: a backlog until the last window.
+    let rows = heimdall_archive::chunks::CHUNK_ROWS + 10;
+    let tx = db.unchecked_transaction()?;
+    for i in 0..rows {
+        tx.execute("INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,wall_ns) VALUES(?1,'process:call',?2,16000,1,160,'f32-zstd',0,?3)",params![seg,(4*S) as i64+i*10_000_000,(WALL+4*S) as i64+i*10_000_000])?;
+    }
+    tx.commit()?;
+    let first = timeline::backfill_progress(t.path(), &mut || true)?;
+    assert!(first.count > 0 && first.backlog, "first window: {first:?}");
+    let second = timeline::backfill_progress(t.path(), &mut || true)?;
+    assert!(second.count > 0 && !second.backlog, "last window: {second:?}");
+    // Stopped by its gate: a backlog.
+    event(&j, "command_decision", "mic", 900 * S, json!({"phase":"chain"}))?;
+    let mut left = 1;
+    let stopped = timeline::backfill_progress(t.path(), &mut || { left -= 1; left >= 0 })?;
+    assert!(stopped.backlog, "{stopped:?}");
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! People in the room, heard on the user's own microphone (night 1128, bug note 2026-11-28T05-39-06 item 2; 
+//! People in the room, heard on Toby's own microphone (night 1128, bug note 2026-11-28T05-39-06 item 2; Toby, 28 Nov:
 //! "if there is someone in the room and you can hear us through the mic, I can just tell you, hey, listen to this guy,
 //! and then you should be able to listen to him exactly like you're listening to me, and he'll be able to interrupt
 //! you… just normal working").
@@ -38,7 +38,7 @@ impl Pipeline {
             let _guard = shared.lock().unwrap();
             let mut store = self.load_store()?;
             if let Identity::Known { name, .. } = store.identify(embedding) {
-                // Never the user's or Heimdall's name for a voice his print and Heimdall's both turned down.
+                // Never Toby's or Heimdall's name for a voice his print and Heimdall's both turned down.
                 return Ok((!NOT_GUESTS.iter().any(|g| g.eq_ignore_ascii_case(&name))).then_some((name, "named")));
             }
             let now = speakers::naming::local_now();

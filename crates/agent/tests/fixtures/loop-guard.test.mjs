@@ -24,7 +24,7 @@ test('five identical pairs execute, sixth blocks, two more produce the abort cou
     for (let i = 1; i <= 3; i++) {
       const blocked = f.call(tool);
       assert.equal(blocked.block, true);
-      assert.equal(blocked.reason, `You have called ${tool} with the same arguments 5 times and got the same result. Repeating will not change it; use the result, try something different, or finish and tell User.`);
+      assert.equal(blocked.reason, `You have called ${tool} with the same arguments 5 times and got the same result. Repeating will not change it; use the result, try something different, or finish and tell Toby.`);
       assert.equal(f.entries.at(-1).data.blocked_attempts, i);
       assert.equal(f.entries.at(-1).data.repeats, 5);
       assert.match(f.entries.at(-1).data.arguments_hash, /^[a-f0-9]{64}$/);

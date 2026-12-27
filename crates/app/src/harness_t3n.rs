@@ -3,7 +3,7 @@
 //! usage limit or T3 closed and moves the thread in place through T3 (another Claude account, then Codex or Grok),
 //! checks the move and undoes a bad one. Its live-work check is the app's own background-work guard
 //! (`Workers::live_work`: a move never kills a thread's sub-agents or background commands), its records go to the
-//! journal (`t3::harness::Journal::append` → crates/journal), and what it must say reaches the user as an island line.
+//! journal (`t3::harness::Journal::append` → crates/journal), and what it must say reaches Toby as an island line.
 //! While it runs, the relay's own failover in `emergency.rs` stands aside (`owns_relay`): one owner of a relay's
 //! trouble; a run it starts on the relay goes back to the relay's controller, which follows it and speaks its answer
 //! (`hand_back`). A crewmate's plain failure is the crew's to resume; the engine moves crew threads on usage limits. Started by the supervisor beside the other passes, never in a lab run or the test build; only `relay-only`
@@ -31,7 +31,7 @@ static ACTING: Mutex<()> = Mutex::new(());
 
 // ---- night1126 crew-switchover (bug note 2026-11-24T08-09-51) ----
 /// At 07:59:25 on 24 Nov the relay's run failed on claude_code_2's weekly limit; the engine moved it at 08:00:15, 50 s
-/// later, because a pass waits `PASS` after stepping every thread, and the user had already picked the account himself at
+/// later, because a pass waits `PASS` after stepping every thread, and Toby had already picked the account himself at
 /// 07:59:46. The emergency controller sees a relay failure the moment it lands and wakes the pass (`wake`).
 static WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
 /// Starts the engine's next pass now instead of after `PASS` (one stored wake when no pass is waiting).
@@ -87,10 +87,10 @@ pub(crate) fn threads(relay: Option<String>, crew: &[t3::crew::Mate], asked: &[S
     out
 }
 
-/// What a step's outcome says to the user (an island line), if anything.
+/// What a step's outcome says to Toby (an island line), if anything.
 pub(crate) fn said(outcome: &Outcome) -> Option<String> {
     match outcome {
-        Outcome::Reopened(s) | Outcome::Unreachable(s) | Outcome::MovedBack(s) | Outcome::TellOwner(s) => Some(s.clone()),
+        Outcome::Reopened(s) | Outcome::Unreachable(s) | Outcome::MovedBack(s) | Outcome::TellUser(s) => Some(s.clone()),
         // A dead sign-in's followers are logged and journaled (`t3::harness::evacuate`).
         Outcome::Switched { .. } | Outcome::Retried | Outcome::Verified { .. } | Outcome::SignedOut { .. } => None,
     }
@@ -230,8 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn only_lines_meant_for_owner_are_said() {
-        assert_eq!(said(&Outcome::TellOwner("No account is left".into())), Some("No account is left".into()));
+    fn only_lines_meant_for_toby_are_said() {
+        assert_eq!(said(&Outcome::TellUser("No account is left".into())), Some("No account is left".into()));
         assert_eq!(said(&Outcome::Retried), None);
         assert_eq!(said(&Outcome::Verified { to: t3::harness::Selection { instance: "codex".into(), model: "m".into() }, client: None }), None);
     }

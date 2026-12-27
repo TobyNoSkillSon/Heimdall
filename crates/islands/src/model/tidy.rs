@@ -1,13 +1,13 @@
-//! The right-hand column tidies itself (bug notes 2026-11-30T09-45-54 and 2026-11-30T09-46-45).,
+//! The right-hand column tidies itself (bug notes 2026-11-30T09-45-54 and 2026-11-30T09-46-45). Toby, 30 Nov 09:45,
 //! over twelve pills of five widths, days-old viewers and raw red error text: "btw this is ugluy"; 09:48: "a nicer
 //! islands allocation on the sidebar, allocation that is automatic without mine or yours intervention".
 //!
 //! - Ageing: a closed finished or failed job leaves by itself once nobody has touched it for a while (`idle_for`).
-//!   Touched means its file changed: Heimdall rewrote it, or the user opened or closed it (each click writes `expanded`).
-//!   Documents never age: a viewer or report island goes only when the user closes it or tells Heimdall to (the user, 30 Nov
+//!   Touched means its file changed: Heimdall rewrote it, or Toby opened or closed it (each click writes `expanded`).
+//!   Documents never age: a viewer or report island goes only when Toby closes it or tells Heimdall to (Toby, 30 Nov
 //!   12:49: "I want them to disappear only when I close them or I tell you to close them. I don't want them to just
 //!   vanish."). Running and waiting work, anything open, asking for attention, or placed by hand never ages.
-//! - Every island always shows: no folding into a summary pill ("I want all of the islands to be
+//! - Every island always shows: no folding into a summary pill (Toby, 30 Nov 18:15: "I want all of the islands to be
 //!   always shown").
 //!
 //! Pure: the helper (`mac/app.rs`) asks it what leaves when.
@@ -64,7 +64,7 @@ pub fn leaves_at(i: &Island, touched: f64) -> Option<f64> {
 }
 
 /// The height a dock keeps for an island thrown to it (`edgeY`): the left dock keeps it; the right column packs from
-/// its top in dock order, so no thrown island leaves a gap above the rest ("Job hunt" pinned high
+/// its top in dock order, so no thrown island leaves a gap above the rest (Toby, 30 Nov 18:15, "Job hunt" pinned high
 /// over an empty stretch: "That's ugly as fuck").
 pub fn pin(side: &str, edge_y: Option<f64>) -> Option<f64> {
     if side == "right" { None } else { edge_y }
@@ -95,7 +95,7 @@ mod tests {
         }
     }
 
-    /// "I want them to disappear only when I close them or I tell you to close them. I don't want
+    /// Toby, 30 Nov 12:49: "I want them to disappear only when I close them or I tell you to close them. I don't want
     /// them to just vanish." A viewer or report island, never opened or opened and closed again, never leaves by
     /// itself, however long it sits.
     #[test]
@@ -122,7 +122,7 @@ mod tests {
         }
     }
 
-    /// The user's 18:15 column: "Job hunt" once thrown high, four islands under it. Packed, each starts 8 pt under the last.
+    /// Toby's 18:15 column: "Job hunt" once thrown high, four islands under it. Packed, each starts 8 pt under the last.
     #[test]
     fn the_right_column_packs_from_its_top_whatever_was_thrown_high() {
         use crate::model::geometry::Size;

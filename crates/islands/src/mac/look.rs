@@ -185,7 +185,7 @@ impl Spring {
     pub const CALM: Spring = Spring { response: 0.24, damping: 1.0 };
     /// Settling into a snap point: one small overshoot.
     pub const SNAP: Spring = Spring { response: 0.3, damping: 0.7 };
-    /// A viewer growing out of the clicked picture or row (Quick Look zoom): critically damped
+    /// A viewer growing out of the clicked picture or row (Quick Look zoom, Toby 30 Oct 07:49): critically damped
     /// enough that nothing bounces at the end, about 0.4 s.
     pub const ZOOM: Spring = Spring { response: 0.32, damping: 0.96 };
     /// A thrown island landing in its dock (iPhone picture in picture).

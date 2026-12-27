@@ -24,7 +24,6 @@
         (t, b)
     }
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn menu_speech_voice_phonon_is_saved_and_a_relaunch_keeps_it_without_jarvis() {
         let (_t, mut a) = persisting();
@@ -56,7 +55,7 @@
         let actions = vec![
             ui::UiAction::SpeechVoice(SpeechVoiceAction::SetLocal(LocalVoice::Phonon)),
             ui::UiAction::SpeechVoice(SpeechVoiceAction::SetPreset("Zoey".into())),
-            ui::UiAction::SpeechVoice(SpeechVoiceAction::SetLocal(LocalVoice::Supertonic)),
+            ui::UiAction::SpeechVoice(SpeechVoiceAction::SetLocal(LocalVoice::Drama3)),
             ui::UiAction::SpeechVoice(SpeechVoiceAction::SetApi(true)),
             ui::UiAction::SpeechVoice(SpeechVoiceAction::SetApi(false)),
             ui::UiAction::SpeechVoice(SpeechVoiceAction::SetLocal(LocalVoice::Phonon)),
@@ -84,7 +83,6 @@
     }
 
     /// A branch that saved itself is not written twice by `action`; an action that changes nothing writes nothing.
-    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn an_unchanged_voice_is_not_written_again() {
         let (_t, mut a) = persisting();

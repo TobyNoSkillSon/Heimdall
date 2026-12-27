@@ -1,4 +1,4 @@
-//! The rename of Heimdall T3 to Heimdall ("we shouldn't really call it Heimdall T3. It should be
+//! The rename of Heimdall T3 to Heimdall (Toby, 4 Dec 09:58: "we shouldn't really call it Heimdall T3. It should be
 //! just Heimdall… the application name."). The t3 edition keeps its app ID, `dev.heimdall.t3app`: macOS's permission
 //! grants, its Keychain items, its pointer folder, its preferences and its login item all follow the ID and the signing
 //! identity, never the name. Its name, its bundle (`Heimdall.app`) and its data folder change. The data folder

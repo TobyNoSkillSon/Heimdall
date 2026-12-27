@@ -76,7 +76,7 @@ pub(crate) struct Packet {
     pub len: usize,
     pub ns: u64,
     pub dropped: u64,
-    /// Echo cancellation (the user's decision, 23 Oct: archive the raw microphone): while the echo mux substitutes,
+    /// Echo cancellation (Toby's decision, 23 Oct: archive the raw microphone): while the echo mux substitutes,
     /// `data` stays the raw samples for the archive and this carries the cleaned mono frames for listen. Empty on
     /// sources that are never cleaned.
     pub clean: Box<[f32]>,
@@ -505,6 +505,7 @@ struct State {
     raw: Arc<RawQueue>,
     clock: ClockMapper,
     resampler: MonoResampler,
+    resampled: Vec<f32>,
     origin: Option<u64>,
     output: Vec<f32>,
     emitted: usize,
@@ -524,6 +525,7 @@ impl State {
             raw,
             clock: ClockMapper::default(),
             resampler,
+            resampled: vec![],
             origin: None,
             output: vec![],
             emitted: 0,
@@ -537,7 +539,7 @@ impl State {
         })
     }
     fn reset(&mut self, ns: u64, discontinuity: bool) -> Result<()> {
-        self.resampler = MonoResampler::new(self.raw.info.format.sample_rate)?;
+        self.resampler.reset();
         self.skip = self.resampler.delay;
         self.origin = Some(ns);
         self.output.clear();
@@ -632,7 +634,7 @@ fn output_timestamp(state: &mut State, output_frame: usize) -> u64 {
 }
 fn emit_audio(
     state: &mut State,
-    samples: Vec<f32>,
+    samples: &[f32],
     events: &Sender<CaptureEvent>,
     inflight: &AtomicUsize,
 ) -> Result<()> {
@@ -723,26 +725,26 @@ fn drain(
             // Resetting first silently dropped up to a resampler block of PCM.
             finish_audio(state, events, inflight)?;
         }
-        archive.append(
-            &state.raw.info.id,
-            p.ns,
-            f,
-            &p.samples,
-            jump || p.dropped > 0,
-        )?;
         if state.origin.is_none() || jump || p.dropped > 0 {
             state.reset(ns, jump || p.dropped > 0)?;
         }
         state.anchor_ns = ns;
         state.anchor_frame = state.total_frames;
         state.total_frames += len / f.channels as usize;
-        // The archive above kept the raw samples; listen hears the cleaned ones while echo cancellation runs. The
-        // resampler averages channels, so the mono copy (the mux's blend averaged over channels) is the same signal.
-        let output = match &p.clean {
-            Some(clean) => state.resampler.push(clean, 1)?,
-            None => state.resampler.push(&p.samples, f.channels as usize)?,
+        // Resample into a reused buffer before moving raw `p.samples` into the archive without cloning; listen still
+        // emits strictly after `archive.append_owned` succeeds.
+        let mut resampled = std::mem::take(&mut state.resampled);
+        resampled.clear();
+        let resample_res = match &p.clean {
+            Some(clean) => state.resampler.push_into(clean, 1, &mut resampled),
+            None => state.resampler.push_into(&p.samples, f.channels as usize, &mut resampled),
         };
-        emit_audio(state, output, events, inflight)?;
+        // Preserve the input even when generating the listening derivative failed.
+        let step_res = archive.append_owned(&state.raw.info.id, p.ns, f, p.samples, jump || p.dropped > 0)
+            .and(resample_res)
+            .and_then(|()| emit_audio(state, &resampled, events, inflight));
+        state.resampled = resampled;
+        step_res?;
     }
     Ok(any)
 }
@@ -793,7 +795,7 @@ fn finish_audio(state: &mut State, events: &Sender<CaptureEvent>, inflight: &Ato
     let remaining = max.saturating_sub(state.emitted + state.output.len());
     let tail = state.resampler.finish(remaining + state.skip)?;
     let take = (remaining + state.skip).min(tail.len());
-    emit_audio(state, tail[..take].to_vec(), events, inflight)?;
+    emit_audio(state, &tail[..take], events, inflight)?;
     if !state.output.is_empty() {
         let index = state.emitted;
         let ns = output_timestamp(state, index);
@@ -1090,11 +1092,11 @@ mod tests {
             if tail {
                 state.total_frames = 100;
                 let output=state.resampler.push(&[0.1;100],1).unwrap();
-                emit_audio(&mut state,output,&events,&inflight).unwrap();
+                emit_audio(&mut state,&output,&events,&inflight).unwrap();
                 finish_audio(&mut state,&events,&inflight).unwrap();
             } else {
                 state.skip=0;
-                emit_audio(&mut state,vec![0.1;640],&events,&inflight).unwrap();
+                emit_audio(&mut state,&[0.1;640],&events,&inflight).unwrap();
             }
             let lost: Vec<_> = rx.try_iter().collect();
             assert_eq!(lost.len(),1);
@@ -1244,7 +1246,7 @@ mod tests {
         assert!(input.open(SourceInfo::new(SourceKind::Phone { kind: "iphone".into(), name: "iPhone".into(), capture: "room".into(), voice_processing: false },
             NativeFormat { sample_rate: 16000, channels: 1 }, 8)).is_err());
     }
-    /// The user's decision (23 Oct): the archive holds the raw microphone, never the echo-cancelled signal, even while echo
+    /// Toby's decision (23 Oct): the archive holds the raw microphone, never the echo-cancelled signal, even while echo
     /// cancellation runs; listen (transcription, the decider's clip) hears the cleaned one.
     #[test]
     fn while_echo_cancellation_runs_the_archive_keeps_the_raw_mic_and_listen_hears_the_cleaned_one() {

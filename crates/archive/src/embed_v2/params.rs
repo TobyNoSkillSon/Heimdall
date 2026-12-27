@@ -236,7 +236,7 @@ mod tests {
         let d = Params::default();
         assert_eq!((d.chunk_ns, d.fold_cosine, d.line_min_words, d.line_min_letters), (20 * S, 0.92, 3, 12));
         // The night check measured the mic gate at 0.01% of 24 h of mic time (limit 5%): on.
-        assert!(d.mic_gate && d.sound_only, "mic gate and sound-only chunks on (night check 8 Dec)");
+        assert!(d.mic_gate && d.sound_only, "mic gate and sound-only chunks on (night check 8 Dec; Toby 7 Dec 22:38)");
         d.validate().unwrap();
         let p = set_overrides(&serde_json::json!({"chunk_ns": 10_000_000_000u64, "detector": "and", "dhash_bits": 12})).unwrap();
         assert_eq!((p.chunk_ns, p.detector, p.dhash_bits, p.fold_cosine), (10 * S, Detector::And, 12, 0.92));

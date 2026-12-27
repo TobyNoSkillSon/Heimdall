@@ -1,5 +1,5 @@
 //! Bug notes: Heimdall writes them itself with its `bug_note` MCP tool, in plain English; nothing
-//! The user says starts one. They go to the one inbox the night fixing round reads (`heimdall_night::bug_notes`), the
+//! Toby says starts one. They go to the one inbox the night fixing round reads (`heimdall_night::bug_notes`), the
 //! menu shows "Bug Notes (N)" with the list, and the night round resolves handled notes out of the inbox.
 //!
 //! Automatic command reviews (unsure or failed command decisions) are not bug notes: they go to
@@ -98,7 +98,7 @@ pub fn prune_reviews(dir: &Path, keep: usize) -> Result<()> {
     Ok(())
 }
 
-/// `<data>/bugs/notes`; the personal app uses the code checkout's inbox (where the night round works) when the
+/// `<data>/bugs/inbox`; the personal app uses the code checkout's inbox (where the night round works) when the
 /// `bug_inbox` setting names one, else Heimdall's checkout in the home folder when it is there.
 /// `HEIMDALL_BUG_INBOX` overrides both.
 pub fn inbox_dir(data: &Path, replay: bool) -> PathBuf {
@@ -228,7 +228,12 @@ impl Filing {
             let note = p.with(|| heimdall_night::bug_notes::write(&inbox, text, args["evidence"].as_str(), agent::now_ms()))?;
             actions.set_state(&receipt, "saved", p)?;
             if let (true, Some(id)) = (self.scout.load(std::sync::atomic::Ordering::Relaxed), note["id"].as_str()) {
-                heimdall_night::bug_scout::enqueue(&inbox, id, crate::background_gate::allowed);
+                heimdall_night::bug_scout::enqueue_with(
+                    &inbox,
+                    id,
+                    crate::background_gate::allowed,
+                    std::sync::Arc::new(ask_bug_scout_via_t3),
+                );
             }
         }
         let listed = list(&inbox);
@@ -237,6 +242,67 @@ impl Filing {
         }
         Ok(format!("Bug note saved; {} open.", listed.iter().filter(|n| n.is_open()).count()))
     }
+}
+
+/// Routes bug scouting through Heimdall's configured T3 / allowed background model instead of hardcoding the expired
+/// standalone `claude` CLI (audit 25 Dec 2026: 13/13 failures on expired Claude subscription).
+/// Preserves disabled (`pick.is_none()`) and custom/local policies via `background_fallback::route`.
+#[cfg_attr(feature = "public", allow(dead_code))]
+fn ask_bug_scout_via_t3(system: &str, prompt: &str, _repo: Option<&Path>) -> Result<heimdall_night::bug_scout::Answer> {
+    let resolve = || crate::background_fallback::route(None, crate::background_model::current(), false);
+    let endpoint = resolve();
+    anyhow::ensure!(
+        endpoint.key.is_some(),
+        "no allowed T3 / background model is available for bug scouting"
+    );
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "class": { "type": "string" },
+            "reasoning": { "type": "string" },
+            "confidence": { "type": "number" },
+            "evidence": { "type": "array", "items": { "type": "string" } },
+            "suspected_sites": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": { "type": "string" },
+                        "function": { "type": "string" },
+                        "lines": { "type": "string" }
+                    },
+                    "required": ["file", "function", "lines"],
+                    "additionalProperties": false
+                }
+            },
+            "repro_hint": { "type": "string" },
+            "decider_label": { "type": ["string", "null"] },
+            "decider_variant": { "type": ["string", "null"] }
+        },
+        "required": ["class", "reasoning", "confidence", "evidence", "suspected_sites", "repro_hint", "decider_label", "decider_variant"],
+        "additionalProperties": false
+    });
+    let answer = crate::background_fallback::once_more_blocking(endpoint, &resolve, |e| {
+        let model = e
+            .model
+            .clone()
+            .unwrap_or_else(|| crate::background_model::current().id);
+        let call = crate::background_call::Call {
+            job: "bug scout",
+            model,
+            system,
+            schema: schema.clone(),
+            effort: "low",
+            prompt: crate::background_call::Prompt::from(prompt),
+            history: Vec::new(),
+            session: None,
+        };
+        crate::background_call::ask_blocking(e, &call)
+    })?;
+    Ok(heimdall_night::bug_scout::Answer {
+        text: answer.text,
+        cost_usd: answer.usd,
+    })
 }
 
 fn now_unix() -> u64 {
@@ -285,11 +351,10 @@ mod tests {
         assert!(time_label(now - 30 * 86_400, now).split(' ').count() == 3);
     }
 
-    #[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
     #[test]
     fn the_tool_files_one_note_per_call_and_the_menu_counts_the_store() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let actions = agent::actions::Actions::open(&t.path().join("actions.sqlite")).unwrap();
         let (_gate, p) = permit();
         let filing = Filing::default();
@@ -324,7 +389,7 @@ mod tests {
     #[test]
     fn a_card_carries_the_title_cause_files_evidence_and_status() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let note = heimdall_night::bug_notes::write(&inbox, "At 23:11 the island chat drew its placeholder twice. Expected: one.", Some("screenshot at 23:11"), agent::now_ms()).unwrap();
         let id = note["id"].as_str().unwrap();
         let cause = json!({"class": "code", "reasoning": "The field and a drawn copy both draw it.", "confidence": 0.75, "by": "scout",
@@ -349,7 +414,7 @@ mod tests {
     #[test]
     fn command_reviews_keep_only_the_newest() {
         let t = tempfile::tempdir().unwrap();
-        let notes = BugNotes::new(t.path().join("bugs/notes"));
+        let notes = BugNotes::new(t.path().join("bugs/inbox"));
         let dir = reviews_dir(&notes.inbox);
         // Older seconds, and many within one second (suffixes past -9 sort as numbers).
         std::fs::create_dir_all(&dir).unwrap();
@@ -416,8 +481,8 @@ mod tests {
         assert!(t.path().join("bugs/pending/x.json").exists());
         // A replay inbox in the same folder keeps the folder.
         let u = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(u.path().join("bugs/notes")).unwrap();
+        std::fs::create_dir_all(u.path().join("bugs/inbox")).unwrap();
         retire_spoken_note_checkpoints(u.path());
-        assert!(u.path().join("bugs/notes").is_dir());
+        assert!(u.path().join("bugs/inbox").is_dir());
     }
 }

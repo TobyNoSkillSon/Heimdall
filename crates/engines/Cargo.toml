@@ -1,0 +1,22 @@
+[package]
+name = "heimdall-engines"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "heimdall_engines"
+path = "src/lib.rs"
+
+[features]
+public = []
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

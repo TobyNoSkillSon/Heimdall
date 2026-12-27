@@ -4,7 +4,7 @@
 //! `--write` puts the text at the caret exactly as Heimdall's write does (checked focus, paste, read-back) and prints
 //! its one line; the log line goes to stderr. Test VM only (lab/paste-verify/VM-TEST.md): it posts real key events and
 //! uses the real pasteboard.
-//! For the lab test app only (lab/computer); never point it at the user's apps.
+//! For the lab test app only (lab/computer); never point it at Toby's apps.
 fn main() {
     let mut args = std::env::args().skip(1);
     let first = args.next();
@@ -26,7 +26,7 @@ fn main() {
     };
     heimdall_computer::gate::set_enabled(true);
     heimdall_computer::gate::set_clicks(clicks);
-    // The lab app holds no private text: Seeing counts as on; no words of the user's.
+    // The lab app holds no private text: Seeing counts as on; no words of Toby's.
     match heimdall_computer::run(&value, &[], true) {
         Ok(line) => println!("{line}"),
         Err(e) => {

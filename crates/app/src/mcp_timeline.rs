@@ -4,7 +4,7 @@
 //! search answers one short line per distinct moment, not one block per stored row. The turn, utterance, text and
 //! audio rows of one moment merge into one hit (`Moment`), a 45-second moment window merges with the utterance it
 //! contains, and consecutive screen states of one app merge. Each hit carries a short handle (`h3`) that `id` takes
-//! back (`Pages::handle`), a short source label ("Mic · the user", "Discord · Morgan", "Screen · Ego Lite"), and the
+//! back (`Pages::handle`), a short source label ("Mic · Toby", "Discord · Foster", "Screen · Ego Lite"), and the
 //! sentences that match the query, not the first 384 bytes. Semantic hits stop at a similarity floor (`floor`), and
 //! the slots merging frees go to the next distinct moments. `output: "full"` adds whole texts, ids and related ids.
 use agent::{
@@ -246,7 +246,7 @@ impl Moment {
     }
 }
 use crate::day_timeline::app_name;
-/// The short source label: "Mic · the user", "Discord · Morgan", "Screen · Ego Lite", never a device string.
+/// The short source label: "Mic · Toby", "Discord · Foster", "Screen · Ego Lite", never a device string.
 fn label(source: &str, kind: &str, app: Option<&str>, speakers: &[String]) -> String {
     let app = app.map(app_name);
     let place = if source == "mic" || source.starts_with("mic:") {
@@ -275,7 +275,7 @@ fn tidy(text: &str) -> String {
     }
     out.join(" ")
 }
-const STOP: &[&str] = &["the", "and", "for", "from", "with", "that", "this", "what", "about", "talking", "said", "say", "says", "when", "where", "who", "was", "were", "did", "does", "his", "her", "their", "our", "you", "him", "heimdall", "something", "anything", "thing", "things", "some", "any", "into", "over", "like"];
+const STOP: &[&str] = &["the", "and", "for", "from", "with", "that", "this", "what", "about", "talking", "said", "say", "says", "when", "where", "who", "was", "were", "did", "does", "his", "her", "their", "our", "you", "him", "toby", "heimdall", "something", "anything", "thing", "things", "some", "any", "into", "over", "like"];
 /// The query's content words, as four-letter stems so a misheard "Jarvez" still matches "Jarvis".
 fn terms(query: &str) -> Vec<String> {
     let mut out: Vec<String> = query
@@ -546,7 +546,7 @@ pub async fn search(
                 let step=usize::from(!stopped);
                 let r=row(&db,id)?;
                 // Heimdall's own recent replies are already in the agent's conversation; as hits they outranked
-                // what the user asked for (18 Oct 13:48: ranks 1-2 were its own reply from 12 minutes earlier).
+                // what Toby asked for (18 Oct 13:48: ranks 1-2 were its own reply from 12 minutes earlier).
                 if own_recent_reply(&r,recent_cutoff) {consumed+=step;continue;}
                 if state.shown.iter().any(|x|same_moment(x,&r)) {consumed+=step;continue;}
                 if let Some(m)=moments.iter_mut().find(|m|m.rows.iter().any(|x|same_moment(x,&r))) {m.rows.push(r);consumed+=step;continue;}
@@ -652,19 +652,19 @@ mod tests {
         let root = dir.path().join("archive");
         let db = heimdall_archive::store::open(&root)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as i64;
-        for (id, speaker, wall) in [("own-recent", "Heimdall", now - 12 * 60 * 1_000_000_000), ("owner-old", "User", now - 5 * 86_400 * 1_000_000_000), ("own-old", "Heimdall", now - 5 * 86_400 * 1_000_000_000)] {
+        for (id, speaker, wall) in [("own-recent", "Heimdall", now - 12 * 60 * 1_000_000_000), ("toby-old", "Toby", now - 5 * 86_400 * 1_000_000_000), ("own-old", "Heimdall", now - 5 * 86_400 * 1_000_000_000)] {
             insert(&db, id, "compaction animation in the island", wall)?;
             db.execute("INSERT INTO chunk_tags(chunk_id,key,value) VALUES(?1,'speaker',?2)", params![id, speaker])?;
         }
         let gate = Arc::new(DeliveryGate::new(true));
-        let out = search(root, Arc::new(Pages::default()), json!({"_ranked":[["own-recent",0.76],["owner-old",0.73],["own-old",0.72]],"limit":2,"output":"full"}), &gate.permit()?).await?;
+        let out = search(root, Arc::new(Pages::default()), json!({"_ranked":[["own-recent",0.76],["toby-old",0.73],["own-old",0.72]],"limit":2,"output":"full"}), &gate.permit()?).await?;
         let ids: Vec<_> = out["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(ids, ["owner-old", "own-old"]);
+        assert_eq!(ids, ["toby-old", "own-old"]);
         assert_eq!(out["hits"][1]["label"], "Mic · Heimdall", "older own replies stay, labelled");
         assert!(out["next_cursor"].is_null(), "all three candidates were consumed");
         Ok(())
     }
-    /// live chunks may wait in a buffer before embedding. Until then semantic search still shows recent
+    /// Toby, 3 Nov: live chunks may wait in a buffer before embedding. Until then semantic search still shows recent
     /// items whose text holds a query word, after the ranked hits, without a similarity and marked pending.
     #[tokio::test]
     async fn semantic_first_page_adds_recent_unembedded_literal_matches() -> Result<()> {
@@ -817,7 +817,7 @@ mod tests {
         let said = "No, it's fine. By the way, uh, the Iron Man 2 extract has the centre channel. Catch all the Jarvis lines from the movie and stitch them up.";
         for (id, kind) in [("56:speech_audio:turn:s-1:241", "speech_audio"), ("56:text:turn:s-1:241", "text"), ("56:speech_audio:utterance:s-1:241", "speech_audio"), ("56:text:utterance:s-1:241", "text")] {
             db.execute("INSERT INTO timeline_chunks VALUES(?1,1,?2,'utterance',?3,0,1,?4,?5,?6,'{}','hash')", params![id, kind, mic, wall, wall + 20_000_000_000, said])?;
-            tag(&db, id, "speaker", "User")?;
+            tag(&db, id, "speaker", "Toby")?;
         }
         db.execute("INSERT INTO timeline_chunks VALUES('15:moment:window:9',1,'moment','window','timeline',0,1,?1,?2,'Jarvis is the coolest AI','{}','hash')", params![wall - 86_400_000_000_000, wall - 86_355_000_000_000])?;
         db.execute("INSERT INTO chunk_links VALUES('15:moment:window:9','member','15:text:utterance:s-2:43')", [])?;
@@ -829,15 +829,15 @@ mod tests {
         let permit = gate.permit()?;
         let pages = Arc::new(Pages::default());
         let ranked = json!([["56:speech_audio:turn:s-1:241",0.82],["56:speech_audio:utterance:s-1:241",0.81],["15:speech_audio:utterance:s-2:43",0.80],["56:text:turn:s-1:241",0.79],["15:moment:window:9",0.79],["56:text:utterance:s-1:241",0.79],["weak",0.70]]);
-        let out = search(root.clone(), pages.clone(), json!({"_ranked":ranked,"vector":{"query":"User talking about Jarvis voice from Iron Man"},"limit":10}), &permit).await?;
+        let out = search(root.clone(), pages.clone(), json!({"_ranked":ranked,"vector":{"query":"Toby talking about Jarvis voice from Iron Man"},"limit":10}), &permit).await?;
         let hits = out["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 2, "two distinct moments; the weak hit is under the floor: {out}");
-        assert_eq!(hits[0]["label"], "Mic · User");
+        assert_eq!(hits[0]["label"], "Mic · Toby");
         assert_eq!(hits[1]["label"], "Discord · Mohawk", "the window merges with the line it contains");
         assert!(out["next_cursor"].is_null());
         let line = agent::plain::timeline(&out, &chrono::FixedOffset::east_opt(3600).unwrap());
         assert!(!line.contains("AppleUSB") && !line.contains("related") && !line.contains("excerpt"), "{line}");
-        assert!(line.contains(" · Mic · User · 0.82 · [h1] ") && line.contains("Jarvis lines"), "{line}");
+        assert!(line.contains(" · Mic · Toby · 0.82 · [h1] ") && line.contains("Jarvis lines"), "{line}");
         assert!(!line.contains(" uh,"), "fillers stay out of the line: {line}");
         // The handle opens the whole text, fillers and all.
         let whole = search(root.clone(), pages.clone(), json!({"id":"h1"}), &permit).await?;
@@ -851,7 +851,7 @@ mod tests {
         assert_eq!(app_name("com.hnc.Discord"), "Discord");
         assert_eq!(app_name("dev.heimdall.app"), "Heimdall");
         assert_eq!(label("display:1", "screen", Some("com.citrolabs.ego.lite"), &[]), "Screen · Ego Lite");
-        assert_eq!(label("process:1:2:3", "speech_audio", Some("com.hnc.Discord"), &["Morgan".into()]), "Discord · Morgan");
+        assert_eq!(label("process:1:2:3", "speech_audio", Some("com.hnc.Discord"), &["Foster".into()]), "Discord · Foster");
         let long = format!("{} The Jarvis voice is the one we want. {}", "Filler words go here and there. ".repeat(10), "More words after it. ".repeat(10));
         let (text, more) = snippet(&long, &terms("Jarvis voice"), LINE_CHARS);
         assert_eq!(text, "The Jarvis voice is the one we want.");
@@ -948,6 +948,16 @@ mod tests {
         let search = crate::index::ArchiveSearch { root, embeddings: Arc::new(heimdall_archive::embedding::Service::new(&models)) };
         let gate = Arc::new(DeliveryGate::new(true));
         let out = search.timeline(json!({"vector":{"query":"the game last night"},"limit":10,"output":"full"}), &gate.permit()?).await?;
+        if crate::edition::PUBLIC {
+            // No public model store in the fixture. The worker must never be attempted.
+            assert_eq!(out["search_mode"], "keyword_only", "{out}");
+            assert_eq!(out["notice"], "Keyword search only");
+            let plain = agent::plain::timeline(&out, &chrono::Utc);
+            assert!(plain.starts_with("Keyword search only") && plain.contains("overtime"), "{plain}");
+            assert_eq!(out["hits"][0]["id"], "both");
+            assert_eq!(out["hits"][1]["id"], "one");
+            return Ok(());
+        }
         assert_eq!(out["search_mode"], "literal_fallback", "{out}");
         assert_eq!(out["notice"], crate::index::MEANING_PAUSED);
         let ids: Vec<_> = out["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();

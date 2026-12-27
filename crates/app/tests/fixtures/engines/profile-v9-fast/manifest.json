@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "profile.decider.v9",
+  "title": "Decider V9 Profile",
+  "capability": "decider",
+  "protocol": 1,
+  "builtin": "v9",
+  "assets": [],
+  "defaults": {
+    "threshold": 0.5
+  }
+}

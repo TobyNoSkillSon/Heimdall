@@ -66,7 +66,7 @@ pub struct Mark {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
-    /// 1-based, the main display first (the order `NSScreen.screens` lists); None is the display the user is on (under
+    /// 1-based, the main display first (the order `NSScreen.screens` lists); None is the display Toby is on (under
     /// the pointer), where the island shows.
     pub display: Option<usize>,
     /// The screenshot's size in pixels; it covers the whole display.

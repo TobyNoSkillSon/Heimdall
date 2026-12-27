@@ -212,6 +212,25 @@ pub(crate) fn pixel_frame(cx: f64, rect: crate::island::object::Rect, size: (f64
     LayerFrame { x, y, w, h }
 }
 
+/// A panel's layer height while its rect's height is apart from its raster's (`size` scaled by the rect's width): the
+/// rect's height and the raster's `pad` either side. None when they agree (at rest, or scaled evenly), so the layer
+/// keeps the raster's whole pixels.
+pub(crate) fn panel_height(rect: crate::island::object::Rect, size: (f64, f64), pad: f64) -> Option<f64> {
+    if !(size.0 > 1e-6 && size.1 > 1e-6 && rect.h.is_finite()) {
+        return None;
+    }
+    let k = rect.w / size.0;
+    ((rect.h - size.1 * k).abs() > 0.01).then(|| rect.h.max(0.0) + 2.0 * pad * k)
+}
+
+/// The stretchable part of a panel's raster `ph` pixels tall: its middle pixel row, the full width.
+fn panel_center(ph: f64) -> CGRect {
+    if ph < 2.0 {
+        return cg_rect(0.0, 0.0, 1.0, 1.0);
+    }
+    cg_rect(0.0, (ph / 2.0 - 0.5) / ph, 1.0, 1.0 / ph)
+}
+
 /// The raster cache's key for a slot's `content` (its `content.key()` is `key`) drawn at its natural `size`.
 fn raster_key(content: &Content, key: u64, size: (f64, f64)) -> u64 {
     match content {
@@ -238,6 +257,27 @@ mod window_tests {
         let k = chip.key();
         assert_ne!(super::raster_key(&chip, k, (79.0, 26.0)), super::raster_key(&chip, k, (57.0, 26.0)));
         assert_eq!(super::raster_key(&chip, k, (57.0, 26.0)), super::raster_key(&chip, k, (57.0, 26.0)));
+    }
+    /// Typing sweep 15 Dec (`typing-17`, `-23`): the composer's fill drawn at the rect's height while it springs
+    /// between line counts (its raster is the target's): never its target's height over the band or short of its lock.
+    #[test]
+    fn a_panel_layer_follows_its_springing_height() {
+        use crate::island::object::Rect;
+        let pad = super::PAD;
+        // Shrinking from five lines to one: the rect still 49.5 tall, the raster one line (36).
+        let h = super::panel_height(Rect::new(-210.0, 102.0, 420.0, 49.5), (420.0, 36.0), pad);
+        assert_eq!(h, Some(49.5 + 2.0 * pad));
+        let g = super::pixel_frame(0.0, Rect::new(-210.0, 102.0, 420.0, 49.5), (420.0, 36.0), pad, Some((840.0 + 4.0 * pad, 72.0 + 4.0 * pad)), 2.0, false);
+        assert!((g.h - (36.0 + 2.0 * pad)).abs() < 1e-9, "the raster alone gives the target's height: the stale fill");
+        // Growing to five lines: the rect 103, the raster 108.
+        assert_eq!(super::panel_height(Rect::new(-237.5, 253.0, 475.0, 103.0), (475.0, 108.0), pad), Some(103.0 + 2.0 * pad));
+        // At rest, and scaled evenly with the shape, the raster's own pixels.
+        assert_eq!(super::panel_height(Rect::new(0.0, 0.0, 420.0, 36.0), (420.0, 36.0), pad), None);
+        assert_eq!(super::panel_height(Rect::new(0.0, 0.0, 210.0, 18.0), (420.0, 36.0), pad), None);
+        assert_eq!(super::panel_height(Rect::new(0.0, 0.0, 420.0, 36.0), (0.0, 0.0), pad), None);
+        // Only the middle pixel row stretches.
+        let c = super::panel_center(80.0);
+        assert!((c.origin.y - 39.5 / 80.0).abs() < 1e-12 && (c.size.height - 1.0 / 80.0).abs() < 1e-12 && c.size.width == 1.0);
     }
     #[test]
     fn a_body_scrolled_to_zero_shows_its_top_and_scrolls_down() {
@@ -516,6 +556,14 @@ impl Tree {
         // A veil is a blurred picture at its own low scale: shown at the slot's size, not its pixels.
         let px = if matches!(sl.body, Body::Image { .. }) && veil <= 0.0 { sl.px } else { None };
         let mut g = pixel_frame(self.cx, s.rect, s.size, if sl.padded { PAD } else { 0.0 }, px, scale, body);
+        // Typing sweep 15 Dec (`typing-17`, `-23`): a panel's raster is its settled size, and the layer took its height
+        // from that raster while the rect sprang between two heights (the composer's fill between line counts): the
+        // fill drew at its target height, over the band (17) or short of its lock (23), while the model's fill was
+        // sound. The layer follows the rect's height; the raster's middle row stretches (`contentsCenter`).
+        let panel = matches!(&*s.content, Content::Panel { .. }) && px.is_some();
+        if let Some(h) = panel.then(|| panel_height(s.rect, s.size, if sl.padded { PAD } else { 0.0 })).flatten() {
+            g.h = h;
+        }
         if veil > 0.0 {
             // The veil's raster carries its blur's margin either side.
             let k = if s.size.0 > 1e-6 { s.rect.w / s.size.0 } else { 1.0 };
@@ -531,6 +579,10 @@ impl Tree {
                 let b = if *has_blur { (s.blur / BLUR).clamp(0.0, 1.0) } else { 0.0 };
                 for l in [&**sharp, &**blurred] {
                     l.setFrame(cg_rect(0.0, 0.0, w, h));
+                    if panel {
+                        // Its top and bottom ends keep their drawn shape; at its raster's own height nothing stretches.
+                        l.setContentsCenter(panel_center(px.map_or(0.0, |p| p.1)));
+                    }
                 }
                 if let c @ Content::Body { h: visible, scroll, .. } = &*s.content {
                     // The turn's body: the visible part of its whole raster, starting on a whole pixel row.
@@ -770,11 +822,34 @@ pub(crate) fn slash_pair(a: &str, b: &str) -> bool {
 
 /// The system's Reduce Motion setting (Accessibility ▸ Display), read when a symbol changes (no observer, no cost at rest).
 pub(crate) fn reduce_motion() -> bool {
+    #[cfg(feature = "lab")]
+    {
+        if lab_reduce_motion_forced() {
+            return true;
+        }
+    }
     let Some(cls) = class(c"NSWorkspace") else { return false };
     unsafe {
         let ws: Option<Retained<AnyObject>> = msg_send![cls, sharedWorkspace];
         ws.is_some_and(|ws| msg_send![&*ws, accessibilityDisplayShouldReduceMotion])
     }
+}
+
+/// Lab only, synthetic: Reduce Motion forced on in this process alone, for `heimdall-ui-demo --typing` and `--gallery`
+/// with `HEIMDALL_LAB_REDUCE_MOTION=1` (a VM whose `universalaccess` cannot be set). Off unless the demo binary sets it;
+/// the system setting is neither read nor written while it is on. Heimdall.app is built without `lab`: none of this exists there.
+#[cfg(feature = "lab")]
+static LAB_REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "lab")]
+pub(crate) fn force_lab_reduce_motion() {
+    LAB_REDUCE_MOTION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `force_lab_reduce_motion` ran in this process.
+#[cfg(feature = "lab")]
+pub(crate) fn lab_reduce_motion_forced() -> bool {
+    LAB_REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Starts the system's effect `fx` on `view` (showing the symbol `name`): once (bounce, wiggle) or repeating (rotate,

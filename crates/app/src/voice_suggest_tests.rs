@@ -36,7 +36,7 @@ fn near(cos: f32) -> Embedding {
 }
 fn store(codes: &[(&str, Embedding)]) -> EnrollmentStore {
     let mut s = EnrollmentStore::default();
-    s.enroll("Alex", unit(0)).unwrap();
+    s.enroll("Kanan", unit(0)).unwrap();
     for (c, e) in codes {
         s.voices.insert((*c).into(), speakers::identity::CodedVoice {
             embeddings: vec![e.clone()],
@@ -48,13 +48,13 @@ fn store(codes: &[(&str, Embedding)]) -> EnrollmentStore {
 fn in_call(codes: &[&str]) -> Vec<String> {
     codes.iter().map(|c| c.to_string()).collect()
 }
-/// The user's online call: a new voice says a few things in the last five minutes; the user calls her Mari twice.
+/// Toby's online call: a new voice says a few things in the last five minutes; Toby calls her Mari twice.
 fn online_call(c: &Connection) {
-    say(c, NOW - 5 * MIN, "User", "Mari, can you hear me okay?");
+    say(c, NOW - 5 * MIN, "Toby", "Mari, can you hear me okay?");
     say(c, NOW - 5 * MIN + 3_000, MARI, "Yeah I can hear you fine now.");
-    say(c, NOW - 4 * MIN, "User", "So what did you think of the build?");
+    say(c, NOW - 4 * MIN, "Toby", "So what did you think of the build?");
     say(c, NOW - 4 * MIN + 4_000, MARI, "It was way faster than last week, honestly.");
-    say(c, NOW - 3 * MIN, "User", "Mari, did Ellie send you the link?");
+    say(c, NOW - 3 * MIN, "Toby", "Mari, did Ellie send you the link?");
     say(c, NOW - 3 * MIN + 2_000, MARI, "No, not yet.");
     say(c, NOW - 2 * MIN, MARI, "Okay.");
 }
@@ -68,7 +68,7 @@ fn a_new_voice_in_the_call_gets_one_card_with_a_sentence_it_just_said() {
     // "No, not yet." and "Okay." are shorter: the newest line of four words or more is quoted.
     assert_eq!(card, Suggestion { code: MARI.into(), quote: "It was way faster than last week, honestly.".into(), candidates: vec![], error: None });
     assert_eq!(card_text(&card), "New voice: \u{201c}It was way faster than last week…\u{201d}");
-    // No guess yet: the name field (the island's) and Not important, nothing else.
+    // No guess yet: the name field (the island's) and Not important, nothing else (Toby, 3 Nov 19:22).
     assert_eq!(card_options(&card), [NOT_IMPORTANT]);
 }
 
@@ -183,18 +183,18 @@ fn the_card_offers_at_most_two_real_guesses_said_around_the_voice() {
         {"name": "Ellie", "confidence": "low", "hints": [n("Mari, did Ellie send you the link?")]},
         {"name": "Mari", "confidence": "high", "hints": [n("Mari, can you hear me okay?"), n("Mari, did Ellie send you the link?")]},
         {"name": "Bob", "confidence": "medium", "hints": []},
-        {"name": "User", "confidence": "high", "hints": []},
+        {"name": "Toby", "confidence": "high", "hints": []},
     ]));
-    // The voice sounds a little like Alex (0.42): a guess after the model's, never sure.
+    // The voice sounds a little like Kanan (0.42): a guess after the model's, never sure.
     let s = store(&[(MARI, near(0.42))]);
     let card = guessed(&c, &s, &State::default(), Some(&mut ask));
     assert_eq!(card.candidates, vec![
         Candidate { name: "Mari".into(), sure: true },
-        Candidate { name: "Alex".into(), sure: false },
-    ], "a low hunch (Ellie) is no real guess; Bob was never said; User is never a guess");
+        Candidate { name: "Kanan".into(), sure: false },
+    ], "a low hunch (Ellie) is no real guess; Bob was never said; Toby is never a guess");
     // The quote, the names, (the island's name field), Not important: one card, no question, no second step.
     assert_eq!(card_text(&card), "New voice: \u{201c}It was way faster than last week…\u{201d}");
-    assert_eq!(card_options(&card), ["Mari", "Alex", NOT_IMPORTANT]);
+    assert_eq!(card_options(&card), ["Mari", "Kanan", NOT_IMPORTANT]);
 }
 
 #[test]
@@ -229,9 +229,9 @@ fn with_no_real_guess_the_card_is_the_quote_the_field_and_not_important() {
     let s = store(&[(MARI, near(0.43))]);
     let mut broken = |_: &str| -> Result<String> { anyhow::bail!("quota") };
     let card = guessed(&c, &s, &State::default(), Some(&mut broken));
-    assert_eq!(card.candidates, vec![Candidate { name: "Alex".into(), sure: false }]);
+    assert_eq!(card.candidates, vec![Candidate { name: "Kanan".into(), sure: false }]);
     assert_eq!(card.error.as_deref(), Some("quota"));
-    assert_eq!(card_options(&card), ["Alex", NOT_IMPORTANT]);
+    assert_eq!(card_options(&card), ["Kanan", NOT_IMPORTANT]);
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn a_voice_far_from_every_known_one_sounds_like_nobody() {
     let s = store(&[(MARI, near(0.39))]);
     assert_eq!(sounds_like(&s, MARI), None);
     let s = store(&[(MARI, near(0.41))]);
-    assert_eq!(sounds_like(&s, MARI).map(|(n, _)| n), Some("Alex".into()));
+    assert_eq!(sounds_like(&s, MARI).map(|(n, _)| n), Some("Kanan".into()));
 }
 
 #[test]

@@ -89,7 +89,7 @@ The public edition downloads its large models on first run instead of bundling t
 3. Check the line `Signed bundle (<edition>): <path>` at the end, then
    `/usr/bin/codesign --verify --deep --strict "dist/public/Heimdall Alpha.app"`.
 
-First launch of a public build from the build folder (Morgan item 9, 3 Dec): opened from `dist/public/`, Downloads, a
+First launch of a public build from the build folder (Foster item 9, 3 Dec): opened from `dist/public/`, Downloads, a
 disk image or anywhere else outside `/Applications` and `~/Applications`, Heimdall Alpha first shows one alert, "Move
 Heimdall Alpha to Applications?". Why: only the copy in Applications may use the login Keychain
 (`installed_at` in `crates/keychain/src/lib.rs`), so a copy run from the build folder can't save or read provider keys.

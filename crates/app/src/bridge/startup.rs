@@ -45,7 +45,7 @@ pub(super) fn pending_reload(data: &Path, gate: &agent::delivery::DeliveryGate) 
 }
 /// Speech from the archived timeline between `since_ms` (`Bridge::catchup_since`: after the conversation's newest
 /// message or the start of its last compaction, at most 30 minutes back) and a start (`on_ms`) that the conversation
-/// never received: every utterance the pipeline recorded (all speakers, the agent's `[Mic · User]` labels, the clock
+/// never received: every utterance the pipeline recorded (all speakers, the agent's `[Mic · Toby]` labels, the clock
 /// time it was heard) that the live spool does not hold. The archive persists, so speech heard before an app relaunch
 /// counts too. Rows the pipeline routed away from the agent (`given_to_agent: false`: archive-only sources,
 /// undiarized call streams, unavailable audio) are never handed over. Spool rows that never reached the model are
@@ -148,9 +148,9 @@ pub(super) fn complete_pending_reload(data: &Path, gate: &Arc<agent::delivery::D
 }
 /// When Heimdall compacts on its own (`agent::maintenance`, night pass H1): Pi compacts by itself when a request
 /// would pass the threshold, which can land in the middle of a reply (18 Oct: 18-20 s of silence at 13:35 and
-/// mid-turn at 13:49), and the cold-cache compaction ran inside the user's first wake (19 Oct 18:12, 45 s). Heimdall
+/// mid-turn at 13:49), and the cold-cache compaction ran inside Toby's first wake (19 Oct 18:12, 45 s). Heimdall
 /// compacts while idle and quiet instead, once the history nears the threshold or the provider's hour cache for it
-/// has gone cold; the user's input cancels it. The request budget is unchanged. App tests run the check without the
+/// has gone cold; Toby's input cancels it. The request budget is unchanged. App tests run the check without the
 /// quiet wait (the simulator owns that rule).
 pub(super) fn compaction_policy(settings: &Settings, window: u64, history: Option<u64>) -> agent::maintenance::CompactionPolicy {
     let (limits, hour_cache) = match settings.selected_api_model() {
@@ -467,7 +467,7 @@ pub(super) async fn open(
         None => {}
     }
     // A verified start (E4): everything pending from before is history; the catch-up, the reload's reason and the
-    // restart message enter the conversation before any wake, and no notice wakes the agent until the user speaks.
+    // restart message enter the conversation before any wake, and no notice wakes the agent until Toby speaks.
     // The reload stays pending until this replacement takes the start context (`complete_pending_reload`).
     if matches!(b.harness.inner, Adapter::Pi(_)) {
         b.begin_start(reload_note)?;
@@ -510,9 +510,9 @@ pub(super) fn resolution_cues(r: &agent::Resolution, retry_in_ms: Option<u64>) -
             None => vec![],
         },
         agent::Resolved::Resent => vec![retrying("Model not answering · retrying now".into())],
-        // A Stop is the user's own (the loop guard shows its own notice).
+        // A Stop is Toby's own (the loop guard shows its own notice).
         agent::Resolved::Stopped => vec![clear()],
-        // A restart turned it into history (E4.4), or context could not be added: nothing for the user to do.
+        // A restart turned it into history (E4.4), or context could not be added: nothing for Toby to do.
         agent::Resolved::Failed if r.reason.starts_with("interrupted by a restart") || r.reason.starts_with("context not added") => vec![],
         agent::Resolved::Failed => vec![ui::HealthCue::Problem {
             key: RETRY_KEY.into(),
@@ -529,7 +529,7 @@ pub(super) fn resolution_cues(r: &agent::Resolution, retry_in_ms: Option<u64>) -
 /// What the island shows under `RETRY_KEY`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum RetryCue { #[default] None, Retrying, GaveUp }
-/// A failed or interrupted delivery resolved itself (agent::Resolved): journal it, and tell the user when the turn will not
+/// A failed or interrupted delivery resolved itself (agent::Resolved): journal it, and tell Toby when the turn will not
 /// answer or waits to retry. `cue`: what the island shows for a retry. The orange one leaves once no retried wake is
 /// pending (it got through, or a restart made it history); either leaves when Agent is off (`agent_on`).
 pub(super) fn report_resolutions<H: agent::harness::Harness>(b: &mut agent::Bridge<H>, diagnostics: &heimdall_archive::records::Writer, ui: Option<ui::Ui>, cue: &mut RetryCue, agent_on: bool) {

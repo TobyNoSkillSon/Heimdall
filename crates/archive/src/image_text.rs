@@ -1,4 +1,4 @@
-//! What an incoming image says and shows, so it can be found by words (bug note 2026-11-26T02-52-21: the user's photo of
+//! What an incoming image says and shows, so it can be found by words (bug note 2026-11-26T02-52-21: Toby's photo of
 //! two monitors could only be looked for by opening every image by eye).
 //!
 //! An image handed to Heimdall from outside (a drop, an attachment, a phone upload, a pasted image: everything the T3

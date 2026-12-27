@@ -240,14 +240,17 @@ impl IslandFile {
     /// element instead of the notch. Without one, any origin a reused viewer still carries goes.
     pub fn view_from(abs: &str, id: Option<String>, title: Option<String>, actions: Vec<Value>, origin: Option<Value>) -> (String, Json) {
         let name = last_path_component(abs);
-        let id = id.unwrap_or_else(|| {
-            let base = format!("view-{}", Paths::safe_id(&name));
-            let shown = Self::read(&Paths::file(&base)).and_then(|o| o.get("path").and_then(Value::as_str).map(str::to_owned));
-            viewer_id(abs, shown.as_deref())
-        });
         let title = title.unwrap_or_else(|| deleting_path_extension(&name));
-        let o = Self::locked(|| {
-            let old = Self::read(&Paths::file(&id)).unwrap_or_default();
+        Self::locked(|| {
+            let id = id.unwrap_or_else(|| {
+                let ids = fs::read_dir(Paths::islands()).into_iter().flatten().flatten().filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    Some(name.strip_suffix(".json")?.to_owned())
+                });
+                available_viewer_id(abs, ids, |candidate| Self::read(&Paths::file(candidate)))
+            });
+            let mut old = Self::read(&Paths::file(&id)).unwrap_or_default();
+            clear_foreign_actions(&mut old, abs);
             let mut o = Self::merge(
                 &old,
                 &j::object([
@@ -271,9 +274,8 @@ impl IslandFile {
                 }
             }
             let _ = Self::write_atomic(&o, &Paths::file(&id));
-            o
-        });
-        (id, o)
+            (id, o)
+        })
     }
 
     /// A plan list as a writer must start from (call holding the lock; `PlanList::start_from`): the file, else its
@@ -377,9 +379,35 @@ impl DisplayLock {
     pub fn locked() -> Option<String> {
         Self::locked_in(IslandFile::read(&Paths::display()).as_ref())
     }
-    /// The display a name picks among the connected displays' names: the same name first (case and punctuation
-    /// aside), else the one display whose name contains it ("MSI" finds "MSI MAG 271QPX"); several or none: `None`,
-    /// and the islands follow the pointer.
+    /// The names the lock matches, for the connected displays in macOS's order: each macOS name, and two or more panels
+    /// of one name numbered " (1)", " (2)" by `key`, which stays with the panel (vendor, model, serial, display id),
+    /// not by the order macOS connected them. Heimdall's menu lists the same names (`ui::islands_display::names`).
+    pub fn names<K: Ord>(displays: &[(String, K)]) -> Vec<String> {
+        let fold = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let bases: Vec<&str> = displays.iter().map(|(n, _)| Self::base(n).trim()).collect();
+        (0..displays.len())
+            .map(|i| {
+                let twins: Vec<usize> = (0..displays.len()).filter(|j| fold(bases[*j]) == fold(bases[i])).collect();
+                if twins.len() < 2 {
+                    return displays[i].0.clone();
+                }
+                let rank = twins.iter().filter(|j| displays[**j].1 < displays[i].1 || (displays[**j].1 == displays[i].1 && **j < i)).count();
+                format!("{} ({})", bases[i], rank + 1)
+            })
+            .collect()
+    }
+    /// A name without macOS's trailing " (n)".
+    pub fn base(name: &str) -> &str {
+        Self::suffix(name).map_or(name, |(b, _)| b)
+    }
+    fn suffix(name: &str) -> Option<(&str, u32)> {
+        let open = name.strip_suffix(')')?.rfind(" (")?;
+        let n = name[open + 2..name.len() - 1].parse().ok()?;
+        Some((&name[..open], n))
+    }
+    /// The display a name picks among the connected displays' names (`names`): the same name first (case and
+    /// punctuation aside); else, among twins, the first of the name; else the one display whose name contains it
+    /// ("MSI" finds "MSI MAG 271QPX"); several or none: `None`, and the islands follow the pointer.
     pub fn find(names: &[&str], wanted: &str) -> Option<usize> {
         let fold = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
         let want = fold(wanted);
@@ -387,6 +415,10 @@ impl DisplayLock {
             return None;
         }
         if let Some(i) = names.iter().position(|n| fold(n) == want) {
+            return Some(i);
+        }
+        let twins = (0..names.len()).filter(|i| Self::suffix(names[*i]).is_some() && fold(Self::base(names[*i])) == want);
+        if let Some(i) = twins.min_by_key(|i| Self::suffix(names[*i]).map_or(u32::MAX, |(_, n)| n)) {
             return Some(i);
         }
         let partial: Vec<usize> = (0..names.len()).filter(|i| fold(names[*i]).contains(&want)).collect();
@@ -436,8 +468,81 @@ pub fn viewer_id(abs: &str, shown: Option<&str>) -> String {
     }
 }
 
+// Keep the familiar base and folder ids. A third report may share both names.
+// Probe under the write lock so another opener cannot take the chosen slot.
+fn available_viewer_id(abs: &str, ids: impl Iterator<Item = String>, read: impl Fn(&str) -> Option<Json>) -> String {
+    let base = viewer_id(abs, None);
+    let folder = viewer_id(abs, Some(""));
+    let prefix = format!("{folder}-");
+    // A lower slot may have closed. Find this path before taking any free
+    // slot, preserving its outstanding receipt even when the base is gone.
+    let occupied: std::collections::BTreeSet<_> = ids.filter(|id| {
+        id == &base || id == &folder || id.strip_prefix(&prefix).is_some_and(|s| s.parse::<u64>().is_ok())
+    }).collect();
+    for id in &occupied {
+        if read(id).is_some_and(|o| o.get("path").and_then(Value::as_str) == Some(abs)) {
+            return id.clone()
+        }
+    }
+    if !occupied.contains(&base) { return base }
+    if !occupied.contains(&folder) { return folder }
+    for n in 2u64.. {
+        let candidate = format!("{folder}-{n}");
+        if !occupied.contains(&candidate) { return candidate }
+    }
+    unreachable!()
+}
+
+fn clear_foreign_actions(card: &mut Json, abs: &str) {
+    if card.get("path").and_then(Value::as_str) != Some(abs) {
+        card.remove("actions");
+        card.remove("actionReceipt");
+    }
+}
+
+#[cfg(test)]
+mod display_lock_tests {
+    use super::DisplayLock;
+
+    /// Bug 2026-12-14T17-41-33: the floating islands number twin panels as Heimdall's menu does, by the panel.
+    #[test]
+    fn display_lock_numbers_twins_by_the_panel_as_the_menu_does() {
+        let a = |name: &str, serial: u32, id: u32| (name.to_string(), (16u32, 4u32, serial, id));
+        let names = DisplayLock::names(&[a("Built-in Retina Display", 0, 1), a("DELL U2723QE (1)", 900, 7), a("DELL U2723QE (2)", 100, 8)]);
+        assert_eq!(names, ["Built-in Retina Display", "DELL U2723QE (2)", "DELL U2723QE (1)"]);
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(DisplayLock::find(&refs, "DELL U2723QE (1)"), Some(2));
+        assert_eq!(DisplayLock::find(&refs, "DELL U2723QE"), Some(2), "the bare name: the first twin");
+        assert_eq!(DisplayLock::find(&refs, "built-in"), Some(0));
+        assert_eq!(DisplayLock::find(&["DELL U2723QE"], "DELL U2723QE (1)"), None, "its twin unplugged: follow");
+    }
+}
+
 #[cfg(test)]
 mod viewer_id_tests {
+    #[test]
+    fn same_named_reports_in_same_named_folders_keep_separate_actions_and_receipts() {
+        use super::*;
+        let mut cards = std::collections::BTreeMap::<String, Json>::new();
+        for path in ["/a/report.html", "/b/run/report.html", "/c/run/report.html"] {
+            let id = available_viewer_id(path, cards.keys().cloned(), |id| cards.get(id).cloned());
+            let card = serde_json::json!({"path":path,"actions":[{"action":path}],"actionReceipt":{"request":path}});
+            assert!(cards.insert(id, card.as_object().unwrap().clone()).is_none());
+        }
+        for (id, card) in &cards {
+            let path = card["path"].as_str().unwrap();
+            assert_eq!(&available_viewer_id(path, cards.keys().cloned(), |id| cards.get(id).cloned()), id);
+            let mut reused = card.clone();
+            clear_foreign_actions(&mut reused, path);
+            assert_eq!(&reused, card);
+            clear_foreign_actions(&mut reused, "/different/report.html");
+            assert!(!reused.contains_key("actions") && !reused.contains_key("actionReceipt"));
+        }
+        cards.remove("view-report.html");
+        let reopened = available_viewer_id("/c/run/report.html", cards.keys().cloned(), |id| cards.get(id).cloned());
+        assert_eq!(cards[&reopened]["actionReceipt"]["request"], "/c/run/report.html");
+    }
+
     #[test]
     fn two_reports_of_the_same_name_get_two_viewers() {
         use super::viewer_id;

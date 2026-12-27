@@ -134,7 +134,7 @@ mod tests {
     }
 
     /// The bundled list (scripts/fetch_phonon.py copies it into the model folder): 37 English presets, the default
-    /// among them, groups as the user's sheet has them.
+    /// among them, groups as Toby's sheet has them.
     #[test]
     fn the_bundled_preset_list_has_37_english_voices_in_groups() {
         let list = presets(&Path::new(env!("CARGO_MANIFEST_DIR")).join("phonon")).unwrap();

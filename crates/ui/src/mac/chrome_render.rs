@@ -131,7 +131,7 @@ fn switches(view: &objc2_app_kit::NSView) -> Vec<Retained<objc2_app_kit::NSButto
     out
 }
 
-/// The Speakers window with the listen switches: the user on and locked, a listened guest on, one off, an ignored voice
+/// The Speakers window with the listen switches: Toby on and locked, a listened guest on, one off, an ignored voice
 /// with none. Each live switch sends `speakerListen:` with its row; the window renders dark at its real size.
 fn speakers_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&str, bool, String)) {
     let controller = super::Controller::new(mtm);
@@ -139,9 +139,9 @@ fn speakers_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&st
         id: id.into(), name: name.into(), heard_in: heard_in.into(), clips, last_heard: last.into(), ignored: false, listen,
     };
     let list = vec![
-        known("User", "User", "Mic", 0, "", Listen::Always),
+        known("Toby", "Toby", "Mic", 0, "", Listen::Always),
         known("Vim", "Vim", "Discord", 8, "", Listen::On),
-        known("Dave", "Dave", "Discord", 6, "", Listen::Off),
+        known("Kuba", "Kuba", "Discord", 6, "", Listen::Off),
         KnownSpeaker { ignored: true, ..known("ignored-1-1", "\u{201c}Subscribe for more\u{201d}", "Discord", 1, "21 Oct", Listen::None) },
     ];
     let mut w = super::speakers::SpeakersWindow::new(mtm);
@@ -149,7 +149,7 @@ fn speakers_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&st
     let Some(content) = w.window.contentView() else { check("speakers: content view", false, String::new()); return };
     let found = switches(&content);
     let states: Vec<_> = found.iter().map(|s| (s.tag(), s.state() == objc2_app_kit::NSControlStateValueOn, s.isEnabled())).collect();
-    check("speakers: a switch per named voice, none for the ignored one; User on and locked, Vim on, Dave off",
+    check("speakers: a switch per named voice, none for the ignored one; Toby on and locked, Vim on, Kuba off",
         states == [(0, true, false), (1, true, true), (2, false, true)], format!("{states:?}"));
     let wired = found.iter().all(|s| s.target().is_some());
     check("speakers: the switches send speakerListen: to the controller", wired, String::new());
@@ -158,13 +158,13 @@ fn speakers_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&st
     // The switches line up in one column, clear of the pencil.
     let xs: Vec<f64> = found.iter().map(|s| s.frame().origin.x + s.frame().size.width).collect();
     check("speakers: switches share one right edge", xs.windows(2).all(|p| (p[0] - p[1]).abs() < 0.5), format!("{xs:?}"));
-    // A click flips it in place (a toggle button: off, on, off); the user's never moves.
+    // A click flips it in place (a toggle button: off, on, off); Toby's never moves.
     unsafe { found[2].performClick(None) };
     let flipped = found[2].state() == objc2_app_kit::NSControlStateValueOn;
     unsafe { found[2].performClick(None) };
-    check("speakers: a click flips Dave's switch in place and back", flipped && found[2].state() == objc2_app_kit::NSControlStateValueOff, String::new());
+    check("speakers: a click flips Kuba's switch in place and back", flipped && found[2].state() == objc2_app_kit::NSControlStateValueOff, String::new());
     unsafe { found[0].performClick(None) };
-    check("speakers: User's switch stays on", found[0].state() == objc2_app_kit::NSControlStateValueOn, String::new());
+    check("speakers: Toby's switch stays on", found[0].state() == objc2_app_kit::NSControlStateValueOn, String::new());
     for (name, dark) in [("speakers-listen", true), ("speakers-listen-light", false)] {
         let path = dir.join(format!("{name}.png"));
         let ok = capture(&path, &content, dark);
@@ -233,8 +233,8 @@ fn utf16_index(text: &str, needle: &str, nth: usize) -> Option<usize> {
 fn transcript_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&str, bool, String)) {
     let target: Retained<AnyObject> = Retained::into_super(Retained::into_super(super::Controller::new(mtm)));
     let mut t = TranscriptWindow::new(mtm);
-    t.upsert(&tline(1, "Mic", "User", "Can you all hear me?"));
-    t.upsert(&tline(2, "Discord", "Dave", "Loud and clear."));
+    t.upsert(&tline(1, "Mic", "Toby", "Can you all hear me?"));
+    t.upsert(&tline(2, "Discord", "Kuba", "Loud and clear."));
     t.upsert(&tline(3, "Discord", "Speaker 2", "Hi, I just joined from the other server."));
     // One utterance, three speakers' runs: one id.
     t.upsert_runs(4, &[tline(4, "Discord", "Speaker 3", "Welcome."), tline(4, "Discord", "Speaker ?", "Hey."), tline(4, "Discord", "Speaker 2", "Thanks.")]);
@@ -243,8 +243,8 @@ fn transcript_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&
     let span = |line_id, speaker: &str, start: usize| SpeakerSpan { start, len: format!("[Discord · {speaker}]").encode_utf16().count(), line_id, source: "Discord".into(), speaker: speaker.into() };
     let speaker2 = t.speaker_at(at("[Discord · Speaker 2]", 0).unwrap());
     check("transcript: [Discord · Speaker 2] is nameable (line 3)", speaker2 == Some(span(3, "Speaker 2", 0)), format!("{speaker2:?}"));
-    check("transcript: a named speaker is not", t.speaker_at(at("[Discord · Dave]", 0).unwrap()).is_none(), String::new());
-    check("transcript: User on the mic is not", t.speaker_at(at("[Mic · User]", 0).unwrap()).is_none(), String::new());
+    check("transcript: a named speaker is not", t.speaker_at(at("[Discord · Kuba]", 0).unwrap()).is_none(), String::new());
+    check("transcript: Toby on the mic is not", t.speaker_at(at("[Mic · User]", 0).unwrap()).is_none(), String::new());
     check("transcript: the words after the label are not", t.speaker_at(at("just joined", 0).unwrap()).is_none(), String::new());
     let s3 = t.speaker_at(at("[Discord · Speaker 3]", 0).unwrap());
     check("transcript: a run's Speaker 3 is nameable on its utterance (line 4)", s3.as_ref().is_some_and(|s| s.line_id == 4 && s.speaker == "Speaker 3" && s.start == 0), format!("{s3:?}"));
@@ -262,7 +262,7 @@ fn transcript_checks(dir: &Path, mtm: MainThreadMarker, check: &mut impl FnMut(&
     let hit = |index: usize| hit_at(index, 0.0);
     let by_point = hit(at("[Discord · Speaker 2]", 0).unwrap());
     check("transcript: the text view's hit test finds Speaker 2 by point", by_point.as_ref().is_some_and(|s| s.line_id == 3), format!("{by_point:?}"));
-    check("transcript: and not Dave by point", hit(at("[Discord · Dave]", 0).unwrap()).is_none(), String::new());
+    check("transcript: and not Kuba by point", hit(at("[Discord · Kuba]", 0).unwrap()).is_none(), String::new());
     let past = at("Loud and clear.", 0).map(|i| hit_at(i, 480.0));
     check("transcript: a click past a line's end names nothing", past == Some(None), format!("{past:?}"));
 

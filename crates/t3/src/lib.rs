@@ -1,6 +1,6 @@
 //! Outside-client T3 control. No borrowed provider credentials or T3 database access.
 pub mod client;
-/// Crewmates: permanent workers Heimdall owns, each a T3 thread it can re-attach or re-create.
+/// Crewmates (Toby, 14 Nov 17:09): permanent workers Heimdall owns, each a T3 thread it can re-attach or re-create.
 pub mod crew;
 /// Account failover for tasks that fail on a Claude usage limit (bug note 2026-11-06T12-26-36).
 pub mod failover;
@@ -8,17 +8,21 @@ pub mod failover;
 pub mod harness;
 /// Finding T3 Code on this Mac and installing it (the setup wizard).
 pub mod install;
+pub mod setup;
 // ---- t3native ---- the journal's capture triggers (no-ops in the other editions)
 pub mod journal_triggers;
 pub mod quiet;
 /// What a task's Claude session is really doing, from T3's provider event log (islands1204).
 pub mod session;
+mod surface;
 pub mod observer;
 pub mod orchestrator;
 pub mod text;
 pub mod threads;
-/// What the user was already told about each task (bug note 2026-11-14T09-16-42).
+/// Which task results reached Toby, milestone by milestone, and which were missed and come back (bug notes 2026-11-14T09-16-42, 2026-12-15T02-53-07).
 pub mod told;
+/// Watchers a task leaves running after its turn, found by process (bug note 2026-12-09T22-56-58).
+pub mod watchers;
 pub mod workers;
 pub use client::{Client, CredentialStore, Keychain};
 pub use workers::{ApprovalWait, Workers};
@@ -40,7 +44,7 @@ pub const APPROVAL_TAIL: u64 = 300;
 /// Heimdall's Claude permission hook answers its own threads' prompts (`heimdall_emergency::approvals`); T3 still shows
 /// its card for the same prompt and never closes it, so the count stays up after the command ran (live check 28 Oct;
 /// bug note 2026-11-04T18-30-26: the hook approved the beauty climb's rm prompt at 17:55:23, the command ran the same
-/// second, and the card sat "Waiting for approval" until the user clicked it at 17:58). A card whose tool call has run is
+/// second, and the card sat "Waiting for approval" until Toby clicked it at 17:58). A card whose tool call has run is
 /// answered; `counted` (the approvals T3 counts) above the answered cards, or a card not run, still waits
 /// (`text::approval_wait`). `row` is the thread as T3 listed or read it: the answer is kept per thread until its
 /// `updatedAt` or `pendingRequestCount` changes, so a card left open costs one activity read, not one per pass.

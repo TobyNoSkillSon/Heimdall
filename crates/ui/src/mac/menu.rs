@@ -4,7 +4,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::sel;
-use objc2_app_kit::{NSButton, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem, NSUserInterfaceLayoutDirection};
+use objc2_app_kit::{NSButton, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem};
 
 use super::controls;
 use objc2_foundation::MainThreadMarker;
@@ -24,7 +24,7 @@ pub fn status_line(state: &State) -> Option<(String, bool)> {
         ListenState::Listening => {
             if !state.all_granted() { return Some(("Listening — Set Up…".into(), true)); }
             if let Some(line) = retry_line(&state.runtime_settings.pending_reload) { return Some((line, true)); }
-            // Each problem is already one sentence the user can act on (the app filters the rest), each on its own line.
+            // Each problem is already one sentence Toby can act on (the app filters the rest), each on its own line.
             // ---- t3native ---- Heimdall T3 has no engine or provider: their problems never reach its line.
             let shown: Vec<&String> = state.component_status.iter().filter(|(c, m)| !(crate::RELAY_ONLY && engine_or_provider_problem(c, m))).map(|(_, m)| m).collect();
             if !shown.is_empty() {
@@ -52,10 +52,20 @@ pub fn status_line(state: &State) -> Option<(String, bool)> {
 pub(crate) fn t3native_row_value(item: &NSMenuItem, line: &str, mark: Option<&str>) {
     let mut parts = line.splitn(2, " \u{b7} ");
     let model = parts.next().unwrap_or_default();
-    let short = model.strip_prefix("Claude ").unwrap_or(model);
+    let short = compact_relay_name(model);
     let value = match parts.next() { Some(account) => format!("{short} \u{b7} {account}"), None => short.to_string() };
     set_value_marked(item, Some(&value), mark);
     item.setToolTip(Some(&ns(line)));
+}
+
+// Keep the distinguishing variant on narrow menu rows. The tooltip keeps the exact ID.
+fn compact_relay_name(model: &str) -> &str {
+    match model {
+        "gemini-4-neon-high" => "Neon High",
+        "gemini-4-neon" => "Neon",
+        "gpt-6.3-astra" => "Astra 6.3",
+        _ => model.strip_prefix("Claude ").unwrap_or(model),
+    }
 }
 
 /// The status line while another Heimdall edition listens: "Heimdall is listening; this one stays quiet".
@@ -120,9 +130,22 @@ fn sync_status(item: &NSMenuItem, row: &controls::LabelRow, state: &State) {
 /// While the Claude relay answers (chosen as the agent, or covering in emergency mode) it names the relay's model
 /// instead (bug, 30 Oct: the line said GPT-6.1 Sol while the relay answered).
 pub fn agent_model_line(state: &State) -> String {
+    if let Some((_, provider, model)) = &state.live_relay {
+        return format!("{model} · {provider}");
+    }
     // ---- t3native ---- The agent is always T3's: its model and account, never an engine fallback.
     #[cfg(feature = "relay-only")]
-    return super::t3native_menu::caption(&state.settings_value, &state.relay_models, &state.relay_accounts);
+    {
+        // The global model list deduplicates IDs. Preserve the label of the selected instance.
+        if let Some(instance) = state.t3_instances.iter().find(|i| Some(&i.instance) == state.settings_value.agent_relay_account.as_ref()) {
+            let model = match &state.settings_value.agent_relay_model {
+                Some(id) => instance.models.iter().find(|m| m.id == *id),
+                None => instance.models.first(),
+            };
+            if let Some(m) = model { return format!("{} · {}", m.name, instance.name); }
+        }
+        return super::t3native_menu::caption(&state.settings_value, &state.relay_models, &state.relay_accounts);
+    }
     #[cfg(not(feature = "relay-only"))]
     relay_caption(&state.settings_value, &state.relay, &state.relay_models)
         .unwrap_or_else(|| agent_caption(&state.api, &loaded_label(&state.engine).unwrap_or_default(), &state.settings_value.engine_thinking))
@@ -272,7 +295,7 @@ pub(crate) fn model_value(item: &NSMenuItem, line: &str) {
 }
 
 /// The pickers' group labels ("On This Mac", "Cloud", "Providers") hide: the groups keep their lines and the rows
-/// their marks (climb 2: both judges read them as the eyebrow labels the user's rules forbid). Kept as hidden items, so
+/// their marks (climb 2: both judges read them as the eyebrow labels Toby's rules forbid). Kept as hidden items, so
 /// what finds a group by its header still does.
 pub(crate) fn hide_group_headers(menu: &NSMenu) {
     for item in menu.itemArray().iter() {
@@ -295,7 +318,7 @@ pub(crate) fn set_value_dimmed(item: &NSMenuItem, value: Option<&str>, dimmed: b
 
 /// As `set_value`, with the provider's mark (`provider_image`, in the value's grey) before it: Background Tasks' rows
 /// where a model is chosen (the Default Model, a task's own), so the rows that take the default's read apart without a
-/// "Default" word ("Default" was too loud; climb round 1's judges: the faint grey was unreadable).
+/// "Default" word (Toby, 3 Nov 18:28: "Default" was too loud; climb round 1's judges: the faint grey was unreadable).
 pub(crate) fn set_value_marked(item: &NSMenuItem, value: Option<&str>, mark: Option<&str>) {
     set_value_styled(item, value, false, mark);
 }
@@ -342,7 +365,7 @@ pub(crate) fn short_name(value: &str) -> String {
     }
 }
 
-/// A background task's model as a quiet short name ("Haiku 5.5", "Luna"): the family word goes,
+/// A background task's model as a quiet short name (Toby, 3 Nov 18:28: "Haiku 5.5", "Luna"): the family word goes,
 /// "Claude " and "GPT-6 "/"GPT-6.1 ", when a name is left after it, after a fallback's arrow too. Tooltips keep the
 /// full name with where it runs.
 pub(crate) fn quiet_name(value: &str) -> String {
@@ -663,35 +686,6 @@ pub(crate) fn refill(item: &NSMenuItem, fresh: &NSMenu) {
     show_menu_images(&sub);
 }
 
-/// Friends ▸ as the menu builds it: Invite a friend…, then one row per friend. A live friend's row is a submenu with
-/// Revoke (its item's tag is the index in the returned endpoint IDs); a revoked friend's row says so and does nothing.
-/// The submenu's layout direction is right to left, which makes AppKit open it, and its own submenus, to the left.
-pub(crate) fn friends_menu(rows: &[FriendRow], target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenu>, Vec<String>) {
-    let menu = NSMenu::new(mtm);
-    menu.setUserInterfaceLayoutDirection(NSUserInterfaceLayoutDirection::RightToLeft);
-    menu.addItem(&menu_item("Invite a friend…", Some("person.badge.plus"), Some(sel!(inviteFriend:)), "", target, mtm));
-    let mut ids = Vec::new();
-    if !rows.is_empty() {
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-    }
-    for row in rows {
-        if row.revoked {
-            let item = menu_item(&format!("{} · Revoked", row.label), Some("person.crop.circle.badge.xmark"), None, "", None, mtm);
-            item.setEnabled(false);
-            menu.addItem(&item);
-            continue;
-        }
-        let sub = NSMenu::new(mtm);
-        sub.setUserInterfaceLayoutDirection(NSUserInterfaceLayoutDirection::RightToLeft);
-        let revoke = menu_item("Revoke", Some("person.crop.circle.badge.minus"), Some(sel!(revokeFriend:)), "", target, mtm);
-        revoke.setTag(ids.len() as isize);
-        sub.addItem(&keep_open(revoke, mtm));
-        ids.push(row.id.clone());
-        menu.addItem(&submenu_item(&row.label, Some("person.crop.circle"), &sub, mtm));
-    }
-    (menu, ids)
-}
-
 /// Show Islands: every floating island off screen or back at once, the same switch as ⌃⌘,.
 /// Toggles in place like Wake Sound.
 pub(crate) fn islands_shown_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
@@ -754,15 +748,49 @@ pub(crate) fn islands_display_menu(connected: &[String], locked: Option<&str>, t
     menu
 }
 
-/// The connected displays' names, as the menu lists them now.
+/// The connected displays' names, as the menu lists them now: read live, twins numbered by the panel
+/// (`islands_display::screen_names`), the names the notch island and the floating islands match a lock against.
 pub(crate) fn connected_displays(mtm: MainThreadMarker) -> Vec<String> {
-    objc2_app_kit::NSScreen::screens(mtm).iter().map(|s| s.localizedName().to_string()).collect()
+    crate::islands_display::screen_names(mtm)
+}
+
+/// Islands Display ▸ follows a display plugged in, unplugged or rearranged while the menu is open (bug
+/// 2026-12-14T17-41-33): its rows and the names a click resolves (`islands_display_names`) are refilled together, on
+/// the next turn of the main queue after AppKit's own handling. A closed menu is only marked: its next open rebuilds
+/// it (Recording ▸ lists the displays too). The names are read again once per change (`displays_read`), never per
+/// sync. One observer for the app's lifetime; nothing runs between changes.
+fn watch_displays_for_menu() {
+    thread_local! { static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if WATCHING.with(|w| w.replace(true)) {
+        return;
+    }
+    let block = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            super::with_state(|s| {
+                s.displays_read = None;
+                if s.menu_open {
+                    sync_islands_display(s);
+                } else {
+                    s.menu_stale = true;
+                }
+            });
+        });
+    });
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    // SAFETY: a block observer on the default centre, on AppKit's own notification.
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification), None, None, &block)
+    };
+    // Kept for the app's lifetime.
+    std::mem::forget(observer);
 }
 
 /// Islands Display ▸'s rows again (a setting changed, the displays changed), in the same submenu.
 pub(crate) fn sync_islands_display(state: &mut State) {
     let Some(item) = state.islands_display_item.clone() else { return };
-    let connected = connected_displays(state.mtm);
+    // As last read: at the build or after a display change, not on every sync of an open menu.
+    let mtm = state.mtm;
+    let connected = displays_as_read(&mut state.displays_read, || connected_displays(mtm));
     // Only when the displays or the lock changed: other syncs (an engine download's progress) leave its rows alone.
     let shown = (connected.clone(), state.settings_value.islands_display.clone());
     if state.islands_display_shown.as_ref() == Some(&shown) {
@@ -775,12 +803,17 @@ pub(crate) fn sync_islands_display(state: &mut State) {
     refill(&item, &fresh);
 }
 
+/// The displays as last read, read with `read` only when nothing is held (`displays_read` is cleared by a display change).
+pub(crate) fn displays_as_read(held: &mut Option<Vec<String>>, read: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    held.get_or_insert_with(read).clone()
+}
+
 /// Islands Display as the menu builds it, for offscreen renders: the window rows with the submenu's rows below.
 pub(crate) fn islands_display_preview(connected: &[String], locked: Option<&str>, mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
     let menu = NSMenu::new(mtm);
     menu.addItem(&islands_shown_item(true, None, mtm).0);
     let sub = islands_display_menu(connected, locked, None, mtm);
-    menu.addItem(&submenu_item(ISLANDS_DISPLAY_TITLE, Some(ISLANDS_DISPLAY_ICON), &islands_display_menu(connected, locked, None, mtm), mtm));
+    menu.addItem(&submenu_item(ISLANDS_DISPLAY_TITLE, Some(ISLANDS_DISPLAY_ICON), &sub, mtm));
     menu.addItem(&menu_item("Open Transcript", Some("text.alignleft"), None, "", None, mtm));
     show_menu_images(&menu);
     (menu, sub)
@@ -857,9 +890,13 @@ pub(crate) fn shortcut_on(state: &State, s: crate::shortcuts::Shortcut) -> bool 
     }
 }
 
-/// The Shortcuts items' icons follow their switches.
+/// The Shortcuts items' titles and icons follow the assistant name and switches.
 pub(crate) fn sync_shortcuts(state: &State) {
     for (s, item) in &state.shortcut_items {
+        let title = s.shown_title();
+        if item.title().to_string() != title {
+            item.setTitle(&ns(&title));
+        }
         item.setImage(symbol(&s.symbol_for(shortcut_on(state, *s))).as_deref());
     }
 }
@@ -889,6 +926,7 @@ pub fn build(state: &mut State) {
     let target = Some(&*target);
     let menu = state.menu.clone();
     menu.removeAllItems();
+    menu.setMinimumWidth(controls::TILE_ROW_WIDTH);
     state.add_provider_rows.clear();
 
     // The switches, Control Center style: a click toggles in place and the menu stays open.
@@ -914,9 +952,11 @@ pub fn build(state: &mut State) {
     menu.addItem(&submenu_item("Microphone", Some("mic"), &microphone_menu(state, target, mtm), mtm));
     menu.addItem(&submenu_item("App Audio", Some("speaker.wave.2"), &app_audio_menu(state, target, mtm), mtm));
     menu.addItem(&submenu_item("Recording", Some("record.circle"), &screen_menu(state, target, mtm), mtm));
-    // Camera, right below Recording (personal edition; bug note 2026-11-20T13-35-29).
+    // Camera and gaze: personal edition only; public strips NSCameraUsageDescription.
     #[cfg(not(feature = "public"))]
-    menu.addItem(&submenu_item("Camera", Some(CAMERA_ICON), &camera_menu(state, target, mtm), mtm));
+    if SHOW_CAMERA_MENU {
+        menu.addItem(&submenu_item("Camera", Some(CAMERA_ICON), &camera_menu(state, target, mtm), mtm));
+    }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     // One big section open at a time (UX climb 30 Oct: the menu fits a 14-inch screen).
@@ -927,22 +967,19 @@ pub fn build(state: &mut State) {
     let (session, row) = label_item(CAPTION_FIELD_X, mtm);
     // A long caption keeps every part on two lines (`caption_lines`), as the status line wraps.
     row.set_wraps();
-    sync_session(&session, &row, state);
+    // Synced once, below, when the Model row it writes its value onto exists (bug 2026-12-14T17-41-33: a sync here
+    // laid the caption out for nothing on every open and wrote the value onto the last build's detached row).
     menu.addItem(&session);
     state.session_item = Some((session, row));
     // [providers] The agent's model, inline: providers, Add Model with search, thinking and context, Local (night 1022).
     agent_model_item(state, &menu, target, mtm);
     if let Some((item, row)) = &state.session_item { sync_session(item, row, state); }
     // [/providers]
-    // ---- night1130 accounts-routing ---- Agent ▸ Allowed Accounts.
-    super::accounts_menu::add(state, &menu, target, mtm);
     let (item, row) = computer_control_item(state.settings_value.computer_control, target, mtm);
     menu.addItem(&item);
     state.computer_control_row = Some(row);
-    // ---- t3native ---- Loki, the private mode: the switch row and Agent ▸ Loki (loki_menu.rs).
-    #[cfg(all(feature = "t3native", not(feature = "public")))]
-    super::loki_menu::add(state, &menu, target, mtm);
-    // [chrome] "Rename 'Open agent' to 'Debug agent'" (the [debug] worker's window behind it).
+    // [chrome] "Rename 'Open agent' to 'Debug agent'" (personal build only; excluded from public).
+    #[cfg(not(feature = "public"))]
     menu.addItem(&menu_item(DEBUG_AGENT_TITLE, Some("waveform.path.ecg"), Some(sel!(openAgent:)), "", target, mtm));
     end_section(state, &menu, MenuSection::Agent, header, from);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -984,8 +1021,10 @@ pub fn build(state: &mut State) {
     cue.setView(Some(&row));
     state.wake_sound_row = Some(row);
     menu.addItem(&cue);
-    // Name & Icon ▸: the mark grid, Name and Your Name (`personalise.rs`); its image is the current mark.
+    // Name & Icon ▸: the mark grid, Custom icon…, Name and Your Name (`personalise.rs`); its image is the current mark.
     state.personalise_rows = super::personalise::add_row(&menu, mtm);
+    // Setup: reopens the Setup wizard on demand.
+    menu.addItem(&menu_item(SETUP_TITLE, Some("wand.and.stars"), Some(sel!(openSetup:)), "", target, mtm));
     end_section(state, &menu, MenuSection::Personalisation, header, from);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -1003,6 +1042,7 @@ pub fn build(state: &mut State) {
     state.all_background_row = Some(row);
     // Providers opening in place to their models and levels (`background_picker`); it sets the caption too.
     let sub = super::background_picker::menu(state, target, mtm);
+    sub.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*state.controller)));
     menu.addItem(&submenu_item(BACKGROUND_MODEL_TITLE, Some(MODEL_ROW_ICON), &sub, mtm));
     state.background_menu = Some(sub);
     // Each task's switch heads its own submenu (`background_picker::add_task_rows`), not the status menu (climb 2).
@@ -1030,34 +1070,28 @@ pub fn build(state: &mut State) {
     menu.addItem(&shown);
     // Islands Display ▸ (night 1107): follow the pointer or stay on one display.
     let connected = connected_displays(mtm);
+    state.displays_read = Some(connected.clone());
     let sub = islands_display_menu(&connected, state.settings_value.islands_display.as_deref(), target, mtm);
     let display_item = submenu_item(ISLANDS_DISPLAY_TITLE, Some(ISLANDS_DISPLAY_ICON), &sub, mtm);
     state.islands_display_shown = Some((connected.clone(), state.settings_value.islands_display.clone()));
     state.islands_display_names = connected;
     state.islands_display_item = Some(display_item.clone());
     menu.addItem(&display_item);
+    watch_displays_for_menu();
     menu.addItem(&menu_item("Open Transcript", Some("text.alignleft"), Some(sel!(openTranscript:)), "", target, mtm));
     menu.addItem(&menu_item("Speakers…", Some("person.2"), Some(sel!(openSpeakers:)), "", target, mtm));
-    // Friends (personal edition only): the submenu lists the friends as this menu builds it; its row tags index
-    // `friend_menu_ids`, so a Revoke click names the friend the menu showed.
-    if state.options.friends {
-        let (sub, ids) = friends_menu(&state.friends, target, mtm);
-        state.friend_menu_ids = ids;
-        menu.addItem(&submenu_item("Friends", Some("person.2.badge.plus"), &sub, mtm));
-    }
-    // Bug Notes: personal edition only; the public edition has no bug inbox (docs/personal/bugs.md).
-    #[cfg(not(feature = "public"))]
-    menu.addItem(&menu_item(&bug_notes_title(state.bug_notes.iter().filter(|n| n.is_open()).count()), Some("ladybug"), Some(sel!(openBugNotes:)), "", target, mtm));
-    // [chrome] The Archive submenu is gone ("useless; remove it"); the folder stays. A disk problem
-    // already reaches the status line under the tiles ("Archive paused", the app's component status).
-    menu.addItem(&menu_item("Open Archive Folder", Some("folder"), Some(sel!(showArchive:)), "", target, mtm));
-    menu.addItem(&menu_item("Home Folder…", Some("house"), Some(sel!(openHomeFolder:)), "", target, mtm));
     // Memory ▸ ("why can't I see that Heimdall is using as much as it's using?"): everything Heimdall
     // holds, helpers and their GPU memory included, read as the menu opens; the parts inside.
-    let memory = state.memory_demo.clone().unwrap_or_else(crate::memory::current);
-    menu.addItem(&memory_item(&memory, mtm));
+    let memory = state.memory_demo.clone().or_else(|| state.memory_report.clone()).or_else(|| (!state.live()).then(crate::memory::current));
+    let item = match &memory {
+        Some(report) => memory_item(report, mtm),
+        None => memory_item_waiting(mtm),
+    };
+    state.memory_item = Some(item.clone());
+    menu.addItem(&item);
     let keys = shortcuts_menu(state, target, mtm);
     menu.addItem(&submenu_item(SHORTCUTS_TITLE, Some(SHORTCUTS_ICON), &keys, mtm));
+    menu.addItem(&menu_item(HEIMDALL_FOLDER_TITLE, Some("folder"), Some(sel!(showArchive:)), "", target, mtm));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     // Launch at Login toggles in place; Return on it still runs the native item action.
@@ -1066,14 +1100,25 @@ pub fn build(state: &mut State) {
     login.setView(Some(&row));
     state.login_row = Some(row);
     menu.addItem(&login);
-    // [chrome] No Reload row ("it doesn't seem to do anything"): a setting that did not apply shows in
-    // the status line under the tiles, and a click there retries it (`status_line`, `status_click`).
-    // Support the Developer, where Vella has it (between Launch at Login and Quit), on the resting lighter row Vella
-    // gives Copy Last Transcript.
-    // The updater's row (public edition only; the app sends it): Check for Updates…, or the update on offer.
-    if let Some(row) = &state.update_row {
+    let awake = menu_item("Caffeinated", Some("cup.and.saucer"), Some(sel!(toggleCaffeinated:)), "", target, mtm);
+    let row = controls::CheckRow::new(CAFFEINATED_ROW, "Caffeinated", Some("cup.and.saucer"), super::session::active(), mtm);
+    row.setToolTip(Some(&ns("Prevents idle sleep until you turn it off or quit. Uses more battery. The display can sleep.")));
+    awake.setView(Some(&row));
+    state.caffeinated_row = Some(row);
+    menu.addItem(&awake);
+    // Update row directly above Support the Developer: warm yellow accent when an update is available.
+    if super::session::sparkle() {
+        menu.addItem(&menu_item("Check for Updates…", Some("arrow.down.circle"), Some(sel!(checkSparkle:)), "", target, mtm));
+    } else if let Some(row) = &state.update_row {
         let item = menu_item(&row.title, Some("arrow.down.circle"), Some(sel!(updateRow:)), "", target, mtm);
         item.setEnabled(row.enabled);
+        if update_is_available(row) {
+            let view = super::prominent::ProminentRow::new(&row.title, Some("arrow.down.circle"), mtm);
+            let ink = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.84, 0.04, 1.0);
+            let fill = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.84, 0.04, 0.16);
+            view.set_tint(Some(ink), Some(fill));
+            item.setView(Some(&view));
+        }
         menu.addItem(&item);
     }
     let support = menu_item(SUPPORT_TITLE, Some("heart"), Some(sel!(supportDeveloper:)), "", target, mtm);
@@ -1106,7 +1151,7 @@ pub(crate) fn section_from_row(row: usize) -> Option<MenuSection> {
     row.checked_sub(SECTION_ROW).and_then(|i| MenuSection::ALL.get(i).copied())
 }
 
-/// A big section's header ("make the menu's big sections collapsible"): a native-looking row with
+/// A big section's header (Toby, 30 Oct 01:2x: "make the menu's big sections collapsible"): a native-looking row with
 /// its own symbol and the disclosure chevron, Add Provider's `CheckRow::disclosure`. A click folds the section to it
 /// or opens it again, in the open menu (the window's resize runs at display rate, `menu_motion`), and the choice is
 /// saved (`Settings::collapsed`). Returns the header and where its rows start.
@@ -1156,7 +1201,7 @@ pub(crate) fn echoed_sections(sent: &mut std::collections::VecDeque<(std::time::
 fn folded_status(state: &State, section: MenuSection) -> Option<String> {
     let line = match section {
         MenuSection::Agent if state.runtime_settings.dry_run => return None,
-        MenuSection::Agent => agent_model_line(state),
+        MenuSection::Agent => state.live_relay.as_ref().map(|(_, _, id)| compact_relay_name(id).to_owned()).unwrap_or_else(|| agent_model_line(state)),
         MenuSection::Personalisation => super::speaking_menu::caption(&state.speech_voice),
         MenuSection::Background => super::background_picker::caption(&state.api, &state.engine, &state.t3_instances, &state.settings_value),
         _ => return None,
@@ -1197,7 +1242,7 @@ pub(crate) fn fit(text: &str, room: f64) -> String {
     format!("{}\u{2026}", cut.trim_end())
 }
 
-/// Folds every section the user folded: its rows hidden, its chevron pointing right. Folded headers stack: the separator
+/// Folds every section Toby folded: its rows hidden, its chevron pointing right. Folded headers stack: the separator
 /// between a folded section and the next section's header goes. Rows of an open section are left as their own sync
 /// set them (a section opening shows them first, `State::toggle_section`).
 pub(crate) fn apply_sections(state: &State) {
@@ -1274,9 +1319,38 @@ pub(crate) const MEMORY_TOTAL: &str = "Total";
 
 /// Memory ▸ with Heimdall's total on the right, as Activity Monitor would add it up; inside, each part (Drama 3, the
 /// search index, Heimdall's own process as Listening & Decider, the islands…) with its own, largest first, then a quiet
-/// Total row under a separator: the sum, so no part reads as the whole. Rows only inform, so
+/// Total row under a separator: the sum, so no part reads as the whole (Toby, 3 Nov 18:35). Rows only inform, so
 /// they are grey.
 pub(crate) fn memory_item(report: &crate::memory::MemoryReport, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let item = submenu_item(MEMORY_TITLE, Some("memorychip"), &memory_menu(report, mtm), mtm);
+    // On the values' tab stop, as every value in the status menu (a badge here widened the whole menu, climb 2).
+    set_value(&item, Some(&crate::memory::memory_label(report.total)));
+    item
+}
+
+/// The Memory row before Heimdall's first reading lands (the moments after launch): its title, greyed, no value.
+pub(crate) fn memory_item_waiting(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let sub = NSMenu::new(mtm);
+    sub.setAutoenablesItems(false);
+    let item = submenu_item(MEMORY_TITLE, Some("memorychip"), &sub, mtm);
+    item.setEnabled(false);
+    item
+}
+
+/// Whether a reading that landed changes the Memory row: the first one, or one that differs from the last.
+pub(crate) fn memory_lands(last: Option<&crate::memory::MemoryReport>, new: &crate::memory::MemoryReport) -> bool {
+    last != Some(new)
+}
+
+/// A new reading on the Memory row in place: an open Memory ▸ stays open with the new rows.
+pub(crate) fn sync_memory(item: &NSMenuItem, report: &crate::memory::MemoryReport, mtm: MainThreadMarker) {
+    refill(item, &memory_menu(report, mtm));
+    set_value(item, Some(&crate::memory::memory_label(report.total)));
+    item.setEnabled(true);
+}
+
+/// Memory ▸'s rows: each part, largest first, then the Total under a separator.
+fn memory_menu(report: &crate::memory::MemoryReport, mtm: MainThreadMarker) -> Retained<NSMenu> {
     use objc2::AllocAnyThread as _;
     use objc2_app_kit::NSMenuItemBadge;
     let badge = |bytes: u64| NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &ns(&crate::memory::memory_label(bytes)));
@@ -1297,10 +1371,7 @@ pub(crate) fn memory_item(report: &crate::memory::MemoryReport, mtm: MainThreadM
         total.setToolTip(Some(&ns("Every part above added up, as the Memory row shows it")));
         sub.addItem(&total);
     }
-    let item = submenu_item(MEMORY_TITLE, Some("memorychip"), &sub, mtm);
-    // On the values' tab stop, as every value in the status menu (a badge here widened the whole menu, climb 2).
-    set_value(&item, Some(&crate::memory::memory_label(report.total)));
-    item
+    sub
 }
 
 /// Shortcuts ▸ (24 Oct).
@@ -1309,11 +1380,19 @@ pub(crate) const SHORTCUTS_ICON: &str = "command";
 
 /// [chrome] The Agent section's window item and the support row (Vella's title and page).
 pub const DEBUG_AGENT_TITLE: &str = "Debug Agent";
+pub const SETUP_TITLE: &str = "Setup";
+pub const HEIMDALL_FOLDER_TITLE: &str = "Heimdall Folder";
 pub const SUPPORT_TITLE: &str = "Support the Developer\u{2026}";
 pub const SUPPORT_URL: &str = "https://tobynoskillson.com/#support";
 
+/// Whether an updater row advertises an available update (highlighted in warm yellow above Support the Developer).
+pub(crate) fn update_is_available(row: &UpdateRow) -> bool {
+    row.enabled && row.title != "Check for Updates…" && row.title != "Check for Updates..."
+}
+
 /// `check_row_clicked` index of Launch at Login.
 pub const LOGIN_ROW: usize = 0;
+pub const CAFFEINATED_ROW: usize = 45;
 /// `check_row_clicked` index of Speaking ▸ Wake Sound (speech-policy, night 3).
 pub const WAKE_SOUND_ROW: usize = 1;
 /// Show Islands (⌃⌘,), first of the window rows.
@@ -1374,11 +1453,18 @@ pub(crate) const RESET_GAZE_TITLE: &str = "Reset Gaze Calibration";
 #[cfg(not(feature = "public"))]
 pub(crate) const RESET_GAZE_ICON: &str = "arrow.counterclockwise";
 #[cfg(not(feature = "public"))]
+#[allow(dead_code)]
+#[cfg(not(feature = "public"))]
+pub(crate) const SHOW_CAMERA_MENU: bool = true;
+#[allow(dead_code)]
+#[cfg(feature = "public")]
+pub(crate) const SHOW_CAMERA_MENU: bool = false;
+#[cfg(not(feature = "public"))]
 pub(crate) const CAMERA_TITLE: &str = "Camera";
 #[cfg(not(feature = "public"))]
 pub(crate) const CAMERA_ICON: &str = "video";
 /// Camera ▸ Camera: the camera and the gaze track on or off; it records only while Seeing is on. Off after install
-/// until the user says "camera on". Toggles in place like Wake Sound.
+/// until Toby says "camera on". Toggles in place like Wake Sound.
 #[cfg(not(feature = "public"))]
 pub(crate) fn camera_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
     let item = menu_item(CAMERA_TITLE, Some(CAMERA_ICON), Some(sel!(toggleCamera:)), "", target, mtm);
@@ -1396,7 +1482,7 @@ pub(crate) fn show_gaze_item(on: bool, target: Option<&AnyObject>, mtm: MainThre
     item.setView(Some(&row));
     (item, row)
 }
-/// Camera ▸ Eye Tracking: gaze computed from the camera, or not. Toggles in place like Wake Sound.
+/// Camera ▸ Eye Tracking (Toby, 22 Nov 19:41): gaze computed from the camera, or not. Toggles in place like Wake Sound.
 #[cfg(not(feature = "public"))]
 pub(crate) fn eye_tracking_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
     let item = menu_item(EYE_TRACKING_TITLE, Some(EYE_TRACKING_ICON), Some(sel!(toggleEyeTracking:)), "", target, mtm);
@@ -1435,7 +1521,7 @@ pub(crate) fn sync_gaze_rows(gaze_row: &controls::CheckRow, calibrate: &NSMenuIt
     calibrate.setEnabled(can_calibrate && eye_tracking);
     reset.setEnabled(can_calibrate && eye_tracking);
 }
-/// The Camera submenu ("Below recording we should have another tab … for camera so that I can
+/// The Camera submenu (Toby, 20 Nov 13:35: "Below recording we should have another tab … for camera so that I can
 /// actually choose which one I want"; 22 Nov 19:41: "I want to have camera so that it just records and then … we can
 /// talk with gestures … but there should be also like one more for like eye tracking … and then on the bottom yeah like
 /// show gaze"). Camera (it records, nothing more), then the independent switches Hand Gestures (Heimdall T3) and Eye
@@ -1491,7 +1577,7 @@ pub(crate) fn camera_submenu(on: CameraSwitches, cameras: &crate::Cameras, picke
 #[cfg(not(feature = "public"))]
 fn camera_menu(state: &mut State, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenu> {
     let v = &state.settings_value;
-    let switches = CameraSwitches { camera: v.camera, eye_tracking: v.eye_tracking, show_gaze: v.show_gaze, hands: cfg!(feature = "t3native").then_some(v.hand_bar) };
+    let switches = CameraSwitches { camera: v.camera, eye_tracking: v.eye_tracking, show_gaze: v.show_gaze, hands: None };
     let built = camera_submenu(switches, &state.cameras, state.settings_value.camera_device.as_deref(), target, mtm);
     state.camera_buttons = built.buttons;
     state.camera_row = Some(built.camera_row);
@@ -1541,6 +1627,7 @@ pub(crate) fn computer_control_item(on: bool, target: Option<&AnyObject>, mtm: M
 /// radios, facts and thinking selector keep their state slots, so choosing and syncing work as they did.
 fn agent_model_item(state: &mut State, menu: &NSMenu, target: Option<&AnyObject>, mtm: MainThreadMarker) {
     let sub = agent_model_menu(state, target, mtm);
+    sub.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*state.controller)));
     // ---- t3native ---- One list, "Agent and Model": T3's models and accounts.
     let title = if crate::RELAY_ONLY { AGENT_AND_MODEL_TITLE } else { MODEL_ROW_TITLE };
     let item = submenu_item(title, Some(MODEL_ROW_ICON), &sub, mtm);
@@ -1591,6 +1678,27 @@ pub(crate) fn relay_whole_agent_models(state: &mut State) {
     let fresh = agent_model_menu(state, Some(&*target), state.mtm);
     while sub.numberOfItems() > 0 { sub.removeItemAtIndex(0); }
     move_items(&fresh, &sub, fresh.numberOfItems(), 0);
+}
+
+/// A provider's Add Model list or status changed while the menu is open (its models arrived after "Loading models…",
+/// the catalog's problem, a model's reason): each connected provider's submenu is refilled in place from a fresh
+/// build, and the Add Model checkboxes and search lists become the fresh ones, so every checkbox's tag names the model
+/// it shows. The model rows above keep theirs. A different set of providers lays Agent ▸ Model again whole.
+pub(crate) fn relay_provider_menus(state: &mut State) {
+    if crate::RELAY_ONLY { return; }
+    let target = state.target();
+    let thinking = state.settings_value.engine_thinking.clone();
+    let engine = state.engine.clone();
+    let (_fresh, rows) = api_providers_menu(&agent_api(state), &state.api_expanded, Some((&engine, &thinking)), state.settings_value.engine_context,
+        state.add_provider_choice.get(&Picker::Agent).copied(), Some(&*target), state.mtm);
+    let same = state.api_rows.provider_items.iter().map(|(id, _)| id).eq(rows.provider_items.iter().map(|(id, _)| id));
+    if !same { return relay_whole_agent_models(state); }
+    for ((_, live), (_, new)) in state.api_rows.provider_items.iter().zip(&rows.provider_items) {
+        live.setTitle(&new.title());
+        if let Some(own) = new.submenu() { refill(live, &own); }
+    }
+    state.api_rows.catalog = rows.catalog;
+    state.api_rows.pickers = rows.pickers;
 }
 
 // ---- t3native ----
@@ -1648,7 +1756,7 @@ fn finish_model_rows(state: &mut State, sub: &NSMenu, rows: &ApiRows, target: Op
 }
 
 /// The relay's radio at the end of the model rows (in Cloud, above Providers), Anthropic's mark beside it, and its
-/// disclosure over T3's Claude models ("Claude in T3 should also have a collapsible bar, and then
+/// disclosure over T3's Claude models (Toby, 28 Oct 17:29: "Claude in T3 should also have a collapsible bar, and then
 /// we can choose a model, for example Opus"), then, past a separator, its accounts (30 Oct 06:34): Automatic and each
 /// T3 Claude instance by T3's name. Returns the radio, the model rows (radio, id), the account rows (radio, instance id;
 /// `None`: Automatic) and the disclosure with the rows it shows.
@@ -1752,7 +1860,7 @@ pub(crate) fn relay_live_agent_models(state: &mut State) {
 
 /// Background Tasks' shared model row: the model every task without its own runs (climb 2: as "Model" it read as one
 /// more task, and the tasks' blank values did not say they inherit it). "Default" alone inside Background Tasks (climb 3 Nov round 4: "Default Model" left its value less room than the task
-/// rows had, so a long model cut there first; fewer words, the user 18:28). Its picker rows keep "Use Default Model".
+/// rows had, so a long model cut there first; fewer words, Toby 18:28). Its picker rows keep "Use Default Model".
 pub(crate) const BACKGROUND_MODEL_TITLE: &str = "Default";
 
 /// Agent ▸ Model's row title (the caption above it names the model, its thinking and provider).
@@ -1820,6 +1928,7 @@ pub(crate) fn provider_image(name: &str) -> Option<Retained<objc2_app_kit::NSIma
         // [pub1204 picker] xAI's Grok mark, Google's Gemini sparkle and Antigravity's one-colour icon, from their source
         // vectors (assets/providers/SOURCES.md).
         "grok" | "xai" => include_bytes!("../../assets/providers/grok@2x.png"),
+        "muse" => include_bytes!("../../assets/providers/muse@2x.png"),
         "gemini" => include_bytes!("../../assets/providers/gemini@2x.png"),
         "antigravity" => include_bytes!("../../assets/providers/antigravity@2x.png"),
         _ => return None,
@@ -1877,6 +1986,9 @@ pub(crate) struct ApiRows {
     pub engine_slider: Option<(Retained<objc2_app_kit::NSSlider>, Retained<objc2_app_kit::NSTextField>, Vec<u64>)>,
     /// [menu lane] The collapsible Add Provider header and the rows it shows.
     pub add_provider: Option<(Retained<controls::CheckRow>, Vec<Retained<NSMenuItem>>)>,
+    /// Each connected provider's row under Providers (provider id, its item): its submenu is refilled in place when
+    /// its list or status changes while the menu is open (`relay_provider_menus`).
+    pub provider_items: Vec<(String, Retained<NSMenuItem>)>,
 }
 
 /// In `expanded`, the local engine's row in Agent ▸ Model, opened to its context and thinking.
@@ -2108,7 +2220,7 @@ pub(crate) fn add_provider_section(menu: &NSMenu, picker: Picker, open: bool, gr
     Some((row, items))
 }
 
-/// Whether a picker's Add Provider starts open: the user's choice this run, else open only while nothing online is
+/// Whether a picker's Add Provider starts open: Toby's choice this run, else open only while nothing online is
 /// connected (there is nothing to pick from yet).
 pub(crate) fn add_provider_open(choice: Option<bool>, any_online: bool) -> bool {
     choice.unwrap_or(!any_online)
@@ -2179,17 +2291,17 @@ pub(crate) fn add_disclosure(item: &NSMenuItem, button: &NSButton, open: bool, a
     disclosure
 }
 
-/// [providers] Agent ▸ Model (night 1022; reshaped by the menu lane after the user's 13:41 review): the models in two
+/// [providers] Agent ▸ Model (night 1022; reshaped by the menu lane after Toby's 13:41 review): the models in two
 /// sections, On This Mac (the built-in engine's model, then the own engine's added models) and Cloud (the API models
 /// added from the connected providers). One selection; choosing keeps the menu open. Every row, local ones included
-/// (the user, 13:42: "treat them as one class"), opens with a disclosure to its context slider and thinking level (and
+/// (Toby, 13:42: "treat them as one class"), opens with a disclosure to its context slider and thinking level (and
 /// price). Then Providers: the connected ones, each with its own submenu (the built-in engine's models and facts; Add
 /// Model ▸ with a search over the provider's list, Replace Key… or Change URL…, Disconnect). Last, Add Provider,
 /// collapsible: the providers not connected yet in three groups, Subscription (ChatGPT, OpenCode Go), On This Mac
 /// (the own engine: any URL, key optional), API Key (Anthropic, OpenRouter); Providers lists the connected ones in that
-/// order (an OpenAI-Compatible connection made before stays there). The menu and the offscreen render build it the same way; `expanded` names the rows the user opened (the built-in
+/// order (an OpenAI-Compatible connection made before stays there). The menu and the offscreen render build it the same way; `expanded` names the rows Toby opened (the built-in
 /// engine's as (`LOCAL_ENGINE`, model id)); `local` is the built-in engine and its thinking level; `engine_context`
-/// its chosen budget (`None`: the whole window); `add_open` the user's Add Provider choice this run.
+/// its chosen budget (`None`: the whole window); `add_open` Toby's Add Provider choice this run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn api_providers_menu(api: &ApiProviders, expanded: &std::collections::BTreeSet<(String, String)>, local: Option<(&EngineStatus, &str)>, engine_context: Option<u64>, add_open: Option<bool>, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenu>, ApiRows) {
     let sub = NSMenu::new(mtm);
@@ -2324,6 +2436,7 @@ pub(crate) fn api_providers_menu(api: &ApiProviders, expanded: &std::collections
         let item = submenu_item(&p.title(), None, &own, mtm);
         set_provider_image(&item, &p.icon);
         into.addItem(&item);
+        rows.provider_items.push((p.id.clone(), item.clone()));
         if let Some(notice) = &p.notice {
             let (line, row) = label_item(ENGINE_FACT_X + 7.0, mtm);
             row.set(notice, true, false);
@@ -2427,7 +2540,7 @@ pub(crate) fn set_provider_image(item: &NSMenuItem, icon: &str) {
     item.setImage(mark_image(icon).as_deref());
 }
 
-/// Add Model's search field: filters that provider's list as the user types (`filter_picker`).
+/// Add Model's search field: filters that provider's list as Toby types (`filter_picker`).
 fn search_item(provider_index: usize, width: f64, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let item = menu_item("", None, None, "", None, mtm);
     let host = FlippedView::new(rect(0.0, 0.0, width, 34.0), mtm);
@@ -2923,8 +3036,9 @@ pub(crate) fn control_row(
     (item, button)
 }
 
-/// An update while the menu tracks: change titles and states in place, never the item list (Vella keeps the
-/// tracked menu alive the same way). The next open rebuilds it.
+/// An update while the menu tracks, and every open of a menu whose lists still match its build: change titles and
+/// states in place, never the item list (Vella keeps the tracked menu alive the same way). A list that changed
+/// (`ListShape`) is built again after the close or at the next open.
 /// [menu lane, night 1027] Support the Developer drawn lit as the menu opens, and why (audit item 13: the pointer's
 /// hover, a render's force, or NSMenu's own item highlight). Says nothing when it is not lit.
 pub(crate) fn log_lit_support(state: &State) {
@@ -2958,6 +3072,7 @@ pub fn sync_tracking(state: &mut State) {
     if let Some(row) = &state.islands_shown_row { row.set_on(state.settings_value.islands_shown); }
     sync_islands_display(state); // Islands Display (night 1107)
     sync_shortcuts(state);
+    super::engine_packages::sync(state);
     if let Some(row) = &state.islands_on_streams_row { row.set_on(state.settings_value.islands_on_streams); }
     if let Some(row) = &state.camera_row { row.set_on(state.settings_value.camera); } // camera and gaze (night 1120)
     if let Some(row) = &state.show_gaze_row { row.set_on(state.settings_value.show_gaze); } // Show Gaze (20 Nov)
@@ -2991,7 +3106,7 @@ pub fn sync_tracking(state: &mut State) {
             item.setTitle(&ns(&quit_title(&crate::identity::app_title())));
         }
     }
-    // Morgan item 4: Wake and Message rows follow a rename ("Wake Kuzia").
+    // Foster item 4: Wake and Message rows follow a rename ("Wake Kuzia").
     if let Some(sub) = items.iter().find(|i| i.title().to_string().split('\t').next() == Some(SHORTCUTS_TITLE)).and_then(|i| i.submenu()) {
         for item in sub.itemArray().iter() {
             if item.action() != Some(sel!(runShortcut:)) { continue }
@@ -3038,10 +3153,83 @@ pub fn sync_tracking(state: &mut State) {
     }
 }
 
+/// What decides the rows the device and update lists are built with, and that `sync_tracking` cannot change in place:
+/// which microphones are listed in which role (with their titles, which set the submenu's width) and its caption, the
+/// apps App Audio lists and its caption, the cameras and Camera's caption, Recording's choices, and the updater's row
+/// (built, never synced), and the providers' rows and Add Model lists (`ProviderShape`). A shut menu whose list shape still matches its build only syncs as it opens; one that differs
+/// is built again, so no row's tag points at a device the menu no longer lists (bug note 2026-12-14T17-41-33).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListShape {
+    microphones: (Vec<(bool, String, String)>, Option<String>),
+    apps: (Vec<String>, Option<String>),
+    cameras: (Vec<(String, String, bool)>, bool),
+    screen: Vec<ScreenChoice>,
+    update_row: Option<UpdateRow>,
+    providers: ProviderShape,
+}
+
+/// What Agent ▸ Model's Providers rows are laid from and the in-place sync cannot change: each provider as listed
+/// (its title, status line, notice, Connect's words, group), each provider's Add Model list (the rows, their names and
+/// why one cannot be added) and the caption an empty list shows ("Loading models…" or the catalog's problem). Whether
+/// a listed model is added is a check that follows in place, so it is not part of it. Heimdall T3 lists no providers.
+pub(crate) type ProviderShape = (Vec<ApiProviderRow>, Vec<(String, String, String, Option<String>)>, Option<String>);
+
+/// The provider shape of these providers (`ProviderShape`).
+pub(crate) fn provider_shape(api: &ApiProviders) -> ProviderShape {
+    if crate::RELAY_ONLY { return Default::default(); }
+    let catalog = api.catalog.iter().map(|r| (r.provider.clone(), r.id.clone(), r.name.clone(), r.unavailable.clone())).collect();
+    (api.providers.clone(), catalog, api.catalog_problem.clone())
+}
+
+/// The list shape of a menu built from these values (`ListShape`). "— Playing" on an app's row and every check and
+/// enabled state follow in place, so they are not part of it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_shape(
+    microphones: &Microphones,
+    apps: &AppAudio,
+    cameras: &Cameras,
+    camera_device: Option<&str>,
+    screen: &ScreenRecording,
+    displays: &[(u32, u32)],
+    update_row: Option<&UpdateRow>,
+    api: &ApiProviders,
+) -> ListShape {
+    let mics = microphones.menu();
+    let rows = mics.primary.iter().map(|r| (false, r.id.clone(), r.title.clone()))
+        .chain(mics.extras.iter().map(|r| (true, r.id.clone(), r.title.clone()))).collect();
+    let apps = apps.menu();
+    let cameras = {
+        (cameras.rows(camera_device).into_iter().map(|r| (r.id, r.title, r.enabled)).collect(), cameras.caption.is_some())
+    };
+    ListShape {
+        microphones: (rows, mics.caption),
+        apps: (apps.rows.into_iter().map(|r| r.id).collect(), apps.caption),
+        cameras,
+        screen: screen_rows(screen, displays).into_iter().map(|(c, _, _)| c).collect(),
+        update_row: update_row.cloned(),
+        providers: provider_shape(api),
+    }
+}
+
 impl State {
     pub(crate) fn rebuild_menu(&mut self) {
         self.menu_stale = false;
-        build(self);
+        // Hold AppKit's per-item change notifications while removing and re-inserting all ~52 rows so the menu lays
+        // out once instead of 52+ times synchronously on the main thread (audit 25 Dec 2026: 323-444 ms rebuilds).
+        self.batched(build);
+        self.built_shape = Some(self.list_shape());
+    }
+
+    /// The list shape the menu would be built with now (`ListShape`).
+    pub(crate) fn list_shape(&self) -> ListShape {
+        list_shape(&self.microphones, &self.app_audio, &self.cameras, self.settings_value.camera_device.as_deref(),
+            &self.runtime_settings.screen, &crate::display_sizes(), self.update_row.as_ref(), &self.api)
+    }
+
+    /// Whether the menu must be built again before it shows: something marked it (a change that lays rows the syncs
+    /// cannot, or what an open left behind), or its device and update lists differ from its build.
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        super::rebuild_needed(self.menu_stale, self.built_shape.as_ref(), &self.list_shape())
     }
 }
 
@@ -3050,7 +3238,7 @@ mod tests {
 
     #[test]
     fn background_values_use_quiet_short_names() {
-        // "Haiku 5.5", "Luna"; a fallback's arrow kept; names with nothing after the family word kept.
+        // Toby, 3 Nov 18:28: "Haiku 5.5", "Luna"; a fallback's arrow kept; names with nothing after the family word kept.
         assert_eq!(quiet_name("Claude Haiku 5.5"), "Haiku 5.5");
         assert_eq!(quiet_name("GPT-6 Luna"), "Luna");
         assert_eq!(quiet_name("GPT-6.1 Sol Deep Research Preview"), "Sol Deep Research", "a release word goes");
@@ -3082,7 +3270,7 @@ mod tests {
     // check rows from 2; a shared index would make one switch's click flip another.
     #[test]
     fn every_check_row_index_is_its_own() {
-        let mut rows = vec![LOGIN_ROW, WAKE_SOUND_ROW, ISLANDS_SHOWN_ROW, ISLANDS_ON_STREAMS_ROW, COMPUTER_CONTROL_ROW, CAMERA_ROW, SHOW_GAZE_ROW,
+        let mut rows = vec![LOGIN_ROW, CAFFEINATED_ROW, WAKE_SOUND_ROW, ISLANDS_SHOWN_ROW, ISLANDS_ON_STREAMS_ROW, COMPUTER_CONTROL_ROW, CAMERA_ROW, SHOW_GAZE_ROW,
             super::super::accounts_menu::ALL_BACKGROUND_ROW]; // night1130 accounts-routing
         rows.extend(BackgroundTask::ALL.into_iter().map(background_task_row));
         rows.extend(Picker::ALL.into_iter().map(Picker::row));
@@ -3277,7 +3465,7 @@ mod tests {
 // ---- islands display (night 1107, bug note 2026-11-07T02-02-35) ----
 #[cfg(test)]
 mod islands_display_tests {
-    use super::{islands_display_rows, FOLLOW_TAG};
+    use super::{displays_as_read, islands_display_rows, memory_lands, FOLLOW_TAG};
 
     /// Islands Display ▸: Follow Cursor checked by default; the locked display checked when connected; unplugged, it
     /// stays listed, checked and greyed, while the islands follow the pointer.
@@ -3295,6 +3483,57 @@ mod islands_display_tests {
         assert_eq!(rows.len(), 3);
         assert!(rows[2].checked && !rows[2].enabled && rows[2].title == "MSI MAG 271QPX", "{rows:?}");
         assert!(!rows[0].checked, "the lock is kept for when it is back");
+    }
+
+    /// Bug 2026-12-14T17-41-33: twin panels are two rows told apart by number, a row's tag names the row it is on, the
+    /// lock checks only its own twin, and a twin unplugged stays listed greyed while the other stays unchecked.
+    #[test]
+    fn twin_panels_are_two_rows_and_the_lock_checks_its_own() {
+        let key = |serial: u32, id: u32| (16u32, 4u32, serial, id);
+        let connected = crate::islands_display::names(&[
+            ("Built-in Retina Display".to_string(), key(0, 1)),
+            ("DELL U2723QE (1)".to_string(), key(900, 7)),
+            ("DELL U2723QE (2)".to_string(), key(100, 8)),
+        ]);
+        let rows = islands_display_rows(&connected, Some("DELL U2723QE (1)"));
+        assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Follow Cursor", "Built-in Retina Display", "DELL U2723QE (2)", "DELL U2723QE (1)"]);
+        assert_eq!(rows.iter().map(|r| r.checked).collect::<Vec<_>>(), [false, false, false, true]);
+        assert_eq!(rows[1].icon, "laptopcomputer", "the built-in display keeps its own mark");
+        // A click resolves its tag against the same list the rows were built from.
+        for row in &rows[1..] {
+            assert_eq!(connected[row.tag as usize], row.title);
+        }
+        assert!(islands_display_rows(&connected, None)[0].checked, "Follow Cursor stays the default");
+        // The serial-100 panel unplugged: the other DELL is a plain name and is not the lock.
+        let one = crate::islands_display::names(&[("Built-in Retina Display".to_string(), key(0, 1)), ("DELL U2723QE".to_string(), key(900, 7))]);
+        let rows = islands_display_rows(&one, Some("DELL U2723QE (1)"));
+        assert_eq!(rows.iter().map(|r| (r.title.as_str(), r.checked, r.enabled)).collect::<Vec<_>>(),
+            [("Follow Cursor", false, true), ("Built-in Retina Display", false, true), ("DELL U2723QE", false, true), ("DELL U2723QE (1)", true, false)]);
+    }
+
+    /// The displays are read once per build or display change: later syncs of the open menu reuse that reading, and a
+    /// change (the observer clears it) reads them again.
+    #[test]
+    fn displays_are_read_once_until_a_display_changes() {
+        let reads = std::cell::Cell::new(0);
+        let read = |names: &[&str]| { reads.set(reads.get() + 1); names.iter().map(|n| n.to_string()).collect::<Vec<_>>() };
+        let mut held = None;
+        assert_eq!(displays_as_read(&mut held, || read(&["Built-in Retina Display"])), ["Built-in Retina Display"]);
+        assert_eq!(displays_as_read(&mut held, || read(&["MSI MAG 271QPX"])), ["Built-in Retina Display"], "held");
+        assert_eq!(reads.get(), 1);
+        held = None; // a display plugged in
+        assert_eq!(displays_as_read(&mut held, || read(&["Built-in Retina Display", "MSI MAG 271QPX"])), ["Built-in Retina Display", "MSI MAG 271QPX"]);
+        assert_eq!(reads.get(), 2);
+    }
+
+    /// Memory ▸ is filled by the first reading and by a changed one; an unchanged reading leaves the row alone.
+    #[test]
+    fn a_memory_reading_lands_only_when_it_changes_the_row() {
+        use crate::memory::{MemoryPart, MemoryReport};
+        let report = |bytes: u64| MemoryReport { total: bytes, parts: vec![MemoryPart { label: crate::memory::CORE_LABEL.into(), icon: "cpu", bytes }] };
+        assert!(memory_lands(None, &report(1 << 30)), "the first reading fills the waiting row");
+        assert!(!memory_lands(Some(&report(1 << 30)), &report(1 << 30)));
+        assert!(memory_lands(Some(&report(1 << 30)), &report(2 << 30)));
     }
 }
 // ---- end islands display ----
@@ -3317,6 +3556,19 @@ mod t3native_tests {
         assert!(engine_or_provider_problem("provider:anthropic", "Key rejected / no subscription"));
         assert!(!engine_or_provider_problem("capture", "Microphone unplugged — choose another"));
         assert!(!engine_or_provider_problem("embedding-index", "Search index paused: disk full"));
+    }
+
+    #[test]
+    fn update_available_detects_real_updates_only() {
+        assert!(!update_is_available(&UpdateRow { title: "Check for Updates…".into(), enabled: true }));
+        assert!(update_is_available(&UpdateRow { title: "Update to 0.2.0…".into(), enabled: true }));
+        assert!(update_is_available(&UpdateRow { title: "Update Available".into(), enabled: true }));
+        assert!(!update_is_available(&UpdateRow { title: "Downloading 0.2.0…".into(), enabled: false }));
+    }
+
+    #[test]
+    fn public_menu_omits_camera_submenu() {
+        assert_eq!(SHOW_CAMERA_MENU, !cfg!(feature = "public"));
     }
 
 }

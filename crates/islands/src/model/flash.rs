@@ -6,7 +6,7 @@
 //! - News (`news`): an island arrives (a notice, a reply pulled out, a new job); its state becomes done, failed or
 //!   waiting; a question or waiting item appears (`Attention`); a viewer or note shows new content (Heimdall replies).
 //!   A stage or progress update is not news.
-//! - Held up while the pointer is over it, while it is open (a click acts as usual) and while it needs the user (`sticky`:
+//! - Held up while the pointer is over it, while it is open (a click acts as usual) and while it needs Toby (`sticky`:
 //!   its question or bell not seen yet). Released, it lingers `LINGER` seconds. Held while fading out (clicked or
 //!   pointed at in the last moment), it comes back instead of leaving.
 //! - Grouped: islands up on their timers leave together, at the latest deadline among them, so news in a row keeps them
@@ -38,7 +38,7 @@ pub enum News {
     Reply,
 }
 
-/// What changed between two versions of an island that the user should see, if anything.
+/// What changed between two versions of an island that Toby should see, if anything.
 pub fn news(old: Option<&Island>, new: &Island) -> Option<News> {
     let Some(old) = old else { return Some(News::Arrived) };
     if old.state() != new.state() {
@@ -50,10 +50,6 @@ pub fn news(old: Option<&Island>, new: &Island) -> Option<News> {
     }
     if asks_more(old, new) {
         return Some(News::Ask);
-    }
-    // The Crew island: crewmates start and finish all day; only one newly failed or waiting on the user is news.
-    if new.preset() == "note" && new.parts().iter().any(|p| super::crew::Crew::parse(p).is_some()) {
-        return super::crew::news(&old.parts(), &new.parts()).map(|failed| if failed { News::Result } else { News::Waiting });
     }
     let changed = |k: &str| old.raw.get(k) != new.raw.get(k);
     let reply = match new.preset() {
@@ -139,7 +135,7 @@ impl Flash {
         self.entries.iter().filter(|(_, e)| e.phase == Phase::Up && !e.held()).map(|(k, _)| k.clone()).collect()
     }
 
-    /// News for `id`; `sticky`: it needs the user (an unseen question or bell).
+    /// News for `id`; `sticky`: it needs Toby (an unseen question or bell).
     pub fn news(&mut self, id: &str, now: f64, sticky: bool) -> Vec<Cmd> {
         let mut out = vec![];
         match self.entries.get_mut(id) {

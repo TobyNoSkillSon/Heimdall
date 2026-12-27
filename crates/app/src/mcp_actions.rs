@@ -10,15 +10,11 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-/// What a `speak` call is told when the line went to the user's phone (remote.rs, route `phone`).
 /// The computer tool's answer or refusal with the user's name filled (its crate writes `{user}`, having no settings):
 /// here, before the scoped relay log or any result records it (review 14 Nov).
 fn computer_named(r: Result<String>) -> Result<String> {
     let names = agent::identity::current();
     r.map(|line| agent::identity::tokens(&line, &names)).map_err(|e| anyhow::anyhow!("{}", agent::identity::tokens(&format!("{e:#}"), &names)))
-}
-fn phone_speech() -> String {
-    format!("Sent to {}'s phone: they hear it there, not at the Mac.", agent::identity::user())
 }
 /// What a `speak` call is told after the user pressed Stop on this run's speech.
 fn stopped_run() -> String {
@@ -96,8 +92,8 @@ mod ui_gap_tests {
             assert_eq!(delivery_label(id, "Worker t run r completed."), Some("Worker update"), "{id}");
         }
         assert_eq!(delivery_label("t3-connect-401:env", "Connect T3 · click"), Some("Connect T3 · click"));
-        // The user's own click on an `ask` card and a fast-read result are not worker updates.
-        assert_eq!(delivery_label("ask-1b2c", "Question ask-1b2c: User clicked Yes. Question: Install?"), None);
+        // Toby's own click on an `ask` card and a fast-read result are not worker updates.
+        assert_eq!(delivery_label("ask-1b2c", "Question ask-1b2c: Toby clicked Yes. Question: Install?"), None);
         assert_eq!(delivery_label("fastread-9", "Fast read: read at 300 wpm."), None);
     }
     #[test]
@@ -118,12 +114,13 @@ mod ui_gap_tests {
     }
 }
 /// The island line for an outbox delivery to the agent. Only real T3 worker events say "Worker update"; a
-/// question click or a fast-read result is the user's own action and gets no line (the card or reader already closed).
+/// question click or a fast-read result is Toby's own action and gets no line (the card or reader already closed).
 fn delivery_label(id: &str, text: &str) -> Option<&'static str> {
     if text.starts_with("Connect T3") { return Some("Connect T3 · click"); }
     ["terminal:", "stuck:", "question:", "approval:"].iter().any(|k| id.starts_with(k)).then_some("Worker update")
 }
 struct Sink {
+    workers: std::sync::OnceLock<std::sync::Weak<Workers>>,
     ui: ui::Ui,
     deliver: Delivery,
     reload: Reload,
@@ -157,7 +154,17 @@ impl ActionSink for Sink {
         })
     }
     fn deliver(&self, id: &str, text: &str, p: &DeliveryPermit) -> Result<()> {
-        (self.deliver)(id, text, p)?;
+        // A failed send can leave the retry in the durable outbox while a late
+        // receipt settles the original. Consume that row without waking the relay.
+        if let Some(original) = id.strip_suffix(t3::told::REOFFER).filter(|s| s.starts_with("terminal:")) {
+            let workers = self.workers.get().and_then(std::sync::Weak::upgrade)
+                .context("Task receipt ledger unavailable during retry delivery")?;
+            if !workers.told_send_retry(original, || (self.deliver)(id, text, p))? {
+                return Ok(());
+            }
+        } else {
+            (self.deliver)(id, text, p)?;
+        }
         // Monitoring already has its durable island receipt. The outbox carries
         // only the agent delivery, so one outage has one presentation identity.
         if text.starts_with("Worker monitoring") { return Ok(()); }
@@ -196,8 +203,6 @@ pub struct Host {
     /// Scheduled wakes (`agent::wakes`, selfwake night 21 Oct): the schedule the wake tools, the heartbeat and
     /// `Heimdall --schedule-wake` share.
     pub wakes: std::result::Result<Arc<agent::wakes::Wakes>, String>,
-    /// Plan refresher (night 1022, plan_refresher.rs): `refresh_plan` and the 5-minute background pass.
-    pub plan: crate::plan_refresher::Refresher,
     /// Quiet speaker naming: `name_voice` runs on the live pipeline, through its internal queue.
     pub voice_names: Mutex<Option<crossbeam_channel::Sender<crate::pipeline::Internal>>>,
     /// The menu's own action callback (main.rs `ui_action_callback`): the `settings` tool's changes go through it, as
@@ -263,7 +268,6 @@ impl Host {
                     Arc::new(w)
                 })
                 .map_err(|e| format!("WAKES_UNAVAILABLE: the wake schedule could not be opened ({e:#}); check free disk space")),
-            plan: Default::default(),
             voice_names: Mutex::new(None),
             menu: Mutex::new(None),
             lab: Default::default(),
@@ -272,13 +276,6 @@ impl Host {
     /// This process is a lab run: T3 off and its pairing never read (`lab`). Set before the agent first attaches.
     pub fn set_lab(&self) { self.lab.store(true, std::sync::atomic::Ordering::Release); }
     pub fn lab(&self) -> bool { self.lab.load(std::sync::atomic::Ordering::Acquire) }
-    /// Plan refresher (night 1022): the background pass beside the wake heartbeat, until `stop`. Tests never start
-    /// it (no real model calls); `plan_refresher` tests drive the loop against a fake server.
-    pub fn spawn_plan_refresher(&self, gate: Arc<agent::delivery::DeliveryGate>, stop: tokio::sync::watch::Receiver<bool>) -> Option<tokio::task::JoinHandle<()>> {
-        if cfg!(test) { return None; }
-        let actions = self.actions.as_ref().ok()?.clone();
-        crate::plan_refresher::spawn_live(&self.plan, &self.data, actions, gate, stop)
-    }
     pub fn attach(
         &self,
         ui: ui::Ui,
@@ -292,13 +289,18 @@ impl Host {
             .map_err(|e| anyhow::anyhow!(e.clone()))?
             .clone();
         self.bug_notes.set_ui(ui);
-        actions.attach(Arc::new(Sink {
+        let sink = Arc::new(Sink {
+            workers: std::sync::OnceLock::new(),
             ui,
             deliver,
             reload,
             ask,
-        }));
-        if let Some(workers) = self.workers.lock().unwrap().clone() { return Ok(workers); }
+        });
+        actions.attach(sink.clone());
+        if let Some(workers) = self.workers.lock().unwrap().clone() {
+            let _ = sink.workers.set(Arc::downgrade(&workers));
+            return Ok(workers);
+        }
         let lab = self.lab();
         // A lab run's client never connects (no consent, no T3 CLI) and has no pairing to read.
         let client = if lab {
@@ -315,12 +317,21 @@ impl Host {
             client,
             actions,
         )?);
-        // The configured names, as in Heimdall's own prompt (unchanged for Heimdall and the user; a rename applies to
+        let _ = sink.workers.set(Arc::downgrade(&workers));
+        // The configured names, as in Heimdall's own prompt (unchanged for Heimdall and Toby; a rename applies to
         // tasks from the next Heimdall start).
         let names = agent::identity::current();
         // The general task rules, then this user's own from their private folder (`agent::environment::task_rules`).
         workers.set_brief_preamble(&agent::harness::task_preamble(&self.data, &names));
         workers.set_default_folder(&heimdall_home::home_dir());
+        // Bug note 2026-12-15T02-53-07: a task result whose reply was silent, unplayed or cut goes back to the relay
+        // once. Only where the relay's replies are attested by the input they answer (`Tools::with_reply_input`): Heimdall
+        // T3's relay. Pi's coalesced notices name no single result, so there it stays off.
+        workers.set_reoffers((crate::edition::RELAY_ONLY && !lab).then_some(t3::told::REOFFER_AFTER_MS));
+        // Personal edition, real runs only: a settled task's claimed build output is cleaned when this user's private
+        // config turns it on (`t3::workers::output_cleanup`); without that file it stays off.
+        #[cfg(not(feature = "public"))]
+        if !lab { t3::workers::output_cleanup::install(&workers, &self.data); }
         // ---- task account failover (bug note 2026-11-06T12-26-36) ----
         // A task failing on a Claude usage limit moves to the account with quota, read from the background jobs' quota
         // board (`background_fallback::quota_board`); `Settings::task_failover_off` turns it off. No board (the public
@@ -336,7 +347,7 @@ impl Host {
             reading.map(|r| crate::background_fallback::with_seen_limits(r, agent::now_ms())).ok_or_else(|| "the quota script gave no reading".to_owned())
         }));
         // ---- end task account failover ----
-        // ---- crewmates (t3::crew, docs/crew.md) ----
+        // ---- crewmates (Toby, 14 Nov 17:09; t3::crew, docs/crew.md) ----
         // Permanent workers whose record lives in `<data>/agent/crew.sqlite`; a store that cannot open leaves T3 tasks
         // working and the crew tools answering CREW_UNAVAILABLE.
         if let Err(e) = t3::crew::Crew::open(&self.data.join("agent/crew.sqlite"), &workers) {
@@ -358,7 +369,7 @@ impl Host {
     }
     /// A second session's T3 tools (Loki's, loki/app.rs) on the first one's T3 client: its own task ledger in its own
     /// folder and its own receipts, so what its tasks report goes through its own outbox (to its own sink), never to
-    /// Heimdall's agent. `rules_data`: the data folder whose task rules go into the briefs (the user's, shared). Built
+    /// Heimdall's agent. `rules_data`: the data folder whose task rules go into the briefs (Toby's, shared). Built
     /// again at every start (re-review 24 Nov, item 4): each start of Heimdall's agent has its own T3 client and runtime,
     /// and a ledger kept from the first would call a client and runtime that are gone.
     #[cfg_attr(feature = "public", allow(dead_code))]
@@ -429,7 +440,7 @@ impl Host {
     ) -> Result<String> {
         self.say_as(tools, text, language, op, p, true, None)
     }
-    /// The `speak` tool with its `now` (night 1115, "you decide when"): on a call the line is said
+    /// The `speak` tool with its `now` (night 1115, Toby 14 Nov 19:04: "you decide when"): on a call the line is said
     /// as soon as he pauses, over the others, and a turn he did not start may speak in the call.
     pub fn speak_now(
         &self,
@@ -447,11 +458,11 @@ impl Host {
         result
     }
     /// What `say` answers when the words went out as text on the island instead of Heimdall's voice (Speaking off,
-    /// speech held or failed): the user has to read them (`bridge::unread`).
+    /// speech held or failed): Toby has to read them (`bridge::unread`).
     pub const SHOWN_ON_ISLAND: &'static str = "Shown on the island.";
     /// What `say` answers when the words wait for the arrival settle (bridge/speech_policy.rs `ARRIVAL_SETTLE`).
     pub const HELD_FOR_ARRIVAL: &'static str = "Held for after the arrival settle.";
-    /// The path every reply takes to the user, a `speak` call or a turn's final reply (`Tools::agent_final_answer`):
+    /// The path every reply takes to Toby, a `speak` call or a turn's final reply (`Tools::agent_final_answer`):
     /// Heimdall's voice with Speaking on, an island line with it off or when speech cannot start. Once per `op`.
     pub fn say(
         &self,
@@ -471,16 +482,18 @@ impl Host {
         op: &str,
         p: &DeliveryPermit,
         tool_call: bool,
-        // A held line said now: when it was held (host clock), whether the user's words reached the agent after it, so it
+        // A held line said now: when it was held (host clock), whether Toby's words reached the agent after it, so it
         // is said even in a call (he is talking to Heimdall), and whether it was held for his silence (`quiet`).
         held: Option<(u64, bool, bool)>,
     ) -> Result<String> {
+        let text = agent::reply::visible_text(text);
+        anyhow::ensure!(!text.trim().is_empty(), "No visible speech");
         let actions = self
             .actions
             .as_ref()
             .map_err(|e| anyhow::anyhow!(e.clone()))?;
         // The receipt makes a replayed call say nothing twice. A receipt store that fails (SQLite: a held lock, a full
-        // disk) never costs the user the reply: logged, and the line goes out without it (1 Nov 00:17-00:21, three replies
+        // disk) never costs Toby the reply: logged, and the line goes out without it (1 Nov 00:17-00:21, three replies
         // lost to "database is locked").
         let id = receipt_soft(actions.receipt(
             op,
@@ -500,37 +513,41 @@ impl Host {
             if tool_call { tools.replies.lock().unwrap().said(text); }
             // One tool in both modes ("completely agnostic to whether the sound is on or off"):
             // Speaking on is Heimdall's voice; off, or speech that cannot start, is the text as an island line.
-            // Speaking is the Mac's speaker switch: while the phone owns the output its line is still spoken on the phone
-            // (bug note 2026-11-10T09-49-55: a phone turn's reply is read aloud on the phone whatever the Mac's switch
-            // says; the user mutes the phone with the phone).
+            // Speaking off keeps replies text-only on both the Mac and the phone (bug note 2026-12-16T11-51-00:
+            // Toby, 16 Dec: "it shouldn't speak if speaking is off").
             // ---- night1130 speech-gate: whether the main voice says it is the speech gate's decision (bridge/speech_gate.rs
             // `main_voice`, bug note 2026-11-30T10-26-47); this carries it out. Speaking off, or another Heimdall
-            // listening, or Loki without a phone mode: shown on the island. The phone owns the output: said on the
-            // phone, before the Mac's own holds (7 Nov). The user pressed Stop on this run: the rest of it shows unsaid
+            // listening, or Loki without a phone mode: shown on the island. While Speaking is on and the phone owns
+            // the output: said on the phone, before the Mac's own holds (7 Nov). Toby pressed Stop on this run: the rest of it shows unsaid
             // (review 5 Nov). A notice run's line right after he got home waits for the arrival settle (night 1116). Calls
-            // hold nothing (night 1127): every line is spoken now, by the same rules as outside a call; only the user's own
+            // hold nothing (night 1127): every line is spoken now, by the same rules as outside a call; only Toby's own
             // voice turns it into text (`hold`). ----
             let urgent = crate::bridge::speech_policy::NEXT_URGENT.with(|n| n.get());
             let line = crate::bridge::speech_gate::Line::for_op(op, held.is_some(), is_persona_op(op), loki);
+            // Bug note 2026-12-15T02-53-07: the task result this line is the reply to (`Provenance::answers`), if any. A
+            // held line said now was on its way since it was held (`counted`): its end is that hold's end.
+            let answers = crate::bridge::speech_policy::Provenance::current().answers;
+            // A line Loki held for Heimdall's return was counted when held (`Tools::with_line_out`).
+            let counted = held.is_some() || crate::bridge::Tools::line_out_now();
             let now_ns = capture::host_now_ns();
             // His voice since the arrival ends the settle: read it now (it is otherwise read only while lines wait).
-            if let Some(ago) = tools.owner.spoke_ago() { tools.speech_policy.owner_spoke(now_ns.saturating_sub(ago.as_nanos() as u64)); }
+            if let Some(ago) = tools.toby.spoke_ago() { tools.speech_policy.toby_spoke(now_ns.saturating_sub(ago.as_nanos() as u64)); }
             let arrival = || {
                 (!urgent && tools.speech_policy.notice_run()).then(|| tools.speech_policy.arrival_settling(now_ns)).flatten()
             };
-            let phone = crate::remote::phone_owns_output();
+            let speaking_on = tools.enabled.load(std::sync::atomic::Ordering::Acquire);
+            let other_heimdall = crate::edition::COEXIST && t3::quiet::on();
             let facts = crate::bridge::speech_gate::MainFacts {
-                speaking_on: tools.enabled.load(std::sync::atomic::Ordering::Acquire),
-                phone,
-                other_heimdall: crate::edition::COEXIST && t3::quiet::on(),
+                speaking_on,
+                phone: false,
+                other_heimdall,
                 line,
                 run_stopped: tools.speech_policy.run_stopped(),
                 arrival: &arrival,
             };
             let verdict = crate::bridge::speech_gate::main_voice(&facts);
-            // Not queued: journalled once here (queued lines are journalled as they end, `Tools::speech_event`; the phone's
-            // below, once sent).
-            if let crate::bridge::speech_gate::MainVoice::Shown(reason) = verdict { tools.speech_gate.line(line, "shown", Some(reason), text, op); }
+            // Queued lines are journalled when they end. Record the others here.
+            if let crate::bridge::speech_gate::MainVoice::Shown(reason) = verdict { tools.gate_line(line, "shown", Some(reason), text, op, counted); }
             match verdict {
                 crate::bridge::speech_gate::MainVoice::Shown("speaking_off") | crate::bridge::speech_gate::MainVoice::Shown("loki_not_on_the_phone") => {
                     return Self::island_line(tools, actions, id, text, op, p);
@@ -543,17 +560,7 @@ impl Host {
                     return Ok(if tool_call { QUIET_FOR_OTHER.into() } else { Self::SHOWN_ON_ISLAND.into() });
                 }
                 crate::bridge::speech_gate::MainVoice::Phone => {
-                    // The final reply's speech is named by the turn's run, as the reply is; progress lines by the live turn.
-                    // Said as the Mac would say it: nothing the voice leaves out (`agent::speakable`).
-                    let spoken = agent::reply::for_speech(text);
-                    let sent = if op.starts_with("final-reply:") { crate::remote::reply_speech_on_phone(&spoken, language) } else { crate::remote::speak_on_phone(&spoken, language) };
-                    if sent { tools.speech_gate.line(line, "played", None, text, op) } else { tools.speech_gate.line(line, "skipped", Some("stopped_on_the_phone"), text, op) }
-                    // ---- t3native: journal (spoken on the phone) ----
-                    #[cfg(feature = "relay-only")]
-                    if sent { heimdall_journal::hook::spoken_voiced(&uuid::Uuid::new_v4().to_string(), &speak::drama3::without_delivery_tags(&spoken), &spoken, language, "phone"); }
-                    Self::island_line(tools, actions, id, text, op, p)?;
-                    // The user stopped this phone turn's speech: the agent is not told the line was said.
-                    return Ok(if !sent && tool_call { stopped_run() } else if tool_call { phone_speech() } else { Self::SHOWN_ON_ISLAND.into() });
+                    return Self::island_line(tools, actions, id, text, op, p);
                 }
                 crate::bridge::speech_gate::MainVoice::Shown(_) => {
                     tools.record_diagnostic("speech_held", serde_json::json!({"event":"the user pressed Stop on this run, shown on the island","op":op}));
@@ -564,6 +571,8 @@ impl Host {
                     tools.record_diagnostic("speech_held", serde_json::json!({"event":"just arrived home, said after the settle or when the user speaks","op":op,"wait_s":wait.as_secs()}));
                     eprintln!("speech: a notice run's line waits for the arrival settle ({} s, or until the user speaks)", wait.as_secs());
                     tools.speech_policy.hold_arrival(text, language, now_ns, p);
+                    // Bug note 2026-12-15T02-53-07: held, a result's reply is on its way; its replay or its drop ends it.
+                    if let (Some(a), false) = (&answers, counted) { tools.answer_out(a); }
                     set_state_soft(actions, id, "shown", p)?;
                     return Ok(if tool_call { crate::bridge::speech_policy::held_for_arrival(wait.as_secs()) } else { Self::HELD_FOR_ARRIVAL.into() });
                 }
@@ -573,14 +582,10 @@ impl Host {
             // line said later, a persona's or Loki's line.
             let run_reply = matches!(line, crate::bridge::speech_gate::Line::Reply | crate::bridge::speech_gate::Line::Final);
             // ---- end night1130 speech-gate ----
-            // ---- phone endpoint (remote.rs) ----
-            // The phone route was taken above, before the holds. Here the Mac says the line and the phone gets its words.
-            if !loki { crate::remote::publish("speak", crate::remote::speak_args(text, language, None)); }
-            // ---- end phone endpoint ----
             set_state_soft(actions, id, "submitting", p)?;
             // Written to be read as well as heard: list items and short lines become sentences for the voice.
             // ---- quiet hold (lane S, night 1113): a notice run's line (or a replayed quiet-held one) is recorded under
-            // the queue's lock (`Tools::speak`), and waits for the user's silence if he is talking when it would play ----
+            // the queue's lock (`Tools::speak`), and waits for Toby's silence if he is talking when it would play ----
             let notice = match held {
                 Some((at, _, true)) => Some(Some(at)),
                 None if run_reply && tools.speech_policy.notice_run() => Some(None),
@@ -591,11 +596,14 @@ impl Host {
             // the island instead (the final reply is shown whole already).
             if tool_call { show_left_out(actions, text, op, p); }
             let queued = agent::mcp::ToolHost::speak(tools, &agent::reply::for_speech(text), language, p);
+            crate::bridge::speech_policy::NEXT_PIN.with(|n| n.borrow_mut().take());
             crate::bridge::speech_policy::NEXT_NOTICE.with(|n| n.set(None));
             // ---- end quiet hold ----
             match queued {
                 Ok(job) => {
                     tools.speech_gate.queued(job, line, op, text); // night1130 speech-gate: journalled as it ends
+                    // Bug note 2026-12-15T02-53-07: a result's reply on its way; its end decides (`Tools::answer_end`).
+                    if let (Some(a), false) = (&answers, counted) { tools.answer_out(a); }
                     // A newer reply goes out: lines held in a call before it are not said after it. A held line said now
                     // supersedes only those held before it, never one held since (review: the answer to his words).
                     tools.speech_policy.reply_queued(held.map_or_else(capture::host_now_ns, |(at, _, _)| at));
@@ -610,7 +618,7 @@ impl Host {
                 Err(e) => {
                     set_state_soft(actions, id, "failed", p)?;
                     eprintln!("Speech failed, shown on the island instead: {e:#}");
-                    tools.speech_gate.line(line, "failed", Some("queue_failed"), text, op); // night1130 speech-gate
+                    tools.gate_line(line, "failed", Some("queue_failed"), text, op, counted); // night1130 speech-gate
                     return Self::island_line(tools, actions, id, text, op, p);
                 }
             }
@@ -626,22 +634,25 @@ impl Host {
             "SPEECH_UNCONFIRMED: receipt {id} is {state}; do not automatically repeat speech"
         )
     }
-    /// Lines held while the user was in a conversation are said once it is over, and the newest at once when his words
+    /// Lines held while Toby was in a conversation are said once it is over, and the newest at once when his words
     /// reached the agent after it (bridge/speech_policy.rs): checked from `Tools::speech_status` on every capture event,
     /// so the common case is one lock. Each line goes through the normal speech path with no lead-in, once; stale and
     /// superseded lines are dropped by the policy.
     pub(crate) fn replay_held(&self, tools: &crate::bridge::Tools) {
         let policy = &tools.speech_policy;
+        // Bug note 2026-12-15T02-53-07: results' replies the phone ended, or held lines dropped, since the last event.
+        tools.settle_answer_lines();
         if !policy.has_held() && !policy.has_unshown() {
             return;
         }
         let now = capture::host_now_ns();
         // Arrival settle: his own speech since an arrival-held line was held makes it due (once he is quiet).
-        if let Some(ago) = tools.owner.spoke_ago() { policy.owner_spoke(now.saturating_sub(ago.as_nanos() as u64)); }
-        let may_speak = tools.enabled.load(std::sync::atomic::Ordering::Acquire) && !tools.owner.holds() && !tools.heimdall_speaking();
+        if let Some(ago) = tools.toby.spoke_ago() { policy.toby_spoke(now.saturating_sub(ago.as_nanos() as u64)); }
+        let may_speak = tools.enabled.load(std::sync::atomic::Ordering::Acquire) && !tools.toby.holds() && !tools.heimdall_speaking();
         let permit = may_speak.then(|| tools.agent_enabled.permit().ok()).flatten();
         // A quiet-held line waits while a skipped reply's latch is up (quiet hold, lane S): it would be skipped again.
-        let due = policy.due_held_with(now, permit.is_some(), !tools.owner.skipping());
+        let due = policy.due_held_with(now, permit.is_some(), !tools.toby.skipping(), tools.toby.awaiting_final());
+        tools.settle_answer_lines(); // the held lines it dropped
         // ---- quiet hold (lane S, night 1113): the agent learns which notice lines stayed text ----
         let unsaid = policy.take_unsaid();
         if !unsaid.is_empty() { let _ = tools.context_note("unheard-speech:quiet-stale", crate::bridge::speech_policy::quiet_dropped_note(&unsaid)); }
@@ -661,7 +672,9 @@ impl Host {
             let what = if addressed { "said: the user spoke to Heimdall after it" } else if line.arrival { "said after the arrival settle" } else if line.quiet { "said once the user was quiet" } else { "replayed after the call" };
             crate::bridge::speech_policy::held_log(what, now.saturating_sub(line.held_ns));
             let op = format!("held-replay:{}", uuid::Uuid::new_v4());
-            let said = crate::remote::with_speech_turn(line.turn.clone(), || self.say_as(tools, &line.text, &line.language, &op, p, false, Some((line.held_ns, addressed, line.quiet))));
+            // ---- dup1214 ---- said under what it voices (the relay's message, a `speak` call), as it would have been at
+            // once: one chat row, not a second. None kept: a line of its own, whatever is in scope here.
+            let said = line.provenance.scope(|| crate::remote::with_speech_turn(line.turn.clone(), || self.say_as(tools, &line.text, &line.language, &op, p, false, Some((line.held_ns, addressed, line.quiet)))));
             match said {
                 Ok(said) if said.starts_with("Speech queued") => {}
                 Ok(said) => eprintln!("speech: held line not replayed: {said}"),
@@ -699,17 +712,21 @@ impl Host {
         }
         p.check()?;
         // Review C3, C4: the owner's recent lines for `owner_asked`, and Seeing as the menu holds it.
-        let (owner_lines, seeing) = (tools.recent_user_lines(), !tools.screen_off.load(std::sync::atomic::Ordering::Acquire));
+        let owner_lines = tools.recent_user_lines();
+        let consent = heimdall_computer::workscreen::Consent::live(tools.screen_off.clone());
         let action = args["action"].as_str().unwrap_or("call").to_owned();
-        let answer = tokio::task::spawn_blocking(move || heimdall_computer::run_answer(&args, &owner_lines, seeing))
+        let repeatable = computer_repeatable(&action);
+        if !repeatable && !actions.begin_once(&receipt, p)? {
+            anyhow::bail!("OUTCOME_UNKNOWN: this operation was already attempted. Inspect the result. Do not retry.");
+        }
+        let answer = tokio::task::spawn_blocking(move || heimdall_computer::run_with_consent(&args, &owner_lines, consent))
             .await
-            .map_err(|e| anyhow::anyhow!("AX_FAILED: the Accessibility call stopped ({e}); try once more"))?;
+            .map_err(|e| anyhow::anyhow!("OUTCOME_UNKNOWN: the Accessibility call stopped ({e}). Check the result. Do not retry."))?;
         // {user} and the like become the owner's names (identity tokens), as every computer answer does.
         let names = agent::identity::current();
         let answer = answer.map_err(|e| anyhow::anyhow!("{}", agent::identity::tokens(&format!("{e:#}"), &names)))?;
         let text = agent::identity::tokens(&answer.text, &names);
-        // `find` and `see` act on nothing: a replay reads again.
-        let state = if action == "find" || action == "see" { "read".to_owned() } else { format!("done:{}", computer_replay_line(&action)) };
+        let state = if repeatable { "read".to_owned() } else { format!("done:{}", computer_replay_line(&action)) };
         actions.set_state(&receipt, &state, p)?;
         Ok((text, answer.image))
     }
@@ -748,7 +765,7 @@ impl Host {
             "ask_close" => {
                 let id = args["request_id"].as_str().unwrap();
                 let closed = actions.close_question(id, args["answer"].as_str().unwrap(), p)?;
-                // Closed, clicked or gone: it no longer takes the user's words (bridge/questions.rs).
+                // Closed, clicked or gone: it no longer takes Toby's words (bridge/questions.rs).
                 tools.question_settled(id);
                 Ok(match closed.as_str() {
                     "closed" => "Question closed.".to_string(),
@@ -797,7 +814,7 @@ impl Host {
                 let wakes = self.wakes.as_ref().map_err(|e| anyhow::anyhow!(e.clone()))?;
                 // ---- wakes for the user's requests (bug note 2026-11-14T16-58-00): islands/wake_items.rs ----
                 if let Some(host) = crate::islands::host() {
-                    if let Err(e) = crate::islands::wake_items::reconcile(&host.root, |id| wakes.state(id).ok().flatten()) {
+                    if let Err(e) = crate::islands::wake_items::reconcile(&host.root, |id| wakes.state(id)) {
                         eprintln!("Scheduled items for wakes: {}", crate::islands::short_error(&e));
                     }
                 }
@@ -848,14 +865,19 @@ impl Host {
                 #[cfg(feature = "public")]
                 return search(&agent::taste::path(&self.data));
             }
-            // Plan refresher (plan_refresher.rs): returns at once; the pass runs in the background.
-            "refresh_plan" => Ok(self.plan.request()),
+            // Plan Refresher LLM retired (23 Dec 2026 audit): Schedule is driven deterministically from wakes + plan_edit.
+            "refresh_plan" => {
+                if let Some(h) = crate::islands::host() {
+                    let _ = crate::islands::wake_items::refresh(&h.root);
+                }
+                Ok("Schedule synced directly from wakes and reminders (Plan Refresher LLM retired).".into())
+            }
             // Quiet speaker naming (pipeline/voice_names.rs): renames on the live pipeline, past lines included.
             "name_voice" => {
                 let (voice, name) = (args["voice"].as_str().unwrap().to_owned(), args["name"].as_str().unwrap().to_owned());
                 // An archive-wide relabel of a long-heard voice can take a while on the pipeline thread.
-                // Joining a voice to a listened guest would listen to it too: only in a run the user woke (listen_to.rs).
-                // voice "latest": the unnamed voice that spoke last in the user's last conversation ("I was just talking
+                // Joining a voice to a listened guest would listen to it too: only in a run Toby woke (listen_to.rs).
+                // voice "latest": the unnamed voice that spoke last in Toby's last conversation ("I was just talking
                 // to Elizabeth"), in one step; the reply says what they said and who else was unnamed there.
                 let latest = crate::pipeline::LATEST_VOICE.iter().any(|w| voice.trim().eq_ignore_ascii_case(w));
                 match self.on_pipeline(p, 90, move |pipeline| {
@@ -875,11 +897,14 @@ impl Host {
                     None => anyhow::bail!("VOICES_UNAVAILABLE: no answer from the pipeline yet; check timeline_search before trying again"),
                 }
             }
-            // Listening to guests (pipeline/listen_to.rs): only in a run the user's own words woke.
+            // Listening to guests (pipeline/listen_to.rs): only in a run Toby's own words woke.
+            "recognition_word" => p.with(|| tools.speech_policy.recognition_word(
+                &self.data, args["action"].as_str().unwrap(), args["word"].as_str().unwrap(), capture::host_now_ns(),
+            )),
             "listen_to" => {
                 let (speaker, on) = (args["speaker"].as_str().unwrap().to_owned(), args["on"].as_bool().unwrap());
                 // ---- night1203 persona-listen ---- (bug note 2026-12-02T14-16-47) a name he said that the transcript
-                // spelled otherwise ("Morgen" for Morgan) is matched against the call's speakers (none known: exact).
+                // spelled otherwise ("Fosta" for Foster) is matched against the call's speakers (none known: exact).
                 let speakers: Vec<String> = if on {
                     match self.on_pipeline(p, 10, |pipeline| Ok(pipeline.call_speakers().join("\n"))).await? {
                         Some(Ok(names)) => names.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect(),
@@ -894,7 +919,7 @@ impl Host {
                     None => anyhow::bail!("VOICES_UNAVAILABLE: no answer from the pipeline yet; try once more"),
                 }
             }
-            // ---- Camera and gaze (personal edition, night 1120; gaze_tools.rs): where the user looked. Reads only. ----
+            // ---- Camera and gaze (personal edition, night 1120; gaze_tools.rs): where Toby looked. Reads only. ----
             #[cfg(all(feature = "camera", not(feature = "public")))]
             "gaze" => {
                 let session = tools.archive_session.lock().unwrap().clone().context("ARCHIVE_UNAVAILABLE: the archive is not attached")?;
@@ -906,9 +931,12 @@ impl Host {
                     .map_err(|e| anyhow::anyhow!("GAZE_UNAVAILABLE: {e}"))?
             }
             // A report or image on the phone's viewer (remote_reports.rs). Personal edition only, as the endpoint.
-            #[cfg(feature = "phone")]
+            #[cfg(not(feature = "public"))]
             "phone_show" => p.with(|| crate::remote_reports::show(&args)),
-            // Persona agents (23 Nov, personal edition; persona/mod.rs): the user talks with a persona's own session.
+            // Panels and what the devices can do (13 Dec, contract panels/1; panels.rs, capabilities.rs).
+            "panel" => { p.check()?; tokio::task::spawn_blocking(move || crate::panels::live::tool(&args)).await.map_err(|e| anyhow::anyhow!("PANEL_FAILED: {e}"))? }
+            "capabilities" => p.with(|| Ok(crate::capabilities::tool(&args))),
+            // Persona agents (23 Nov, personal edition; persona/mod.rs): Toby talks with a persona's own session.
             #[cfg(not(feature = "public"))]
             "persona_start" => {
                 p.check()?;
@@ -930,9 +958,9 @@ impl Host {
             }
             // ---- end night1128 persona-messaging ----
             // Acting in another app through Accessibility (heimdall_computer, bug note 2026-10-22T19-16-01). Off until
-            // The user turns on Control Apps. A replay of the same call answers what the first did and acts nothing twice.
+            // Toby turns on Control Apps. A replay of the same call answers what the first did and acts nothing twice.
             "computer" => self.computer(tools, args, op, p).await.map(|(text, _)| text),
-            // Text at the caret ("next time I want you to be allowed to do that"; 18 Nov 17:44:
+            // Text at the caret (Toby, 16 Nov 12:47: "next time I want you to be allowed to do that"; 18 Nov 17:44:
             // "when I say you write it, just write it"): no words of his needed; nothing targeted, never Return. The focused field is checked before and read back
             // after (17 Nov): WRITTEN only when seen there. A replay pastes nothing twice.
             "write_at_caret" => {
@@ -1014,6 +1042,12 @@ impl Host {
             // ---- end islands list ----
             // Every menu setting (settings_tool.rs), through the menu's own actions; `personalise` is its older name for the
             // name, the user's name, the mark and the voice.
+            #[cfg(all(target_os = "macos", not(feature = "public")))]
+            "settings" if args["action"] == "open_phone_pairing" => p.with(|| {
+                anyhow::ensure!(!self.lab() && crate::edition::PHONE && args == serde_json::json!({"action":"open_phone_pairing"}), "Pairing unavailable");
+                ui::request_phone_pairing();
+                Ok("Requested the pairing window on this Mac.".into())
+            }),
             "settings" | "personalise" => self.settings_call(name, args, p).await,
             // ---- t3native ---- parity gap 11 (21 Nov): Heimdall T3 has no built-in agent to restart, and a reload would
             // only stop the relay's bridge and reopen it under the running thread: refused plainly, before anything is
@@ -1061,6 +1095,19 @@ impl Host {
                 Ok(st::show(&v.get(key, item.as_deref())?))
             }
         };
+        if crate::edition::PUBLIC && !personalise && key.as_deref() == Some("archive_search") {
+            let cmd = match action {
+                "get" => "status",
+                "set" => args["value"].as_str().context("NOT_CHANGED: use enable or backfill")?,
+                _ => anyhow::bail!("NOT_CHANGED: use get or set"),
+            };
+            return p.with(|| crate::embeddings::archive_command(&self.data.join("archive"), cmd));
+        }
+        // `reply_to` is the bridge's, not a menu row: sent there and answered at once.
+        if action == "set" && !personalise && key.as_deref() == Some("reply_to") {
+            let value = args.get("value").and_then(|v| v.as_str()).context("NOT_CHANGED: reply_to takes phone, mac or auto")?;
+            return p.with(|| crate::remote::set_reply_to(value));
+        }
         match action {
             "list" => self.on_view(p, |v| Ok(v.list())).await,
             "personal" => self.on_view(p, |v| Ok(format!("{}. {}", st::personal_line(v), crate::identity::choices(&v.voices)))).await,
@@ -1103,7 +1150,7 @@ impl Host {
                 let changes = !plan.actions.is_empty();
                 let off = plan.agent_off_by.is_some();
                 p.with(|| {
-                    // Review 1111: the menu applies this like the user's click; a switch it makes is marked as the agent's.
+                    // Review 1111: the menu applies this like Toby's click; a switch it makes is marked as the agent's.
                     if changes { st::mark_agent_set(); }
                     // Review 19 Nov (S2): the agent's own Control Apps change, so an off it makes is not taken as the user's.
                     if changes && key.as_deref() == Some("computer_control") { st::mark_agent_control(); }
@@ -1143,7 +1190,7 @@ impl Host {
             other => anyhow::bail!("NOT_CHANGED: unknown action {other}; list, get or set"),
         }
     }
-    /// The user's answers to every question of card `id` (a click, Send, or a spoken choice); committed once.
+    /// Toby's answers to every question of card `id` (a click, Send, or a spoken choice); committed once.
     pub fn answer_card(&self, id: &str, answers: &[agent::actions::AskAnswer], p: &DeliveryPermit) -> Result<agent::actions::Clicked> {
         self.actions
             .as_ref()
@@ -1203,12 +1250,13 @@ pub(crate) fn grant_items(grant: Option<&agent::actions::AskGrant>) -> Vec<ui::a
     items.extend(g.launch_agent.iter().map(|a| GrantItem::LaunchAgent { label: a.label.clone(), plist: home_form(std::path::Path::new(&a.plist)) }));
     if let Some(mode) = &g.prune_transcripts { items.push(GrantItem::Prune(prune_lines(mode == "daily"))); }
     // ---- end night1201 system ----
+    items.extend(g.tcc_reset.iter().map(|t| GrantItem::TccReset { service: t.service.clone(), bundle: t.bundle.clone() })); // night1213 grant-tcc
     items
 }
 // ---- night1201 system ----
 /// The transcript prune as the card says it (bug note 2026-11-30T13-19-30): what goes, and when.
 pub(crate) fn prune_lines(daily: bool) -> Vec<String> {
-    let mut lines = vec!["Claude Code and Antigravity transcripts an archive holds byte-exact, each checked first".to_owned()];
+    let mut lines = vec!["Claude Code and Antigravity transcripts the Vault archive holds byte-exact, each checked first".to_owned()];
     if daily { lines.push("Now, then every morning".into()); }
     lines
 }
@@ -1246,7 +1294,7 @@ fn computer_receipt_body(args: &Value) -> String {
     kept.to_string()
 }
 // ---- Permission gates (bug note 2026-11-12T14-04-13) ----
-/// `write_at_caret` needs no words of the owner's ("when I say you write it, just write it… Why do
+/// `write_at_caret` needs no words of the owner's (Toby, 18 Nov 17:44: "when I say you write it, just write it… Why do
 /// you have those arbitrary permissions where I never asked for them?"); `owner_asked` is optional and only read for
 /// one thing: a quote found only in a line the spoken "write …" already wrote would paste that text twice (review,
 /// night 16-17 Nov), so it is refused. Without a quote, the same text the spoken "write …" just wrote (his newest line
@@ -1270,7 +1318,7 @@ fn write_at_caret_allowed(args: &Value, recent: &[String]) -> Result<String> {
     Ok(text.to_owned())
 }
 // ---- end permission gates ----
-// ---- send on his request ("Should Heimdall press return to send a message it typed?… When I say
+// ---- send on his request (Toby, 19 Nov 13:13: "Should Heimdall press return to send a message it typed?… When I say
 // you can control it, you can fucking control it.") ----
 /// `write_at_caret` with `send`: Return after the checked paste, when `owner_asked` is the owner's own recent words
 /// asking to send (`heimdall_computer::asks::asks_to_send`). That is the whole check: no label, no confirmation step.
@@ -1296,14 +1344,37 @@ fn sent_line(send: bool, line: String) -> String {
     }
 }
 // ---- end send on his request ----
+// A find can move a window after an empty AX search, even if its reply is lost.
+fn computer_repeatable(action: &str) -> bool {
+    action == "see"
+}
 /// What a replay of a `computer` call answers: that it ran, never its read-back (which holds window and field text).
 fn computer_replay_line(action: &str) -> String {
+    if action == "find" {
+        return "This find already ran. Its answer was not kept. Use see if the app is on the work screen, then done to put it back.".into();
+    }
     format!("This same {action} call already ran; its answer is not kept, so look at the app's state before trying again: a second {action} could undo it.")
 }
 #[cfg(test)]
 mod computer_receipt_tests {
     use super::*;
-    /// Bug note 2026-11-12T14-04-13 ("when I say you write it, just write it"): the tool writes
+
+    #[test]
+    fn control14_find_reserves_before_dispatch_and_keeps_no_picture() {
+        assert!(!computer_repeatable("find"));
+        assert!(computer_repeatable("see"));
+        let actions = Actions::open(std::path::Path::new(":memory:")).unwrap();
+        let permit = std::sync::Arc::new(agent::delivery::DeliveryGate::new(true)).permit().unwrap();
+        let id = actions.receipt("op", "computer", "find", None, &permit).unwrap();
+        assert!(actions.begin_once(&id, &permit).unwrap());
+        assert!(!actions.begin_once(&id, &permit).unwrap());
+        let state = format!("done:{}", computer_replay_line("find"));
+        actions.set_state(&id, &state, &permit).unwrap();
+        assert_eq!(actions.state(&id).unwrap(), state);
+        assert!(!actions.begin_once(&id, &permit).unwrap());
+    }
+
+    /// Bug note 2026-11-12T14-04-13 (Toby, 18 Nov 17:44: "when I say you write it, just write it"): the tool writes
     /// with no words of his, no phrase and no Control Apps; only a line the spoken "write …" already wrote is refused.
     #[test]
     fn write_at_caret_needs_no_words_of_his() {
@@ -1326,7 +1397,7 @@ mod computer_receipt_tests {
         assert_eq!(write_at_caret_allowed(&serde_json::json!({"text":"something else"}), &written).unwrap(), "something else");
     }
 
-    /// A write he asked to send is pasted and sent in one call on his words asking to send; without
+    /// Toby, 19 Nov 13:13: a write he asked to send is pasted and sent in one call on his words asking to send; without
     /// them it is refused before anything is pasted; buying stays refused; a Return that did not happen is said plainly.
     #[test]
     fn write_at_caret_sends_on_his_request_to_send() {
@@ -1433,6 +1504,52 @@ mod t3_reload_tests {
     }
 }
 // ---- end t3native ----
+// ---- dup1214 ----
+#[cfg(test)]
+mod held_provenance_tests {
+    use super::*;
+    use crate::bridge::speech_policy::Provenance;
+    struct Synth(Arc<Mutex<Vec<String>>>);
+    impl speak::Synthesizer for Synth {
+        fn synthesize(&mut self, text: &str, _: &str, _: &dyn Fn() -> bool) -> Result<speak::Audio> {
+            self.0.lock().unwrap().push(text.into());
+            Ok(speak::Audio { samples: vec![0.1; 160], sample_rate: 16000, first_audio_ms: 0., synthesis_ms: 1. })
+        }
+    }
+    struct Output;
+    impl speak::AudioOutput for Output { fn output(&mut self, _: &speak::Audio, _: &dyn Fn() -> bool) -> Result<()> { Ok(()) } }
+
+    /// Bug note 2026-12-14T17-34-11, follow-up: a relay answer held for the arrival settle came back as a second chat
+    /// bubble, since its replay was said as a line of its own. Held under its message, it is said under that message
+    /// later, as at once: its spoken record names it (one row). A line held with no provenance is still said, under
+    /// none, even when a different message is in scope at the replay (never merged into it, never suppressed).
+    #[test]
+    fn a_line_held_for_the_arrival_settle_is_said_later_under_the_message_it_voices() {
+        let d = tempfile::tempdir().unwrap();
+        let tools = crate::bridge::Tools::new(d.path(), d.path());
+        tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
+        let synthesized = Arc::new(Mutex::new(vec![]));
+        tools.test_guarded_speech_queue(Synth(synthesized.clone()), Output);
+        tools.toby.set_quiet(std::time::Duration::ZERO);
+        tools.speech_policy.arrived(capture::host_now_ns());
+        let p = tools.agent_enabled.permit().unwrap();
+        let relay = Provenance { origin: vec!["emergency-cover:mirror:mcp_t:2107".into()], call: None, answers: None };
+        let held = relay.scope(|| tools.mcp_actions.say(&tools, "Both crews have the update.", "en", "final-reply:a", &p)).unwrap();
+        assert_eq!(held, Host::HELD_FOR_ARRIVAL);
+        assert_eq!(tools.mcp_actions.say(&tools, "Disk is almost full.", "en", "final-reply:b", &p).unwrap(), Host::HELD_FOR_ARRIVAL);
+        assert!(tools.speech_policy.test_notice_provenance().is_empty(), "nothing queued during the settle");
+        // The settle is over; another message's scope is open on this thread when the held lines are released.
+        tools.speech_policy.test_age_held(90 * 1_000_000_000);
+        let decoy = Provenance { origin: vec!["emergency-cover:mirror:mcp_t:9999".into()], call: Some("speak:other".into()), answers: None };
+        decoy.scope(|| tools.mcp_actions.replay_held(&tools));
+        assert!(tools.speech_policy.test_held().is_empty(), "both released");
+        assert_eq!(tools.speech_policy.test_notice_provenance(), [relay, Provenance::default()],
+            "each said under what it was held under, not the scope it was released in");
+        for _ in 0..2 { tools.test_finish_speech().unwrap(); }
+        assert_eq!(*synthesized.lock().unwrap(), ["Both crews have the update.", "Disk is almost full."], "both said, once each");
+    }
+}
+// ---- end dup1214 ----
 #[cfg(test)]
 mod runtime_started_tests {
     use super::*;
@@ -1449,3 +1566,7 @@ mod runtime_started_tests {
         assert!(m.t3_client().is_some(), "the agent's runtime started: persona threads reach T3");
     }
 }
+// Bug note 2026-12-15T02-53-07 (review of the first fix): a task result's reply, from `say_as` to `t3::told`.
+#[cfg(test)]
+#[path = "result_receipt_tests.rs"]
+mod result_receipt_tests;

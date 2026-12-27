@@ -40,7 +40,12 @@ impl AgentRuntime {
             let mut value=value.clone();let journal=heimdall_archive::Journal::open(&archive_session)?;
             reference_transport_images(&journal,&mut value)?;
             let bytes=serde_json::to_vec(&value)?;let reference=format!("agent-payload-{}.json",heimdall_archive::hash(&bytes));
-            heimdall_archive::store::archive_log(&archive_session,&reference,&bytes)?;Ok(reference)
+            if let ("observation",Some(at))=(value["store"].as_str().unwrap_or_default(),value["capture_ms"].as_u64()) {
+                heimdall_archive::store::archive_observation(&archive_session,&reference,&bytes,at)?;
+            } else {
+                heimdall_archive::store::archive_log(&archive_session,&reference,&bytes)?;
+            }
+            Ok(reference)
         });
         workers.actions.attach_archive(payload_archive.clone());
         if !settings.dry_run { if let Ok(p)=tools.agent_enabled.permit() { if let Err(e)=crate::fast_read::report_stale(&tools,&p) {eprintln!("Stale fast reads not reported: {e:#}");} } }
@@ -57,11 +62,9 @@ impl AgentRuntime {
                 tools.watcher_running.store(true, Ordering::Release);
                 // Scheduled wakes and the delivery heartbeat (agent::wakes, selfwake night 21 Oct), beside the watcher.
                 let mut heartbeat = tools.mcp_actions.wakes.as_ref().ok().cloned().map(|w| tokio::spawn(w.heartbeat(workers.actions.clone(), tools.agent_enabled.clone(), watch_rx.clone())));
-                // Plan refresher (night 1022): ends with the watcher's stop signal.
-                let _plan_refresher = tools.mcp_actions.spawn_plan_refresher(tools.agent_enabled.clone(), watch_rx.clone());
-                // Background Tasks ▸ Goals (31 Oct): the shadow keeps Goals true from the conversation (docs/goals.md).
-                let _goals = crate::goals::spawn_live(&data, tools.agent_enabled.clone(), watch_rx.clone());
-                // Background Tasks ▸ Day Timeline: the left island of where the day went, every 15 minutes.
+                // Plan Refresher and Goals periodic LLM loops retired (23 Dec 2026 audit): Schedule is driven
+                // deterministically from wakes + plan_edit, and completed workers fold into Today's Shipped Today feed.
+                // Background Tasks ▸ Today (on-open): lazy Day Timeline refresh when the Today pill is expanded.
                 let _day_timeline = crate::day_timeline::spawn_live(&data, tools.agent_enabled.clone(), watch_rx.clone());
                 // The island agent (30 Oct): one stateless call per bound island, woken by the binding's signals.
                 let _island_agent = crate::island_agent::spawn_live(tools.agent_enabled.clone(), watch_rx.clone());
@@ -158,7 +161,7 @@ impl AgentRuntime {
                             // Relay mode ends with this start: Heimdall kept running (bug note 2026-11-08T02-03-47).
                             if let Some(ctx)=start.as_mut(){ctx.relay_back=!settings.dry_run&&!settings.agent_relay&&tools.emergency.relay_chosen();}
                         }
-                        // Relay mode is the user's setting (docs/claude-relay.md): on, the relay is the agent from this start.
+                        // Relay mode is Toby's setting (docs/claude-relay.md): on, the relay is the agent from this start.
                         // The session first: a relay that starts at once builds its context from it (review 27 Oct).
                         if let Adapter::Pi(pi)=&b.harness.inner{*emergency_side.session.lock().unwrap()=Some(pi.session_path().to_owned());}
                         if !settings.dry_run{tools.emergency.choose(settings.agent_relay);tools.emergency.resume();tools.emergency_flush_records();}
@@ -250,7 +253,7 @@ impl AgentRuntime {
                                     generation=gate.generation();reload=None;tools.clear_questions();
                                     // Agent off ends emergency mode: the cover thread stands down with the agent. Quit closes the
                                     // gate too, but is no Agent off: the emergency carries on at the next launch (night audit H6).
-                                    if gate.stopped_for(agent::delivery::StopReason::Agent){tools.emergency.end("User switched Heimdall's agent off");}
+                                    if gate.stopped_for(agent::delivery::StopReason::Agent){tools.emergency.end("user switched Heimdall's agent off");}
                                     if !gate.load(Ordering::Acquire){detector=Default::default();}
                                     // A newer intent revokes this process's in-flight work even
                                     // when On immediately follows Off. MCP permits are revoked too.
@@ -292,13 +295,18 @@ impl AgentRuntime {
                                         (Some(Command::Restart(s)),Some(stop))=>{stop.restart=Some(s);return Ok(false);},
                                         // The settings apply to the Pi that starts after the wait.
                                         (Some(Command::Thinking(s)),Some(stop))=>{stop.restart=Some(s);return Ok(false);},
-                                        // The user's Stop: Off already stopped all but the crucial work, which no Stop cuts.
-                                        (Some(Command::Cancel),Some(_))=>{tools.interrupt();tools.replies.lock().unwrap().reset();return Ok(false);},
-                                        (Some(c@(Command::Wake{..}|Command::WakePending{..}|Command::LateImages{..}|Command::Send{..}|Command::Typed{..}|Command::Dropped{..}|Command::EditAndResend{..}|Command::Reload{..}|Command::Notice{..}|Command::ProviderKeyChanged(_))),Some(stop))=>{
+                                        // Toby's Stop: Off already stopped all but the crucial work, which no Stop cuts.
+                                        (Some(Command::Cancel),Some(_))=>{tools.stopped_by_him("stop_pressed");tools.replies.lock().unwrap().reset();return Ok(false);},
+                                        (Some(c@(Command::Wake{..}|Command::WakePending{..}|Command::LateImages{..}|Command::Send{..}|Command::Typed{..}|Command::Dropped{..}|Command::PhoneDrop{..}|Command::EditAndResend{..}|Command::Reload{..}|Command::Notice{..}|Command::ProviderKeyChanged(_))),Some(stop))=>{
                                             if gate.load(Ordering::Acquire) {stop.held.push(match admission {Some(permit)=>Command::Scoped{command:Box::new(c),permit},None=>c});return Ok(false);}
                                             match c {
                                                 Command::Notice{ack,..}=>{let _=ack.send(Err("Agent is off".into()));return Ok(false);},
                                                 Command::Typed{echo,text,..}=>{if let Some(u)=ui{u.send(typed_echo(&echo,&text,Echo::Failed));}crate::chat_history::typed_failed(&echo);return Err(WindowActionRejected("Agent is off".into()).into())},
+                                                // A phone attachment turn refused here ends its phone turn (remote.rs `delivery_failed`).
+                                                Command::Dropped{echo:Some(echo),..}=>{crate::remote::delivery_failed(&echo);return Err(WindowActionRejected("Agent is off".into()).into())},
+                                                // Nothing went, never handed: the endpoint ends its own turn and frees the claim; nothing here
+                                                // touches the turn, which may be an identical retry's by now (bridge/phone_drop.rs `answer`).
+                                                Command::PhoneDrop{ack,..}=>{ack.answer(PhoneDropAnswer::Refused("Agent is off".into()));return Err(WindowActionRejected("Agent is off".into()).into())},
                                                 Command::Send{..}|Command::Dropped{..}|Command::EditAndResend{..}|Command::Reload{..}=>return Err(WindowActionRejected("Agent is off".into()).into()),
                                                 _=>return Ok(false),
                                             }
@@ -306,22 +314,27 @@ impl AgentRuntime {
                                         (cmd,_)=>cmd,
                                     };
                                     let mut pending_through=None;
+                                    let mut pending_reservation=None;
                                     let mut pending_observation=None;
-                                    let mut pending_speaker=agent::Speaker::Owner;
+                                    // A phone attachment turn's acknowledgement, answered by the `Dropped` arm (bridge/phone_drop.rs).
+                                    let mut phone_ack:Option<PhoneDropAck>=None;
+                                    let mut pending_speaker=agent::Speaker::Toby;
                                     let cmd=match cmd {
                                         Some(Command::ProviderKeyChanged(provider))=>{
                                             if settings.dry_run || settings.selected_api_model().is_none_or(|m|m.provider!=provider) {return Ok(false);}
                                             Some(Command::Restart(settings.clone()))
                                         },
-                                        Some(Command::WakePending {images,urgent,through,observation,speaker})=>{
+                                        Some(Command::WakePending {images,urgent,through,observation,speaker,reservation})=>{
+                                            pending_reservation=reservation;
                                             if !tools.send_context.lock().unwrap().has_pending_through(through) {
                                                 // A phone-microphone turn waiting for this wake gets no delivery from it: over (remote.rs).
-                                                if speaker==agent::Speaker::Owner {crate::remote::spoken_wake_delivered(observation.as_deref(),&agent::WakeOutcome::NothingNew);}
+                                                if speaker==agent::Speaker::Toby {crate::remote::spoken_wake_delivered(observation.as_deref(),&agent::WakeOutcome::NothingNew);}
                                                 b.harness.journal.event("send_decision_delivery","agent",&[],capture::host_now_ns(),json!({"through":through,"outcome":"superseded_by_barrier"}))?;
                                                 return Ok(false);
                                             }
                                             pending_through=Some(through);pending_observation=observation;pending_speaker=speaker;Some(Command::Wake {images,urgent})
                                         },
+                                        Some(Command::PhoneDrop{text,images,echo,ack})=>{phone_ack=Some(ack);Some(Command::Dropped{text,images,echo:Some(echo)})},
                                         cmd=>cmd,
                                     };
                                     match cmd{
@@ -388,22 +401,23 @@ impl AgentRuntime {
                                         let mut images=images;let mut instruction=ui::agent_view::WAKE_INSTRUCTION.to_owned();
                                         if settings.dry_run||gate.load(Ordering::Acquire){
                                             for late in take_fresh_late(&mut held_late,capture::host_now_ns()){instruction.push('\n');instruction.push_str(&late.caption);images.extend(late.images);}
-                                            // The user's speech closes the question card he was answering, now (bridge/questions.rs).
+                                            // Toby's speech closes the question card he was answering, now (bridge/questions.rs).
                                             for line in tools.voice_closes(pending_through){instruction.push('\n');instruction.push_str(&line);}
                                             // His words make a line still waiting for him stale: dropped unsaid, shown as text, and the wake says so (bridge/hold.rs).
                                             // ---- night1206 silentsend ---- unless they steer his open turn: then what waits for its end stays (bridge/hold.rs).
-                                            if pending_through.is_some()&&pending_speaker==agent::Speaker::Owner&&!pending_through.is_some_and(|t|tools.owner.take_steer(t)){if let Some(line)=tools.drop_held_speech(){instruction.push('\n');instruction.push_str(&line);}}
+                                            if pending_through.is_some()&&pending_speaker==agent::Speaker::Toby&&!pending_through.is_some_and(|t|tools.toby.take_steer(t)){if let Some(line)=tools.drop_held_speech(){instruction.push('\n');instruction.push_str(&line);}}
                                             // The instant acknowledgement already said for these words (pipeline/ack.rs): the agent knows, and doesn't repeat it.
-                                            if pending_speaker==agent::Speaker::Owner{if let Some(line)=tools.take_ack_line(pending_through){instruction.push('\n');instruction.push_str(&line);}}
+                                            if pending_speaker==agent::Speaker::Toby{if let Some(line)=tools.take_ack_line(pending_through){instruction.push('\n');instruction.push_str(&line);}}
                                         }
                                         let image_ids:Vec<_>=images.iter().map(|i|b.harness.journal.image(&i.bytes,&i.media_type)).collect::<Result<_>>()?;
                                         b.harness.journal.event("agent_wake",b.harness.source(),&[],capture::host_now_ns(),json!({"urgent":urgent,"image_ids":image_ids}))?;
                                         if settings.dry_run||gate.load(Ordering::Acquire){
                                             let busy=matches!(&b.harness.inner,Adapter::Pi(pi) if pi.active()); // Latency map (lab/latency).
+                                            drop(pending_reservation);
                                             let outcome=b.wake_keyed_outcome(None,&instruction,&images,urgent,admission.clone(),pending_observation.as_deref(),pending_speaker).await;
-                                            // ---- phone endpoint: a wake of the user's is followed by its own delivery: a Mac turn's, or a phone-microphone
+                                            // ---- phone endpoint: a wake of Toby's is followed by its own delivery: a Mac turn's, or a phone-microphone
                                             // turn's, delivered, queued, held or merged (remote.rs). A wake that failed delivered nothing. ----
-                                            if pending_speaker==agent::Speaker::Owner {crate::remote::spoken_wake_delivered(pending_observation.as_deref(),outcome.as_ref().unwrap_or(&agent::WakeOutcome::NothingNew));}
+                                            if pending_speaker==agent::Speaker::Toby {crate::remote::spoken_wake_delivered(pending_observation.as_deref(),outcome.as_ref().unwrap_or(&agent::WakeOutcome::NothingNew));}
                                             let delivered=match outcome? {agent::WakeOutcome::Delivered(id)=>Some(id),_=>None};
                                             if let (Some(id),false)=(&pending_observation,settings.dry_run){crate::latency::delivered(id,busy||delivered.is_none());} // queued: its wait shows as Pi start
                                             // The island's send arrow means delivered now, not queued (18 Oct: "Sent" showed for refused wakes).
@@ -412,17 +426,26 @@ impl AgentRuntime {
                                                 let mut context=tools.send_context.lock().unwrap();
                                                 context.sent(through);tools.persist_send_context(&context)?;
                                             }
-                                        } else if pending_speaker==agent::Speaker::Owner {
+                                        } else if pending_speaker==agent::Speaker::Toby {
                                             // The gate is closed: nothing went (remote.rs: a phone-microphone turn waiting for it ends).
                                             crate::remote::spoken_wake_delivered(pending_observation.as_deref(),&agent::WakeOutcome::NothingNew);
                                         }
                                     }
                                     Some(Command::WakePending {..})=>unreachable!("pending wakes normalized above"),
+                                    Some(Command::PhoneDrop {..})=>unreachable!("phone drops normalized above"),
                                     Some(Command::ProviderKeyChanged(_))=>unreachable!("key changes normalized above"),
                                     Some(Command::Notice{id,text,permit,ack})=>{
+                                        if let Some(expected) = id.strip_prefix("persona:bound:").and_then(|s| s.split_once(':')).map(|(key,_)| key) {
+                                            let current = tools.emergency.persona_destination(tools.agent_route_epoch.load(Ordering::Acquire));
+                                            if current.as_deref() != Some(expected) {
+                                                let _ = ack.send(Err("Persona destination changed".into()));
+                                                return Ok(false);
+                                            }
+                                        }
                                         let result=async {
                                             permit.check()?;validate_message(&text)?;anyhow::ensure!(!settings.dry_run,"Agent is off");
-                                            let key=format!("notice-{}",heimdall_archive::hash(id.as_bytes()));
+                                            // The delivery the relay's input and its reply are named by: `t3::told` attests a task result by it.
+                                            let key=t3::told::delivery_key(&id);
                                             // Notices never steer: they wait for the turn to settle, coalesce, and context
                                             // kinds are appended without a turn (E2.2, E1.10, E1.18).
                                             b.notice(&key,&id,&text,agent::notice::NoticeKind::classify(&id,&text),Some(permit.clone())).await?;
@@ -452,13 +475,36 @@ impl AgentRuntime {
                                         validate_message(&text)?;if settings.dry_run{return Err(WindowActionRejected("Agent is off".into()).into());}gate.check()?;
                                         typed_delivery(&tools,&text,true,send_typed_message(&mut b,&text,steer,admission.clone(),None)).await?;if let Some(u)=ui{if let Some(wire)=b.last_queued()?{let mut view=agent::view::LiveView::default();u.send(ui::UiUpdate::AgentWindow(ui::AgentWindowUpdate::Entries(view.sent(&wire,agent::now_ms()).into_iter().map(|e|{let mut e=live_entry(e);e.sent=false;e.queued=true;e}).collect())));}}
                                     }
-                                    Some(Command::Dropped{text,images})=>{
-                                        validate_message(&text)?;if settings.dry_run{return Err(WindowActionRejected("Agent is off".into()).into());}gate.check()?;
-                                        let image_ids:Vec<_>=images.iter().map(|i|b.harness.journal.image(&i.bytes,&i.media_type)).collect::<Result<_>>()?;
-                                        b.harness.journal.event("notch_drop",b.harness.source(),&[],capture::host_now_ns(),json!({"image_ids":image_ids}))?;
-                                        let dropped=typed_delivery(&tools,&text,false,send_dropped(&mut b,&text,&images,admission.clone())).await?;
-                                        // ---- phone endpoint: a notch drop is a Mac turn followed by its own delivery (remote.rs) ----
-                                        if let Some(id)=&dropped {crate::remote::mac_turn_delivery(id);}
+                                    Some(Command::Dropped{text,images,echo})=>{
+                                        let dropped=async {
+                                            validate_message(&text)?;if settings.dry_run{return Err(WindowActionRejected("Agent is off".into()).into());}gate.check()?;
+                                            let image_ids:Vec<_>=images.iter().map(|i|b.harness.journal.image(&i.bytes,&i.media_type)).collect::<Result<_>>()?;
+                                            b.harness.journal.event("notch_drop",b.harness.source(),&[],capture::host_now_ns(),json!({"image_ids":image_ids}))?;
+                                            // A phone attachment turn goes to the bridge only under a live permit and while its endpoint
+                                            // still waits; from here a silence means it may have gone.
+                                            if let Some(ack)=&phone_ack {
+                                                if let Some(p)=&admission {p.check()?;}
+                                                if !ack.handing() {return Err(WindowActionRejected("The phone stopped waiting for this turn".into()).into());}
+                                            }
+                                            typed_delivery(&tools,&text,false,async {
+                                                let sent=send_dropped(&mut b,&text,&images,admission.clone(),echo.as_deref()).await;
+                                                // Sent only for the spool's own record under the phone turn's exact id. A definite refusal
+                                                // ends that turn alone, by its delivery id, before the endpoint hears it; one that may have
+                                                // gone keeps its turn and reply route (bridge/phone_drop.rs `answer_handed`).
+                                                if let (Some(ack),Some(id))=(phone_ack.take(),echo.as_deref()) {
+                                                    ack.answer_handed(id,phone_drop_answer(&sent,id,|id|b.delivery_fate(id)));
+                                                }
+                                                sent
+                                            }).await
+                                        }.await;
+                                        // Not answered: refused before the bridge was asked (validation, Agent off, the journal, the
+                                        // endpoint stopped waiting); nothing went. The endpoint ends its own turn by its id and frees the
+                                        // claim; nothing here touches the phone turn (bridge/phone_drop.rs `answer`).
+                                        if let Some(ack)=phone_ack.take() {ack.answer(match &dropped {Err(e)=>PhoneDropAnswer::Refused(format!("{e:#}")),Ok(_)=>PhoneDropAnswer::Uncertain("not answered".into())});}
+                                        let dropped=dropped?;
+                                        // ---- phone endpoint: a notch drop is a Mac turn followed by its own delivery; a phone attachment
+                                        // turn's delivery is the phone turn's already, under its echo (remote.rs `phone_turn_delivery`) ----
+                                        if echo.is_none() {if let Some(id)=&dropped {crate::remote::mac_turn_delivery(id);}}
                                         if let Some(u)=ui{if let Some(wire)=b.last_queued()?{let mut view=agent::view::LiveView::default();u.send(ui::UiUpdate::AgentWindow(ui::AgentWindowUpdate::Entries(view.sent(&wire,agent::now_ms()).into_iter().map(|e|{let mut e=live_entry(e);e.sent=false;e.queued=true;e}).collect())));}}
                                     }
                                     Some(Command::EditAndResend{session_entry_id,text})=>{
@@ -478,7 +524,7 @@ impl AgentRuntime {
                                         // actor stops transport; restart resumes the old branch.
                                         agent::runtime::atomic_write(&data.join("agent/active-session.json"),&serde_json::to_vec(&path)?)?;
                                         if let Some(u)=ui{u.send(ui::UiUpdate::AgentWindow(settled_history(&path)?));}
-                                        tools.speech_policy.owner_woke(&text,typed_at); // pipeline/listen_to.rs
+                                        tools.speech_policy.toby_woke(&text,typed_at); // pipeline/listen_to.rs
                                         b.send_text(None,&format!("[Heimdall typed message]\n{text}"),false,admission.clone()).await?;
                                         tools.typed_context(&text,through,typed_at)?;
                                     }
@@ -497,13 +543,14 @@ impl AgentRuntime {
                                     }
                                     Some(Command::ResolveDelivery{id,completed})=>{if !b.inflight()?.contains(&id){return Err(WindowActionRejected("Delivery is no longer waiting for review".into()).into());}b.reconcile(&id,completed)?;},
                                     Some(Command::Cancel)=>{
-                                        // The user's Stop (window, island, or an approved spoken stop phrase; E3): audio and the
+                                        // Toby's Stop (window, island, or an approved spoken stop phrase; E3): audio and the
                                         // speech queue stop, waiting notices become context, queued wakes are not delivered.
                                         // A phone turn ends with it: its queued words are not delivered and its run is over.
                                         crate::remote::phone_turn_failed();
-                                        tools.interrupt();tools.replies.lock().unwrap().reset();b.stop()?;if let Adapter::Pi(pi)=&mut b.harness.inner{pi.abort().await?;}drain_ready(&mut b,&tools).await?;
+                                        // Bug note 2026-12-15T02-53-07: his Stop, so a task result's reply it cuts is quiet.
+                                        tools.stopped_by_him("stop_pressed");tools.replies.lock().unwrap().reset();b.stop()?;if let Adapter::Pi(pi)=&mut b.harness.inner{pi.abort().await?;}drain_ready(&mut b,&tools).await?;
                                         // In emergency mode the cover agent is the one acting: it stops too.
-                                        if b.holding_turns(){(tools.emergency.relay())(agent::emergency::Relayed{id:format!("stop-{}",agent::now_ms()),kind:"stop".into(),text:"Stop speaking and stop what you are doing; wait for User.".into(),images:vec![]});}
+                                        if b.holding_turns(){(tools.emergency.relay())(agent::emergency::Relayed{id:format!("stop-{}",agent::now_ms()),kind:"stop".into(),text:"Stop speaking and stop what you are doing; wait for the user.".into(),images:vec![]});}
                                         tools.speech_policy.run_settled(); // speech-policy (night 3)
                                     },
                                     #[cfg(test)]
@@ -529,7 +576,7 @@ impl AgentRuntime {
                                             b.harness.journal.event("agent_thinking","agent:pi",&[],capture::host_now_ns(),json!({"requested":level,"running":now}))?;
                                         }
                                     }
-                                    // A model switch (or a new key) never cuts a running compaction (the user: "compaction must never be
+                                    // A model switch (or a new key) never cuts a running compaction (Toby: "compaction must never be
                                     // interrupted"; 27 Oct 03:24 a switch threw away a 24 s summary): the restart waits for it,
                                     // as Agent off does, and input meanwhile follows the restart (night audit H4).
                                     // Agent off: nothing starts now, but the switch is kept, and the next start (Agent on) runs it.
@@ -544,6 +591,7 @@ impl AgentRuntime {
                                         stopping=Some(Stopping{since:stop_since(&data),restart:Some(s),held:vec![],for_restart:true});retry=None;
                                     }
                                     Some(Command::Restart(s))=>{
+                                        tools.agent_route_epoch.fetch_add(1, Ordering::AcqRel);
                                         let startup_permit=if s.dry_run { None } else { Some(gate.permit()?) };
                                         if let Some(server)=server.take(){server.shutdown().await;}let _=b.shutdown().await;
                                         generation=gate.generation();reload=None;retry=None;failures=0;
@@ -581,7 +629,7 @@ impl AgentRuntime {
                                             // The extension names key, size and usage-limit failures; a later answer clears them.
                                             match value["type"].as_str() {
                                                 // While the relay answers (relay or emergency mode), Pi is only the record: its own calls (a held
-                                                // compaction) say nothing to the user about a provider he is not using (28 Oct 17:27:55: the relay's
+                                                // compaction) say nothing to Toby about a provider he is not using (28 Oct 17:27:55: the relay's
                                                 // compaction on Opus by API key put "Anthropic credits used up" in the menu while Claude ran in T3).
                                                 Some("heimdall_provider_problem") if crate::emergency::reports_provider_problems(&tools.emergency) => tools.api.runtime_problem(&model.provider, value["message"].as_str().map(str::to_owned)),
                                                 // Prepaid providers: each reply's and summary's tokens join the spend estimate.
@@ -619,7 +667,7 @@ impl AgentRuntime {
                                     // ---- phone endpoint: the phone turn's delivery reached, and its run done (remote.rs) ----
                                     crate::remote::agent_event(&event,matches!(&event,Event::Complete {query:true,..}) && !b.turn_running());
                                     if let Event::Complete {query:true,..}=&event {tools.agent_working(false)?;tools.replies.lock().unwrap().settled();}
-                                    // speech-policy (night 3): only the last completion of a settled run ends the user's address; a turn his name-wake
+                                    // speech-policy (night 3): only the last completion of a settled run ends Toby's address; a turn his name-wake
                                     // restarted (night pass H2) is still running when the aborted turn's completions arrive.
                                     if matches!(&event,Event::Complete {query:true,..}) && !b.turn_running() {tools.speech_policy.run_settled();}
                                     // A reply succeeded: the provider works again, so the history may be checked again.
@@ -838,7 +886,7 @@ impl AgentRuntime {
         !self.tx.is_closed()
     }
     pub fn send(&self, c: Command) -> Result<()> {
-        let c = if matches!(&c,Command::Wake{..}|Command::WakePending{..}|Command::LateImages{..}|Command::Send{..}|Command::Typed{..}|Command::Dropped{..}|Command::EditAndResend{..}|Command::Reload{permit:None,..}|Command::ResolveDelivery{..}|Command::Cancel) {
+        let c = if matches!(&c,Command::Wake{..}|Command::WakePending{..}|Command::LateImages{..}|Command::Send{..}|Command::Typed{..}|Command::Dropped{..}|Command::PhoneDrop{..}|Command::EditAndResend{..}|Command::Reload{permit:None,..}|Command::ResolveDelivery{..}|Command::Cancel) {
             Command::Scoped{command:Box::new(c),permit:self.gate.permit()?}
         } else { c };
         self.tx.send(c).map_err(|_| anyhow::anyhow!("Agent supervisor stopped"))
@@ -851,11 +899,14 @@ impl AgentRuntime {
     }
     #[cfg(test)]
     pub fn wake_pending_with_permit(&self,images:Vec<Attachment>,urgent:bool,through:u64,permit:agent::delivery::DeliveryPermit)->Result<()> {
-        self.wake_pending_through_with_permit(images,urgent,through,None,agent::Speaker::Owner,permit)
+        self.wake_pending_through_with_permit(images,urgent,through,None,agent::Speaker::Toby,permit)
     }
     pub fn wake_pending_through_with_permit(&self,images:Vec<Attachment>,urgent:bool,through:u64,observation:Option<String>,speaker:agent::Speaker,permit:agent::delivery::DeliveryPermit)->Result<()> {
+        self.wake_reserved(images,urgent,through,observation,speaker,permit,None)
+    }
+    pub(crate) fn wake_reserved(&self,images:Vec<Attachment>,urgent:bool,through:u64,observation:Option<String>,speaker:agent::Speaker,permit:agent::delivery::DeliveryPermit,reservation:Option<Arc<()>>)->Result<()> {
         permit.check()?;
-        self.send(Command::Scoped {command:Box::new(Command::WakePending {images,urgent,through,observation,speaker}),permit})
+        self.send(Command::Scoped {command:Box::new(Command::WakePending {images,urgent,through,observation,speaker,reservation}),permit})
     }
     pub fn late_images_with_permit(&self, caption: String, images: Vec<Attachment>, permit: agent::delivery::DeliveryPermit) -> Result<()> {
         permit.check()?;
@@ -908,7 +959,7 @@ impl Drop for AgentRuntime {
         }
     }
 }
-/// Agent off while crucial work runs ("When the user turns the Agent toggle off, Heimdall must first
+/// Agent off while crucial work runs ("When Toby turns the Agent toggle off, Heimdall must first
 /// let crucial in-flight work finish, then stop. Crucial work means a running compaction, plus any tool call that is
 /// writing state … Anything else stops at once"; 22 Oct 16:02: he cut two compactions and paid for both). The Off
 /// itself is immediate and durable as before: speech, questions, wakes, reads, T3 calls and every new delivery stop

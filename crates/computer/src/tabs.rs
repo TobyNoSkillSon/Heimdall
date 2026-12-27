@@ -2,7 +2,7 @@
 //! `id`, `title` and `URL`), for the decider's tab switch (bug note 2026-11-07T04-49-37). Titles and URLs only, never
 //! page content. One `osascript` per read (three Apple Events for all tabs) and one per switch.
 //!
-//! - The window read is the user's main one: the largest visible, unminimized normal window (his full-screen window on the
+//! - The window read is Toby's main one: the largest visible, unminimized normal window (his full-screen window on the
 //!   MSI), never an incognito one.
 //! - Nothing launches the browser: both scripts return empty when Ego Lite is not running.
 //! - A switch selects the tab by its id, never an index, and does not bring the app forward.

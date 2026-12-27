@@ -64,7 +64,7 @@ pub(crate) struct GalleryDisplay {
     pub corner: f64,
 }
 
-/// The user's built-in display when it has a notch (the island's home), else a stand-in with his geometry.
+/// Toby's built-in display when it has a notch (the island's home), else a stand-in with his geometry.
 pub(crate) fn notch_display(mtm: MainThreadMarker) -> GalleryDisplay {
     let screens = NSScreen::screens(mtm);
     let notched = screens.iter().find(|s| s.safeAreaInsets().top > 0.0);
@@ -686,7 +686,7 @@ impl Judge {
         }
         let mut by_motion: HashMap<u64, Vec<usize>> = HashMap::new();
         for (i, e) in s.iter().enumerate() {
-            // The nudge's landing jiggle swells and settles three times by design (the user kept it, 27 Oct): its frames
+            // The nudge's landing jiggle swells and settles three times by design (Toby kept it, 27 Oct): its frames
             // are not counted; the spring's own overshoot around it still is.
             if e.2 && !self.jiggle.get(i).copied().unwrap_or(false) {
                 by_motion.entry(e.3).or_default().push(i);
@@ -1083,7 +1083,7 @@ fn render_all(dir: &Path, only: &[String], fps: f64, write: bool) -> Vec<String>
 
 /// `--sheet <dir> (--seed N | --grid a,b,phase | --card name)`: a contact sheet of a simulated sequence's key frames
 /// (every motion's start, 25 / 50 / 75 % and settle, and every 0.5 s at rest), each labelled with its time and size
-/// class, on the user's desktop crop. For looking at a failing random or grid sequence. Returns the sheet's path.
+/// class, on Toby's desktop crop. For looking at a failing random or grid sequence. Returns the sheet's path.
 pub(crate) fn sheet(dir: &Path, what: &str, arg: &str) -> Result<PathBuf, String> {
     let mtm = MainThreadMarker::new().ok_or("main thread")?;
     let scenario = match what {

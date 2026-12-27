@@ -1,5 +1,5 @@
 //! Setup's Camera step (personal edition only; camera and gaze, night 1120, docs/personal/gaze.md): one card for the
-//! camera Seeing can record with, and two tiles, Allow Camera (asks macOS while the user is there to answer) and Not now.
+//! camera Seeing can record with, and two tiles, Allow Camera (asks macOS while Toby is there to answer) and Not now.
 //! Allowing it never turns the camera on: the switch stays off until he says "camera on" (his default of 19 Nov).
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;

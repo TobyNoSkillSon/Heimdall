@@ -1,9 +1,8 @@
 target/
 /models
-/dist
 *.dSYM
 __pycache__/
-/bugs/notes/
+/bugs/inbox/
 /bugs/resolved/
 /bugs/command-reviews/
 /lab/drama3
@@ -32,7 +31,7 @@ __pycache__/
 /lab/decider-v6/.venv/
 /lab/worktree-leftovers/
 
-# Work screen (14 Nov): evidence holds screenshots of the user's apps, never in git; the Swift build output.
+# Work screen (14 Nov): evidence holds screenshots of Toby's apps, never in git; the Swift build output.
 /lab/2026-11-14-virtual-screen-control/evidence/
 /lab/2026-11-14-virtual-screen-control/stress/runs/
 /crates/computer/workscreen/.build/

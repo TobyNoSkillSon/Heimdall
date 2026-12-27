@@ -707,7 +707,7 @@ async fn pi_wake_keeps_observation_ids_outside_prompt_and_settles_exact_delivery
     let h = Pi::launch_config(config(d.path())).unwrap();
     let mut b = Bridge::open(h, d.path().join("spool.sqlite")).unwrap();
     b.observe(agent::protocol::Observation {
-        id:"observation-one".into(), timestamp_ms:42, source:"Mic".into(), speaker:"User".into(), language:"en".into(),
+        id:"observation-one".into(), timestamp_ms:42, source:"Mic".into(), speaker:"Toby".into(), language:"en".into(),
         text:"Check this [screenshot 14:02:40 attached]".into(),
     }).await.unwrap();
     let id = b.wake("respond", &[agent::protocol::Attachment {media_type:"image/png".into(),bytes:vec![1,2,3]}], false).await.unwrap().unwrap();
@@ -719,7 +719,7 @@ async fn pi_wake_keeps_observation_ids_outside_prompt_and_settles_exact_delivery
                 let request = &v["request"];
                 assert_eq!(request["observation_ids"], json!(["observation-one"]));
                 let text = request["message"].as_str().unwrap();
-                assert!(text.contains("Transcript:\n[") && text.contains(" Mic · User] Check this [screenshot 14:02:40 attached]"), "{text}");
+                assert!(text.contains("Transcript:\n[") && text.contains(" Mic · Toby] Check this [screenshot 14:02:40 attached]"), "{text}");
                 assert!(!text.contains("observation-one") && !text.contains("timestamp_ms=") && !text.contains("lang="));
                 assert_eq!(request["images"].as_array().unwrap().len(), 1);
                 seen = true;
@@ -732,13 +732,13 @@ async fn pi_wake_keeps_observation_ids_outside_prompt_and_settles_exact_delivery
     b.harness.shutdown().await.unwrap();
 }
 
-/// Night pass H2: while the model still thinks (nothing acted or replied), the user's next words restart the turn: Pi
+/// Night pass H2: while the model still thinks (nothing acted or replied), Toby's next words restart the turn: Pi
 /// is asked to abort, the first delivery completes without an answer of its own, and the new words go out as a fresh
 /// run with their image; once the turn has acted, words steer it (below).
 #[tokio::test]
-async fn pi_restarts_a_thinking_turn_with_owners_new_words() {
+async fn pi_restarts_a_thinking_turn_with_tobys_new_words() {
     let d=tempfile::tempdir().unwrap(); let mut b=Bridge::open(Pi::launch_config(config(d.path())).unwrap(),":memory:").unwrap();
-    let observation=|n|agent::protocol::Observation {id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:format!("sentence {n}")};
+    let observation=|n|agent::protocol::Observation {id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:format!("sentence {n}")};
     b.observe(observation(1)).await.unwrap(); let first=b.wake("[fixture:steering-thinking]",&[],false).await.unwrap().unwrap();
     loop {
         let e=tokio::time::timeout(Duration::from_secs(3),b.next()).await.unwrap().unwrap().unwrap();
@@ -771,13 +771,13 @@ async fn pi_restarts_a_thinking_turn_with_owners_new_words() {
 }
 /// Night review 4: a reply or a tool call that started streaming is never cut by a restart, even when the bridge
 /// has not read that event yet. The fixture writes the thinking delta and the first written token together; the
-/// bridge reads only the thinking delta (so its own view still says "can restart"), then the user speaks: the harness
+/// bridge reads only the thinking delta (so its own view still says "can restart"), then Toby speaks: the harness
 /// takes in what Pi already wrote, sees the turn writing, sends no abort, and his words steer the turn.
 #[tokio::test]
 async fn pi_never_restarts_a_turn_that_started_writing_even_before_the_bridge_read_it() {
     for phase in ["[fixture:steering-reply-streaming]", "[fixture:steering-toolcall-streaming]"] {
         let d=tempfile::tempdir().unwrap(); let mut b=Bridge::open(Pi::launch_config(config(d.path())).unwrap(),":memory:").unwrap();
-        let observation=|n|agent::protocol::Observation {id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:format!("sentence {n}")};
+        let observation=|n|agent::protocol::Observation {id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:format!("sentence {n}")};
         b.observe(observation(1)).await.unwrap(); let first=b.wake(phase,&[],false).await.unwrap().unwrap();
         loop {
             let e=tokio::time::timeout(Duration::from_secs(3),b.next()).await.unwrap().unwrap().unwrap();
@@ -813,7 +813,7 @@ async fn pi_never_restarts_a_turn_that_started_writing_even_before_the_bridge_re
 async fn pi_steers_default_voice_followups_and_typed_input_during_tools() {
     for phase in ["[fixture:steering-tool]"] {
         let d=tempfile::tempdir().unwrap(); let mut b=Bridge::open(Pi::launch_config(config(d.path())).unwrap(),":memory:").unwrap();
-        let observation=|n|agent::protocol::Observation {id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:format!("sentence {n}")};
+        let observation=|n|agent::protocol::Observation {id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:format!("sentence {n}")};
         b.observe(observation(1)).await.unwrap(); let first=b.wake(phase,&[],false).await.unwrap().unwrap();
         loop {
             let e=tokio::time::timeout(Duration::from_secs(3),b.next()).await.unwrap().unwrap().unwrap();
@@ -862,7 +862,7 @@ async fn pi_compaction_preflight_rejection_queues_then_retries_exact_delivery() 
     assert_eq!(b.status,Status::Idle);b.shutdown().await.unwrap();
 }
 
-fn review_speech(n:u64)->agent::protocol::Observation { agent::protocol::Observation{id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:format!("important speech {n}")} }
+fn review_speech(n:u64)->agent::protocol::Observation { agent::protocol::Observation{id:format!("speech-{n}"),timestamp_ms:n,source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:format!("important speech {n}")} }
 #[tokio::test]
 async fn pi_fixture_consumes_steers_at_turn_boundaries_before_settlement() {
     for phase in ["[fixture:steering-thinking]", "[fixture:steering-tool]"] {
@@ -981,8 +981,8 @@ async fn review_consumed_speech_is_resent_once_after_engine_error() {
     assert_eq!(requests[1].matches("important speech 1").count(), 1);
     assert!(requests[1].contains("(resent after a delivery interruption; ignore repeated speech)"));
 }
-/// Heimdall's Pi never loads the Work's AGENTS.md/CLAUDE.md ("Heimdall should have his own system
-/// prompt … Work is something separate"); T3 workers are separate processes and keep theirs.
+/// Heimdall's Pi never loads the Vault's AGENTS.md/CLAUDE.md ("Heimdall should have his own system
+/// prompt … Vault is something separate"); T3 workers are separate processes and keep theirs.
 #[tokio::test]
 async fn pi_launches_without_context_files() {
     let d = tempfile::tempdir().unwrap();
@@ -993,7 +993,7 @@ async fn pi_launches_without_context_files() {
     h.shutdown().await.unwrap();
 }
 
-/// Review of 18 Oct: the user's Stop reported the wake as an error with no tool started, so the self-resolving delivery
+/// Review of 18 Oct: Toby's Stop reported the wake as an error with no tool started, so the self-resolving delivery
 /// resent it. A turn ended by an abort is settled and never resent; its speech is not carried to the next wake.
 #[tokio::test]
 async fn stop_while_thinking_settles_the_wake_and_never_resends_it() {

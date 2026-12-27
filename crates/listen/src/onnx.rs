@@ -4,7 +4,11 @@ use ort::{
     session::{builder::GraphOptimizationLevel, Session},
     value::Tensor,
 };
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
 pub const VAD_SAMPLES: usize = 512;
 #[derive(Clone)]
@@ -21,8 +25,21 @@ impl Default for VadState {
     }
 }
 pub(crate) fn session(path: &Path) -> Result<Session> {
+    session_with_threads(path, 1)
+}
+pub(crate) fn turn_intra_threads() -> usize {
+    std::env::var("HEIMDALL_SMART_TURN_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (1..=16).contains(&n))
+        .unwrap_or(4)
+}
+pub(crate) fn turn_session(path: &Path) -> Result<Session> {
+    session_with_threads(path, turn_intra_threads())
+}
+fn session_with_threads(path: &Path, intra_threads: usize) -> Result<Session> {
     Ok(Session::builder()?
-        .with_intra_threads(1)
+        .with_intra_threads(intra_threads)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .with_inter_threads(1)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
@@ -38,6 +55,9 @@ pub(crate) fn session(path: &Path) -> Result<Session> {
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .commit_from_file(path)?)
 }
+static SILERO_SELF_TEST_CACHE: OnceLock<Mutex<HashMap<PathBuf, std::result::Result<(), String>>>> =
+    OnceLock::new();
+
 /// Silero VAD v5 at 16 kHz, computed natively from the pinned ONNX constants
 /// (see `silero.rs`); state layout and outputs are the ONNX model's.
 pub struct Silero {
@@ -45,9 +65,42 @@ pub struct Silero {
 }
 impl Silero {
     pub fn load(path: &Path) -> Result<Self> {
-        Ok(Self {
+        let mut vad = Self {
             native: crate::silero::Native::load(path)?,
-        })
+        };
+        vad.run_startup_self_test(path)?;
+        Ok(vad)
+    }
+    fn run_startup_self_test(&mut self, path: &Path) -> Result<()> {
+        let mode = std::env::var("HEIMDALL_SILERO_SELFTEST").unwrap_or_default();
+        if mode.eq_ignore_ascii_case("fail") {
+            anyhow::bail!("Silero VAD startup self-test failed (forced)");
+        }
+        let force = mode.eq_ignore_ascii_case("force");
+        let cache = SILERO_SELF_TEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = path.to_path_buf();
+        if !force {
+            if let Some(prev) = cache.lock().unwrap().get(&key).cloned() {
+                return prev.map_err(|msg| anyhow::anyhow!(msg));
+            }
+        }
+        let outcome = (|| -> Result<()> {
+            let mut state = VadState::default();
+            let frame: [f32; 512] = std::array::from_fn(|i| {
+                0.05 * ((i as f32) * 2.0 * std::f32::consts::PI * 440.0 / 16_000.0).sin()
+            });
+            let p = self.probability(&frame, &mut state)?;
+            ensure!(
+                p.is_finite() && (0.0..=1.0).contains(&p),
+                "Silero self-test invalid probability {p}"
+            );
+            Ok(())
+        })();
+        let result = outcome.map_err(|e| format!("Silero VAD startup self-test failed: {e:#}"));
+        if !force {
+            cache.lock().unwrap().insert(key, result.clone());
+        }
+        result.map_err(|msg| anyhow::anyhow!(msg))
     }
     pub fn probability(&mut self, audio: &[f32; 512], state: &mut VadState) -> Result<f32> {
         let mut input = [0_f32; 576];
@@ -104,10 +157,12 @@ mod silero_parity {
     /// Native and ONNX Runtime Silero over real fixture speech with carried state:
     /// probabilities within 2e-5 and no start/continue (0.4/0.35) decision flips.
     #[test]
-    #[ignore = "needs the .wav audio fixtures that are not in the public repository"]
     fn native_matches_onnx_on_fixture_streams() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let model = root.join("../../models/silero/silero_vad.onnx");
+        let repo_root = std::env::var_os("HEIMDALL_REPO_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("../.."));
+        let model = repo_root.join("models/silero/silero_vad.onnx");
         let (mut native, mut reference) = (Silero::load(&model)?, OrtSilero::load(&model)?);
         for clip in ["en-1", "en-2", "pl-1", "pl-2", "mixed", "continuous"] {
             let audio = crate::file::read_wav(&root.join(format!("tests/fixtures/{clip}.wav")))?;
@@ -148,7 +203,7 @@ impl SmartTurnModel {
         ensure!(backend == "cpu", "Metal requires macOS");
         Ok(Self {
             session: if backend == "cpu" {
-                Some(session(path)?)
+                Some(turn_session(path)?)
             } else {
                 None
             },
@@ -212,6 +267,13 @@ impl SmartTurn {
             path: path.to_owned(),
         })
     }
+    pub fn backend(&self) -> &'static str {
+        if self.state.is_gpu() {
+            "metal"
+        } else {
+            "cpu"
+        }
+    }
     pub fn probability(&mut self, audio: &[f32]) -> Result<f32> {
         ensure!(audio.iter().all(|v| v.is_finite()), "Non-finite turn audio");
         self.state.run(
@@ -228,7 +290,7 @@ mod fault_model_tests {
     #[ignore = "requires tuned offline turn Metal assets"]
     fn gpu_fault_turn_recreates_falls_back_and_restores() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let path = root.join("../../models/smart-turn/owner-turn.onnx");
+        let path = root.join("../../models/smart-turn/toby-turn.onnx");
         let audio = crate::file::read_wav(&root.join("tests/fixtures/en-2.wav"))?;
         let mut model = SmartTurn::load_backend(&path, "metal")?;
         let expected = model.probability(&audio)?;
@@ -264,5 +326,98 @@ mod missing_metal_tests {
         let error = SmartTurn::load_backend(&path, "metal").err().expect("Metal without its data must fail");
         assert!(format!("{error:#}").contains("Metal data missing"), "{error:#}");
         assert_eq!(crate::gpu_recovery::gpu_status(), None, "no GPU fallback is reported");
+    }
+
+    #[test]
+    fn silero_startup_selftest_passes_and_forced_failure_errors() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = std::env::var_os("HEIMDALL_REPO_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("../.."));
+        let model = repo_root.join("models/silero/silero_vad.onnx");
+        if !model.is_file() {
+            eprintln!("skipped: Silero model missing at {}", model.display());
+            return Ok(());
+        }
+        std::env::set_var("HEIMDALL_SILERO_SELFTEST", "force");
+        let mut vad = Silero::load(&model)?;
+        let mut st = VadState::default();
+        let p = vad.probability(&[0.0; 512], &mut st)?;
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+
+        std::env::set_var("HEIMDALL_SILERO_SELFTEST", "fail");
+        let err = Silero::load(&model).err().expect("forced Silero self-test failure must error");
+        assert!(format!("{err:#}").contains("Silero VAD startup self-test failed"), "{err:#}");
+        std::env::remove_var("HEIMDALL_SILERO_SELFTEST");
+        Ok(())
+    }
+
+    #[test]
+    fn smartturn_m1_m2_and_selftest_failure_fall_back_gracefully_with_parity() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = std::env::var_os("HEIMDALL_REPO_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("../.."));
+        let path = repo_root.join("models/smart-turn/toby-turn.onnx");
+        if !path.is_file() || !path.with_extension("metal.json").is_file() {
+            eprintln!("skipped: tuned SmartTurn assets missing at {}", path.display());
+            return Ok(());
+        }
+
+        // 1. M5/Apple10 Metal fast path with startup self-test forced fresh.
+        std::env::set_var("HEIMDALL_SMART_TURN_HARDWARE_TIER", "m5");
+        std::env::set_var("HEIMDALL_SMART_TURN_SELFTEST", "force");
+        let mut metal = SmartTurn::load_backend(&path, "metal")?;
+        assert_eq!(metal.backend(), "metal");
+        assert_eq!(crate::gpu_recovery::gpu_status(), None);
+
+        // 2. 4-thread ORT CPU baseline/fallback.
+        let mut cpu = SmartTurn::load_backend(&path, "cpu")?;
+        assert_eq!(cpu.backend(), "cpu");
+
+        // 3. Exact probability parity across all 6 real speech fixtures.
+        let mut max_delta = 0.0_f32;
+        for clip in ["en-1", "en-2", "pl-1", "pl-2", "mixed", "continuous"] {
+            let audio = crate::file::read_wav(&root.join(format!("tests/fixtures/{clip}.wav")))?;
+            let pm = metal.probability(&audio)?;
+            let pc = cpu.probability(&audio)?;
+            let delta = (pm - pc).abs();
+            max_delta = max_delta.max(delta);
+            assert!(
+                delta < 0.005,
+                "{clip}: Metal {pm} vs CPU {pc} (delta {delta})"
+            );
+        }
+        eprintln!("SmartTurn Metal vs 4t CPU max |dp| across 6 fixtures = {max_delta:.6}");
+
+        // 4. Simulated M1/M2 (Apple7/Apple8): falls back to 4t CPU, clears wants_gpu, zero 30s retry, zero banner.
+        std::env::set_var("HEIMDALL_SMART_TURN_HARDWARE_TIER", "m1m2");
+        std::env::remove_var("HEIMDALL_SMART_TURN_SELFTEST");
+        let mut m1m2 = SmartTurn::load_backend(&path, "metal")?;
+        assert_eq!(m1m2.backend(), "cpu");
+        assert_eq!(crate::gpu_recovery::gpu_status(), None, "no GPU-error banner on M1/M2 fallback");
+        let en2 = crate::file::read_wav(&root.join("tests/fixtures/en-2.wav"))?;
+        let p_cpu = cpu.probability(&en2)?;
+        m1m2.state.retry_now();
+        let p_m1m2 = m1m2.probability(&en2)?;
+        assert_eq!(p_m1m2, p_cpu, "M1/M2 fallback must match 4t CPU exactly");
+        assert_eq!(m1m2.backend(), "cpu", "retry_now must never attempt GPU reload after M1/M2 fallback");
+        assert_eq!(crate::gpu_recovery::gpu_status(), None);
+
+        // 5. Forced startup self-test failure: falls back to 4t CPU, zero 30s retry, zero banner.
+        std::env::set_var("HEIMDALL_SMART_TURN_HARDWARE_TIER", "m5");
+        std::env::set_var("HEIMDALL_SMART_TURN_SELFTEST", "fail");
+        let mut failed_st = SmartTurn::load_backend(&path, "metal")?;
+        assert_eq!(failed_st.backend(), "cpu");
+        assert_eq!(crate::gpu_recovery::gpu_status(), None, "no GPU-error banner on self-test fallback");
+        failed_st.state.retry_now();
+        let p_failed = failed_st.probability(&en2)?;
+        assert_eq!(p_failed, p_cpu);
+        assert_eq!(failed_st.backend(), "cpu", "retry_now must never attempt GPU reload after self-test fallback");
+        assert_eq!(crate::gpu_recovery::gpu_status(), None);
+
+        std::env::remove_var("HEIMDALL_SMART_TURN_HARDWARE_TIER");
+        std::env::remove_var("HEIMDALL_SMART_TURN_SELFTEST");
+        Ok(())
     }
 }

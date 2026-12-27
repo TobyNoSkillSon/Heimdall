@@ -1,4 +1,4 @@
-//! Hot-swapping the decider's precision ("choose the quantization, so we can hot-swap") or its
+//! Hot-swapping the decider's precision (Toby, 30 Oct 02:59: "choose the quantization, so we can hot-swap") or its
 //! version (V6 or V5, 4 Nov), without restarting Heimdall. The unit swapped is a `Pick` (version and precision).
 //!
 //! The swap is one task on the single d1 owner (`send_worker`), so it is ordered with every decision: a decision in
@@ -26,17 +26,28 @@ impl Unit for decide::precision::Precision {
     }
 }
 
-/// The decider the owner's loader loads (`chosen`) and the one it loaded last (`running`, the nearest present one when
-/// the chosen folder is missing), shared by the owner thread, its replacements and the live loop.
+/// The decider the owner's loader loads (`chosen`, or a first-party builtin profile override) and the one it loaded
+/// last (`running`, the nearest present one when the chosen folder is missing), shared by the owner thread, its
+/// replacements and the live loop.
 #[derive(Debug)]
 pub(crate) struct Choice {
     chosen: std::sync::Mutex<Pick>,
+    /// Optional first-party builtin profile override (`v8` / `v9` via `heimdall-engines`) and optional warm-up flag.
+    /// Keeps `chosen` (the legacy setting) untouched when switching back to `legacy`.
+    override_pick: std::sync::Mutex<Option<(Pick, Option<bool>)>>,
     running: std::sync::Mutex<Option<Pick>>,
+    /// The effective pick that produced `running` (before missing-folder fallback).
+    loaded_for: std::sync::Mutex<Option<Pick>>,
 }
 
 impl Choice {
     pub(crate) fn new(chosen: Pick) -> Self {
-        Self { chosen: std::sync::Mutex::new(chosen), running: std::sync::Mutex::new(None) }
+        Self {
+            chosen: std::sync::Mutex::new(chosen),
+            override_pick: std::sync::Mutex::new(None),
+            running: std::sync::Mutex::new(None),
+            loaded_for: std::sync::Mutex::new(None),
+        }
     }
     pub(crate) fn chosen(&self) -> Pick {
         *self.chosen.lock().unwrap()
@@ -44,11 +55,30 @@ impl Choice {
     pub(crate) fn set_chosen(&self, p: Pick) {
         *self.chosen.lock().unwrap() = p;
     }
+    pub(crate) fn override_pick(&self) -> Option<(Pick, Option<bool>)> {
+        *self.override_pick.lock().unwrap()
+    }
+    pub(crate) fn set_override(&self, ov: Option<(Pick, Option<bool>)>) {
+        *self.override_pick.lock().unwrap() = ov;
+    }
+    /// The pick the native loader should load right now (builtin profile override if active, else the legacy setting).
+    pub(crate) fn effective_chosen(&self) -> (Pick, Option<bool>) {
+        self.override_pick().unwrap_or_else(|| (self.chosen(), None))
+    }
     pub(crate) fn running(&self) -> Option<Pick> {
         *self.running.lock().unwrap()
     }
     pub(crate) fn set_running(&self, p: Option<Pick>) {
         *self.running.lock().unwrap() = p;
+        if p.is_none() {
+            *self.loaded_for.lock().unwrap() = None;
+        }
+    }
+    pub(crate) fn loaded_for(&self) -> Option<Pick> {
+        *self.loaded_for.lock().unwrap()
+    }
+    pub(crate) fn set_loaded_for(&self, p: Option<Pick>) {
+        *self.loaded_for.lock().unwrap() = p;
     }
 }
 

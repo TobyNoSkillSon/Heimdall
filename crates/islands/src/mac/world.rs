@@ -1,7 +1,7 @@
 //! What one island reads of the others (`docs/one-system.md`): Goals lights a goal's work blue only while a job island
 //! of it runs; Scheduled, Settled and the job islands name a goal by its symbol and title from Goals. Read when a body
 //! is built; `sig` says when a rebuild is due because something elsewhere changed (`App::apply`). Outside the running
-//! app (unit tests) the context is empty, so nothing reads the user's folder.
+//! app (unit tests) the context is empty, so nothing reads Toby's folder.
 
 use std::collections::HashMap;
 

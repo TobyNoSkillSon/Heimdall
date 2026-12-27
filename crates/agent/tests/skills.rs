@@ -77,7 +77,7 @@ fn heimdalls_index_names_every_task_skill() {
     for s in all.iter().filter(|s| s.set == "shared") {
         assert!(public.contains(&format!("- `{}`", s.name)), "public/task-skills misses `{}`", s.name);
     }
-    // The owner's task skills and the video transcript tool the user named (14:59) are listed in his `my-task-skills`
+    // The owner's task skills and the video transcript tool Toby named (14:59) are listed in his `my-task-skills`
     // (private_layer.rs).
 }
 
@@ -93,14 +93,14 @@ fn update_skills_names_every_harness_folder_and_the_reload() {
     assert!(s.contains("No command, server or background job syncs them"));
 }
 
-/// The public edition ships `public/` and `shared/` (scripts/bundle.sh): nothing of the user's in them.
+/// The public edition ships `public/` and `shared/` (scripts/bundle.sh): nothing of Toby's in them.
 #[test]
-fn public_and_shared_skills_carry_nothing_of_owners() {
+fn public_and_shared_skills_carry_nothing_of_tobys() {
     for s in skills().iter().filter(|s| s.set == "public" || s.set == "shared") {
         for private in ["Toby", "/Users/", "Vault", "Arsenal", "night pass", "Opus", "Haiku", "Discord", "GO INSTALL", "Allegro", "Polish", "shelf"] {
             // The speed skill's dated picks are the developer's opinion, said as such (scripts/check_public_split.py).
             if s.set == "public" && s.name == "speed-and-models" && ["Opus", "Haiku"].contains(&private) { continue; }
-            // The voice tip names Arsenal for extracting and cleaning a sample, where it is on the Mac.
+            // The voice tip names Arsenal for extracting and cleaning a sample, where it is on the Mac (Toby, 28 Oct 17:10).
             if s.set == "public" && s.name == "onboarding" && private == "Arsenal" { continue; }
             // The call apps whose lines reach the agent are a fact of the app (`context_policy::CALL_BUNDLES`).
             if s.set == "public" && s.name == "about-heimdall" && private == "Discord" { continue; }
@@ -124,7 +124,7 @@ fn routing_editions_match_and_keep_access_precision_and_update_guards() {
     // Squashed: a pinned phrase may wrap differently in the one general file.
     let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     for text in [&squash(public)] {
-        // 14 Nov (the user): "the skills and instructions and system prompts are the generalized ones, they are not mine".
+        // 14 Nov (Toby): "the skills and instructions and system prompts are the generalized ones, they are not mine".
         // The general routing states the mechanism: the user's own choice first, then the providers they have, by
         // the kind of work. Which provider and which model is one user's own (`my-models`; private_layer.rs).
         for rule in ["Light work, research", "its lighter, cheaper model, at high effort", "Nothing here prefers a provider",
@@ -132,8 +132,8 @@ fn routing_editions_match_and_keep_access_precision_and_update_guards() {
             "The user's own routing, in a `my-models` skill when there is one. It wins over everything below",
             "ask once, with one card, and write the answer into `my-models`",
             "not measured claims", "This covers delegates only", "actual authenticated",
-            "never move to metered API billing they did not choose", "Never silently switch to metered APIs", "report that and ask",
-            "One heavy GPU job at a time; check free memory before a model load",
+            "no metered API fallback", "Never silently switch to metered APIs", "report that and ask",
+            "Include this precision rule explicitly in every local-model brief", "big models keep their own", "no FP32 beyond weights of a few MB", "no converting quantized weights",
             "without rebuilding the app", "Preserve local edits"] {
             assert!(text.contains(&squash(rule)), "routing misses {rule:?}");
         }
@@ -149,7 +149,7 @@ fn routing_editions_match_and_keep_access_precision_and_update_guards() {
     assert!(public_briefs.contains("Read the editable `models` skill") && public_briefs.contains("include its precision rule explicitly in the brief"));
     assert!(!public_briefs.contains("leave the model to T3's default"));
     for prompt in [include_str!("../prompt/heimdall.md")] {
-        assert!(prompt.contains("`models`") && prompt.contains("before choosing a target") || prompt.contains("read the editable `models` skill"));
+        assert!(prompt.contains("`models`") && prompt.contains("Read `writing-briefs` and `models` before briefing"));
         assert!(!prompt.contains("claude-haiku-5-5") && !prompt.contains("gpt-6.1-sol") && !prompt.contains("Opus") && !prompt.contains("Codex"));
     }
     let update = &all.iter().find(|s| s.set == "shared" && s.name == "update-skills").unwrap().text;
@@ -160,7 +160,7 @@ fn routing_editions_match_and_keep_access_precision_and_update_guards() {
     }
 }
 
-/// 28 Oct (the user 16:55): a complaint that Heimdall is slow loads one skill in both editions: quality first, today's
+/// 28 Oct (Toby 16:55): a complaint that Heimdall is slow loads one skill in both editions: quality first, today's
 /// picks as dated judgement checked against current sources, and a Heimdall bench section. The picks themselves and
 /// the bench's link may change; their shape stays.
 #[test]
@@ -194,7 +194,7 @@ fn public_edition_ships_the_onboarding_tour() {
     }
 }
 
-/// Strategic friction is Heimdall's alone: "a skill only accessible to you, Heimdall, because your
+/// Strategic friction is Heimdall's alone (Toby, 9 Nov 18:18): "a skill only accessible to you, Heimdall, because your
 /// role and the sub-agents' role are different". It lives in Heimdall's set, never where a T3 task loads skills, and
 /// `writing-briefs` sends a substantive build's brief through it.
 #[test]
@@ -205,7 +205,7 @@ fn purpose_check_is_heimdalls_alone() {
 }
 
 /// Phone skills Heimdall's own agent and its T3 tasks both use live in `skills/heimdall/` and `skills/workers/` as the
-/// same file (Pi loads only its own set). Every verified phone capability gets a skill "you can
+/// same file (Pi loads only its own set). Toby, 12 Nov 10:02: every verified phone capability gets a skill "you can
 /// just do"; on 12 Nov `phone-voice` pointed Heimdall at `phone-senses`, which only the workers' set held, so away mode
 /// and presence were missing from Heimdall's own skills. The two copies must never drift.
 #[test]

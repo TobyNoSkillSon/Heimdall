@@ -22,17 +22,8 @@ use std::{
     },
     time::Duration,
 };
-#[derive(Default)]
-struct Store(Mutex<Option<Credential>>);
-impl CredentialStore for Store {
-    fn load(&self) -> Result<Option<Credential>> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn save(&self, c: &Credential) -> Result<()> {
-        *self.0.lock().unwrap() = Some(c.clone());
-        Ok(())
-    }
-}
+mod common;
+use common::Store;
 struct Fake {
     transport_failed: AtomicBool,
     missing_capability: AtomicBool,
@@ -141,6 +132,7 @@ async fn mcp(State(s): State<Arc<Fake>>, headers: HeaderMap, Json(v): Json<Value
             json!({"requestId":"q-1","questions":[{"id":"q","question":"What should I do?","options":[]}]})
         }
         "t3_thread_wait" => {
+            assert_eq!(a["timeoutMs"], 45_000, "server rejects waits above 45 seconds");
             let notified = s.wait.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -198,24 +190,17 @@ async fn mcp(State(s): State<Arc<Fake>>, headers: HeaderMap, Json(v): Json<Value
         .into_response()
 }
 async fn oauth(State(s): State<Arc<Fake>>) -> Json<Value> {
-    let o = s.origin.lock().unwrap().clone();
-    Json(
-        json!({"issuer":o,"authorization_endpoint":format!("{o}/approve"),"token_endpoint":format!("{o}/token"),"registration_endpoint":format!("{o}/register")}),
-    )
+    common::oauth_metadata(&s.origin.lock().unwrap(), "/approve", "/token", "/register")
 }
 async fn resource(State(s): State<Arc<Fake>>) -> Json<Value> {
     Json(json!({"resource":format!("{}/mcp",s.origin.lock().unwrap())}))
 }
-async fn register(Json(v): Json<Value>) -> Json<Value> {
-    assert_eq!(v["client_name"], t3::client::CLIENT_NAME);
-    Json(json!({"client_id":"client"}))
-}
+async fn register(Json(v): Json<Value>) -> Json<Value> { common::register_response(&v) }
 async fn token(Form(v): Form<HashMap<String, String>>) -> Json<Value> {
     assert_eq!(v["grant_type"], "authorization_code");
-    assert_eq!(v["code"], "auth-code");
     assert_eq!(v["client_id"], "client");
-    assert!(v["code_verifier"].len() >= 43);
-    Json(json!({"access_token":"fake-secret","token_type":"Bearer","expires_in":30*24*60*60}))
+    common::assert_pkce_code(&v);
+    common::bearer_token("fake-secret")
 }
 struct Lab {
     dir: tempfile::TempDir,
@@ -265,22 +250,9 @@ impl Lab {
             .with_state(s.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let runtime = dir.path().join("runtime.json");
-        std::fs::write(
-            &runtime,
-            json!({"port":origin.rsplit(':').next().unwrap().parse::<u16>().unwrap()}).to_string(),
-        )
-        .unwrap();
+        common::write_runtime(&runtime, &origin);
         let store = Arc::new(Store::default());
-        if auth {
-            store
-                .save(&Credential {
-                    token: "fake-secret".into(),
-                    expires_ms: agent::now_ms() + 30 * 24 * 60 * 60 * 1000,
-                    environment: "env".into(),
-                    revoked: false,
-                })
-                .unwrap();
-        }
+        if auth { store.save(&common::credential("fake-secret")).unwrap(); }
         let client = Arc::new(Client::new(runtime, store.clone()).unwrap());
         Self {
             dir,
@@ -807,13 +779,13 @@ async fn every_launch_is_recorded_for_the_approval_hook_first() {
     assert!(heimdall_emergency::approvals::launched(&data, &heimdall_emergency::approvals::digest(&sent)));
     // As Claude receives it: T3 trims the message.
     assert!(heimdall_emergency::approvals::launched(&data, &heimdall_emergency::approvals::digest(sent.trim())));
-    assert!(!heimdall_emergency::approvals::launched(&data, &heimdall_emergency::approvals::digest("User's own thread")));
+    assert!(!heimdall_emergency::approvals::launched(&data, &heimdall_emergency::approvals::digest("Toby's own thread")));
     // The new thread's id too, once T3 answers (bug note 2026-11-02T14-56-51-2): its `delegate_task` children are
     // Heimdall's for the hook.
     use heimdall_emergency::approvals::heimdall_thread;
     assert!(heimdall_thread(&data, "owned-thread"));
     assert!(heimdall_thread(&data, "thread:delegated-task:command%3Aowned-thread%3Adelegate-task%3Ab1"));
-    assert!(!heimdall_thread(&data, "thread:delegated-task:command%3Aowner-thread%3Adelegate-task%3Ab1"));
+    assert!(!heimdall_thread(&data, "thread:delegated-task:command%3Atoby-thread%3Adelegate-task%3Ab1"));
     // Without a record folder (tests, lab clients) nothing is written.
     assert!(!l.dir.path().join(heimdall_emergency::approvals::LAUNCHES).exists());
 }

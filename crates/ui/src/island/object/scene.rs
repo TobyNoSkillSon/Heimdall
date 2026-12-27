@@ -2,11 +2,11 @@
 //! the reader, drawing mode, pointing, commands and health) keeps its state here, and `scene(t)` decides the one
 //! thing the island says at `t`. `deadline()` is the next time that can change without an event.
 //!
-//! Precedence (highest first): a body the user is using (drawing mode, the reader, a question, the last turn pulled down)
+//! Precedence (highest first): a body Toby is using (drawing mode, the reader, a question, the last turn pulled down)
 //! with any moment as a status row above it; the voice, with any moment inline; a moment (a command result or health
 //! message, then an agent line, then the turn's new status); the turn's lip; a restart or problem held; a pending
 //! command; tokens at rest (problem, reader, a part down). A note is never a token: it belongs to the turn that
-//! showed it, in the pull-down under the notch, and retires when a later turn replaces it or the user closes it.
+//! showed it, in the pull-down under the notch, and retires when a later turn replaces it or Toby closes it.
 //! Long-held states settle below the menu bar only while there is something to read (DESIGN.md §2): words show for
 //! their read time, then the island settles to the lip, the ears or rest.
 
@@ -56,11 +56,11 @@ pub const COMPACT_READ: f64 = 2.5;
 pub const ACTIVITY_CAP: f64 = 600.0;
 /// The pull-down an agent's note opened pulls itself up after this long on screen without the pointer over it (bug
 /// note 2026-10-20T18-41-17: an agent's note left open read as a stuck island). Nothing stays beside the notch: the
-/// notch itself opens the last turn again. One the user pulled down himself stays until he pulls it up.
+/// notch itself opens the last turn again. One Toby pulled down himself stays until he pulls it up.
 pub const NOTE_UNATTENDED: f64 = 12.0;
 /// The most notes one turn keeps (the oldest goes first); the app keeps a drawing for each.
 pub const MAX_TURN_NOTES: usize = 6;
-/// Notes the user closed are remembered by id (an update of a closed note never brings it back), the newest this many.
+/// Notes Toby closed are remembered by id (an update of a closed note never brings it back), the newest this many.
 const CLOSED_KEPT: usize = 64;
 /// An answered question retracts at once: the click (or Heimdall's spoken answer) is its confirmation, no chosen-mark
 /// stage before it leaves ("animations should be simple").
@@ -118,7 +118,7 @@ pub fn rubber(x: f64) -> f64 {
 /// A switch's moment (24 Oct): the glyph as it was until `SWITCH_TURN`, then as it is now, for `SWITCH_SECONDS`.
 pub const SWITCH_SECONDS: f64 = 1.5;
 /// When the glyph turns: after the shape has landed and the glyph has arrived (the grow takes 0.22 s, arrival
-/// effects start 0.23 s after the motion), so the slash is drawn where the user is already looking.
+/// effects start 0.23 s after the motion), so the slash is drawn where Toby is already looking.
 pub const SWITCH_TURN: f64 = 0.45;
 /// The token while Listening or Seeing is off: both ears dim alike (a pair fades as a pair, I2); the slash says
 /// which one is off.
@@ -135,7 +135,7 @@ pub const VELLA_WORDS: &str = "Dictating to Vella";
 /// A shortcut longer than this many characters does not fit an ear: the keyboard symbol stands for it.
 const VELLA_KEYS_MAX: usize = 4;
 
-/// The user dictating to Vella: since when, Vella's shortcut, and whether its moment still shows.
+/// Toby dictating to Vella: since when, Vella's shortcut, and whether its moment still shows.
 #[derive(Clone, Debug)]
 struct VellaLook {
     since: f64,
@@ -182,7 +182,7 @@ struct Voice {
     last_news: f64,
     /// The last report of any kind, silence included (a stream still alive).
     last_report: f64,
-    /// The user clicked the words away (`Target::Hush`): this reply's look stays down until the next reply starts.
+    /// Toby clicked the words away (`Target::Hush`): this reply's look stays down until the next reply starts.
     hushed: bool,
 }
 
@@ -194,16 +194,16 @@ struct ReplyView {
     scroll: f64,
     /// The pointer is over its bottom band.
     hot: bool,
-    /// The user pulled it down (it stays until he pulls it up); otherwise an agent's note opened it.
+    /// Toby pulled it down (it stays until he pulls it up); otherwise an agent's note opened it.
     user: bool,
     /// Open on screen without the pointer over it since this time (one an agent's note opened pulls itself up
     /// `NOTE_UNATTENDED` later).
     unattended: Option<f64>,
     /// Opened from the keyboard (⌃⌘H): it shows with only its composer when there is nothing else yet.
     keys: bool,
-    /// The user scrolled it: it stays where he left it. Until then it follows the latest exchange (`Layout::scroll_at`).
+    /// Toby scrolled it: it stays where he left it. Until then it follows the latest exchange (`Layout::scroll_at`).
     scrolled: bool,
-    /// Since it opened, the user sent or a new message arrived while it followed: it follows the conversation's end, all
+    /// Since it opened, Toby sent or a new message arrived while it followed: it follows the conversation's end, all
     /// the way down (bug note 2026-10-26T19-14-21-3: "whenever I send a message and there is a new message, the
     /// island should automatically scroll all the way down").
     tail: bool,
@@ -287,6 +287,9 @@ struct Pointing {
 pub(super) struct Model {
     /// The composer at the foot of the conversation holds no text (its placeholder shows).
     composer_empty: bool,
+    /// Bug note 2026-12-15T00-00-49-2: the lines the plain composer's text wraps onto (`Event::ComposerLines`), kept
+    /// while the secret field shows (which is always one line).
+    composer_lines: u8,
     /// What was dropped on the pull-down while he wrote: it goes with the composer's next send.
     composer_attached: Vec<crate::island::drop::DropItem>,
     /// Night 1111 [input]: the composer is locked: a secure field for one secret (`Target::ComposerLock`).
@@ -312,7 +315,7 @@ pub(super) struct Model {
     /// click opened it instead of the last reply).
     notes: Vec<Note>,
     note_rev: u64,
-    /// Notes the user closed with their X, newest last.
+    /// Notes Toby closed with their X, newest last.
     closed: Vec<String>,
     /// The agent's turns as the island counts them: a turn ends with its reply as written (`LastReply`); the next
     /// reply, spoken reply or note starts the next one, and the last turn's notes retire then.
@@ -329,11 +332,14 @@ pub(super) struct Model {
     written: Option<String>,
     /// When `written` arrived.
     written_at: f64,
+    /// When the last spoken reply began (`reply_starts`): where the pull-down places it when no row holds it.
+    spoken_at: f64,
     reply: Option<Vec<String>>,
+    visible_reply: Option<String>,
     reply_open: Option<ReplyView>,
     /// The pointer is over the notch's target (or the peek lip): `Lip::Peek` shows at rest.
     peek: bool,
-    /// The open questions the user tucked away with their lip (bug note 2026-10-28T19-45-55): still pending, off the
+    /// The open questions Toby tucked away with their lip (bug note 2026-10-28T19-45-55): still pending, off the
     /// island until the notch brings them back (or one docks in his pulled-down conversation). A question that arrives
     /// meanwhile shows; an id leaves once its question is answered, closed or expired (`scene`).
     tucked: Vec<String>,
@@ -341,7 +347,7 @@ pub(super) struct Model {
     ask_hot: bool,
     /// The option under the pointer (`Target::AskPick`): the wheel scrolls its grant list, if it has one that scrolls.
     over_pick: Option<Target>,
-    /// How far the user scrolled each grant list (bug note 2026-11-17T12-10-53): card id, question, option, points.
+    /// How far Toby scrolled each grant list (bug note 2026-11-17T12-10-53): card id, question, option, points.
     well_scroll: Vec<(String, usize, usize, f64)>,
     /// The grant lists that scroll as last laid out, with how far each can (`Layout::wells`).
     well_max: Vec<(Target, f64)>,
@@ -372,9 +378,9 @@ pub(super) struct Model {
     pull: Option<(f64, f64, f64)>,
     pull_back: Option<(f64, f64, f64)>,
     switches: Switches,
-    /// The conversation around the last turn (`Event::Chat`), oldest first: shown when the user pulls the notch down.
+    /// The conversation around the last turn (`Event::Chat`), oldest first: shown when Toby pulls the notch down.
     history: Vec<crate::island::chat::ChatEntry>,
-    /// The user dictating to Vella (`Event::Vella`).
+    /// Toby dictating to Vella (`Event::Vella`).
     vella: Option<VellaLook>,
     /// Persona mode (`Event::Persona`, `island::persona`): the island is that persona's while it lasts.
     persona: Option<crate::island::persona::PersonaView>,
@@ -395,6 +401,7 @@ impl Model {
     pub fn new() -> Model {
         Model {
             composer_empty: true,
+            composer_lines: 1,
             composer_attached: Vec::new(),
             composer_secret: false,
             composer_plain_empty: true,
@@ -419,7 +426,9 @@ impl Model {
             pointer: false,
             written: None,
             written_at: 0.0,
+            spoken_at: 0.0,
             reply: None,
+            visible_reply: None,
             reply_open: None,
             peek: false,
             tucked: vec![],
@@ -450,6 +459,13 @@ impl Model {
             hand: None,
             hand_moment: None,
         }
+    }
+
+    /// Wall-clock time the live reply reached the island (as written, else its spoken start); None before the wall clock
+    /// is known. The pull-down places a reply no row of the conversation holds by it (bug note 2026-12-10T00-21-29).
+    fn reply_wall_ms(&self) -> Option<u64> {
+        let t = if self.written.is_some() { self.written_at } else { self.spoken_at };
+        (self.wall0 > 0.0).then(|| self.wall_ms(t))
     }
 
     fn wall_ms(&self, t: f64) -> u64 {
@@ -559,7 +575,12 @@ impl Model {
                 self.history = history;
                 self.close_if_empty();
             }
+            Event::PublishedReply(text, id) => {
+                self.apply(Event::LastReply(text), t);
+                self.visible_reply = Some(id);
+            }
             Event::LastReply(text) => {
+                self.visible_reply = None;
                 let text = as_written(&text);
                 if !text.is_empty() {
                     // The reply as written ends its turn: a turn already ended (or a new run) means this one is new.
@@ -588,7 +609,7 @@ impl Model {
                 }
             }
             Event::Sent => {
-                // The user's words reached the agent. The conversation he pulled down stays open through sending,
+                // Toby's words reached the agent. The conversation he pulled down stays open through sending,
                 // thinking and the voice's turns, following its newest message, until he closes it (bug note
                 // 2026-10-26T19-14-48, reversing 2026-10-21T18-50-16); a pull-down an agent's note opened pulls itself
                 // up, and the turn's send arrow, then its thinking dots, show. The notch still opens the last turn.
@@ -711,6 +732,12 @@ impl Model {
                 }
                 self.composer_empty = true;
                 self.composer_plain_empty = true;
+                self.composer_lines = 1;
+            }
+            // Typing sweep 15 Dec (`typing-23`): an empty draft is one line, whatever a report counted before it was
+            // cleared (the field's report from inside a frame arrives on the main queue's next turn, after the clear).
+            Event::ComposerLines(n) => {
+                self.composer_lines = if self.composer_plain_empty { 1 } else { n.max(1) };
             }
             // The field on screen reports; the plain composer's own emptiness is kept for when the lock lets go.
             Event::ComposerEmpty(empty) => {
@@ -719,6 +746,12 @@ impl Model {
                     self.secret_empty_said = false;
                 } else {
                     self.composer_plain_empty = empty;
+                    // Typing polish 15 Dec (`typing-22`): an emptied draft is one line in the same change that brings
+                    // its hint back (its field's own report follows a moment later, and waited for the next motion's
+                    // slot: the hint sat in an empty five-line field).
+                    if empty {
+                        self.composer_lines = 1;
+                    }
                 }
             }
             // Night 1111 [input]: the locked composer's Return: the secret goes to the app alone (no drop rides with
@@ -761,6 +794,7 @@ impl Model {
                 self.peek = false;
                 if !self.reply_open.is_some_and(|v| v.user) {
                     self.reply_open = Some(ReplyView { user: true, keys: true, ..ReplyView::default() });
+                    self.outputs.push(Output::NotchOpened(self.visible_reply.clone()));
                 }
             }
             Event::Command(cue) => {
@@ -809,7 +843,7 @@ impl Model {
                 }
             }
             Event::Click(target) => self.click(target, t),
-            // The user's own pointer on a card option or Send (`click_source`): the same click, marked so a grant counts.
+            // Toby's own pointer on a card option or Send (`click_source`): the same click, marked so a grant counts.
             Event::HardwareClick(Target::AskPick { id, question, option }) => self.ask_pick_by(&id, question, option, t, true),
             Event::HardwareClick(Target::AskSend(id)) => self.ask_send_by(&id, t, true),
             Event::HardwareClick(target) => self.click(target, t),
@@ -843,7 +877,7 @@ impl Model {
                 let shows = self.reply_shows();
                 if let Some(v) = self.reply_open.as_mut().filter(|_| shows && dy.is_finite()) {
                     // Clamped to the body's length by the engine once laid out (`clamp_reply_scroll`); from where it
-                    // shows now, which follows the latest exchange until the user scrolls.
+                    // shows now, which follows the latest exchange until Toby scrolls.
                     v.scroll = (v.scroll + dy).max(0.0);
                     v.scrolled = true;
                     // Scrolling it is reading it.
@@ -893,7 +927,7 @@ impl Model {
             },
             Event::Vella { on: false, .. } => self.vella = None,
             Event::Persona(view) => {
-                // A new line in his conversation while the user follows it: the pull-down follows it to the end.
+                // A new line in his conversation while Toby follows it: the pull-down follows it to the end.
                 if view.as_ref().map(|v| v.lines.len()) > self.persona.as_ref().map(|v| v.lines.len()) {
                     self.follow_new_message();
                 }
@@ -932,6 +966,7 @@ impl Model {
     /// started, or the written reply is more than `TURN_LEAD` old. A pause inside the turn's own voice (a voice retry
     /// takes about 6 s) and a slow first sentence stay in its turn.
     fn reply_starts(&mut self, t: f64) {
+        self.spoken_at = t;
         if self.written.is_some() && (self.run_over || t - self.written_at > WRITTEN_LEAD) {
             self.written = None;
         }
@@ -1012,7 +1047,7 @@ impl Model {
         let text = notice.text.split_whitespace().collect::<Vec<_>>().join(" ");
         // A line with a pull-down joins its turn's notes and opens the pull-down under the notch.
         if let Some(detail) = notice.detail {
-            // Closed by the user: for good, updates included.
+            // Closed by Toby: for good, updates included.
             if self.closed.iter().any(|c| *c == id) {
                 return;
             }
@@ -1040,7 +1075,7 @@ impl Model {
                     self.notes.push(Note { id, rev, icon, title, body });
                 }
             }
-            // Opened by the note it is the agent's (it pulls itself up); one the user has open stays his.
+            // Opened by the note it is the agent's (it pulls itself up); one Toby has open stays his.
             match &mut self.reply_open {
                 Some(v) => v.unattended = None,
                 None => self.reply_open = Some(ReplyView::default()),
@@ -1127,12 +1162,12 @@ impl Model {
         self.peek = target == Some(Target::Token(Token::Reply));
     }
 
-    /// The user picked option `option` of question `question` on card `id`. A single-question card answers at once; the
+    /// Toby picked option `option` of question `question` on card `id`. A single-question card answers at once; the
     /// answer leaves the island after its flash, as before. Otherwise the pick is kept and the app hears it.
     fn ask_pick(&mut self, id: &str, question: usize, option: usize, t: f64) {
         self.ask_pick_by(id, question, option, t, false)
     }
-    /// `ask_pick`, saying whether the user's own pointer made it (`Event::HardwareClick`).
+    /// `ask_pick`, saying whether Toby's own pointer made it (`Event::HardwareClick`).
     fn ask_pick_by(&mut self, id: &str, question: usize, option: usize, t: f64, by_hand: bool) {
         let now_ms = self.wall_ms(t);
         match self.questions.pick_by(id, question, option, now_ms, by_hand) {
@@ -1157,7 +1192,7 @@ impl Model {
         }
     }
 
-    /// The user dismissed open question `id` (Esc in its field): it leaves the island and the agent is told "dismissed".
+    /// Toby dismissed open question `id` (Esc in its field): it leaves the island and the agent is told "dismissed".
     fn ask_dismiss(&mut self, id: &str, t: f64) {
         if let Some(action) = self.questions.dismiss_open(id) {
             self.answered_at.insert(id.to_string(), t);
@@ -1230,14 +1265,15 @@ impl Model {
                     self.expand = Some((label, t + PROBLEM_READ));
                 }
             }
-            // The last turn pulled down from the notch: the user's, it stays; its bottom band pulls it up again.
-            // A tucked question comes back first: the decision the user put aside is what the notch holds.
+            // The last turn pulled down from the notch: Toby's, it stays; its bottom band pulls it up again.
+            // A tucked question comes back first: the decision Toby put aside is what the notch holds.
             Target::Token(Token::Reply) => {
                 self.peek = false;
                 if self.tucked_pending() {
                     self.tucked.clear();
                 } else if self.reply_available() {
                     self.reply_open = Some(ReplyView { user: true, ..ReplyView::default() });
+                    self.outputs.push(Output::NotchOpened(self.visible_reply.clone()));
                 }
             }
             Target::ReplyBand => self.reply_open = None,
@@ -1759,7 +1795,7 @@ impl Model {
             return Scene::Reader { speed: r.wpm(), left: r.left(), face: r.face(), playing: r.playing(), started: r.started(), hot: false, status };
         }
         let question = self.question_scene(false);
-        // The user's pulled-down conversation stays; a question docks at its bottom (a tucked one too: it is still his to
+        // Toby's pulled-down conversation stays; a question docks at its bottom (a tucked one too: it is still his to
         // answer).
         let docked = self.reply_shows() && self.reply_open.is_some_and(|v| v.user) && matches!(question, Some(Scene::Question { .. }) | None);
         if let (Some(q), false) = (question, docked) {
@@ -1801,18 +1837,18 @@ impl Model {
             let speaking = self.voice_look(t) == Some(false);
             let level = if speaking { (self.voice.level.clamp(0.0, 1.0) * 1000.0).round() as u16 } else { 0 };
             let v = self.reply_open.expect("checked");
-            // Persona mode, pulled down by the user: the persona's panel, his conversation alone (`island::persona`).
+            // Persona mode, pulled down by Toby: the persona's panel, his conversation alone (`island::persona`).
             if let Some(p) = self.persona.as_ref().filter(|_| v.user) {
                 let chat = crate::island::chat::Around { before: p.chat(), after: vec![] };
                 let persona = Some(super::layout::PersonaHead { name: p.name.clone(), accent: p.accent });
-                return Scene::Reply { paragraphs: vec![], notes: vec![], chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: p.thinking && !speaking, copied: false, persona };
+                return Scene::Reply { paragraphs: vec![], notes: vec![], chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, composer_lines: if self.composer_secret { 1 } else { self.composer_lines }, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: p.thinking && !speaking, copied: false, persona };
             }
             let notes = self.notes.iter().map(|n| NoteView { id: n.id.clone(), rev: n.rev, icon: n.icon.clone(), title: n.title.clone(), body: n.body }).collect();
             let paragraphs = self.turn_paragraphs();
-            // The conversation around the turn only when the user pulled it down: a pull-down a note opened stays the
+            // The conversation around the turn only when Toby pulled it down: a pull-down a note opened stays the
             // note's (it pulls itself up again).
-            let chat = if v.user { crate::island::chat::split(&self.history, &paragraphs.join("\n"), &self.note_ids()) } else { Default::default() };
-            return Scene::Reply { paragraphs, notes, chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: v.user && self.turn.activity == Some(Activity::Thinking), copied: v.copied, persona: None };
+            let chat = if v.user { crate::island::chat::split(&self.history, &paragraphs.join("\n"), &self.note_ids(), self.reply_wall_ms()) } else { Default::default() };
+            return Scene::Reply { paragraphs, notes, chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, composer_lines: if self.composer_secret { 1 } else { self.composer_lines }, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: v.user && self.turn.activity == Some(Activity::Thinking), copied: v.copied, persona: None };
         }
         // The voice: its sentences accumulate below the ears; a moment rides above them as a status row (the
         // words never leave for it).
@@ -1850,7 +1886,7 @@ impl Model {
                 return s;
             }
         }
-        // A switch the user just turned, after a command or health moment (their time runs from arrival; a line waits).
+        // A switch Toby just turned, after a command or health moment (their time runs from arrival; a line waits).
         // The voice, a body or drawing mode's keys keep the island: drawing mode shows it in its ears, the others
         // only show the token after.
         if let Some(s) = self.switch_scene(t) {
@@ -1873,7 +1909,7 @@ impl Model {
             };
         }
         let held = self.cues.held();
-        // The turn's lip, once the user has been quiet the ack's delay (`Event::Hold`).
+        // The turn's lip, once Toby has been quiet the ack's delay (`Event::Hold`).
         let waiting = t < self.turn.held_until;
         let sent = self.turn.sent_at.is_some() && !waiting;
         let activity = self.turn.activity.filter(|a| !(waiting && *a == Activity::Thinking));
@@ -1986,7 +2022,7 @@ impl Model {
             };
             return Scene::Ears { left: Ear::Glyph(Glyph::new(super::layout::VELLA)), right, target };
         }
-        // Listening or Seeing off: the user can see Heimdall is deaf or blind; the notch still opens the last turn.
+        // Listening or Seeing off: Toby can see Heimdall is deaf or blind; the notch still opens the last turn.
         if self.switches.listening_off || self.switches.seeing_off {
             let target = if self.notch_opens() { token(Token::Reply) } else { None };
             let (left, right) = (self.switch_ear(super::Switch::Listening, SWITCH_TOKEN_ALPHA), self.switch_ear(super::Switch::Seeing, SWITCH_TOKEN_ALPHA));
@@ -2105,7 +2141,7 @@ impl Model {
 
     /// The digit keys (Option plus a digit) the question card on screen answers now: its options on its current tab,
     /// at most four, while it is open. Zero for anything else, and for a card tucked away (unless it is docked in
-    /// the user's pulled-down conversation). A naming card (a voice card's name field) draws no digits and takes none: it
+    /// Toby's pulled-down conversation). A naming card (a voice card's name field) draws no digits and takes none: it
     /// comes on its own, and a stray Option+1 typed in another app must never answer it (Not important forgets a voice).
     pub fn card_keys(&self) -> usize {
         match self.card_item() {
@@ -2119,12 +2155,12 @@ impl Model {
         self.questions.items.iter().filter_map(|i| i.request_id().map(str::to_owned)).collect()
     }
 
-    /// Whether `item` is an open question the user tucked away.
+    /// Whether `item` is an open question Toby tucked away.
     fn is_tucked(&self, item: &crate::agent_notice::Item) -> bool {
         item.phase == QPhase::Open && self.tucked.contains(&item.notice.id)
     }
 
-    /// The card on screen: docked in the user's pulled-down conversation, the oldest; otherwise the oldest he has not
+    /// The card on screen: docked in Toby's pulled-down conversation, the oldest; otherwise the oldest he has not
     /// tucked away.
     fn card_item(&self) -> Option<&crate::agent_notice::Item> {
         if self.reply_open.is_some_and(|v| v.user) {
@@ -2133,7 +2169,7 @@ impl Model {
         self.questions.items.iter().find(|i| !self.is_tucked(i))
     }
 
-    /// The card as a scene: the oldest the user has not tucked away, or with `tucked` (docked in his conversation) the
+    /// The card as a scene: the oldest Toby has not tucked away, or with `tucked` (docked in his conversation) the
     /// oldest of all.
     fn question_scene(&self, tucked: bool) -> Option<Scene> {
         let item = if tucked { self.questions.items.first()? } else { self.questions.items.iter().find(|i| !self.is_tucked(i))? };
@@ -2148,7 +2184,7 @@ impl Model {
         let labels: Vec<String> = item.questions().get(tab).map(|q| q.options.iter().map(|o| o.label.clone()).collect()).unwrap_or_default();
         let look = match &item.phase {
             QPhase::Open => QLook::Open,
-            // The option the user picked on the tab (a click answered it), shown as chosen.
+            // The option Toby picked on the tab (a click answered it), shown as chosen.
             QPhase::Answered => QLook::Chosen(item.picks.get(tab).and_then(|p| p.labels.first()).and_then(|l| labels.iter().position(|o| o == l)).unwrap_or(usize::MAX)),
             QPhase::Closed { answer } => QLook::Chosen(Notices::option_named(&labels, answer).and_then(|a| labels.iter().position(|o| o == a)).unwrap_or(usize::MAX)),
             QPhase::Expired => QLook::Expired,
@@ -2169,7 +2205,7 @@ impl Model {
         self.tucked.clear();
     }
 
-    /// An open question the user tucked away waits for the notch.
+    /// An open question Toby tucked away waits for the notch.
     pub fn tucked_pending(&self) -> bool {
         self.questions.items.iter().any(|i| self.is_tucked(i))
     }
@@ -2227,7 +2263,7 @@ impl Model {
         self.reply_open.is_some_and(|v| self.turn_available() || (v.user && (v.keys || !self.history.is_empty() || self.persona.is_some())))
     }
     /// The pulled-down reply's scroll, kept within its body (the engine knows the body's length once laid out); while
-    /// it follows the latest exchange, where that put it (`at`), so the user's first scroll starts from what he sees.
+    /// it follows the latest exchange, where that put it (`at`), so Toby's first scroll starts from what he sees.
     /// The grant lists that scroll now, with how far each can (`Layout::wells`): a wheel over one stays within it, and
     /// a list that no longer shows forgets its scroll.
     pub fn clamp_well_scroll(&mut self, wells: &[(Target, super::Rect, f64)]) {
@@ -2249,7 +2285,7 @@ impl Model {
         }
     }
 
-    /// A new message (a reply, a row of the conversation): the user's open conversation follows it to the end, unless
+    /// A new message (a reply, a row of the conversation): Toby's open conversation follows it to the end, unless
     /// he scrolled up on purpose (away from the end).
     fn follow_new_message(&mut self) {
         if let Some(v) = self.reply_open.as_mut().filter(|v| v.user) {
@@ -2260,7 +2296,7 @@ impl Model {
         }
     }
 
-    /// Whether the open pull-down is the user's (he pulled it down: ⌃⌘H or a click), not one an agent's note opened.
+    /// Whether the open pull-down is Toby's (he pulled it down: ⌃⌘H or a click), not one an agent's note opened.
     pub fn user_reply_open(&self) -> bool {
         self.reply_open.is_some_and(|v| v.user)
     }

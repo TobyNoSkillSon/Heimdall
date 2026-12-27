@@ -1,6 +1,6 @@
 //! Speech policy (night pass 3, bridge/speech_policy.rs), end to end through the real `Pipeline` with stubbed models
 //! and a fake Pi: the wake sound plays on a spoken wake only, and its own window never becomes an utterance, a
-//! decision or a wake; `ask` cards are silent; while the user is in a conversation nothing is played, the agent is told in
+//! decision or a wake; `ask` cards are silent; while Toby is in a conversation nothing is played, the agent is told in
 //! one line, and speech resumes when the conversation ends.
 use super::plumbing_tests::{rig, turn, Detect};
 use super::*;
@@ -22,16 +22,16 @@ fn cue_counter(a: &Pipeline) -> Arc<AtomicUsize> {
     a.tools.speech_policy.set_player(Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }));
     played
 }
-/// The rig's Discord source; the user is talking with the people on it (night 1115: only a live conversation is a call,
+/// The rig's Discord source; Toby is talking with the people on it (night 1115: only a live conversation is a call,
 /// `SpeechPolicy::call_line`), so its unnamed lines count as the call.
 fn discord(a: &Pipeline) -> String {
-    a.tools.speech_policy.owner_talked_to_others(capture::host_now_ns());
+    a.tools.speech_policy.toby_talked_to_others(capture::host_now_ns());
     a.sources.iter().find(|(_, s)| crate::context_policy::is_call(s)).map(|(id, _)| id.clone()).expect("the rig's Discord source")
 }
 
 /// "whenever the decider decides to send a message to the agent, there should be a little ring noise".
 /// The cue's own sound on the microphone (an "Mm." heard inside its window) is archived as Heimdall's, never a turn, a
-/// decision or a wake; speech that runs past the window is the user's and is decided as usual.
+/// decision or a wake; speech that runs past the window is Toby's and is decided as usual.
 #[test]
 fn spoken_wake_plays_the_cue_and_its_window_never_becomes_an_utterance_or_a_wake() {
     let (_t, mut a, mic) = rig(true);
@@ -58,25 +58,25 @@ fn spoken_wake_plays_the_cue_and_its_window_never_becomes_an_utterance_or_a_wake
     let context = a.tools.send_context.lock().unwrap().snapshot();
     assert!(!context.pending.iter().chain(context.turns.iter()).any(|t| t.text.contains("Mm.")), "the cue entered the decider's conversation");
 
-    // Boundary: speech that starts inside the window but runs past it is the user's.
+    // Boundary: speech that starts inside the window but runs past it is Toby's.
     turn(&mut a, &mic, cue + 600 * MS, "wait one more thing", Detect::Final, 0, Some(0.), 0, |_| {});
     a.agent.as_ref().unwrap().barrier().unwrap();
-    assert_eq!(count(&a, "send_decision"), decided + 1, "User's words past the window were dropped");
+    assert_eq!(count(&a, "send_decision"), decided + 1, "Toby's words past the window were dropped");
     assert!(a.pending_text.iter().any(|t| t.contains("wait one more thing")), "{:?}", a.pending_text);
 }
 
 /// Speech that starts while the cue sounds is Heimdall audible, as for its voice: the next line does not wait for it
-/// as the user's turn (bridge/hold.rs).
+/// as Toby's turn (bridge/hold.rs).
 #[test]
-fn speech_starting_during_the_cue_is_not_owners_turn() {
+fn speech_starting_during_the_cue_is_not_tobys_turn() {
     let (_t, a, mic) = rig(true);
     a.tools.voice(&mic, true);
-    assert!(a.tools.owner.holds(), "without the cue, speech is User's turn");
+    assert!(a.tools.toby.holds(), "without the cue, speech is Toby's turn");
     a.tools.voice(&mic, false);
     let (_t, a, mic) = rig(true);
     a.tools.speech_policy.wake_sent(capture::host_now_ns());
     a.tools.voice(&mic, true);
-    assert!(!a.tools.owner.holds(), "the cue on the microphone held Heimdall's next line");
+    assert!(!a.tools.toby.holds(), "the cue on the microphone held Heimdall's next line");
 }
 
 /// Wakes and typed messages sound (bug note 2026-10-30T18-54-31: "the same small ring as a voice wake, so he knows
@@ -133,7 +133,7 @@ fn heimdall_turns(a: &Pipeline) -> Vec<String> {
 }
 
 /// "the text to speech by default reads those typed questions, which is kind of annoying". Night 1127 (bug notes
-/// 2026-11-27T13-10-31, 13-11-43; the user, 13:10: "maybe you can just talk to me always, even when I'm on a call"): a
+/// 2026-11-27T13-10-31, 13-11-43; Toby, 13:10: "maybe you can just talk to me always, even when I'm on a call"): a
 /// call no longer holds speech; a `speak` line and a final reply in a call are spoken at once, cards stay silent.
 #[test]
 fn cards_are_silent_and_a_call_holds_no_speech() {
@@ -156,10 +156,10 @@ fn cards_are_silent_and_a_call_holds_no_speech() {
     // Its playback opened the reply window; held text below must not open it again.
     a.tools.send_context.lock().unwrap().finished_ns = None;
 
-    // Another participant talks on the Discord call: the user is in a conversation.
+    // Another participant talks on the Discord call: Toby is in a conversation.
     let call = discord(&a);
     let at = capture::host_now_ns().saturating_sub(3 * S);
-    a.tools.speech_policy.owner_talked_to_others(at.saturating_sub(3 * S));
+    a.tools.speech_policy.toby_talked_to_others(at.saturating_sub(3 * S));
     turn(&mut a, &call, at, "did you see the new build", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()));
     // A worker's line, his name nowhere: spoken now, not held for after the call.
@@ -172,13 +172,14 @@ fn cards_are_silent_and_a_call_holds_no_speech() {
     assert!(a.tools.speech_policy.test_held().is_empty(), "something waits to be replayed after the call");
 }
 
-/// The exception is the user's own standing rule (prompt, 20 Oct): "Speak only when he clearly addresses you by name with
+/// The exception is Toby's own standing rule (prompt, 20 Oct): "Speak only when he clearly addresses you by name with
 /// a question that needs a spoken answer, and then briefly." During a call, the run his address by name woke speaks
 /// its reply; the next run, woken by a worker's completion notice, is held and shown silently. Through the fake Pi:
 /// each run replies "fixture reply" and settles.
 /// 8 Nov (the installed e2e): on the phone route a call at the Mac holds nothing. The line goes to the phone at once
 /// instead of waiting for the call to end and being dropped as stale; nothing plays on the Mac.
-#[cfg(feature = "phone")]
+/// Mac reply speech routing (14 Dec 23:43): the presence route no longer makes a Mac line the phone's; a phone turn's
+/// line is the phone's (its exact origin), so the turn stands in for the route here.
 #[test]
 fn on_the_phone_route_a_call_at_the_mac_holds_nothing() {
     let (_t, mut a, _mic) = rig(true);
@@ -190,9 +191,9 @@ fn on_the_phone_route_a_call_at_the_mac_holds_nothing() {
     turn(&mut a, &call, at, "did you see the new build", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()));
     let (id, rx) = crate::remote::HUB.subscribe(64);
-    crate::remote::set_route(true);
+    crate::remote::phone_turn_began_with(Some("call-phone-turn".into()));
     let said = a.tools.mcp_actions.speak(&a.tools, "On the phone now.", "en", "speak-phone", &a.tools.agent_enabled.permit().unwrap()).unwrap();
-    crate::remote::set_route(false);
+    crate::remote::phone_turn_failed();
     let mut got = vec![];
     while let Ok(f) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
         let speak = f.starts_with("event: speak") && f.contains("On the phone now.");
@@ -200,38 +201,31 @@ fn on_the_phone_route_a_call_at_the_mac_holds_nothing() {
         if speak { break; }
     }
     crate::remote::HUB.unsubscribe(id);
-    assert!(said.starts_with("Sent to User's phone"), "{said}");
+    assert!(said.starts_with("Sent to Toby's phone"), "{said}");
     assert!(got.iter().any(|f| f.starts_with("event: speak") && f.contains("On the phone now.")), "{got:?}");
     assert_eq!(synthesized_now(&a, &spoken), 0, "the Mac played a phone line");
 }
 
-/// Bug note 2026-11-10T09-49-55: Speaking is the Mac's speaker switch. With it off, a line while the phone owns the
-/// output is still spoken on the phone; nothing plays on the Mac. With no phone, Speaking off stays text only.
-#[cfg(feature = "phone")]
+/// Speaking off keeps both outputs silent even during a live phone turn.
 #[test]
-fn speaking_off_on_the_mac_still_speaks_on_the_phone() {
+fn speaking_off_keeps_the_phone_silent_and_text_only() {
     let (_t, a, _mic) = rig(true);
     let spoken = Arc::new(AtomicUsize::new(0));
     a.tools.test_guarded_speech_queue(Synth(spoken.clone()), Output);
     a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
     a.tools.enabled.store(false, Ordering::Release);
     let (id, rx) = crate::remote::HUB.subscribe(64);
-    crate::remote::set_route(true);
+    crate::remote::phone_turn_began_with(Some("off-phone-turn".into()));
     let said = a.tools.mcp_actions.speak(&a.tools, "Słychać mnie na telefonie.", "pl", "speak-phone-off", &a.tools.agent_enabled.permit().unwrap()).unwrap();
-    crate::remote::set_route(false);
-    let mut got = vec![];
-    while let Ok(f) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        let speak = f.starts_with("event: speak") && f.contains("telefonie");
-        got.push(f);
-        if speak { break; }
-    }
+    crate::remote::phone_turn_failed();
+    let got: Vec<_> = rx.try_iter().collect();
     crate::remote::HUB.unsubscribe(id);
-    assert!(said.starts_with("Sent to User's phone"), "{said}");
-    assert!(got.iter().any(|f| f.starts_with("event: speak") && f.contains("telefonie")), "{got:?}");
-    assert_eq!(synthesized_now(&a, &spoken), 0, "the Mac played a line with Speaking off");
+    assert!(!said.starts_with("Sent to Toby's phone"), "{said}");
+    assert!(!got.iter().any(|f| f.starts_with("event: speak\n") || f.starts_with("event: speak_part\n")), "{got:?}");
+    assert_eq!(synthesized_now(&a, &spoken), 0);
     // No phone: Speaking off is the island line only.
     let said = a.tools.mcp_actions.speak(&a.tools, "Only on the island.", "en", "speak-mac-off", &a.tools.agent_enabled.permit().unwrap()).unwrap();
-    assert!(!said.starts_with("Sent to User's phone"), "{said}");
+    assert!(!said.starts_with("Sent to Toby's phone"), "{said}");
     assert_eq!(synthesized_now(&a, &spoken), 0, "Speaking off spoke on the Mac");
 }
 
@@ -261,7 +255,7 @@ fn during_a_call_a_run_woken_by_name_and_a_notice_run_both_speak() {
     turn(&mut a, &call, now - 6 * S, "so what did you think of it", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()));
 
-    // The user addresses Heimdall by name: the wake goes out, and its reply is spoken.
+    // Toby addresses Heimdall by name: the wake goes out, and its reply is spoken.
     turn(&mut a, &mic, now - 3 * S, "Heimdall, what time is it in Tokyo?", Detect::Final, 0, Some(0.), 0, |_| {});
     a.agent.as_ref().unwrap().barrier().unwrap();
     wait("the addressed reply to be spoken", &|| spoken.load(Ordering::SeqCst) >= 1);
@@ -282,10 +276,9 @@ fn synthesized_now(a: &Pipeline, spoken: &AtomicUsize) -> usize {
     spoken.load(Ordering::SeqCst)
 }
 
-/// Instant acknowledgement, end to end: d1 sends the user's line, a Jarvis ack plays instead of the wake
+/// Instant acknowledgement, end to end: d1 sends Toby's line, a Jarvis ack plays instead of the wake
 /// sound, the agent's wake says which line was said and when, and the ack's own voice on the microphone is archived as
-/// Heimdall's, never a turn, a decision or a wake. Speech running past it is the user's.
-#[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
+/// Heimdall's, never a turn, a decision or a wake. Speech running past it is Toby's.
 #[test]
 fn a_sent_turn_is_acknowledged_the_wake_says_so_and_the_acks_echo_is_heimdalls() {
     let (_t, mut a, mic) = rig(true);
@@ -340,7 +333,7 @@ fn a_sent_turn_is_acknowledged_the_wake_says_so_and_the_acks_echo_is_heimdalls()
     a.tools.speech_gate.journal.settle();
     assert_eq!(records(&a).iter().filter(|r| r.kind == crate::bridge::speech_gate::KIND && r.payload["line"] == "ack").count(), 1, "Heimdall's own line is never acknowledged");
 
-    // Re-review 22 Oct: the echo merged with the user's next words is his utterance, but the echo's screen phrase is not
+    // Re-review 22 Oct: the echo merged with Toby's next words is his utterance, but the echo's screen phrase is not
     // his command.
     let (from, _) = a.tools.speech_policy.last_own_sound().unwrap();
     let mut words = super::plumbing_tests::timed("Let me take a look.", from + 400 * MS);
@@ -352,13 +345,13 @@ fn a_sent_turn_is_acknowledged_the_wake_says_so_and_the_acks_echo_is_heimdalls()
     a.listen(ListenEvent::SpeechEnd { source: mic.clone(), host_time_ns: end }).unwrap();
     a.hooks.send.push_back(0.);
     a.listen(ListenEvent::FinalUtterance { source: mic.clone(), text: "Let me take a look. and the build is red".into(), start_ns: from, end_ns: end, words, forced: false, end_of_turn_probability: 0.9 }).unwrap();
-    assert!(!records(&a).iter().any(|r| r.kind == "command_decision"), "the echo's screen phrase became User's command");
+    assert!(!records(&a).iter().any(|r| r.kind == "command_decision"), "the echo's screen phrase became Toby's command");
     assert!(a.pending_text.iter().any(|t| t.contains("build is red")), "his words past the ack are his: {:?}", a.pending_text);
 }
 
 /// Review 23 Oct, finding 1: echo cancellation ships off (settings `echo_cancel_off`), and the text guard behind it
 /// stays whole. A reply sentence played through speakers comes back misheard on the microphone: Heimdall's, archived
-/// only, never a decision or a wake; the user's own words after it are his. The unit is never asked for.
+/// only, never a decision or a wake; Toby's own words after it are his. The unit is never asked for.
 #[test]
 fn with_echo_cancellation_off_by_default_the_text_guard_still_keeps_heimdalls_echo_out() {
     let (_t, mut a, mic) = rig(true);
@@ -394,7 +387,7 @@ fn with_echo_cancellation_off_by_default_the_text_guard_still_keeps_heimdalls_ec
 
 /// Bug notes 23 Oct 17:34 and 17:36 (build 748cb57, MacBook speakers): an explicit trigger sends a final early, before
 /// its command question, and that early send carried the whole utterance, so the echo the guard left out still reached
-/// the decider and the agent ahead of the user's own question. The early send now carries only the words the guard kept,
+/// the decider and the agent ahead of Toby's own question. The early send now carries only the words the guard kept,
 /// the same words as the archive row. (Sentences invented; the follow-up window that triggered it then is gone, so his
 /// name does here.)
 #[test]
@@ -439,7 +432,7 @@ fn an_early_send_carries_only_the_words_the_echo_guard_kept() {
 /// Bug note 23 Oct 17:34 (build 748cb57), replayed through the pipeline with the synthetic copy of that test
 /// (pipeline/echo_guard_incidents_synthetic.json, invented sentences): a whole reply came back on the microphone
 /// during the follow-up window, Heimdall's name inside it heard as two short words. The old guard kept those two words
-/// as the user's and the agent woke with the entire reply. All of it is Heimdall's own voice: archived only, no decision,
+/// as Toby's and the agent woke with the entire reply. All of it is Heimdall's own voice: archived only, no decision,
 /// no wake.
 #[test]
 fn the_17_34_reply_echo_with_heimdalls_name_in_it_wakes_nothing() {
@@ -523,7 +516,7 @@ fn cue_for(path: &str, on: bool) -> (usize, Option<String>) {
     // ---- night1206 silentsend ----
     // A d1 send's cue waits for the end of his turn (pipeline/silent_send.rs); bounded by the turn's limit.
     let began = std::time::Instant::now();
-    while (a.tools.owner.turn_open() || a.tools.owner.wake_sound_waiting()) && began.elapsed() < std::time::Duration::from_secs(40) {
+    while (a.tools.toby.turn_open() || a.tools.toby.wake_sound_waiting()) && began.elapsed() < std::time::Duration::from_secs(40) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -582,7 +575,7 @@ impl speak::Synthesizer for Said {
         Ok(speak::Audio { samples: vec![0.; 160], sample_rate: 16000, first_audio_ms: 0., synthesis_ms: 1. })
     }
 }
-/// A rig with a recording speech queue and the action channel attached, the user in a Discord call 3 s ago.
+/// A rig with a recording speech queue and the action channel attached, Toby in a Discord call 3 s ago.
 fn in_a_call() -> (tempfile::TempDir, Pipeline, String, Arc<Mutex<Vec<String>>>) {
     let (t, mut a, mic) = rig(true);
     let said = Arc::new(Mutex::new(vec![]));
@@ -590,7 +583,7 @@ fn in_a_call() -> (tempfile::TempDir, Pipeline, String, Arc<Mutex<Vec<String>>>)
     a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
     let call = discord(&a);
     // He is talking with them (night 1115: only a live conversation is a call).
-    a.tools.speech_policy.owner_talked_to_others(capture::host_now_ns().saturating_sub(6 * S));
+    a.tools.speech_policy.toby_talked_to_others(capture::host_now_ns().saturating_sub(6 * S));
     turn(&mut a, &call, capture::host_now_ns().saturating_sub(3 * S), "did you see the new build", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()));
     (t, a, mic, said)
@@ -615,13 +608,13 @@ fn said_after(a: &Pipeline, said: &Mutex<Vec<String>>) -> Vec<String> {
 
 
 
-/// Bug note 2026-11-27T13-08-25 (the user, 13:05 after a Discord call with Morgan, 12:36-13:04: "I just got a bunch of
+/// Bug note 2026-11-27T13-08-25 (Toby, 13:05 after a Discord call with Foster, 12:36-13:04: "I just got a bunch of
 /// messages from you… were they just accumulated because I was on call… what's the newest?"): every line in a call is
 /// said as it comes, a guest talking or not, and nothing is kept back; when the call ends, nothing more is said.
 #[test]
 fn in_a_call_every_line_is_said_as_it_comes_and_nothing_bursts_after_it() {
     let (_t, a, _mic, said) = in_a_call();
-    a.tools.owner.set_quiet(std::time::Duration::ZERO);
+    a.tools.toby.set_quiet(std::time::Duration::ZERO);
     assert!(say_now(&a, "The EU4 report is ready.", "speak-1").starts_with("Speech queued"));
     assert_eq!(said_after(&a, &said), ["The EU4 report is ready."], "said in the call");
     // A guest is talking right now.
@@ -633,12 +626,12 @@ fn in_a_call_every_line_is_said_as_it_comes_and_nothing_bursts_after_it() {
     assert!(a.tools.speech_policy.test_held().is_empty(), "lines wait for the end of the call");
     // The call ends: no burst.
     call_over(&a);
-    a.tools.speech_policy.owner_woke("Heimdall, what's the newest?", capture::host_now_ns());
+    a.tools.speech_policy.toby_woke("Heimdall, what's the newest?", capture::host_now_ns());
     assert_eq!(said_after(&a, &said).len(), 3, "something was replayed after the call");
 }
 
 /// 1 Nov 00:17-00:21: three replies were lost to "database is locked" (the speak_back journal write failed, so the
-/// line never queued). Evidence and receipts are bookkeeping: their store failing never costs the user the line.
+/// line never queued). Evidence and receipts are bookkeeping: their store failing never costs Toby the line.
 #[test]
 fn a_failing_archive_or_receipt_store_never_costs_the_spoken_line() {
     // The speak_back journal write fails (an address the archive refuses).
@@ -659,7 +652,7 @@ fn a_failing_archive_or_receipt_store_never_costs_the_spoken_line() {
     rival.execute_batch("ROLLBACK").unwrap();
 }
 
-/// Bug 2026-11-04T17-48-24, 17:46-17:48: Robin's last line on the Discord call ended at 17:46:29 and the user talked to
+/// Bug 2026-11-04T17-48-24, 17:46-17:48: Angel's last line on the Discord call ended at 17:46:29 and Toby talked to
 /// Heimdall from 17:46:50, but the two-minute call window held every reply until 17:48:29. Call lines stop; 60 s later
 /// he speaks to Heimdall: he is not in a call, and the reply is spoken.
 #[test]
@@ -670,17 +663,17 @@ fn a_minute_after_the_last_call_line_he_is_not_in_a_call_and_the_reply_is_spoken
     a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
     let call = discord(&a);
     let now = capture::host_now_ns();
-    // Robin's last line (not a goodbye here), then nothing on the call for a minute.
+    // Angel's last line (not a goodbye here), then nothing on the call for a minute.
     turn(&mut a, &call, now - 63 * S, "yeah the build looks good to me", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(now - 55 * S), "the call was live just after the line");
-    a.tools.owner.set_quiet(std::time::Duration::ZERO);
+    a.tools.toby.set_quiet(std::time::Duration::ZERO);
     turn(&mut a, &mic, now - 8 * S, "can you open me the Heimdall website", Detect::Final, 0, Some(0.), 0, |_| {});
     assert!(!a.tools.speech_policy.in_conversation(capture::host_now_ns()), "still in a call a minute after its last line");
     assert!(say_now(&a, "The Heimdall page is open.", "speak-1").starts_with("Speech queued"));
     assert_eq!(said_after(&a, &said), ["The Heimdall page is open."]);
 }
 
-/// 17:46: "Sorry, bro, take care. Good luck." ended the call, and so does the user's "you can talk to me now" said while
+/// 17:46: "Sorry, bro, take care. Good luck." ended the call, and so does Toby's "you can talk to me now" said while
 /// the call is still live: nothing is held after either.
 #[test]
 fn a_goodbye_mid_line_or_his_off_the_call_ends_the_call_at_once() {
@@ -693,7 +686,7 @@ fn a_goodbye_mid_line_or_his_off_the_call_ends_the_call_at_once() {
 
     let (_t, mut a2, mic2, said2) = in_a_call();
     assert!(say_now(&a2, "Said in the call.", "speak-1").starts_with("Speech queued"));
-    a2.tools.owner.set_quiet(std::time::Duration::ZERO);
+    a2.tools.toby.set_quiet(std::time::Duration::ZERO);
     turn(&mut a2, &mic2, capture::host_now_ns() - 6 * S, "Okay, you can talk to me now.", Detect::Final, 0, Some(0.), 0, |_| {});
     assert!(!a2.tools.speech_policy.in_conversation(capture::host_now_ns() + S), "his 'you can talk to me now' did not end the call");
     assert_eq!(said_after(&a2, &said2), ["Said in the call."], "said once, when it was asked, not again after the call");
@@ -722,17 +715,17 @@ fn the_call_source_stopping_ends_the_call_through_capture() {
 }
 
 // ---- address ends the call (lane S, night 1113) ----
-/// Bug note 2026-11-12T17-36-58, 17:35-17:36, with the transcript's own lines: his sign-off to Robin is no goodbye
+/// Bug note 2026-11-12T17-36-58, 17:35-17:36, with the transcript's own lines: his sign-off to Angel is no goodbye
 /// phrase, so the call stayed on; then he addressed Heimdall by name ("Okay, Hanggal, I'm back.") with nobody else
 /// speaking. That ends the call at once: the reply is spoken, not held. A guest speaking during his line keeps it on.
 #[test]
 fn his_address_by_name_with_nobody_else_speaking_ends_the_call() {
     let (_t, mut a, mic, said) = in_a_call();
-    a.tools.owner.set_quiet(std::time::Duration::ZERO);
+    a.tools.toby.set_quiet(std::time::Duration::ZERO);
     let now = capture::host_now_ns();
-    // Robin's last line half a minute ago: the call window is still open.
+    // Angel's last line half a minute ago: the call window is still open.
     a.tools.speech_policy.test_last_line(now - 30 * S);
-    turn(&mut a, &mic, now - 20 * S, "Anyways, Robin, I think I'm gonna go try to figure out something.", Detect::Final, 0, Some(0.), 0, |_| {});
+    turn(&mut a, &mic, now - 20 * S, "Anyways, Angel, I think I'm gonna go try to figure out something.", Detect::Final, 0, Some(0.), 0, |_| {});
     turn(&mut a, &mic, now - 16 * S, "So yeah guys.", Detect::Final, 0, Some(0.), 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "his sign-off ended the call by itself");
     turn(&mut a, &mic, now - 6 * S, "Okay, Hanggal, I'm back.", Detect::Final, 0, Some(0.), 0, |_| {});
@@ -740,29 +733,29 @@ fn his_address_by_name_with_nobody_else_speaking_ends_the_call() {
     assert!(say_now(&a, "I hear you.", "speak-1").starts_with("Speech queued"));
     assert_eq!(said_after(&a, &said), ["I hear you."]);
 
-    // Robin talks while he says it, or 3 s before (a live call's lull): the call goes on.
-    for robin in [4 * S, 9 * S] {
+    // Angel talks while he says it, or 3 s before (a live call's lull): the call goes on.
+    for angel in [4 * S, 9 * S] {
         let (_t, mut a, mic, _said) = in_a_call();
         let now = capture::host_now_ns();
-        a.tools.speech_policy.test_last_line(now - robin);
+        a.tools.speech_policy.test_last_line(now - angel);
         turn(&mut a, &mic, now - 6 * S, "Okay, Hanggal, I'm back.", Detect::Final, 0, Some(0.), 0, |_| {});
-        assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "Robin's line ended {} s ago, yet the call ended", robin / S);
+        assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "Angel's line ended {} s ago, yet the call ended", angel / S);
     }
 }
 
 // ---- arrival settle (night 1116, bridge/speech_policy.rs `ARRIVAL_SETTLE`) ----
-/// A rig with a recording speech queue, the user at home and in no call, who arrived home just now.
+/// A rig with a recording speech queue, Toby at home and in no call, who arrived home just now.
 fn just_home() -> (tempfile::TempDir, Pipeline, String, Arc<Mutex<Vec<String>>>) {
     let (t, a, mic) = rig(true);
     let said = Arc::new(Mutex::new(vec![]));
     a.tools.test_guarded_speech_queue(Said(said.clone()), Output);
     a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
-    a.tools.owner.set_quiet(std::time::Duration::ZERO);
+    a.tools.toby.set_quiet(std::time::Duration::ZERO);
     a.tools.speech_policy.arrived(capture::host_now_ns());
     (t, a, mic, said)
 }
 
-/// After the arrival notice the news waits "a minute or two" (90 s). The run the arrival woke
+/// Toby, 15 Nov 17:31: after the arrival notice the news waits "a minute or two" (90 s). The run the arrival woke
 /// says nothing at once; its line is said once the settle is over, and then as usual.
 #[test]
 fn after_arriving_home_the_news_waits_ninety_seconds() {
@@ -805,7 +798,7 @@ fn after_arriving_home_urgent_news_and_answers_to_him_go_at_once() {
     assert_eq!(said_after(&a, &said), ["The server is down."]);
     a.tools.speech_policy.run_settled();
     // His typed or spoken words woke this run (counted as his words too, which also end the settle).
-    a.tools.speech_policy.owner_woke("Heimdall, what's new?", capture::host_now_ns());
+    a.tools.speech_policy.toby_woke("Heimdall, what's new?", capture::host_now_ns());
     assert!(say_now(&a, "Nothing else.", "speak-answer").starts_with("Speech queued"));
     assert!(a.tools.speech_policy.test_held().is_empty());
 }

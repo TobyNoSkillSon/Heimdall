@@ -1,4 +1,4 @@
-//! [voices] Speaking ▸ Voice ▸ Own Engine: any OpenAI-compatible speech server on the user's machine (54:
+//! [voices] Speaking ▸ Voice ▸ Own Engine: any OpenAI-compatible speech server on Toby's machine (54:
 //! "you can add any compatible third-party API that runs on your machine"): a base URL ("http://localhost:8880/v1"), an
 //! optional key, and the voices it lists. Speech is `POST <base>/audio/speech` (`model`, `voice`, `input`,
 //! `response_format: "wav"`), one sentence at a time like the other voices. Voices come from `GET <base>/audio/voices`

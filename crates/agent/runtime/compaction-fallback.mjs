@@ -1,11 +1,11 @@
-/** Compaction on another model (bug note 2026-10-28T19-41-00 "we should have a safe compaction fallback").
+/** Compaction on another model (bug note 2026-10-28T19-41-00, the user 19:41: "we should have a safe compaction fallback").
  * Pi summarises only on the agent's own model; when that fails for a spent quota, credit or sign-in, Heimdall summarises
  * on the next working model itself (crates/app/src/bridge/compaction_fallback.rs) and Pi writes the entry, so the
  * session stays Pi's own format. Two commands and Pi's `session_before_compact` hook:
  * - every compaction's preparation is kept (no model call); `heimdall_compaction_source <path>` writes the newest one
  *   as text to summarise (0600): the cut Pi chose, the previous summary, the focus Heimdall asked for, a token estimate;
  * - `heimdall_compaction_supply <path>` arms the next compaction with Heimdall's result: a summary for that same cut,
- *   or, a history past every model's window) a cut that keeps the newest whole turns up to `keepTokens`
+ *   or (the user 19:45, a history past every model's window) a cut that keeps the newest whole turns up to `keepTokens`
  *   and the previous summary, without summarising the rest. Pi appends its compaction entry either way: nothing leaves
  *   the session file, the context starts at the kept entry.
  * A result whose history changed (another compaction ran since the source) cancels that compaction:

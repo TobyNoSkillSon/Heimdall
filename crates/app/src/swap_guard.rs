@@ -5,11 +5,11 @@
 //! Which one (review 1203 #3): the Mac's `CANDIDATES` largest processes by resident size and by footprint are read,
 //! those this guard already paused are skipped, and of the ones it may pause the one whose footprint grew most in the
 //! surge window (`History`, at least `GREW`) is chosen, else the largest. The first version looked only at the Mac's
-//! largest process, so a crewmate's runaway job under one of the user's big apps was never paused. One pause at a time: a
+//! largest process, so a crewmate's runaway job under one of Toby's big apps was never paused. One pause at a time: a
 //! second process is paused only after the agent was told of the first (`Guard::told`).
 //!
 //! On 2 Dec at about 03:15 one PaddleOCR-VL training step of a crewmate's run (python3.12) asked for about 340 GB, and
-//! macOS swap went from 2.6 GB to 78.6 GB before the process died; the user's rule is no swap growth. A warning alone
+//! macOS swap went from 2.6 GB to 78.6 GB before the process died; Toby's rule is no swap growth. A warning alone
 //! cannot stop growth that fast: only pausing the process can.
 //!
 //! Whose process it is comes from the T3 thread it runs for: T3 sets `T3CODE_THREAD_ID` in the environment of every
@@ -116,7 +116,7 @@ pub const LEFT_OFF: &str = "the guard is off (Settings swap_guard_off)";
 pub const LEFT_HEIMDALL: &str = "it is Heimdall's own";
 pub const LEFT_NO_THREAD: &str = "no agent started it (one of the user's apps or the system's)";
 pub const LEFT_NOT_CREW: &str = "a thread that is not one of Heimdall's crewmates or delegated tasks started it";
-pub const LEFT_RELAY: &str = "the relay's own thread started it";
+pub const LEFT_RELAY: &str = "the relay's or Loki's own thread started it";
 pub const LEFT_UNKNOWN: &str = "its start time or executable could not be read, so it cannot be told apart from a new process with its pid";
 pub const LEFT_CHANGED: &str = "it ended and its pid now belongs to another process";
 pub const LEFT_UNTOLD: &str = "the guard pauses one process at a time, and the agent has not been told of the last one yet";
@@ -502,10 +502,10 @@ mod tests {
         let grandchild = "thread:delegated-task:command%3Athread%3Adelegated-task%3Acommand%253Acrew-passport%253Adelegate-task%253At1%3Adelegate-task%3At2";
         assert_eq!(heimdall_emergency::approvals::delegate_parent(grandchild).as_deref(), Some(CHILD));
         assert_eq!(g.judge(&py, &own, &roster, Some(grandchild), true), Ok(grandchild.to_owned()));
-        // The user's own: his apps (no thread) and his own T3 threads and their children.
+        // Toby's own: his apps (no thread) and his own T3 threads and their children.
         assert_eq!(g.judge(&py, &own, &roster, None, true), Err(LEFT_NO_THREAD));
-        assert_eq!(g.judge(&py, &own, &roster, Some("owner-thread"), true), Err(LEFT_NOT_CREW));
-        assert_eq!(g.judge(&py, &own, &roster, Some("thread:delegated-task:command%3Aowner-thread%3Adelegate-task%3Ab"), true), Err(LEFT_NOT_CREW));
+        assert_eq!(g.judge(&py, &own, &roster, Some("toby-thread"), true), Err(LEFT_NOT_CREW));
+        assert_eq!(g.judge(&py, &own, &roster, Some("thread:delegated-task:command%3Atoby-thread%3Adelegate-task%3Ab"), true), Err(LEFT_NOT_CREW));
         // A retired crewmate's old thread and a watched (not delegated) thread are on neither list.
         assert_eq!(g.judge(&py, &own, &roster, Some("retired-thread"), true), Err(LEFT_NOT_CREW));
         assert_eq!(g.judge(&py, &own, &roster, Some("watched-thread"), true), Err(LEFT_NOT_CREW));
@@ -620,7 +620,7 @@ mod tests {
         let os2 = Script::new(vec![reborn.clone()]);
         os2.stops.borrow_mut().push(4242);
         let newcomer = Top { start: Some((1_800_000_100, 0)), ..py.clone() };
-        assert_eq!(g.act(&newcomer, &own, &roster, Some("owner-thread"), true, &os2), Outcome::Left(LEFT_NOT_CREW), "not taken for the paused one");
+        assert_eq!(g.act(&newcomer, &own, &roster, Some("toby-thread"), true, &os2), Outcome::Left(LEFT_NOT_CREW), "not taken for the paused one");
     }
 
     /// The Mac with several processes: identities by pid; stops and resumes counted.
@@ -647,7 +647,7 @@ mod tests {
         Top { footprint: footprint_gb * GB, resident: footprint_gb * GB / 2, ..top(pid, path) }
     }
 
-    /// Review 1203 #3: the first guard judged only the Mac's largest process. A crewmate's job under one of the user's big
+    /// Review 1203 #3: the first guard judged only the Mac's largest process. A crewmate's job under one of Toby's big
     /// apps and the relay's own process is paused now; the one that grew most in the surge window is preferred; one
     /// already paused is skipped; and a second pause waits until the agent was told of the first.
     #[test]
@@ -666,7 +666,7 @@ mod tests {
         let mac = Mac::of(&all);
         let mut g = Guard::new();
 
-        // Not Xcode (the user's) nor the relay's node, though both are larger and grew: the task that grew 30 GB.
+        // Not Xcode (Toby's) nor the relay's node, though both are larger and grew: the task that grew 30 GB.
         let (t, o) = g.surge(&all, &own, &roster, &thread_of, &growth, true, &mac).unwrap();
         assert_eq!((t.pid, o), (13, Outcome::Paused { thread: TASK.into() }));
         // The next warning before that notice went out: nothing more is paused.
@@ -744,11 +744,11 @@ mod tests {
     }
 
     /// A real process: started with a crew thread in its environment (as a crewmate's shell starts one), it is found,
-    /// paused once, told once, and resumes with SIGCONT. The same process under the user's own thread, or with no thread,
+    /// paused once, told once, and resumes with SIGCONT. The same process under Toby's own thread, or with no thread,
     /// keeps running.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_crew_started_process_is_paused_and_one_of_owners_is_not() {
+    fn a_crew_started_process_is_paused_and_one_of_tobys_is_not() {
         let (data, roster) = roster();
         // This test binary running `sleeper`: not a platform binary, so its environment is readable, as a crewmate's
         // python's is.
@@ -783,7 +783,7 @@ mod tests {
         crew.kill().ok();
         crew.wait().ok();
 
-        for thread_env in [Some("owner-thread"), None] {
+        for thread_env in [Some("toby-thread"), None] {
             let mut mine = spawn(thread_env);
             let pid = mine.id();
             assert!(wait_until(|| started(pid)), "not started");
@@ -813,7 +813,7 @@ mod tests {
         assert!(samples.len() > 10, "{} processes", samples.len());
     }
 
-    /// The child of `a_crew_started_process_is_paused_and_one_of_owners_is_not`.
+    /// The child of `a_crew_started_process_is_paused_and_one_of_tobys_is_not`.
     #[test]
     #[ignore = "a child process for the guard's test; it only sleeps"]
     fn sleeper() {

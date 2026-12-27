@@ -1,4 +1,4 @@
-//! Move to Applications (Morgan item 9) against temp folders: stand-in bundles with their own Info.plist, never a real
+//! Move to Applications (Foster item 9) against temp folders: stand-in bundles with their own Info.plist, never a real
 //! app, never the real /Applications, never the Keychain. Every test runs in both editions' builds.
 use super::*;
 use std::fs;
@@ -61,7 +61,7 @@ fn only_a_copy_in_either_applications_folder_is_installed() {
     let bundle = keychain::APP_BUNDLE;
     assert_eq!(place(&Path::new("/Applications").join(bundle), Some(home)), Place::Installed);
     assert_eq!(place(&home.join("Applications").join(bundle), Some(home)), Place::Installed);
-    // Morgan's build folder, a download, the Desktop, a disk image, a renamed copy in Applications: elsewhere.
+    // Foster's build folder, a download, the Desktop, a disk image, a renamed copy in Applications: elsewhere.
     for elsewhere in [
         "/Users/f/src/Heimdall/dist/public",
         "/Users/f/Downloads",
@@ -84,12 +84,12 @@ fn only_the_public_live_app_in_a_bundle_outside_applications_is_offered() {
     let dist = Path::new("/Users/f/src/Heimdall/dist/public").join(keychain::APP_BUNDLE);
     let exe = dist.join("Contents/MacOS/Heimdall");
     let none = |_: &str| -> Option<String> { None };
-    assert_eq!(offer_for(true, true, false, &none, &exe, Some(home)), Some(dist.clone()), "Morgan's dist copy");
+    assert_eq!(offer_for(true, true, false, &none, &exe, Some(home)), Some(dist.clone()), "Foster's dist copy");
     let downloads = Path::new("/Users/f/Downloads").join(keychain::APP_BUNDLE);
     assert_eq!(offer_for(true, true, false, &none, &downloads.join("Contents/MacOS/Heimdall"), Some(home)), Some(downloads));
     let translocated = Path::new("/private/var/folders/ab/xyz/T/AppTranslocation/0F1E/d").join(keychain::APP_BUNDLE);
     assert_eq!(offer_for(true, true, false, &none, &translocated.join("Contents/MacOS/Heimdall"), Some(home)), Some(translocated));
-    // The personal edition (the user's ~/Applications install flow) and Heimdall T3 (its switchover) never offer.
+    // The personal edition (Toby's ~/Applications install flow) and Heimdall T3 (its switchover) never offer.
     assert_eq!(offer_for(false, true, false, &none, &exe, Some(home)), None);
     // Lab, replay and other offline modes; an explicit --data-dir.
     assert_eq!(offer_for(true, false, false, &none, &exe, Some(home)), None);
@@ -229,7 +229,7 @@ fn an_ad_hoc_source_build_never_replaces_a_signed_copy() {
     let release = fake_app(&mac.system, NAME, ID, "0.1.0");
     let all = |_: &Path| true;
     let team = |id: &str| Signature::Designated(format!("identifier \"{ID}\" and anchor apple generic and certificate leaf[subject.OU] = \"{id}\""));
-    // The release in /Applications is signed; Morgan's build is ad hoc: refused, the release stays.
+    // The release in /Applications is signed; Foster's build is ad hoc: refused, the release stays.
     let signed_release = |app: &Path| -> Result<Signature, String> { Ok(if app == release.as_path() { team("TEAM1") } else { Signature::Adhoc }) };
     let e = plan(&source, NAME, &info("0.2.0"), &mac.dirs(), &all, &signed_release).unwrap_err();
     assert!(e.contains("signed with a certificate") && e.contains("signed ad hoc") && e.contains("nothing was moved"), "{e}");

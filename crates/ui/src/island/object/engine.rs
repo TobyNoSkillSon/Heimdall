@@ -188,6 +188,15 @@ pub struct Island {
     enter: HashMap<Arc<str>, f64>,
     /// Night 1022: the nudge's jiggle starts here (the shape landing), once per nudge motion (its id).
     wobble: Option<(u64, f64)>,
+    /// Bug note 2026-12-15T00-00-49-2 (typing sweep, first wrap): this motion grows the composer's field by a wrapped
+    /// line. Its fill and field take their new height at its first frame (`composer_floor`), so the native text, laid
+    /// out on two lines the moment the key lands, never sits in a field still one line tall (the editor scrolled the
+    /// top line out, 8.4 pt cut, for the length of the spring).
+    composer_snap: bool,
+    /// Typing polish 15 Dec (`typing-02`, the hint under "hi"): the model's composer holds text, so its drawn hint is
+    /// gone from the frame at once, its leaving copy too, even while the layout without it waits for its slot (the
+    /// native text shows the moment the key lands).
+    hint_off: bool,
 }
 
 impl Island {
@@ -217,6 +226,8 @@ impl Island {
             joins: false,
             enter: HashMap::new(),
             wobble: None,
+            composer_snap: false,
+            hint_off: false,
         }
     }
 
@@ -388,7 +399,7 @@ impl Island {
     pub fn line_ids(&self) -> Vec<String> {
         self.model.line_ids()
     }
-    /// Something needs the user (a problem is held): the menu-bar helmet turns red.
+    /// Something needs Toby (a problem is held): the menu-bar helmet turns red.
     pub fn alerting(&self) -> bool {
         self.model.cues.alerting()
     }
@@ -408,7 +419,7 @@ impl Island {
         self.model.reply_open()
     }
 
-    /// Whether the open pull-down is the user's (⌃⌘H or a click), not an agent's note's.
+    /// Whether the open pull-down is Toby's (⌃⌘H or a click), not an agent's note's.
     pub fn user_reply_open(&self) -> bool {
         self.model.user_reply_open()
     }
@@ -438,7 +449,7 @@ impl Island {
         match self.display.notch {
             Some((nw, nh)) if self.model.notch_opens() => {
                 // Inside the notch's rounded bottom corners.
-                // A shallow notch (24 pt at a 14" Larger Text, Morgan item 3) still gets a tap's depth.
+                // A shallow notch (24 pt at a 14" Larger Text, Foster item 3) still gets a tap's depth.
                 let tap = super::layout::MIN_TAP_H.min(nh);
                 let (h, inset) = if nh - 4.0 < tap { (tap, 8.0 + super::layout::TAP_CORNER_IN) } else { (nh - 4.0, 8.0) };
                 vec![(Target::Token(super::Token::Reply), Rect::new(-nw / 2.0 + inset, 0.0, nw - 2.0 * inset, h))]
@@ -450,6 +461,7 @@ impl Island {
     /// Re-resolves the scene at `t` and starts (or defers) the transition to it.
     fn resolve(&mut self, t: f64) {
         let scene = self.model.scene(t);
+        self.hint_off = matches!(&scene, Scene::Reply { composer_empty: false, .. });
         let mut next = if scene == self.scene && !self.dirty { self.layout.clone() } else { layout(&scene, &self.display, self.measure.as_ref()) };
         if next.is_rest() {
             next.targets = self.rest_targets();
@@ -472,7 +484,15 @@ impl Island {
             return;
         }
         // A display change is a cut: the island is on another display now, laid out there at once, no morph.
-        if self.dirty {
+        // Typing sweep 15 Dec (`typing-18`): so is a paste that wraps onto more than one new line at once while the
+        // draft still fits: the native text shows every line the moment it lands, and the band's margin holds only one
+        // more line on the first frame (`composer_floor`), so the composer, the band and the shape take the new layout
+        // together instead of springing to it (the editor scrolled the first line out for the length of the spring).
+        // A draft that grows past the shown lines takes its capped layout the same way (`typing-17`, `-19`, `-20`: it
+        // sprang there, its fill ran behind the band).
+        let pasted = !moving_display && composer_grew_by(&self.layout, &next) > super::COMPOSER_LINE_H + 0.5;
+        if self.dirty || pasted {
+            self.composer_snap = false;
             self.stamp(&mut next, t);
             self.seq += 1;
             let to = Shape { w: next.w, h: next.h, flare: next.flare };
@@ -494,7 +514,8 @@ impl Island {
                 && !next.is_rest()
                 && t - self.motion.start < EARLY_RETARGET
                 && self.motion.to.w * self.motion.to.h > self.motion.from_area + 1e-6;
-            if !growing {
+            // A wrapped line never waits for the slot: the native field already shows it (`composer_snap`).
+            if !growing && !composer_grew(&self.layout, &next) {
                 self.pending = true;
                 return;
             }
@@ -561,6 +582,7 @@ impl Island {
         let visual = visual.min(settle);
         let fx_at = t + spring.time_to(FX_PROGRESS);
         self.seq += 1;
+        self.composer_snap = composer_grew(&self.layout, &next);
         let shrinking = to.w * to.h < from_shape.w * from_shape.h - 1e-6;
         self.motion = Motion { id: self.seq, start: t, spring, from: dims, to, settle, visual, fx_at, from_area: from_shape.w * from_shape.h };
         self.pending = false;
@@ -914,6 +936,9 @@ impl Island {
         // White capsules come in quickly (a capsule fading slowly over black reads grey).
         let k_capsule = smooth(0.06, 0.15, t - m.start) * smooth(0.1, 0.35, p);
         let fit = if l.w > 0.0 && l.h > top { (shape.w / l.w).min((shape.h - top).max(0.0) / (l.h - top)).clamp(0.0, 1.0) } else { 1.0 };
+        // A wrapped line (`composer_snap`): how far down the composer's fill may reach at this frame, clear of the
+        // band riding down with the shape (`composer_floor`).
+        let comp_max = if self.composer_snap && !settled { composer_max_y(l, &self.carried, shape.h, g) } else { f64::INFINITY };
         for it in &l.items {
             let since = self.since.get(&it.id).map_or(m.start, |(_, s)| *s);
             let carried_clip = !settled && self.carried.get(&it.id).is_some_and(|s| s.clip);
@@ -936,7 +961,17 @@ impl Island {
                 } else {
                     // A held text keeps its place until the yielding text it would cross has cleared.
                     let hold = if self.held_glide.contains(&it.id) { smooth(HOLD_FROM, HOLD_TO, t - m.start) } else { 1.0 };
-                    s.rect.lerp(&it.rect, g * hold)
+                    let r = s.rect.lerp(&it.rect, g * hold);
+                    // A wrapped line: the composer's field is its new height at once and its fill holds it (grown
+                    // down into the band's margin while the shape's edge follows on the spring); place and width
+                    // glide.
+                    match composer_floor(&it.id, it.rect.h, r.y, comp_max).filter(|f| self.composer_snap && *f > r.h) {
+                        Some(h) => Rect::new(r.x, r.y, r.w, h),
+                        // The composer's height never overshoots its way between two line counts (`typing-23`: a
+                        // cleared draft's field dipped under its one line while the next key landed).
+                        None if composer_part(&it.id) => Rect::new(r.x, r.y, r.w, r.h.clamp(s.rect.h.min(it.rect.h), s.rect.h.max(it.rect.h))),
+                        None => r,
+                    }
                 };
                 let op = s.opacity + (it.alpha - s.opacity) * k_in;
                 (rect, op, s.blur * (1.0 - k_in), 1.0, false)
@@ -1047,6 +1082,9 @@ impl Island {
                 raw_opacity: raw.clamp(0.0, 1.0),
             });
         }
+        if !settled {
+            lock_in_fill(l, &mut out);
+        }
         out
     }
 
@@ -1065,7 +1103,7 @@ impl Island {
         if rest {
             return FrameModel { t, visible: false, shape: self.display.rest(), glow, slots: vec![], light, pointing, motion: (m.id, m.start), moving, display: self.display, target, jiggle: false };
         }
-        let mut slots: Vec<Slot> = self.eval(t).into_iter().map(|i| i.slot).filter(|s| s.opacity > 0.002).collect();
+        let mut slots: Vec<Slot> = self.eval(t).into_iter().map(|i| i.slot).filter(|s| s.opacity > 0.002 && !(self.hint_off && is_hint(&s.id))).collect();
         // Night 1022: a dragged pull-down's band (grabber, pin) rides its stretching bottom edge.
         let stretch = self.model.stretch(t);
         if stretch > 0.0 {
@@ -1263,6 +1301,77 @@ impl Island {
 /// The pulled-down turn's bodies (its reply and its notes).
 fn pull_down(id: &str) -> bool {
     matches!(id, "reply.body" | "reply.notes")
+}
+
+/// Bug note 2026-12-15T00-00-49-2: how tall the composer's parts are from a wrapped line's first frame
+/// (`composer_snap`), for a part whose new height is `h` and whose top is at `y` now: the field all of it, the fill
+/// down to 2 pt below the field (the field's foot is 7 pt above the fill's, `layout`: the field's own 1.5 pt text
+/// shift stays inside); the fill's last 5 pt follow on the spring. Neither reaches past `max_y` (the fill) and 2 pt
+/// above it (the field): a wrapped line has room at once (the fill ends 0.5 pt above the band's pin at the first
+/// frame), a paste of several lines takes what the band leaves and the rest with the spring.
+fn composer_floor(id: &str, h: f64, y: f64, max_y: f64) -> Option<f64> {
+    match id {
+        "reply.composer" => Some(h.min(max_y - COMPOSER_SNAP_SHIFT - y)),
+        "reply.composer.fill" => Some((h - COMPOSER_SNAP_FOOT).min(max_y - y)),
+        _ => None,
+    }
+}
+
+/// Typing sweep 15 Dec (`typing-23`, the lock across the fill's edge): mid-motion the composer's lock sits where its
+/// layout puts it against the fill as drawn now (its last line, its right end), whatever path the fill took, so it is
+/// never off the displayed fill.
+fn lock_in_fill(l: &Layout, out: &mut [Inner]) {
+    let find = |id: &dyn Fn(&str) -> bool| l.items.iter().find(|i| id(&i.id)).map(|i| i.rect);
+    let (Some(fill_to), Some(lock_to)) = (find(&|id| id == "reply.composer.fill"), find(&|id| id.starts_with("reply.composer.lock"))) else { return };
+    let Some(fill) = out.iter().find(|i| &*i.slot.id == "reply.composer.fill").map(|i| i.slot.rect) else { return };
+    // Scaled with the fill while it grows in with the shape (its width changes with nothing else).
+    let k = if fill_to.w > 0.0 { fill.w / fill_to.w } else { 1.0 };
+    let (dx, dy) = ((fill_to.max_x() - lock_to.mid_x()) * k, (fill_to.max_y() - lock_to.mid_y()) * k);
+    for i in out.iter_mut().filter(|i| i.slot.id.starts_with("reply.composer.lock") && !i.slot.id.contains('~')) {
+        let r = i.slot.rect;
+        i.slot.rect = Rect::centered(fill.max_x() - dx, fill.max_y() - dy, r.w, r.h);
+    }
+}
+
+/// The composer's field or its fill.
+fn composer_part(id: &str) -> bool {
+    matches!(id, "reply.composer" | "reply.composer.fill")
+}
+
+/// The part of the fill below the field (7 pt) less what the fill keeps beyond the field's foot.
+const COMPOSER_SNAP_FOOT: f64 = 5.0;
+/// What the fill keeps beyond the field's foot: the native field's 1.5 pt text shift (`field::TEXT_SHIFT`) and 0.5.
+const COMPOSER_SNAP_SHIFT: f64 = COMPOSER_SNAP_FOOT - 3.0;
+
+/// The lowest the composer's fill may reach at progress `g` of a wrapped line's motion: 0.5 pt above the band's pin
+/// and copy (11 pt glyphs on the grabber's line, 3 pt above the grabber's top, riding down with it) and above the
+/// shape's foot less the band.
+fn composer_max_y(l: &Layout, carried: &HashMap<Arc<str>, Snap>, shape_h: f64, g: f64) -> f64 {
+    let band = l.items.iter().find(|i| &*i.id == "reply.grabber").map_or(f64::INFINITY, |gb| {
+        let from = carried.get(&gb.id).map_or(gb.rect.y, |s| s.rect.y);
+        from + (gb.rect.y - from) * g - 3.5
+    });
+    band.min(shape_h - 17.0)
+}
+
+/// The composer's drawn hint (its placeholder) or a leaving copy of it.
+fn is_hint(id: &str) -> bool {
+    id.split('~').next() == Some("reply.composer.placeholder")
+}
+
+/// The composer's native field grew (a wrapped line, or the plain text's lines back on unlock) between two layouts
+/// that both hold it: its arrival with the pull-down is not this.
+fn composer_grew(from: &Layout, to: &Layout) -> bool {
+    composer_grew_by(from, to) > 0.5
+}
+
+/// How many points taller the composer's native field is in `to` than in `from` (0 unless both hold it).
+fn composer_grew_by(from: &Layout, to: &Layout) -> f64 {
+    let field_h = |l: &Layout| l.items.iter().find(|i| &*i.id == "reply.composer").map(|i| i.rect.h);
+    match (field_h(from), field_h(to)) {
+        (Some(a), Some(b)) => b - a,
+        _ => 0.0,
+    }
 }
 
 /// The most a yielding text drifts up as it blurs out (the island's replace motion).

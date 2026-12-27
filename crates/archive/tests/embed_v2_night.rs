@@ -13,20 +13,17 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod support { pub mod fixtures; }
+
 const S: u64 = 1_000_000_000;
 /// Wall time of the fixtures: in the past (Aug 2025), since a forget refuses a range in the future.
 const W: u64 = 1_755_000_000 * S;
 
 fn unit(seed: &str) -> Vec<f32> { embed_v2::unit_from_seed(seed.as_bytes()) }
 /// Stores `values` in `vectors` as the archive does (zstd float32, id = hash of the bytes).
-fn vector(db: &Connection, values: &[f32]) -> Result<String> {
-    let bytes = heimdall_archive::audio::pcm_bytes(values);
-    let id = heimdall_archive::hash(&bytes);
-    db.execute("INSERT OR IGNORE INTO vectors VALUES(?1,?2,?3)", params![id, values.len() as i64, zstd::bulk::compress(&bytes, 1)?])?;
-    Ok(id)
-}
+fn vector(db: &Connection, values: &[f32]) -> Result<String> { support::fixtures::put_vector(db, values, 1) }
 fn exists(db: &Connection, id: &str) -> Result<bool> { Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM vectors WHERE id=?1)", [id], |r| r.get(0))?) }
-fn count(db: &Connection, sql: &str) -> Result<i64> { Ok(db.query_row(sql, [], |r| r.get(0))?) }
+fn count(db: &Connection, sql: &str) -> Result<i64> { support::fixtures::count_ok(db, sql) }
 /// One evidence note with its dictionary-compressed payload, as `records::insert_record` stores it.
 fn note(db: &Connection, session: i64, kind: &str, wall: u64, payload: &Value) -> Result<i64> {
     let bytes = serde_json::to_vec(payload)?;
@@ -84,8 +81,7 @@ fn age_marker(db: &Connection) -> Result<()> {
     state::set(db, state::EVIDENCE_SET, &m.to_string())
 }
 fn archive() -> Result<(tempfile::TempDir, Connection, i64)> {
-    let dir = tempfile::tempdir()?;
-    let db = store::open(dir.path())?;
+    let (dir, db) = support::fixtures::open_store()?;
     let session = store::ensure_session(&db, "session-night-fixture")?;
     Ok((dir, db, session))
 }

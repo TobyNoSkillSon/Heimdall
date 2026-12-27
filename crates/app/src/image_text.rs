@@ -14,6 +14,12 @@ const OCR_CHARS: usize = 200;
 const STOP: [&str; 24] = ["the", "and", "for", "you", "was", "with", "that", "this", "from", "have", "sent", "send", "photo",
     "photos", "image", "images", "picture", "pictures", "zdjecie", "zdjęcie", "obraz", "foto", "some", "about"];
 
+/// Public screenshots go to the selected agent as images. Never queue archive OCR,
+/// even if a migrated profile has pending images or the environment opts in.
+#[cfg(feature = "public")]
+pub(crate) fn ocr_soon(_: &Path) {}
+
+#[cfg(not(feature = "public"))]
 /// OCR for the images waiting in `root`'s archive, on the archive's one background-priority OCR thread. Never in a
 /// test build (the default suite runs no model) and not with `HEIMDALL_IMAGE_OCR=0`.
 pub(crate) fn ocr_soon(root: &Path) {

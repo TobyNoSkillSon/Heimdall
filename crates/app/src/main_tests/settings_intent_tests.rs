@@ -165,7 +165,7 @@
             let temp = tempfile::tempdir()?; let data = temp.path().join("data");
             let agent = matches!(reason, StopReason::Agent);
             let (mut app, mut watch, callback, rx) = launch(&data, temp.path(), Some(Settings { dry_run: agent, paused: !agent, ..Default::default() }))?;
-            // An older external On lands, then the user's Off; the watcher reads before the action is processed.
+            // An older external On lands, then Toby's Off; the watcher reads before the action is processed.
             edit(&data, |s| if agent { s.dry_run = false } else { s.paused = false })?;
             callback(if agent { ui::UiAction::SetDryRun(true) } else { ui::UiAction::SetListening(false) });
             reload_settings(&mut app, &mut watch);
@@ -256,8 +256,8 @@
             let temp = tempfile::tempdir()?; let data = temp.path().join("data");
             let agent = matches!(reason, StopReason::Agent);
             let (mut app, mut watch, callback, rx) = launch(&data, temp.path(), Some(Settings { dry_run: false, ..Default::default() }))?;
-            // Saves fail: the atomic write's temp path is occupied.
-            let blocker = data.join("settings.json.tmp"); std::fs::create_dir(&blocker)?;
+            // Fail only settings saves, keeping the previous file available for in-place edits.
+            let blocker = data.join(".simulate-settings-write-failure"); std::fs::create_dir(&blocker)?;
             callback(if agent { ui::UiAction::SetDryRun(true) } else { ui::UiAction::SetListening(false) });
             match rx.try_recv()? { a @ ui::UiAction::SetDryRun(_) => act(&mut app, a)?, _ => if let Err(e) = app.heimdall_intent_processed() { app.note_save_failure(&e) } }
             app.tools.flush_intent()?;
@@ -286,7 +286,7 @@
         let (mut app, mut watch, _callback, _rx) = launch(&data, temp.path(), Some(Settings { dry_run: false, ..Default::default() }))?;
         let held = app.tools.agent_enabled.permit()?;
         let seen = capture::MicrophoneState { devices: vec![capture::InputDevice { uid: "usb-mic".into(), name: "USB Mic".into(), built_in: false, default: false }], ..Default::default() };
-        let blocker = data.join("settings.json.tmp"); std::fs::create_dir(&blocker)?;
+        let blocker = data.join(".simulate-settings-write-failure"); std::fs::create_dir(&blocker)?;
         // The live loop's Microphone ▸ choice, twice while the disk refuses the write.
         for _ in 0..2 { app.settings.choose_microphone("usb-mic", &seen); app.save_or_note(); }
         assert_eq!(app.settings.microphone.as_ref().map(|m| m.uid.as_str()), Some("usb-mic"), "applied choice dropped");
@@ -391,7 +391,7 @@
         std::fs::write(&fixture, python)?; std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))?;
         let (mut app, mut watch, _callback, _rx) = launch(&data, temp.path(), Some(Settings { dry_run: false, ..Default::default() }))?;
         bridge::test_harness(Some(fixture)); let started = app.restart_agent(); bridge::test_harness(None); started?;
-        app.test_agent().send(bridge::Command::Observe(agent::protocol::Observation { id: "busy-private".into(), timestamp_ms: 1, source: "mic".into(), speaker: "User".into(), language: "en".into(), text: "a".repeat(256 * 1024) }))?;
+        app.test_agent().send(bridge::Command::Observe(agent::protocol::Observation { id: "busy-private".into(), timestamp_ms: 1, source: "mic".into(), speaker: "Toby".into(), language: "en".into(), text: "a".repeat(256 * 1024) }))?;
         app.test_agent().barrier()?;
         app.test_agent().send(bridge::Command::Wake { images: vec![], urgent: false })?;
         let began = Instant::now();
@@ -500,12 +500,12 @@
     fn seeing_applies_even_when_the_settings_save_fails() -> Result<()> {
         let temp = tempfile::tempdir()?; let data = temp.path().join("data");
         let (mut app, _watch, _callback, _rx) = launch(&data, temp.path(), Some(Settings { dry_run: false, setup_requested: true, ..Default::default() }))?;
-        std::fs::create_dir_all(data.join("settings.json.tmp"))?;
+        std::fs::create_dir_all(data.join(".simulate-settings-write-failure"))?;
         // The live loop reconciles the stream only when set_seeing returns Ok.
         app.set_seeing(false)?;
         assert!(app.settings.screen_off && app.tools.screen_off.load(Ordering::Acquire));
         assert!(!Settings::load(&data.join("settings.json"))?.screen_off, "save was blocked");
-        std::fs::remove_dir(data.join("settings.json.tmp"))?;
+        std::fs::remove_dir(data.join(".simulate-settings-write-failure"))?;
         app.persist_settings()?;
         assert!(Settings::load(&data.join("settings.json"))?.screen_off, "retry did not land");
         app.finish()?;

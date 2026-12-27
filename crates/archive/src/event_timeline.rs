@@ -342,11 +342,11 @@ mod tests {
     #[test]
     fn send_decisions_are_visible_and_slow_ones_are_problems() {
         let t=tempfile::tempdir().unwrap();let j=crate::Journal::open(&t.path().join("session-send-timeline")).unwrap();
-        for (at,ms) in [(1,30),(2,501)] {j.event("send_decision","mic",&["turn".into()],at,json!({"prompt":{"state":"User: hello"},"latency_ms":ms,"input_tokens":100,"trigger":"name","outcome":"send"})).unwrap();}
+        for (at,ms) in [(1,30),(2,501)] {j.event("send_decision","mic",&["turn".into()],at,json!({"prompt":{"state":"Toby: hello"},"latency_ms":ms,"input_tokens":100,"trigger":"name","outcome":"send"})).unwrap();}
         let mut out=vec![];let mut opt=Options {since:0,until:i64::MAX as u64,..Default::default()};
         assert_eq!(print(t.path(),&opt,&mut out).unwrap(),2);
         let rows:Vec<Value>=String::from_utf8(out).unwrap().lines().map(|l|serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(rows[0]["payload"]["prompt"]["state"],"User: hello");
+        assert_eq!(rows[0]["payload"]["prompt"]["state"],"Toby: hello");
         let mut out=vec![];opt.problems=true;assert_eq!(print(t.path(),&opt,&mut out).unwrap(),1);
     }
     #[test]
@@ -446,7 +446,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let j = crate::Journal::open(&t.path().join("session-final-timeline")).unwrap();
         let db = store::open(t.path()).unwrap();
-        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?1,'turn',1000,'mic','microphone','User',1,2,'take a screenshot','[]','[]','{\"would_wake\":true}')",[j.session_id()]).unwrap();
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?1,'turn',1000,'mic','microphone','Toby',1,2,'take a screenshot','[]','[]','{\"would_wake\":true}')",[j.session_id()]).unwrap();
         let mut out = vec![];
         assert_eq!(
             print(

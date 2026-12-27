@@ -103,7 +103,7 @@ pub struct Due {
 }
 /// Up to `limit` due rows with their items: live and other rows first (oldest first, `embed_queue_live`), then backfill
 /// rows in the room left. Rows whose item is gone are skipped. Before 8 Dec one list ordered by ready time put every
-/// line the user spoke during the backfill behind the whole history (enqueued at the backfill's start): 43 of 62 live
+/// line Toby spoke during the backfill behind the whole history (enqueued at the backfill's start): 43 of 62 live
 /// lines waited over an hour for their vector.
 pub fn due(db: &Connection, now: u64, limit: usize) -> Result<Vec<Due>> {
     let mut out = due_of(db, now, limit, false)?;

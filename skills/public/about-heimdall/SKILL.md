@@ -1,6 +1,6 @@
 ---
 name: about-heimdall
-description: How to answer questions about Heimdall itself. What the app is and its parts, what runs on the Mac and what goes to a model provider, what happens to recordings and transcripts and how to pause or delete them, why you have no web search of your own, what you can and cannot see or hear, which models run, and which bundled doc answers what. Use when the user or a guest asks what you are, how you work, what you can see or hear, where their recordings go, why you can't search the web, what model you run on, or how to read more.
+description: Use to answer questions about Heimdall — architecture, local vs cloud data, recordings/privacy, no web search, models, and bundled docs.
 metadata:
   class: public
 ---
@@ -84,7 +84,7 @@ context. Say that, then offer to start one.
 
 Read first: `settings` get `agent_model` (and `agent_relay`: on means a Claude Code subscription answers
 through T3), `background_model` for background tasks. On-device models:
-Parakeet (speech), the decider, the speaker models, EmbeddingGemma (memory search), Phonon S (voice). Speed questions:
+Parakeet (speech), the decider, the speaker models, optional EmbeddingGemma 2 (archive meaning search, see heimdall-controls), Phonon S (voice). Speed questions:
 `speed-and-models` skill.
 
 ## Docs

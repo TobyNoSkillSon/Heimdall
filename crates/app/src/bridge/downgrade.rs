@@ -1,7 +1,7 @@
 //! The built-in agent's side of bug note 2026-11-14T17-22-39: each assistant message Pi settles is compared with the
 //! model it asked for (`agent::downgrade`). The first difference is said once; the trigger is dropped from the session
 //! at the reload that follows (`agent::downgrade::apply_pending`, under the session lock); a second difference within
-//! a few turns asks the user instead. The relay's side is in `crate::emergency` (`relay_served`).
+//! a few turns asks Toby instead. The relay's side is in `crate::emergency` (`relay_served`).
 use super::Tools;
 use agent::downgrade::{self as dg, Step};
 use serde_json::Value;
@@ -76,7 +76,7 @@ mod tests {
         // The same turn goes on rerouted before the reload: the same trigger, nothing more.
         assert_eq!(step(&guard, &opus, &session).unwrap().0, Step::Nothing);
         std::fs::remove_file(dir.path().join(dg::PENDING_FILE)).unwrap();
-        // After the fresh start, rerouted again at once: the user is asked.
+        // After the fresh start, rerouted again at once: Toby is asked.
         assert_eq!(step(&guard, &opus, &session).unwrap().0, Step::Ask);
         // Review 19 Nov (S7): a local server's own id, or a higher tier, never recovers. An unranked pair is said once;
         // a ranked one that is not lower is only logged.

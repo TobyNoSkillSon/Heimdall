@@ -1,4 +1,4 @@
-//! Camera ▸ Calibrate Gaze… (personal edition; bug note 2026-11-20T17-12-13): the guided calibration's overlay. The user,
+//! Camera ▸ Calibrate Gaze… (personal edition; bug note 2026-11-20T17-12-13): the guided calibration's overlay. Toby,
 //! 17:12: "Proper calibration exactly as they wanted for that model." The gaze worker runs the sequence (the model
 //! authors' nine dots, then on into the least-covered places until Esc, two seconds each, `gaze::guided`) and sends
 //! each dot and his live gaze here; this only draws.
@@ -6,12 +6,12 @@
 //! - A full-screen dark window over the display he is on (above the menu bar and the Dock), with one dot: a blue disc
 //!   that shrinks while the dot is up (it draws the eye to its centre and shows how long is left) around a fixed white
 //!   centre. The dot jumps to the next place, as the authors' does.
-//! - How close it is ("see in real time like how close are we?"): a thin white ring where the fit
+//! - How close it is (Toby, 22 Nov 16:49: "see in real time like how close are we?"): a thin white ring where the fit
 //!   so far puts his gaze (`look`), and one quiet figure, the running held-out error in degrees ("2.9°"), small and grey
 //!   at the bottom centre (the top when the dot is near it). Nothing else is written.
 //! - A dot he was not looking at is skipped (`gaze::guided`, 22 Nov evening): as the next dot appears, a faint grey
 //!   ring where the skipped one was fades out over `SKIP_FADE_S`. Its place comes again a little later.
-//! - The ground and the correction (1-2 Dec; "a little more than just black: a very dark green and
+//! - The ground and the correction (1-2 Dec; Toby, 1 Dec 22:58: "a little more than just black: a very dark green and
 //!   maybe blue… it would be nice to see the grid stretching out, the mask, so we know how hard the mask is working to
 //!   keep the gaze model correct"): a very dark blue at the top into a very dark green at the bottom; over it two
 //!   grids. Blue, barely there: the gaze model's own grid, where its points fall before any correction. Green, quiet:
@@ -489,7 +489,7 @@ pub(crate) fn apply(dot: Option<CalibrationDot>, mtm: MainThreadMarker) {
             // Before it takes the keyboard (the module's note).
             crate::mac::overlay_space::join(&s.panel, WINDOW_TITLE);
             s.panel.makeFirstResponder(Some(&s.view));
-            // Checks show it at alpha 0: never the user's keyboard.
+            // Checks show it at alpha 0: never Toby's keyboard.
             if s.panel.alphaValue() > 0.0 {
                 s.panel.makeKeyWindow();
             }
@@ -695,7 +695,7 @@ mod tests {
         assert!(SKIP_ALPHA < LOOK_ALPHA, "quieter than his gaze's ring");
     }
 
-    /// "see the grid stretching out, the mask". The corrected grid follows the map: with no
+    /// Toby, 1 Dec 22:58: "see the grid stretching out, the mask". The corrected grid follows the map: with no
     /// correction it lies on the model's own grid; a correction that doubles the width doubles the columns' spacing
     /// about its centre and moves rows not at all; its segment count never changes (one path animates into the next).
     #[test]

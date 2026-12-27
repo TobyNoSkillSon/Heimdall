@@ -1,4 +1,4 @@
-//! The viewer's pinch through the island window's own event path ("I want to zoom in and zoom
+//! The viewer's pinch through the island window's own event path (Toby, 24 Nov 00:51: "I want to zoom in and zoom
 //! out by moving my fingers on the trackpad ... as much as I want").
 //!
 //! A real `IslandPanel` holds a real viewer for each kind of file: a picture, a page, a PDF, Markdown. Trackpad
@@ -297,11 +297,6 @@ fn main() {
         if !args.iter().any(|a| a == "--ignored") {
             println!("viewer_gestures: test");
         }
-        return;
-    }
-    // Its picture, page, PDF and Markdown fixtures live in islands/lab, which is not part of this source release.
-    if !fixture("").is_dir() {
-        println!("viewer gestures: skipped (no islands/lab/fixtures in this checkout)");
         return;
     }
     let mtm = MainThreadMarker::new().expect("main thread");

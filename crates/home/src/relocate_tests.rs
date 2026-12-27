@@ -35,12 +35,12 @@ fn the_first_start_only_records_where_the_folder_is() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     fs::create_dir(&data).unwrap();
-    fs::write(data.join("settings.json"), r#"{"x":"/Users/sam/Vault"}"#).unwrap();
-    let now = places(&data, "/Users/sam/Vault", "/Users/sam");
+    fs::write(data.join("settings.json"), r#"{"x":"/Users/sam/Workspace"}"#).unwrap();
+    let now = places(&data, "/Users/sam/Workspace", "/Users/sam");
     assert_eq!(apply(&now).unwrap(), None);
     assert_eq!(read(&data), Some(now.clone()));
     assert_eq!(apply(&now).unwrap(), None, "the same places: nothing to do");
-    assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"x":"/Users/sam/Vault"}"#);
+    assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"x":"/Users/sam/Workspace"}"#);
 }
 
 #[test]
@@ -53,21 +53,22 @@ fn after_a_move_settings_islands_and_links_name_the_new_places_and_history_keeps
     fs::create_dir_all(data.join("archive")).unwrap();
     fs::create_dir_all(data.join("journal")).unwrap();
     fs::create_dir_all(data.join("logs")).unwrap();
-    let old = places(&old_data, "/Users/sam/Vault", "/Users/sam");
+    let old = places(&old_data, "/Users/sam/Workspace", "/Users/sam");
     fs::write(data.join(FILE), serde_json::to_vec(&old).unwrap()).unwrap();
     let od = old_data.display();
-    fs::write(data.join("settings.json"), format!(r#"{{"bug_inbox":"/Users/sam/Work/Projects/H/bugs","arsenal_mcp":"/Users/sam/bin/arsenal-mcp"}}"#)).unwrap();
+    fs::write(data.join("settings.json"), format!(r#"{{"bug_inbox":"/Users/sam/Workspace/Projects/H/bugs","arsenal_mcp":"/Users/sam/bin/arsenal-mcp"}}"#)).unwrap();
     fs::write(data.join("islands-bindings.json"), format!(r#"{{"pic":"{od}/floating-islands/pictures/a.png"}}"#)).unwrap();
     fs::write(data.join("floating-islands/islands/a.json"), format!(r#"{{"doc":"{od}/floating-islands/docs/a.md"}}"#)).unwrap();
     let history = format!(r#"{{"said":"saved {od}/x.png"}}"#);
     fs::write(data.join("journal/2026-11-20.jsonl"), &history).unwrap();
     fs::write(data.join("archive/meta.json"), &history).unwrap();
     fs::write(data.join("logs/state.json"), &history).unwrap();
+    fs::write(data.join("models/.drama3.relink"), b"safe").unwrap();
     std::os::unix::fs::symlink(old_data.join("models/drama3-weights"), data.join("models/drama3")).unwrap();
     std::os::unix::fs::symlink("drama3-weights", data.join("models/relative")).unwrap();
     std::os::unix::fs::symlink("/opt/elsewhere", data.join("models/other")).unwrap();
 
-    let now = places(&data, "/Users/anna/Vault", "/Users/anna");
+    let now = places(&data, "/Users/anna/Workspace", "/Users/anna");
     let done = apply(&now).unwrap().expect("moved");
     assert_eq!(done.from, old);
     assert_eq!(done.files, vec![PathBuf::from("floating-islands/islands/a.json"), PathBuf::from("islands-bindings.json"), PathBuf::from("settings.json")]);
@@ -75,12 +76,13 @@ fn after_a_move_settings_islands_and_links_name_the_new_places_and_history_keeps
     // No weights in this lab folder: every link under models/ points at nothing here, and says so.
     assert_eq!(done.missing, vec![PathBuf::from("models/drama3"), PathBuf::from("models/other"), PathBuf::from("models/relative")]);
     let nd = data.display();
-    assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"bug_inbox":"/Users/anna/Work/Projects/H/bugs","arsenal_mcp":"/Users/anna/bin/arsenal-mcp"}"#);
+    assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"bug_inbox":"/Users/anna/Workspace/Projects/H/bugs","arsenal_mcp":"/Users/anna/bin/arsenal-mcp"}"#);
     assert_eq!(fs::read_to_string(data.join("islands-bindings.json")).unwrap(), format!(r#"{{"pic":"{nd}/floating-islands/pictures/a.png"}}"#));
     assert_eq!(fs::read_to_string(data.join("floating-islands/islands/a.json")).unwrap(), format!(r#"{{"doc":"{nd}/floating-islands/docs/a.md"}}"#));
     for kept in ["journal/2026-11-20.jsonl", "archive/meta.json", "logs/state.json"] {
         assert_eq!(fs::read_to_string(data.join(kept)).unwrap(), history, "{kept} is history");
     }
+    assert_eq!(fs::read(data.join("models/.drama3.relink")).unwrap(), b"safe");
     assert_eq!(fs::read_link(data.join("models/drama3")).unwrap(), data.join("models/drama3-weights"));
     assert_eq!(fs::read_link(data.join("models/relative")).unwrap(), PathBuf::from("drama3-weights"));
     assert_eq!(fs::read_link(data.join("models/other")).unwrap(), PathBuf::from("/opt/elsewhere"));
@@ -94,17 +96,17 @@ fn a_file_that_cannot_be_written_keeps_the_old_places_so_the_next_start_tries_ag
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     fs::create_dir_all(data.join("setup")).unwrap();
-    let old = places(Path::new("/Volumes/Old/.heimdall-t3"), "/Users/sam/Vault", "/Users/sam");
+    let old = places(Path::new("/Volumes/Old/.heimdall-t3"), "/Users/sam/Workspace", "/Users/sam");
     fs::write(data.join(FILE), serde_json::to_vec(&old).unwrap()).unwrap();
-    fs::write(data.join("setup/status.json"), r#"{"home":"/Users/sam/Vault"}"#).unwrap();
+    fs::write(data.join("setup/status.json"), r#"{"home":"/Users/sam/Workspace"}"#).unwrap();
     fs::set_permissions(data.join("setup"), fs::Permissions::from_mode(0o500)).unwrap();
-    let now = places(&data, "/Users/anna/Vault", "/Users/anna");
+    let now = places(&data, "/Users/anna/Workspace", "/Users/anna");
     let err = apply(&now).unwrap_err();
     fs::set_permissions(data.join("setup"), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(err.contains("status.json"), "{err}");
     assert_eq!(read(&data), Some(old));
     assert!(apply(&now).unwrap().is_some());
-    assert_eq!(fs::read_to_string(data.join("setup/status.json")).unwrap(), r#"{"home":"/Users/anna/Vault"}"#);
+    assert_eq!(fs::read_to_string(data.join("setup/status.json")).unwrap(), r#"{"home":"/Users/anna/Workspace"}"#);
 }
 
 #[test]
@@ -122,9 +124,9 @@ fn records_and_model_files_are_never_rewritten() {
     for d in ["floating-islands/responses", "models/parakeet", "setup"] {
         fs::create_dir_all(data.join(d)).unwrap();
     }
-    let old = places(Path::new("/Volumes/Old/h"), "/Users/sam/Vault", "/Users/sam");
+    let old = places(Path::new("/Volumes/Old/h"), "/Users/sam/Workspace", "/Users/sam");
     fs::write(data.join(FILE), serde_json::to_vec(&old).unwrap()).unwrap();
-    let text = r#"{"path":"/Users/sam/Work/a"}"#;
+    let text = r#"{"path":"/Users/sam/Workspace/a"}"#;
     for f in ["floating-islands/responses/click-1.json", "floating-islands/scheduled-cleanup-2026-11-19.json", "models/parakeet/config.json", "models/tokenizer.json"] {
         fs::write(data.join(f), text).unwrap();
     }
@@ -170,14 +172,14 @@ fn a_dated_name_is_a_record() {
 fn a_home_changed_on_the_same_mac_rewrites_nothing_and_records_the_new_places() {
     // Opus B1(a), Neon B2: Setup's home step moved the folder into ~/Vault; ~/.cache and ~/bin did not move.
     let dir = TempDir::new().unwrap();
-    let data = dir.path().join("Work/.heimdall");
+    let data = dir.path().join("Workspace/.heimdall");
     fs::create_dir_all(data.join("models")).unwrap();
     let old = places(&dir.path().join("Library/Application Support/Heimdall T3"), "/Users/sam", "/Users/sam");
     stored_at(&data, &old, "this-mac");
     let text = r#"{"arsenal_mcp":"/Users/sam/bin/arsenal-mcp"}"#;
     fs::write(data.join("settings.json"), text).unwrap();
     std::os::unix::fs::symlink("/Users/sam/.cache/heimdall/drama", data.join("models/drama3")).unwrap();
-    let now = places(&data, "/Users/sam/Vault", "/Users/sam");
+    let now = places(&data, "/Users/sam/Workspace", "/Users/sam");
     assert_eq!(apply_on(&now, Some("this-mac")).unwrap(), None);
     assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), text);
     assert_eq!(fs::read_link(data.join("models/drama3")).unwrap(), PathBuf::from("/Users/sam/.cache/heimdall/drama"));
@@ -193,7 +195,7 @@ fn on_a_new_mac_a_home_that_was_the_users_home_maps_like_the_users_home() {
     let old = places(Path::new("/Users/sam/Library/Application Support/Heimdall T3"), "/Users/sam", "/Users/sam");
     stored_at(&data, &old, "old-mac");
     fs::write(data.join("settings.json"), r#"{"a":"/Users/sam/bin/arsenal-mcp","c":"/Users/sam/.cache/x"}"#).unwrap();
-    let now = places(&data, "/Users/anna/Vault", "/Users/anna");
+    let now = places(&data, "/Users/anna/Workspace", "/Users/anna");
     apply_on(&now, Some("new-mac")).unwrap().unwrap();
     assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"a":"/Users/anna/bin/arsenal-mcp","c":"/Users/anna/.cache/x"}"#);
 }
@@ -201,10 +203,10 @@ fn on_a_new_mac_a_home_that_was_the_users_home_maps_like_the_users_home() {
 #[test]
 fn an_unchanged_longer_place_shields_its_paths_from_a_shorter_changed_one() {
     // Neon B2 scenario B, Sol should-fix 1.
-    let from = places(Path::new("/Volumes/Work/Work/.heimdall"), "/Volumes/Work", "/Users/sam");
-    let to = places(Path::new("/Volumes/Work/Work/.heimdall"), "/Volumes/Home", "/Users/anna");
-    let text = r#"{"a":"/Volumes/Work/Work/.heimdall/x","b":"/Volumes/Work/y"}"#;
-    assert_eq!(rewrite(text, &pairs(&from, &to)), r#"{"a":"/Volumes/Work/Work/.heimdall/x","b":"/Volumes/Home/y"}"#);
+    let from = places(Path::new("/Volumes/Work/Workspace/.heimdall"), "/Volumes/Work", "/Users/sam");
+    let to = places(Path::new("/Volumes/Work/Workspace/.heimdall"), "/Volumes/Home", "/Users/anna");
+    let text = r#"{"a":"/Volumes/Work/Workspace/.heimdall/x","b":"/Volumes/Work/y"}"#;
+    assert_eq!(rewrite(text, &pairs(&from, &to)), r#"{"a":"/Volumes/Work/Workspace/.heimdall/x","b":"/Volumes/Home/y"}"#);
 }
 
 #[test]

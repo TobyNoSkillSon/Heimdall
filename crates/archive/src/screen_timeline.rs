@@ -49,10 +49,16 @@ impl Detector {
             width > 0 && height > 0 && rgb.len() == width as usize * height as usize * 3,
             "screen signal geometry"
         );
-        self.observe_sampled(ns, width, height, &|x, y| {
-            let i = (y * width as usize + x) * 3;
-            [rgb[i], rgb[i + 1], rgb[i + 2]]
-        }, context)
+        self.observe_points(
+            ns,
+            width,
+            height,
+            |x, y| {
+                let i = (y * width as usize + x) * 3;
+                [rgb[i], rgb[i + 1], rgb[i + 2]]
+            },
+            context,
+        )
     }
     /// `observe` reading only the 2,304 points it needs through `pixel(x, y) -> RGB`, so a capture frame in another
     /// pixel format (the screen's 4:2:0, bug note 2026-12-07T22-18-57) is never converted whole.
@@ -64,26 +70,46 @@ impl Detector {
         pixel: &dyn Fn(usize, usize) -> [u8; 3],
         context: Context,
     ) -> Result<Option<Observation>> {
+        self.observe_points(ns, width, height, |x, y| pixel(x, y), context)
+    }
+    /// Monomorphized point-sampling `observe`: precomputes grid coordinates once, samples into a stack buffer with
+    /// zero steady-state heap allocation, and reuses `self.baseline` in place on change.
+    pub fn observe_points<F: FnMut(usize, usize) -> [u8; 3]>(
+        &mut self,
+        ns: u64,
+        width: u32,
+        height: u32,
+        mut pixel: F,
+        context: Context,
+    ) -> Result<Option<Observation>> {
         if !self.due(ns) {
             return Ok(None);
         }
         ensure!(width > 0 && height > 0, "screen signal geometry");
-        let mut grid = vec![0u8; CELLS * 3];
+        let (w, h) = (width as usize, height as usize);
+        let mut xs = [0usize; 64];
+        for (i, slot) in xs.iter_mut().enumerate() {
+            *slot = ((i * 2 + 1) * w / (32 * 4)).min(w - 1);
+        }
+        let mut ys = [0usize; 36];
+        for (j, slot) in ys.iter_mut().enumerate() {
+            *slot = ((j * 2 + 1) * h / (18 * 4)).min(h - 1);
+        }
+        let mut grid = [0u8; CELLS * 3];
         for y in 0..18 {
+            let y0 = ys[y * 2];
+            let y1 = ys[y * 2 + 1];
             for x in 0..32 {
-                let mut sum = [0u32; 3];
-                for dy in [1, 3] {
-                    for dx in [1, 3] {
-                        let px = ((x * 4 + dx) * width as usize / (32 * 4)).min(width as usize - 1);
-                        let py = ((y * 4 + dy) * height as usize / (18 * 4)).min(height as usize - 1);
-                        let p = pixel(px, py);
-                        for c in 0..3 {
-                            sum[c] += p[c] as u32;
-                        }
-                    }
-                }
+                let x0 = xs[x * 2];
+                let x1 = xs[x * 2 + 1];
+                let p00 = pixel(x0, y0);
+                let p10 = pixel(x1, y0);
+                let p01 = pixel(x0, y1);
+                let p11 = pixel(x1, y1);
+                let base = (y * 32 + x) * 3;
                 for c in 0..3 {
-                    grid[(y * 32 + x) * 3 + c] = (sum[c] / 4) as u8;
+                    let sum = p00[c] as u32 + p10[c] as u32 + p01[c] as u32 + p11[c] as u32;
+                    grid[base + c] = (sum / 4) as u8;
                 }
             }
         }
@@ -114,7 +140,13 @@ impl Detector {
             }
         };
         if change != ScreenChange::Unchanged {
-            self.baseline = Some(grid);
+            match self.baseline.as_mut() {
+                Some(b) if b.len() == grid.len() => b.copy_from_slice(&grid),
+                _ => {
+                    crate::video::count_detector_grid_alloc();
+                    self.baseline = Some(grid.to_vec());
+                }
+            }
         }
         self.size = (width, height);
         self.context = context.clone();
@@ -168,48 +200,54 @@ pub(crate) fn observe(
     ns: u64,
     observation: &Observation,
 ) -> Result<()> {
-    let first: bool = db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM video_screen_events WHERE segment=?1)",
-        [segment],
-        |r| r.get(0),
-    )?;
-    if first || observation.change != ScreenChange::Unchanged {
-        db.execute(
-            "INSERT OR IGNORE INTO video_screen_events VALUES(?1,?2,?3,?4)",
-            params![
-                segment,
-                ns as i64,
-                serde_json::to_string(&observation.context)?,
-                serde_json::to_string(&observation.change)?
-            ],
-        )?;
+    observe_many(db, segment, &[(ns, observation)])
+}
+/// Inserts one or more observations for `segment` in order and projects at most once.
+pub(crate) fn observe_many(
+    db: &Connection,
+    segment: i64,
+    items: &[(u64, &Observation)],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
     }
-    let end: u64 = db.query_row(
-        "SELECT end_ns FROM video_segments WHERE id=?1",
-        [segment],
-        |r| Ok(r.get::<_, i64>(0)? as u64),
-    )?;
-    let through: Option<u64> = db
-        .query_row(
-            "SELECT end_ns FROM timeline_video_backfill WHERE segment=?1",
-            [segment],
-            |r| Ok(r.get::<_, i64>(0)? as u64),
-        )
-        .optional()?;
-    if first
-        || observation.change != ScreenChange::Unchanged
-        || through.is_none_or(|n| end.saturating_sub(n) >= FLUSH_NS)
-    {
+    let mut first: bool = db
+        .prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM video_screen_events WHERE segment=?1)")?
+        .query_row([segment], |r| r.get(0))?;
+    let mut need_project = first;
+    for &(ns, observation) in items {
+        if first || observation.change != ScreenChange::Unchanged {
+            db.prepare_cached("INSERT OR IGNORE INTO video_screen_events VALUES(?1,?2,?3,?4)")?
+                .execute(params![
+                    segment,
+                    ns as i64,
+                    serde_json::to_string(&observation.context)?,
+                    serde_json::to_string(&observation.change)?
+                ])?;
+            first = false;
+            need_project = true;
+        }
+    }
+    if !need_project {
+        let end: u64 = db
+            .prepare_cached("SELECT end_ns FROM video_segments WHERE id=?1")?
+            .query_row([segment], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        let through: Option<u64> = db
+            .prepare_cached("SELECT end_ns FROM timeline_video_backfill WHERE segment=?1")?
+            .query_row([segment], |r| Ok(r.get::<_, i64>(0)? as u64))
+            .optional()?;
+        need_project = through.is_none_or(|n| end.saturating_sub(n) >= FLUSH_NS);
+    }
+    if need_project {
         project(db, segment)?;
     }
     Ok(())
 }
 /// Replay committed coverage and boundary events only. Checkpoint and chunks publish atomically.
 pub(crate) fn project(db: &Connection, segment: i64) -> Result<()> {
-    let (session, display, start, wall, end, fps): (i64, u32, u64, u64, u64, u32) = db.query_row(
-        "SELECT session,display,start_ns,wall_ns,end_ns,fps FROM video_segments WHERE id=?1",
-        [segment],
-        |r| {
+    let (session, display, start, wall, end, fps): (i64, u32, u64, u64, u64, u32) = db
+        .prepare_cached("SELECT session,display,start_ns,wall_ns,end_ns,fps FROM video_segments WHERE id=?1")?
+        .query_row([segment], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -218,18 +256,58 @@ pub(crate) fn project(db: &Connection, segment: i64) -> Result<()> {
                 r.get::<_, i64>(4)? as u64,
                 r.get(5)?,
             ))
-        },
-    )?;
+        })?;
     let through: u64 = db
-        .query_row(
-            "SELECT end_ns FROM timeline_video_backfill WHERE segment=?1",
-            [segment],
-            |r| Ok(r.get::<_, i64>(0)? as u64),
-        )
+        .prepare_cached("SELECT end_ns FROM timeline_video_backfill WHERE segment=?1")?
+        .query_row([segment], |r| Ok(r.get::<_, i64>(0)? as u64))
         .optional()?
         .unwrap_or(start);
-    let events:Vec<(u64,Context,ScreenChange)>=db.prepare("SELECT host_ns,context,change FROM video_screen_events WHERE segment=?1 ORDER BY host_ns")?.query_map([segment],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.map(|r|{let (n,c,k)=r?;Ok((n,serde_json::from_str(&c)?,serde_json::from_str(&k)?))}).collect::<Result<_>>()?;
-    let spans:Vec<(u64,u64)>=db.prepare("SELECT host_ns,end_ns FROM video_samples WHERE segment=?1 AND end_ns>?2 ORDER BY host_ns")?.query_map(params![segment,through as i64],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))?.collect::<rusqlite::Result<_>>()?;
+    // Load only the latest event at or before `through` plus events strictly after `through`,
+    // avoiding O(N^2) JSON deserialization of already-projected historical events on every 5 s flush.
+    let mut events: Vec<(u64, Context, ScreenChange)> = Vec::new();
+    if let Some((n, c, k)) = db
+        .prepare_cached("SELECT host_ns,context,change FROM video_screen_events WHERE segment=?1 AND host_ns<=?2 ORDER BY host_ns DESC LIMIT 1")?
+        .query_row(params![segment, through as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?
+    {
+        crate::video::count_screen_event_json_parse();
+        events.push((n, serde_json::from_str(&c)?, serde_json::from_str(&k)?));
+    }
+    {
+        let mut ev_stmt = db.prepare_cached(
+            "SELECT host_ns,context,change FROM video_screen_events WHERE segment=?1 AND host_ns>?2 ORDER BY host_ns",
+        )?;
+        let rows = ev_stmt.query_map(params![segment, through as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (n, c, k) = row?;
+            crate::video::count_screen_event_json_parse();
+            events.push((n, serde_json::from_str(&c)?, serde_json::from_str(&k)?));
+        }
+    }
+    // Seek via WITHOUT ROWID PK `(segment, host_ns)` to the single sample at or before `through` that can still
+    // cover `through`, then scan only samples from `floor_host` forward instead of the entire segment.
+    let floor_host: u64 = db
+        .prepare_cached("SELECT host_ns FROM video_samples WHERE segment=?1 AND host_ns<=?2 ORDER BY host_ns DESC LIMIT 1")?
+        .query_row(params![segment, through as i64], |r| Ok(r.get::<_, i64>(0)? as u64))
+        .optional()?
+        .unwrap_or(through);
+    let spans: Vec<(u64, u64)> = db
+        .prepare_cached("SELECT host_ns,end_ns FROM video_samples WHERE segment=?1 AND host_ns>=?2 ORDER BY host_ns")?
+        .query_map(params![segment, floor_host as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?
+        .collect::<rusqlite::Result<_>>()?;
+    crate::video::count_project_sample_rows(spans.len() as u64);
     let tolerance = 1_000_000_000 / fps as u64 / 2;
     // Merge ordinary cadence jitter; explicit recording gaps still split states.
     // Merge contiguous sample coverage before touching chunks (one update per state).
@@ -248,18 +326,21 @@ pub(crate) fn project(db: &Connection, segment: i64) -> Result<()> {
             runs.push((a, b));
         }
     }
+    let mut event_idx = 0usize;
     for (a, b) in runs {
         let mut at = a;
         while at < b {
-            let event = events.iter().rev().find(|e| e.0 <= at);
+            while event_idx < events.len() && events[event_idx].0 <= at {
+                event_idx += 1;
+            }
+            let event = event_idx.checked_sub(1).map(|i| &events[i]);
             let context = event.map(|e| e.1.clone()).unwrap_or_default();
             let change = event
                 .filter(|e| e.0 == at)
                 .map(|e| e.2.clone())
                 .unwrap_or(ScreenChange::Unchanged);
             let to = events
-                .iter()
-                .find(|e| e.0 > at)
+                .get(event_idx)
                 .map(|e| e.0.min(b))
                 .unwrap_or(b);
             span(
@@ -277,9 +358,27 @@ pub(crate) fn project(db: &Connection, segment: i64) -> Result<()> {
             at = to;
         }
     }
-    db.execute("INSERT INTO timeline_video_backfill VALUES(?1,?2) ON CONFLICT(segment) DO UPDATE SET end_ns=excluded.end_ns",params![segment,end as i64])?;
+    db.prepare_cached("INSERT INTO timeline_video_backfill VALUES(?1,?2) ON CONFLICT(segment) DO UPDATE SET end_ns=excluded.end_ns")?
+        .execute(params![segment, end as i64])?;
     // Codec rotation alone does not close the state. A following gap/coverage break does.
     Ok(())
+}
+fn context_matches(stored: &Value, context: &Context) -> bool {
+    let Some(map) = stored.as_object() else {
+        return false;
+    };
+    map.len() == 3
+        && match (&context.app, map.get("app")) {
+            (Some(a), Some(Value::String(s))) => a == s,
+            (None, Some(Value::Null)) => true,
+            _ => false,
+        }
+        && map.get("window_title").and_then(Value::as_str) == Some(context.window_title.as_str())
+        && match (context.window_id, map.get("window_id")) {
+            (Some(id), Some(Value::Number(n))) => n.as_u64() == Some(id as u64),
+            (None, Some(Value::Null)) => true,
+            _ => false,
+        }
 }
 fn span(
     db: &Connection,
@@ -300,9 +399,26 @@ fn span(
     let to = cut_host.map_or(to, |h| to.min(h));
     let mut at = from;
     while at < to {
-        let prior:Option<String>=db.query_row("SELECT id FROM timeline_chunks WHERE session=?1 AND source=?2 AND kind='screen' AND start_ns<=?3 ORDER BY start_ns DESC LIMIT 1",params![session,source,at as i64],|r|r.get(0)).optional()?;
+        let prior: Option<String> = db
+            .prepare_cached("SELECT id FROM timeline_chunks WHERE session=?1 AND source=?2 AND kind='screen' AND start_ns<=?3 ORDER BY start_ns DESC LIMIT 1")?
+            .query_row(params![session, source, at as i64], |r| r.get(0))
+            .optional()?;
         let mut old = prior.map(|id| load(db, &id)).transpose()?;
-        let gap:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM video_gaps WHERE session=?1 AND display=?2 AND host_ns>=?3 AND host_ns<=?4)",params![session,display,old.as_ref().map(|c|c.end_ns).unwrap_or(at) as i64,at as i64],|r|r.get(0))?;
+        // Its moment windows as stored, before any trim below.
+        let stored_buckets = old.as_ref().map(|c| moment_buckets(c.start_wall_ns, c.end_wall_ns));
+        // A state reaching past `at` carries a tail published before its segment was clipped there: an idle
+        // callback's jitter tail projected with a coalesced extension, then cut by the rotation (`video::close_at`)
+        // at the next epoch's first frame. From `at` the coverage is this segment's, so the state ends at `at`: it
+        // continues below when nothing changed, and never overlaps the next state (campaign-3: (45,60.1)+(60,80.1)).
+        let mut trimmed = false;
+        if let Some(c) = old.as_mut().filter(|c| c.start_ns < at && c.end_ns > at) {
+            c.end_ns = at;
+            c.end_wall_ns = c.start_wall_ns + (at - c.start_ns);
+            trimmed = true;
+        }
+        let gap: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM video_gaps WHERE session=?1 AND display=?2 AND host_ns>=?3 AND host_ns<=?4)")?
+            .query_row(params![session, display, old.as_ref().map(|c| c.end_ns).unwrap_or(at) as i64, at as i64], |r| r.get(0))?;
         let extend = !gap
             && old.as_ref().is_some_and(|c| {
                 c.end_ns <= at
@@ -310,19 +426,24 @@ fn span(
                     && c.details["closed"] != true
                     && at < c.start_ns + SCREEN_MAX_NS
                     && change == ScreenChange::Unchanged
-                    && c.details["context"] == json!(context)
+                    && context_matches(&c.details["context"], context)
             });
+        let old_buckets = if extend { stored_buckets } else { None };
         let mut c = if extend {
             old.take().unwrap()
         } else {
             if let Some(mut c) = old {
-                if c.details["closed"] != true {
+                if c.details["closed"] != true || trimmed {
                     c.details["closed"] = json!(true);
-                    put(db, &mut c)?;
-                    moments(db, &c)?;
+                    put_unchanged_relations(db, &mut c)?;
+                    if trimmed && stored_buckets != Some(moment_buckets(c.start_wall_ns, c.end_wall_ns)) {
+                        moments(db, &c)?;
+                    }
                 }
             }
-            let rep:u64=db.query_row("SELECT host_ns FROM video_samples WHERE segment=?1 AND host_ns<=?2 AND end_ns>?3 ORDER BY host_ns DESC LIMIT 1",params![segment,at as i64,at.saturating_sub(tolerance) as i64],|r|Ok(r.get::<_,i64>(0)? as u64))?;
+            let rep: u64 = db
+                .prepare_cached("SELECT host_ns FROM video_samples WHERE segment=?1 AND host_ns<=?2 AND end_ns>?3 ORDER BY host_ns DESC LIMIT 1")?
+                .query_row(params![segment, at as i64, at.saturating_sub(tolerance) as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?;
             let mut c = Chunk::new(
                 session,
                 "screen",
@@ -352,20 +473,51 @@ fn span(
             c.details["closed"] = json!(true);
         }
         at = c.end_ns;
-        put(db, &mut c)?;
-        moments(db, &c)?;
+        if extend {
+            put_unchanged_relations(db, &mut c)?;
+            if old_buckets != Some(moment_buckets(c.start_wall_ns, c.end_wall_ns)) {
+                moments(db, &c)?;
+            }
+        } else {
+            put(db, &mut c)?;
+            moments(db, &c)?;
+        }
         change = ScreenChange::Unchanged;
     }
     Ok(())
 }
 pub(crate) fn stop(db: &Connection, session: i64, display: u32) -> Result<()> {
+    stop_at(db, session, display, None)
+}
+/// Closes `display`'s latest screen state; with `gap`, a recorded gap's host time (`video::Writer::gap`), the state
+/// also ends there. Its samples were clipped there, but a projection may already have published a jitter tail past it
+/// (an idle callback's coverage, coalesced into the batch's extension): with no frame after the gap, or a resume
+/// later, nothing else would cut that tail. Only this display's state reaching past the gap is shortened; a state
+/// that starts at or after it is only closed, and nothing is ever lengthened.
+pub(crate) fn stop_at(db: &Connection, session: i64, display: u32, gap: Option<u64>) -> Result<()> {
     let source = format!("display:{display}");
-    let id:Option<String>=db.query_row("SELECT id FROM timeline_chunks WHERE session=?1 AND source=?2 AND kind='screen' ORDER BY start_ns DESC LIMIT 1",params![session,source],|r|r.get(0)).optional()?;
+    let id: Option<String> = db
+        .prepare_cached("SELECT id FROM timeline_chunks WHERE session=?1 AND source=?2 AND kind='screen' ORDER BY start_ns DESC LIMIT 1")?
+        .query_row(params![session, source], |r| r.get(0))
+        .optional()?;
     if let Some(id) = id {
         let mut c = load(db, &id)?;
-        c.details["closed"] = json!(true);
-        put(db, &mut c)?;
-        moments(db, &c)?;
+        let stored_buckets = moment_buckets(c.start_wall_ns, c.end_wall_ns);
+        let trimmed = match gap {
+            Some(at) if c.start_ns < at && c.end_ns > at => {
+                c.end_ns = at;
+                c.end_wall_ns = c.start_wall_ns + (at - c.start_ns);
+                true
+            }
+            _ => false,
+        };
+        if c.details["closed"] != true || trimmed {
+            c.details["closed"] = json!(true);
+            put_unchanged_relations(db, &mut c)?;
+            if trimmed && stored_buckets != moment_buckets(c.start_wall_ns, c.end_wall_ns) {
+                moments(db, &c)?;
+            }
+        }
     }
     Ok(())
 }
@@ -409,17 +561,38 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
             if due && !more() {
                 return Ok(0);
             }
-            let rgb = if segment.format.parameters.is_empty() {
+            let obs = if segment.format.parameters.is_empty() {
                 if !due {
                     continue;
                 }
-                image::load_from_memory(&sample.data)?.to_rgb8().into_raw()
+                crate::video::count_backfill_rgb_copy();
+                let rgb = image::load_from_memory(&sample.data)?.to_rgb8().into_raw();
+                detector.observe(
+                    sample.host_ns,
+                    segment.format.width,
+                    segment.format.height,
+                    &rgb,
+                    Context::default(),
+                )?
             } else {
                 #[cfg(target_os = "macos")]
                 {
                     let d = decoder.as_mut().unwrap();
                     if due {
-                        d.decode(&sample)?
+                        let pixel = d.decode_pixel_buffer(&sample)?;
+                        let points = video::native::BgraPoints::lock(&pixel)?;
+                        ensure!(
+                            points.width == segment.format.width as usize
+                                && points.height == segment.format.height as usize,
+                            "screen signal geometry"
+                        );
+                        detector.observe_points(
+                            sample.host_ns,
+                            segment.format.width,
+                            segment.format.height,
+                            |x, y| points.rgb(x, y),
+                            Context::default(),
+                        )?
                     } else {
                         d.advance(&sample)?;
                         continue;
@@ -428,13 +601,7 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
                 #[cfg(not(target_os = "macos"))]
                 anyhow::bail!("HEVC backfill requires macOS");
             };
-            if let Some(o) = detector.observe(
-                sample.host_ns,
-                segment.format.width,
-                segment.format.height,
-                &rgb,
-                Context::default(),
-            )? {
+            if let Some(o) = obs {
                 if events.is_empty() || o.change != ScreenChange::Unchanged {
                     if events.is_empty() && !seeded {
                         events.push((

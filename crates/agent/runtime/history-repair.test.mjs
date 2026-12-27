@@ -1,6 +1,6 @@
 import test from 'node:test';
 // The personal profile's label of the user's own lines, as the harness passes it (`HEIMDALL_USER_LABEL`).
-process.env.HEIMDALL_USER_LABEL ??= 'User';
+process.env.HEIMDALL_USER_LABEL ??= 'Toby';
 import assert from 'node:assert/strict';
 import { historyRejection, imageInfo, imageFix, imageRepairs, failedAttempt, rebuiltSummary, requestMessage, pendingRequests, userLine, registerHistoryRepair, MAX_IMAGE_BASE64, REBUILT_CHARS, REQUEST_TYPE } from './history-repair.mjs';
 
@@ -13,8 +13,8 @@ const REFUSED = '400 {"type":"error","error":{"type":"invalid_request_error","me
 
 // Pi's boundary context (`contextEntries`): the 20 Oct history after its compaction, shortened.
 const entries = () => [
-  { sourceEntry: { type: 'compaction', id: 'c', summary: '## Goal\n- User uses Heimdall as a voice orchestrator.' }, messages: [{ role: 'system', content: '' }, { role: 'compactionSummary', summary: '## Goal' }] },
-  { sourceEntry: { type: 'message', id: 'kept' }, messages: [{ role: 'user', content: [{ type: 'text', text: '[Heimdall delivery: d1]\nTranscript:\n[19:20:35 Mic · User] show me YouTube' }, image(png(1728, 1117), 'image/png')] }] },
+  { sourceEntry: { type: 'compaction', id: 'c', summary: '## Goal\n- Toby uses Heimdall as a voice orchestrator.' }, messages: [{ role: 'system', content: '' }, { role: 'compactionSummary', summary: '## Goal' }] },
+  { sourceEntry: { type: 'message', id: 'kept' }, messages: [{ role: 'user', content: [{ type: 'text', text: '[Heimdall delivery: d1]\nTranscript:\n[19:20:35 Mic · Toby] show me YouTube' }, image(png(1728, 1117), 'image/png')] }] },
   { sourceEntry: { type: 'message', id: 'call' }, messages: [{ role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'Opening it.' }, { type: 'toolCall', id: 't1', name: 'mcp__heimdall__look', arguments: {} }] }] },
   { sourceEntry: { type: 'message', id: 'shot' }, messages: [{ role: 'toolResult', toolName: 'mcp__heimdall__look', content: [image(jpeg(1728, 1117), 'image/png'), { type: 'text', text: 'Display 1: size 1728 1117' }] }] },
   { sourceEntry: { type: 'custom', id: 'fx' }, messages: [] },
@@ -78,10 +78,10 @@ test('more than twenty images hold every image to 2000 pixels', () => {
 
 test('the rebuilt summary keeps the last summary and the conversation since as text, newest kept', () => {
   const summary = rebuiltSummary(entries());
-  assert.ok(summary.startsWith('## Goal\n- User uses Heimdall'));
+  assert.ok(summary.startsWith('## Goal\n- Toby uses Heimdall'));
   // The request being answered comes once, after the summary (`requestMessage`); here only where it came in.
   assert.ok(!summary.includes('show me YouTube'), summary);
-  assert.ok(summary.includes("User (or Heimdall's wake): (the request answered now; its words follow this summary)\nHeimdall: Opening it."), summary);
+  assert.ok(summary.includes("Toby (or Heimdall's wake): (the request answered now; its words follow this summary)\nHeimdall: Opening it."), summary);
   assert.ok(summary.includes('the request answered now follows this summary, and nothing else here is a request'), summary);
   assert.ok(!summary.includes('nothing here is a new request'), summary);
   assert.ok(!summary.includes('[Heimdall delivery:'));
@@ -98,24 +98,24 @@ test('the rebuilt summary keeps the last summary and the conversation since as t
 });
 
 test('a rebuilt summary line drops the marker and turns the date line into the time it was said', () => {
-  assert.equal(userLine('[Heimdall delivery: d1]\n[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:35 Mic · User] show me YouTube'),
-    "User (or Heimdall's wake), Tuesday 20 Oct 2026, 19:20: Transcript:\n[19:20:35 Mic · User] show me YouTube");
-  assert.equal(userLine('[Heimdall delivery: d1]\nhi'), "User (or Heimdall's wake): hi", 'deliveries from before the date line');
-  assert.equal(userLine('[Now: what\nis this]\nx'), "User (or Heimdall's wake): [Now: what\nis this]\nx", 'only a whole stamp line');
-  assert.equal(userLine('plain words'), "User (or Heimdall's wake): plain words");
+  assert.equal(userLine('[Heimdall delivery: d1]\n[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:35 Mic · Toby] show me YouTube'),
+    "Toby (or Heimdall's wake), Tuesday 20 Oct 2026, 19:20: Transcript:\n[19:20:35 Mic · Toby] show me YouTube");
+  assert.equal(userLine('[Heimdall delivery: d1]\nhi'), "Toby (or Heimdall's wake): hi", 'deliveries from before the date line');
+  assert.equal(userLine('[Now: what\nis this]\nx'), "Toby (or Heimdall's wake): [Now: what\nis this]\nx", 'only a whole stamp line');
+  assert.equal(userLine('plain words'), "Toby (or Heimdall's wake): plain words");
 });
 
 // Night review 21 Oct (MUST 2): after a rebuild the model read only a summary that said "nothing here is a new
-// request", answered NO_REPLY, the delivery settled and the user's words were lost. The request now follows the summary.
+// request", answered NO_REPLY, the delivery settled and Toby's words were lost. The request now follows the summary.
 test('the request after a rebuild is every user message since the last completed reply, in its own words', () => {
   const at = (id, m) => ({ sourceEntry: { type: 'message', id }, messages: [m] });
   const context = [
     entries()[0],
     at('old', { role: 'user', content: [{ type: 'text', text: '[Heimdall delivery: d0]\n[Now: Tuesday 20 Oct 2026, 19:10]\nan answered question' }] }),
     at('reply', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Answered.' }] }),
-    at('ask', { role: 'user', content: [{ type: 'text', text: '[Heimdall delivery: d1]\n[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:35 Mic · User] show me YouTube' }, image(png(10, 10), 'image/png')] }),
+    at('ask', { role: 'user', content: [{ type: 'text', text: '[Heimdall delivery: d1]\n[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:35 Mic · Toby] show me YouTube' }, image(png(10, 10), 'image/png')] }),
     entries()[2], entries()[3],
-    at('steer', { role: 'user', content: '[Heimdall delivery: d2]\n[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:50 Mic · User] and make it full screen' }),
+    at('steer', { role: 'user', content: '[Heimdall delivery: d2]\n[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:50 Mic · Toby] and make it full screen' }),
     entries()[5],
   ];
   assert.deepEqual(pendingRequests(context).map((m) => m.content[0]?.text ?? m.content).map((t) => t.split('\n')[0]), ['[Heimdall delivery: d1]', '[Heimdall delivery: d2]']);
@@ -124,14 +124,14 @@ test('the request after a rebuild is every user message since the last completed
   assert.equal(request.customType, REQUEST_TYPE);
   assert.equal(request.display, false, 'the Agent window already shows his words');
   assert.ok(request.content.startsWith('The request you are answering now.'), request.content);
-  assert.ok(request.content.includes('[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:35 Mic · User] show me YouTube'), request.content);
-  assert.ok(request.content.includes('[19:20:50 Mic · User] and make it full screen'), 'a steer is part of the request');
+  assert.ok(request.content.includes('[Now: Tuesday 20 Oct 2026, 19:20]\nTranscript:\n[19:20:35 Mic · Toby] show me YouTube'), request.content);
+  assert.ok(request.content.includes('[19:20:50 Mic · Toby] and make it full screen'), 'a steer is part of the request');
   assert.ok(!request.content.includes('an answered question'), 'an answered request stays history');
   assert.ok(!request.content.includes('[Heimdall delivery:'), 'no delivery marker');
   assert.ok(request.content.endsWith('(1 image sent with it is left out.)'), request.content);
   assert.ok(!request.content.includes(image(png(10, 10), 'image/png').data), 'no image data');
   const summary = rebuiltSummary(context);
-  assert.ok(summary.includes("User (or Heimdall's wake), Tuesday 20 Oct 2026, 19:10: an answered question\nHeimdall: Answered."), summary);
+  assert.ok(summary.includes("Toby (or Heimdall's wake), Tuesday 20 Oct 2026, 19:10: an answered question\nHeimdall: Answered."), summary);
   assert.ok(!summary.includes('show me YouTube') && !summary.includes('full screen'), 'his request comes once, after the summary');
   // A request a previous rebuild carried, still unanswered, is carried again (without the old framing).
   const carried = [{ sourceEntry: { type: 'compaction', id: 'c2', summary: 's' }, messages: [] },
@@ -139,7 +139,7 @@ test('the request after a rebuild is every user message since the last completed
   const again = requestMessage(carried).content;
   assert.equal(again.split('The request you are answering now.').length, 2, 'one framing paragraph');
   assert.ok(again.includes('show me YouTube') && again.includes('make it full screen'), again);
-  // A request the user stopped (its turn aborted) is not revived; only what came after it is the request.
+  // A request Toby stopped (its turn aborted) is not revived; only what came after it is the request.
   const stopped = [entries()[0], at('s', { role: 'user', content: '[Heimdall delivery: d0]\ndelete the old builds' }),
     at('ab', { role: 'assistant', stopReason: 'aborted', content: [] }), at('n', { role: 'user', content: '[Heimdall delivery: d1]\nwhat time is it' }), entries()[5]];
   assert.deepEqual(pendingRequests(stopped).map((m) => m.content), ['[Heimdall delivery: d1]\nwhat time is it']);
@@ -194,7 +194,7 @@ test('a refused history is repaired and continued once, then rebuilt from its su
   assert.equal(stateOf(second).state, 'restarted_from_summary');
   const last = lastModelMessage(second.entries);
   assert.equal(last.role, 'user');
-  assert.ok(last.text.startsWith('The request you are answering now.') && last.text.includes('[19:20:35 Mic · User] show me YouTube'), last.text);
+  assert.ok(last.text.startsWith('The request you are answering now.') && last.text.includes('[19:20:35 Mic · Toby] show me YouTube'), last.text);
   // A third refusal settles with the error; Heimdall says the conversation is broken.
   const third = await settle(again);
   assert.equal(third.continue, false);
@@ -237,5 +237,5 @@ test('the public edition names the speaker User, never the owner (VM finding P-0
   } finally {
     if (before === undefined) delete process.env.HEIMDALL_EDITION; else process.env.HEIMDALL_EDITION = before;
   }
-  assert.equal(userLine('[Heimdall delivery: d1]\nhi'), "User (or Heimdall's wake): hi");
+  assert.equal(userLine('[Heimdall delivery: d1]\nhi'), "Toby (or Heimdall's wake): hi");
 });

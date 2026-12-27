@@ -39,7 +39,7 @@ pub fn bounded_output(command: &mut Command) -> Result<String> {
     );
     Ok(String::from_utf8(output.stdout)?)
 }
-/// The gate as callers poll it, often once per decoded block (the old embedder's backlog `more`).,
+/// The gate as callers poll it, often once per decoded block (the old embedder's backlog `more`). Toby, 8 Dec 15:47,
 /// on a sample with `IOPSCopyPowerSourcesInfo` at 45% of the embedding thread: "It's absolutely ridiculous." So the
 /// power source is read only when the system posts a power-source change (`notify_check`, a shared-memory read, no
 /// IPC), and idle time at most every `IDLE_CACHE`. Fail-closed as before: an unreadable or unknown source is never
@@ -221,7 +221,7 @@ pub fn background_thread() -> Result<()> {
     Ok(())
 }
 /// The calling thread at utility QoS (performance cores, normal I/O) until the guard drops, then background again.
-/// For a job the user asked to run fast in the day (the v2 backfill); the scoped
+/// For a job Toby asked to run fast in the day (the v2 backfill, 8 Dec 16:39: "the GPU is at 50%"); the scoped
 /// threads it starts inherit it.
 pub struct Utility(());
 impl Utility {

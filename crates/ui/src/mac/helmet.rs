@@ -333,7 +333,7 @@ pub fn menu_bar_image(off: bool) -> Retained<NSImage> {
 }
 
 /// The menu-bar item's "needs attention" image: the mark, not crossed out, in the system's bright red, for when
-/// Heimdall cannot recover by itself (the user: "the icon should be also bright red"). Not a template, so the menu bar
+/// Heimdall cannot recover by itself (Toby: "the icon should be also bright red"). Not a template, so the menu bar
 /// keeps the colour; `systemRed` resolves per bar appearance when the image draws. The status button shows it while
 /// the island holds a health problem (docs/resilience.md).
 pub fn menu_bar_attention_image() -> Retained<NSImage> {
@@ -414,7 +414,7 @@ const TILE_MARK: f64 = 0.56;
 const PLATE: (f64, f64) = (100.0, 824.0);
 
 /// The app icon at `px` pixels square (the 1024 grid scaled): the white helmet glyph on a dark graphite tile, as the
-/// setup prototype draws it. `app_icon_svg` is the same drawing.
+/// setup prototype draws it (Toby, 4 Nov: "way better than the one we have now"). `app_icon_svg` is the same drawing.
 fn draw_app_icon(px: f64) {
     if NSGraphicsContext::currentContext().is_none() {
         return;

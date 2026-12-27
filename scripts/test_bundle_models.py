@@ -14,6 +14,29 @@ def write(path, text, age=0):
     os.utime(path, (when, when))
 
 
+class SwiftNotices(unittest.TestCase):
+    def test_notice_and_receipt_must_both_match_the_pin(self):
+        def pins(v):
+            return {'pins': [{'identity': 'mlx-swift', 'state': {'version': v}}]}
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime = root / 'worker'
+            write(root / 'crates/archive/embedding/native/Package.resolved', json.dumps(pins('1.2.3')))
+            write(runtime / 'source.json', json.dumps({'packages': pins('1.2.3')}))
+            notice = root / 'THIRD_PARTY_NOTICES.md'
+            write(notice, '**mlx-swift 1.2.3**')
+            b.check_swift_notices(root, runtime)
+            for stale in ['', 'mlx-swift 1.2.3 and mlx-swift 1.2.2']:
+                write(notice, stale)
+                with self.assertRaisesRegex(RuntimeError, 'mlx-swift mismatch'):
+                    b.check_swift_notices(root, runtime)
+            write(notice, 'mlx-swift 1.2.3')
+            write(runtime / 'source.json', json.dumps({'packages': pins('1.2.2')}))
+            with self.assertRaisesRegex(RuntimeError, 'mlx-swift mismatch'):
+                b.check_swift_notices(root, runtime)
+
+
 class Place(unittest.TestCase):
     def test_a_staged_copy_keeps_its_bytes_when_the_source_changes(self):
         root = Path(tempfile.mkdtemp())
@@ -41,7 +64,6 @@ class T3EnginePath(unittest.TestCase):
         self.assertEqual((root / "staged/engine/model-path.txt").read_text(), "~/.cache/heimdall-t3/drama\n")
         self.assertEqual((root / "src/engine/model-path.txt").read_text(), "~/.cache/heimdall/drama\n")
 
-    @unittest.skipUnless((b.ROOT / "crates/speak/drama3").is_dir(), "Drama 3 is not part of this source release")
     def test_the_t3_path_file_names_the_same_weights_elsewhere(self):
         engine = b.ROOT / "crates/speak/drama3/engine"
         personal = (engine / "model-path.txt").read_text().strip()
@@ -96,23 +118,23 @@ class EngineFreshness(unittest.TestCase):
 
 
 class DefaultDecider(unittest.TestCase):
-    """7 Dec 2026: the personal and T3 editions
-    run Decider V9 mmBERT by default (decide::precision::Pick::DEFAULT) and bundle its folder, with V8 4-bit beside it
-    as the rollback. The public edition stays on V8 4-bit (4 Dec, 10:53: "we will start using V8") and downloads it;
-    V7 4-bit still ships as the older rollback."""
+    """Personal T3 uses bundled V10, otherwise V9 with V8 rollback.
+    Public builds require cleared V11 assets and cannot select old downloads."""
     V9 = "d1/mmbert-heimdall-v9"
     FOLDER = "d1/d1-2B-heimdall-v8-4bit"
     ROLLBACK = "d1/d1-2B-heimdall-v7-4bit"
     FILES = ["calibration.json", "config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"]
 
-    def test_the_default_pick_is_v9_and_the_public_edition_stays_on_v8_4_bit(self):
+    def test_personal_v10_or_v9_and_public_v11_only(self):
         source = (b.ROOT / "crates/decide/src/precision.rs").read_text()
         self.assertIn("pub const DEFAULT: DeciderModel = DeciderModel::V9;", source)
         self.assertIn("pub const DEFAULT: Precision = Precision::Int4;", source)
         self.assertIn(f'"{self.V9}"', source)
         self.assertIn('"d1/d1-2B-heimdall-v8-4bit"', source)
         settings = (b.ROOT / "crates/app/src/settings.rs").read_text()
-        self.assertIn("crate::edition::PUBLIC.then_some(if p == Precision::Int4 { DeciderModel::V8 }", settings)
+        self.assertIn("if v10_bundled() {return decide::precision::DeciderModel::V10;}", settings)
+        self.assertIn("crate::edition::PUBLIC.then_some(decide::precision::DeciderModel::V13)", settings)
+        self.assertNotIn("crate::edition::PUBLIC.then_some(if p == Precision::Int4 { DeciderModel::V8 }", settings)
 
     def test_the_personal_bundle_ships_the_v9_folder(self):
         lock = json.loads((b.ROOT / "crates/decide/scripts/models.lock.json").read_text())
@@ -132,11 +154,21 @@ class DefaultDecider(unittest.TestCase):
         self.assertEqual(sorted(Path(r["path"]).name for r in rows), self.FILES)
         self.assertTrue(all(r.get("bundle", True) for r in rows), "every file of the default decider ships")
 
-    def test_the_public_downloads_default_precision_is_the_same_v8_4_bit(self):
+    def test_bundle_models_ships_only_v13_decider(self):
+        src = (b.ROOT / "scripts/bundle_models.py").read_text()
+        self.assertIn("runtime-v13.lock.json", src)
+        self.assertNotIn("runtime-v10.lock.json", src)
+        self.assertNotIn("runtime-v5.lock.json", src)
+        self.assertNotIn("crates/decide/scripts/models.lock.json", src)
+
+    def test_no_unreleased_or_legacy_decider_in_public_downloads(self):
         lock = json.loads((b.ROOT / "crates/app/src/model_downloads.lock.json").read_text())
-        group = next(g for g in lock["groups"] if g["id"] == "decider-4bit")
-        self.assertTrue(group["files"] and all(f["path"].startswith("decide/" + self.FOLDER + "/") for f in group["files"]))
-        self.assertTrue(all("huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/" in f["url"] for f in group["files"]))
+        deciders = [g for g in lock["groups"] if g["id"].startswith("decider-")]
+        self.assertEqual([g["id"] for g in deciders], ["decider-v13"])
+        self.assertEqual(len(deciders[0]["files"]), 7)
+        for group in lock["groups"]:
+            for row in group["files"]:
+                self.assertNotIn("heimdall-d1-", row["url"])
 
     def test_the_local_v8_4_bit_folder_matches_the_lock(self):
         """The personal build bundles models/decide/d1/d1-2B-heimdall-v8-4bit; skipped where models/ is absent (a

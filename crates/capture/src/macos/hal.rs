@@ -241,7 +241,7 @@ pub struct Candidate {
     pub target: Target,
     pub format: Option<NativeFormat>,
     pub encoding: Option<PcmEncoding>,
-    /// Input device on the built-in transport (the user's fallback microphone).
+    /// Input device on the built-in transport (Toby's fallback microphone).
     pub built_in: bool,
     /// The app an emitting process belongs to (App Audio's key); `None` for input devices.
     pub app: Option<crate::AppIdentity>,
@@ -505,7 +505,7 @@ pub fn snapshot() -> Result<Snapshot> {
 pub fn voice_processing_device(uid: &str, name: &str) -> bool {
     uid.contains("VPAUAggregateAudioDevice") || name.contains("VPAUAggregateAudioDevice")
 }
-/// The same unit may make the built-in speakers show input streams (its echo reference). Speakers are never the user's
+/// The same unit may make the built-in speakers show input streams (its echo reference). Speakers are never Toby's
 /// microphone; the device keeps its output listeners, it only gets no input candidate.
 pub fn speakers_as_input(uid: &str, built_in: bool) -> bool {
     built_in && uid.contains("Speaker")

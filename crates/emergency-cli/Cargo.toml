@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 # The relay agent's CLI (docs/claude-relay.md, docs/emergency.md), bundled in Heimdall.app/Contents/MacOS. Std plus
-# serde_json, base64 (images in answers become files) and sha2 (the approval hook's launch digests): a tiny binary that
+# serde_json, base64 (images in answers become files), sha2 (the approval hook's launch digests) and
+# unicode-normalization (the deny hook folds program names as the disk does: `ſh` runs sh): a tiny binary that
 # talks to Heimdall's scoped MCP server over loopback HTTP, and Claude Code's permission hook for Heimdall's threads.
 [lib]
 name = "heimdall_emergency"
@@ -35,6 +36,7 @@ heimdall-home = { path = "../home" }
 serde_json = "1"
 base64 = "0.22"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

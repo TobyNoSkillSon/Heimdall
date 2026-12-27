@@ -21,18 +21,15 @@ pub struct NameEntry {
     current: Option<Current>,
 }
 
-/// What the name prompt is for: a voice's name (its code), the name of a friend to invite, or the reply to a friend's
-/// ask (the card's ID).
+/// What the name prompt is for: a voice's name (its code).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Voice(String),
-    Friend,
-    Reply(String),
 }
 
 struct Current {
     purpose: Purpose,
-    /// The app the user was in: it gets focus back when the panel closes.
+    /// The app Toby was in: it gets focus back when the panel closes.
     previous: Option<Retained<NSRunningApplication>>,
     alert: Retained<NSAlert>,
     field: Retained<NSTextField>,
@@ -59,28 +56,11 @@ pub fn short_quote(quote: &str) -> String {
 }
 
 impl NameEntry {
-    /// Asks for the name of `code`; typing goes to the field at once (the user clicked for it).
+    /// Asks for the name of `code`; typing goes to the field at once (Toby clicked for it).
     pub fn show(&mut self, code: String, quote: &str, target: &AnyObject, mtm: MainThreadMarker) {
         self.close();
         let (alert, field) = build_alert("Who is this?", Some(quote), "Name", target, mtm);
         self.present(Purpose::Voice(code), alert, field, mtm);
-    }
-
-    /// Friends ▸ Invite a friend…: asks for the friend's name, with `suggested` in the field for the user to keep or type
-    /// over.
-    pub fn show_friend(&mut self, suggested: &str, target: &AnyObject, mtm: MainThreadMarker) {
-        self.close();
-        let (alert, field) = build_alert("Invite a friend", None, "Invite", target, mtm);
-        field.setStringValue(&ns(suggested));
-        self.present(Purpose::Friend, alert, field, mtm);
-    }
-
-    /// Friends ▸ an ask's Answer…: the user types the reply, with the friend's `question` as the quote. The card is `card_id`.
-    pub fn show_reply(&mut self, card_id: &str, question: &str, target: &AnyObject, mtm: MainThreadMarker) {
-        self.close();
-        let (alert, field) = build_alert("Answer a friend", Some(question), "Send", target, mtm);
-        field.setPlaceholderString(Some(&ns("Reply")));
-        self.present(Purpose::Reply(card_id.into()), alert, field, mtm);
     }
 
     fn present(&mut self, purpose: Purpose, alert: Retained<NSAlert>, field: Retained<NSTextField>, mtm: MainThreadMarker) {
@@ -153,7 +133,7 @@ impl NameEntry {
         self.current.as_ref().map(|c| c.alert.window())
     }
 
-    /// The active Space changed: an open panel is ordered in again on the Space the user is now on.
+    /// The active Space changed: an open panel is ordered in again on the Space Toby is now on.
     pub fn space_changed(&self) {
         if let Some(current) = &self.current {
             let window = current.alert.window();

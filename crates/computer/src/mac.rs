@@ -156,7 +156,7 @@ const ATTRS: [&str; 14] = [
 pub fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
-/// macOS's own Accessibility prompt, when not granted. Only from the user turning Control Apps on.
+/// macOS's own Accessibility prompt, when not granted. Only from Toby turning Control Apps on.
 pub fn request() -> bool {
     use objc2_foundation::{NSDictionary, NSNumber, NSString};
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -496,7 +496,7 @@ impl Backend for Mac {
         Some(node)
     }
     fn idle_seconds(&self) -> f64 {
-        // kCGEventSourceStateHIDSystemState, kCGAnyInputEventType: the user's own hardware input only.
+        // kCGEventSourceStateHIDSystemState, kCGAnyInputEventType: Toby's own hardware input only.
         unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) }
     }
     fn click(&self, pid: i32, x: f64, y: f64, right: bool) -> Result<()> {

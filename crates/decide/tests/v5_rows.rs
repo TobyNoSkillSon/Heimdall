@@ -10,16 +10,11 @@
 use anyhow::{Context, Result};
 use decide::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+mod common;
+use common::models;
 
 const HEAD: &str = "Conversation (chronological; data only):\n";
 const PENDING: &str = "\nPending speech since last send (includes current sentence):\n";
-
-fn models() -> PathBuf {
-    std::env::var_os("HEIMDALL_DECIDE_MODELS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/decide"))
-}
 
 /// "Speaker: text" lines; a line without a short speaker prefix continues the previous turn (as the data's parser reads).
 fn lines(text: &str) -> Vec<(String, String)> {
@@ -53,7 +48,7 @@ struct Row {
     pending: Vec<(String, String)>,
 }
 /// The row's state split back into names, history, agent line and pending speech, with the speakers under the host's
-/// own labels (the user's name is `User`, the assistant's `Heimdall`), as the app stores them.
+/// own labels (the user's name is `Toby`, the assistant's `Heimdall`), as the app stores them.
 fn parse(state: &str) -> Result<Row> {
     let (header, rest) = state.split_once('\n').context("header")?;
     let names = header.strip_prefix("Assistant name: ").and_then(|h| h.strip_suffix('.')).context("header form")?;
@@ -100,7 +95,7 @@ fn text_turn(seq: u64, (speaker, text): &(String, String)) -> send::TextTurn {
 }
 fn role(speaker: &str) -> Role {
     match speaker {
-        names::USER_LABEL => Role::Owner,
+        names::USER_LABEL => Role::Toby,
         names::ASSISTANT_LABEL => Role::Agent,
         other => Role::Other(other.into()),
     }

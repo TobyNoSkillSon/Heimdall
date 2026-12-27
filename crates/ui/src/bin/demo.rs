@@ -2,7 +2,7 @@
 //!
 //! Without a flag (or with `--help`) it prints what it can do and exits: nothing ever opens on screen unless asked.
 //! `heimdall-ui-demo --live` runs it live on screen: the menu-bar item, the transcript filling in, one new-speaker
-//! prompt (the user's screen; never run it from an agent).
+//! prompt (Toby's screen; never run it from an agent).
 //! `heimdall-ui-demo --render <dir>` writes PNGs of the menu and every window (ordered in at alpha 0), then quits.
 //! `heimdall-ui-demo --checks <dir>` only runs the in-process menu checks (exit 1 on a failure).
 //! `heimdall-ui-demo --island <dir>` checks the island offscreen: stills of every card's states, its windows, clicks
@@ -66,21 +66,21 @@ fn speakers() -> Vec<KnownSpeaker> {
         listen: Listen::Off,
     };
     vec![
-        KnownSpeaker { listen: Listen::Always, ..known("owner", "User", "Mic", 212, "today 14:03") },
+        KnownSpeaker { listen: Listen::Always, ..known("toby", "Toby", "Mic", 212, "today 14:03") },
         KnownSpeaker { listen: Listen::On, ..known("v2", "Vim", "Discord", 14, "today 14:02") },
-        known("v4", "Dave", "Discord", 9, "today 13:40"),
-        known("v3", "Erin", "Discord", 6, "yesterday 21:40"),
+        known("v4", "Kuba", "Discord", 9, "today 13:40"),
+        known("v3", "Ola", "Discord", 6, "yesterday 21:40"),
         KnownSpeaker { ignored: true, listen: Listen::None, ..known("ignored-1-1", "\u{201c}Subscribe for more\u{201d}", "Discord", 1, "21 Oct") },
     ]
 }
 
 fn transcript() -> Vec<TranscriptLine> {
     vec![
-        line(1, "Discord", "Dave", vec![words("Okay, the build is green on my side. Did you push the audio fix?")], true),
+        line(1, "Discord", "Kuba", vec![words("Okay, the build is green on my side. Did you push the audio fix?")], true),
         line(
             2,
             "Mic",
-            "User",
+            "Toby",
             vec![
                 words("Not yet. Look at this"),
                 note("screenshot 14:02:11 attached"),
@@ -95,11 +95,11 @@ fn transcript() -> Vec<TranscriptLine> {
             vec![words("…and that is why the sample-rate conversion has to happen before the ring buffer, not after it.")],
             true,
         ),
-        line(4, "Discord", "Erin", vec![words("Is that the Rust one or the old Swift helper?")], true),
-        line(5, "Mic", "User", vec![words("Dobra, zobacz to"), note("screenshot 14:02:40 attached"), note("sent to Pi")], true),
+        line(4, "Discord", "Ola", vec![words("Is that the Rust one or the old Swift helper?")], true),
+        line(5, "Mic", "Toby", vec![words("Dobra, zobacz to"), note("screenshot 14:02:40 attached"), note("sent to Pi")], true),
         TranscriptLine { id: 6, label: None, segments: vec![note("Pi woken")], is_final: true },
         // Speech started but nothing was recognised: draws nothing.
-        line(8, "MacBook Pro Microphone", "User", vec![words("")], false),
+        line(8, "MacBook Pro Microphone", "Toby", vec![words("")], false),
         TranscriptLine { id: 9, label: None, segments: vec![note("AirPods Pro disconnected · 14:03")], is_final: true },
     ]
 }
@@ -145,11 +145,14 @@ const HELP: &str = "heimdall-ui-demo: Heimdall's UI with fake data, offscreen un
   --model-choice <dir>  Agent ▸ Model: click then Confirm, the relay's T3 models, Add Provider ▸ Local Splash Engine, and the click audit (only deliberate exits close a menu)
   --engine-models <dir> Engine ▸ the quick-pick and Add Model: every Splash model and precision, download, trash
   --engine-section <dir> Engine section in every state, the Engine tile, This Mac in Agent ▸ Model, folding sections
+  --engine-packages <dir> Engine Packages ▸ the VM mock picker: every row's state and click, a rescan in place, stale rows and alerts
   --menu-climb <dir>      The whole menu in every state the UX climb judges (lab/climb/menu-ux)
   --decider-section <dir> Decider section: precision pick and Confirm, swapping, failed, missing folder; Setup's Decider step
   --relay-account <dir> Agent ▸ Model ▸ Claude Code subscription's accounts: Automatic and each T3 Claude instance, click then Confirm
   --menu-bench          times the menu's sync with 30 apps, before and after its cache
+  --menu-open-work      the menu's open, close and warm-open work alone, in process (runs in a relay-only/T3 build too)
   --composer <dir>      the island chat's composer and ⌃⌘H: one placeholder, typing, focus, renders
+  --typing <dir>        the composer typed into a key a frame: caret, wrapping, edits, widths, busy, jobs, focus
   --pulldown-drop <dir> a drop on the open pull-down: attached while typing, sent with Return, renders
   --bug-notes <dir>     the Bug Notes window's cards in every state, offscreen, and a click on an evidence row
   --friends <dir> <qr.png>  the Friends submenu and the invite panel (with the QR's PNG), offscreen
@@ -162,7 +165,30 @@ const HELP: &str = "heimdall-ui-demo: Heimdall's UI with fake data, offscreen un
   --background-picker <dir>  Background Tasks ▸ Model: providers open in place to models and levels, T3 instances
   --wizard <dir>        Setup: every step and state (permissions, home, providers, T3 Code), offscreen
   --memory <dir>        Memory ▸ and the menu with its Memory row, offscreen
-  --live                run the live demo on screen (User's screen: never from an agent)";
+  --live                run the live demo on screen (Toby's screen: never from an agent)
+
+HEIMDALL_LAB_REDUCE_MOTION=1 with --typing or --gallery: Reduce Motion forced on in this process only (synthetic;
+the system setting is neither read nor changed), to compare both settings where it cannot be set.";
+
+/// `HEIMDALL_LAB_REDUCE_MOTION=1` before `--typing` or `--gallery`: a synthetic Reduce Motion in this process alone.
+/// Unset or `0`: the system setting, as before. Anything else is refused rather than guessed.
+fn lab_reduce_motion(flag: &str) {
+    match std::env::var("HEIMDALL_LAB_REDUCE_MOTION").as_deref() {
+        Ok("1") => {
+            ui::force_lab_reduce_motion();
+            eprintln!("{flag}: Reduce Motion forced on, SYNTHETIC (HEIMDALL_LAB_REDUCE_MOTION=1, this process only; the system setting is not read or changed)");
+        }
+        Ok("0") | Ok("") | Err(std::env::VarError::NotPresent) => {}
+        Ok(other) => {
+            eprintln!("HEIMDALL_LAB_REDUCE_MOTION={other:?}: only 1 (forced on) or 0 (the system setting)");
+            std::process::exit(2);
+        }
+        Err(e) => {
+            eprintln!("HEIMDALL_LAB_REDUCE_MOTION: {e}");
+            std::process::exit(2);
+        }
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
@@ -172,6 +198,13 @@ fn main() {
     if args.peek().is_none() {
         println!("{HELP}");
         return;
+    }
+    // A game can start after nextest began. Check at the AppKit boundary
+    // too, without reading command arguments or querying any windows.
+    let names=std::process::Command::new("/bin/ps").args(["-axo","comm="]).output();
+    if !names.is_ok_and(|out|out.status.success() && !String::from_utf8_lossy(&out.stdout).lines().any(game_process)) {
+        eprintln!("UI checks deferred because a game may be active.");
+        std::process::exit(1);
     }
     while let Some(arg) = args.next() {
         let dir = |args: &mut std::iter::Peekable<std::iter::Skip<std::env::Args>>, flag: &str| -> PathBuf {
@@ -265,23 +298,25 @@ fn main() {
             "--relay-account" => finish(ui::render_relay_account(&dir(&mut args, "--relay-account"))),
             "--engine-models" => finish(ui::render_engine_models(&dir(&mut args, "--engine-models"))),
             "--engine-section" => finish(ui::render_engine_section(&dir(&mut args, "--engine-section"))),
+            "--engine-packages" => finish(ui::render_engine_packages(&dir(&mut args, "--engine-packages"))),
             "--decider-section" => finish(ui::render_decider_section(&dir(&mut args, "--decider-section"))),
             "--menu-climb" => finish(ui::render_menu_climb(&dir(&mut args, "--menu-climb"))),
             "--menu-bench" => finish(ui::bench_menu_sync()),
+            "--menu-open-work" => finish(ui::check_menu_open_work()),
             "--composer" => finish(ui::render_composer(&dir(&mut args, "--composer"))),
+            "--typing" => {
+                lab_reduce_motion("--typing");
+                finish(ui::render_typing(&dir(&mut args, "--typing")))
+            }
             "--pulldown-drop" => finish(ui::render_pulldown_drop(&dir(&mut args, "--pulldown-drop"))),
             "--bug-notes" => finish(ui::render_bug_notes(&dir(&mut args, "--bug-notes"))),
-            "--friends" => {
-                let out = dir(&mut args, "--friends");
-                let qr = dir(&mut args, "--friends");
-                finish(ui::render_friends(&out, &qr))
-            }
             "--motion" => {
                 let (report, findings) = ui::render_motion(&dir(&mut args, "--motion"));
                 print!("{report}");
                 std::process::exit(if findings == 0 { 0 } else { 1 });
             }
             "--gallery" => {
+                lab_reduce_motion("--gallery");
                 let d = dir(&mut args, "--gallery");
                 let (mut only, mut fps) = (vec![], 120.0);
                 while let Some(flag) = args.next() {
@@ -376,7 +411,7 @@ fn main() {
             let partial = "Rust. I can hear the click again when";
             let all: Vec<&str> = partial.split(' ').collect();
             for n in 1..=all.len() {
-                ui.send(UiUpdate::Transcript(line(7, "Discord", "Dave", vec![words(&all[..n].join(" "))], false)));
+                ui.send(UiUpdate::Transcript(line(7, "Discord", "Kuba", vec![words(&all[..n].join(" "))], false)));
                 thread::sleep(Duration::from_millis(20));
             }
         });
@@ -387,7 +422,7 @@ fn main() {
 
     let speakers_now = RefCell::new(speakers());
     let runtime = RefCell::new(RuntimeSettings { dry_run: false, ..Default::default() });
-    let options = Options { fake_permissions: true, render_dir, render_checks_only, system_profile: None, lab: false, friends: false };
+    let options = Options { fake_permissions: true, render_dir, render_checks_only, system_profile: None, lab: false };
     run(options, move |action| {
         eprintln!("action: {action:?}");
         match action {
@@ -486,10 +521,10 @@ fn engine(state: EngineState) -> UiUpdate {
 /// Fake speech: a partial line grows word by word, turns final, the next one starts.
 fn live(ui: Ui) {
     let script: [(&str, &str, &str); 4] = [
-        ("Discord", "Dave", "Rust. I can hear the click again when the stream restarts, every single time."),
-        ("Mic", "User", "Okay, take a screenshot and ask Heimdall why the ring buffer underruns."),
+        ("Discord", "Kuba", "Rust. I can hear the click again when the stream restarts, every single time."),
+        ("Mic", "Toby", "Okay, take a screenshot and ask Heimdall why the ring buffer underruns."),
         ("Chrome", "video", "So the first thing to check is whether your callback ever allocates."),
-        ("Discord", "Erin", "I think it is the resampler, it buffers a whole block."),
+        ("Discord", "Ola", "I think it is the resampler, it buffers a whole block."),
     ];
     thread::sleep(Duration::from_secs(4));
     ui.send(name_entry());
@@ -500,7 +535,7 @@ fn live(ui: Ui) {
         let all: Vec<&str> = text.split(' ').collect();
         for n in 1..=all.len() {
             let mut segments = vec![words(&all[..n].join(" "))];
-            if n == all.len() && speaker == "User" {
+            if n == all.len() && speaker == "Toby" {
                 segments.push(note("screenshot attached"));
             }
             ui.send(UiUpdate::Transcript(line(id, source, speaker, segments, n == all.len())));
@@ -509,5 +544,45 @@ fn live(ui: Ui) {
         id += 1;
         turn += 1;
         thread::sleep(Duration::from_millis(1600));
+    }
+}
+
+fn game_process(name:&str)->bool {
+    let path=name.trim().to_ascii_lowercase().replace('\\',"/");
+    // Steam installs native games here as well as Wine executables.
+    let exe = path.rsplit('/').next().unwrap_or_default();
+    (path.contains("/steamapps/common/") && !exe.ends_with(".log"))
+        || matches!(exe, "democracy4.exe" | "democracy 4.exe" | "democracy 4" | "democracy4"
+            | "sikarugir" | "wine" | "wine64" | "wine64-preloader" | "wine-preloader")
+}
+#[test]
+fn game_process_detection_uses_executables_only() {
+    assert!(game_process(r"C:\Steam\steamapps\common\Democracy 4\Democracy4.exe"));
+    assert!(game_process("Democracy4.exe"));
+    assert!(!game_process("/tmp/Democracy4.exe.log"));
+    assert!(!game_process("/Applications/Steam.app/Contents/MacOS/steam_osx"));
+}
+
+#[test]
+fn game_guard_handles_wrapper_names_and_non_steam_paths() {
+    for name in ["Sikarugir", "/opt/bin/wine64-preloader", "Democracy 4", r"C:\Games\Democracy 4.exe"] {
+        assert!(game_process(name), "{name}");
+    }
+    for name in ["steam.exe", "steamwebhelper.exe", "Democracy4.exe.log", "/steamapps/common/game/game.exe.log"] {
+        assert!(!game_process(name), "{name}");
+    }
+}
+
+#[test]
+fn game_guard_covers_plain_wine_but_not_wineserver_or_steam() {
+    // The installed wrapper runs plain wine with no preloader.
+    for name in ["wine", "Wine", "wine64", "/Applications/Sikarugir.app/Contents/SharedSupport/wine/bin/wine",
+                 "/usr/local/bin/wine64 ", r"C:\windows\wine64", "/opt/bin/wine-preloader"] {
+        assert!(game_process(name), "{name}");
+    }
+    for name in ["wineserver", "/opt/wine/bin/wineserver", "wine64-server", "winecfg", "wine.log", "wine64.log",
+                 "Steam", "steam_osx", "/Applications/Steam.app/Contents/MacOS/steam_osx", "steamwebhelper",
+                 "/opt/wine/bin/wine-helper", "notwine", "wine64-preloader.log"] {
+        assert!(!game_process(name), "{name}");
     }
 }

@@ -53,7 +53,7 @@
             session: 1,
             speaker: 2,
         };
-        // A new voice on a call: a code label, counted, and nothing for the user to answer.
+        // A new voice on a call: a code label, counted, and nothing for Toby to answer.
         a.speaker_events(vec![SpeakerEvent::VoiceCoded { track: track.clone(), code: "Speaker Fri 23 Oct 21h #1".into(), new: true, near: None }])
             .unwrap();
         assert_eq!((a.coded_voices, a.speaker_prompts), (1, 0));

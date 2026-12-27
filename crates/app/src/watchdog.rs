@@ -318,7 +318,7 @@ impl RecoveryLog {
 }
 
 /// How to start Heimdall again: through LaunchServices for the app bundle (so macOS attributes its permissions to
-/// Heimdall itself, exactly as when the user opens it), else the same binary and arguments.
+/// Heimdall itself, exactly as when Toby opens it), else the same binary and arguments.
 pub fn launch_command() -> Result<Vec<String>> {
     let exe = std::env::current_exe().context("current executable")?;
     let bundle = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app"));
@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(RecoveryLog::take_pending(data), None, "said once");
         RecoveryLog::record(data, "again", true).unwrap();
         assert!(!RecoveryLog::load(data).unwrap().allows(unix_now()), "two in 30 minutes: no third automatic relaunch");
-        // The user's own click relaunches whatever the count, and does not use it up.
+        // Toby's own click relaunches whatever the count, and does not use it up.
         RecoveryLog::record(data, "clicked", false).unwrap();
         assert_eq!(RecoveryLog::load(data).unwrap().relaunches.len(), 2);
         let old = RecoveryLog { relaunches: vec![(unix_now() - RELAUNCH_WINDOW_SECONDS - 1, "old".into()); 5], pending_ok: None, last_error: None };

@@ -11,7 +11,9 @@ os.chdir(libexec)
 args=sys.argv[2:]
 def opt(name): return args[args.index(name)+1]
 cache=opt('--cache-dir')
-argv=[sys.executable,'-u','-P','-m','server.server','/resolved model dir',
+# Xcode's Python 3.9 lacks -P. The working directory is already the fixture's private libexec.
+safe_path=['-P'] if sys.version_info >= (3,11) else []
+argv=[sys.executable,'-u',*safe_path,'-m','server.server','/resolved model dir',
       '--tokenizer','/resolved model dir/tokenizer','--model',opt('--model'),
       '--binary',str(libexec/'engine/splash'),'--port',opt('--port'),
       '--max-memory=51539607552','--max-cache-disk=107374182400','--persistent-cache',
@@ -609,7 +611,7 @@ fn owned_shutdown_stops_only_the_engine_heimdall_started() {
     assert!(!same_process(&owner,&processes().unwrap()));
 }
 
-/// the failed tile says why in the menu, and a click toggles: on a failed engine it turns it off, the
+/// Toby, 30 Oct: the failed tile says why in the menu, and a click toggles: on a failed engine it turns it off, the
 /// next click starts it again (a click that retried in place left him unable to tell what happened).
 #[test]
 fn a_failed_engine_shows_its_reason_and_the_tile_toggles_off_then_on_through_pipeline_and_manager() {

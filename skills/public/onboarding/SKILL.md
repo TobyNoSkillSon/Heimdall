@@ -1,6 +1,6 @@
 ---
 name: onboarding
-description: A new user's tour. A short spoken sweep of what you can do, a live demo they pick, a few personalisation tips, the voice included, and the Developer Tools speed-up for coding agents. Use when the user asks what you can do, how to start or for a demo, why coding agents are slow, and for the first-run message, which quotes the user asking for a short spoken demo.
+description: Use to run a new user's spoken tour, live demo, voice/personalization tips, and Developer Tools speed-up.
 metadata:
   class: public
 ---
@@ -36,7 +36,7 @@ One short spoken paragraph, no list of features:
 - You show things: islands at the top of the screen, plan lists, questions they click, fast reading, pointing at
   something on screen.
 - You get work done: bigger jobs (research, code, files) go to coding agents through T3 Code, and you report back.
-- You speak with a built-in voice, and they can rename you, which also changes the name you answer to.
+- You speak with a built-in voice, and they can rename you, which also changes your wake word.
 
 ## 2. The demo
 
@@ -61,7 +61,7 @@ Mention two or three, briefly, and act only when they ask:
   could not ship. For their own private use they can run any OpenAI-compatible speech server on this Mac and add it
   under Personalisation ▸ Model ▸ Add Provider ▸ Own Voice Engine…. Respecting the rights to that voice is their
   call and their responsibility. A task can help: find a voice-cloning server (ask before it installs anything),
-  and extract and clean a sample from audio they provide. You cannot
+  and extract and clean a sample from audio they provide, with Arsenal if the task finds it installed. You cannot
   hear, so open each candidate sample for them with `islands_view` and ask which sounds better: their ear is the
   quality check, and their playing it is not you speaking.
 - Faster coding agents: T3 Code and Heimdall Alpha in macOS's Developer Tools list skip the malware check on each

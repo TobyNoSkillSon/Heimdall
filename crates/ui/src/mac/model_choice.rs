@@ -1,4 +1,4 @@
-//! Agent ▸ Model's click-then-confirm: "Whenever I want to switch a model or a provider, I
+//! Agent ▸ Model's click-then-confirm (Toby, 28 Oct 17:29–17:30): "Whenever I want to switch a model or a provider, I
 //! click on it and the row uncollapses, and then I have to click Confirm. The Confirm button should be bouncing a
 //! little bit, or glowing a little bit, so I know I have to click it, and only then does it actually switch."
 //!
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(click(Some(&relay), Choice::Relay(Some("claude-sonnet-5-5".into())), Some("claude-opus-5-5")), Some(Choice::Relay(Some("claude-sonnet-5-5".into()))));
     }
 
-    /// 28 Oct 17:26: the user clicked Luna, then Claude Code subscription, and Luna loaded. Each confirmed choice sends exactly what
+    /// 28 Oct 17:26: Toby clicked Luna, then Claude Code subscription, and Luna loaded. Each confirmed choice sends exactly what
     /// was clicked: the relay's own action, never the model clicked before it.
     #[cfg(not(feature = "relay-only"))] // ---- t3native ---- the relay is always the agent there (t3native_render)
     #[test]
@@ -318,12 +318,12 @@ mod tests {
         assert_eq!(relay_model_on(Some(&Choice::Relay(None)), &Settings::default(), Some("claude-opus-5-5")), Some("claude-opus-5-5"));
     }
 
-    /// Agent ▸ Model ▸ Claude Code subscription ▸ an account: Automatic or a T3 Claude instance, click then
+    /// Agent ▸ Model ▸ Claude Code subscription ▸ an account (Toby, 30 Oct 06:34): Automatic or a T3 Claude instance, click then
     /// Confirm; the relay keeps its model, and the account it runs on is the choice already.
     #[cfg(not(feature = "relay-only"))] // ---- t3native ---- the relay is always the agent there (t3native_render)
     #[test]
     fn a_relay_account_is_clicked_then_confirmed_and_keeps_the_model() {
-        let second = Some("claudeAgent_2".to_string());
+        let second = Some("claudeAgent_claude_code_2".to_string());
         let settings = Settings { agent_relay: true, agent_relay_model: Some("claude-sonnet-5-5".into()), ..Default::default() };
         assert_eq!(current_account(&settings), Some(Choice::RelayAccount(None)));
         assert_eq!(current_account(&Settings::default()), None, "the relay off: every account row proposes it");

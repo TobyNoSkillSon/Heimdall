@@ -1,4 +1,4 @@
-//! Setup's last step, said: once Getting ready is all green, the user says "Heimdall, show me what
+//! Setup's last step, said (Toby, 5 Nov 09:44): once Getting ready is all green, the user says "Heimdall, show me what
 //! you can do". Heard on their microphone while Setup waits for it, it closes Setup (`UiUpdate::SetupHeard`), its words
 //! are the agent's first message (`setup_wizard::greeting`), and its audio is the user's voice profile
 //! (`UserVoice::enrol`), so the decider tells the user from other voices from then on.
@@ -69,7 +69,7 @@ mod tests {
         }
     }
 
-    /// The phrase heard while Setup waits for it closes Setup, keeps the words for the agent's first
+    /// Toby, 5 Nov 09:44: the phrase heard while Setup waits for it closes Setup, keeps the words for the agent's first
     /// message and makes the user's voice profile from its audio; other lines, or the phrase when Setup isn't waiting,
     /// do nothing.
     #[test]

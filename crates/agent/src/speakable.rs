@@ -217,7 +217,7 @@ fn push_tail(words: &mut Vec<String>, tail: &str) {
 }
 
 /// HTML tags and angle-bracket addresses out.
-/// Drama 3's scoped delivery tags (`<whisper>…</whisper>`), which stay for Heimdall's voice: the
+/// Drama 3's scoped delivery tags (`<whisper>…</whisper>`), which stay for Heimdall's voice (Toby, 21 Nov 20:05): the
 /// voice's own list is `speak::drama3::SCOPED_TAGS` (the app's tests hold the two equal). Point tags (`[sighs]`) and a
 /// style prefix are square brackets, which this filter never touches. The island and the phone read them stripped.
 pub const DELIVERY_SCOPED_TAGS: [&str; 7] = ["whisper", "slow", "emphasis", "soft", "fast", "stress", "forceful"];
@@ -349,8 +349,8 @@ mod tests {
     #[cfg(not(feature = "public"))]
     #[test]
     fn quoted_voice_tags_stay_for_the_voice() {
-        assert_eq!(said(r#"He says: <voice name="marlowe" mood="intense">**Clean** your room.</voice> Fine."#),
-            r#"He says: <voice name="marlowe" mood="intense">Clean your room.</voice> Fine."#);
+        assert_eq!(said(r#"He says: <voice name="peterson" mood="intense">**Clean** your room.</voice> Fine."#),
+            r#"He says: <voice name="peterson" mood="intense">Clean your room.</voice> Fine."#);
         assert_eq!(said(r#"<voices name="x">Not this.</voices>"#), "Not this.");
     }
 
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn paths_hashes_ids_citations_code_and_markup_are_not_said() {
-        assert_eq!(said("I saved it to /Users/someone/Work/Assistant/Research/report.html."), "I saved it to report.html.");
+        assert_eq!(said("I saved it to /Users/someone/Workspace/Assistant/Research/report.html."), "I saved it to report.html.");
         assert_eq!(said("The notes are in ~/Notes/plan.md and (./lab/run.sh)."), "The notes are in plan.md and run.sh.");
         assert_eq!(said("Committed as 49eb18f3 on main."), "Committed as on main.");
         assert_eq!(said("Task mcp:d7d1dfff-9f94-4599-8220-735137f45efe is done."), "Task is done.");

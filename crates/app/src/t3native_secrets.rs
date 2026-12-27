@@ -1,10 +1,10 @@
-//! ---- t3native ---- The switchover's Keychain handover ("I want everything to be copied over… The
+//! ---- t3native ---- The switchover's Keychain handover (Toby, 21 Nov 17:14: "I want everything to be copied over… The
 //! configurations should all be the same"): every secret the installed Heimdall keeps that Heimdall T3 uses goes under
 //! Heimdall T3's own name, so nothing he set differs and Friends keep the same identity (no fresh invite).
 //!
 //! `Heimdall --import-installed-secrets`, run once by the switchover from `~/Applications/Heimdall T3.app` (the only
 //! binary the Keychain crate lets ask), reads each old item itself (`keychain::read_other_app`: macOS shows its own
-//! dialog once per item that exists, which the user answers) and saves it under the new name in this app's own items, so
+//! dialog once per item that exists, which Toby answers) and saves it under the new name in this app's own items, so
 //! each app's signed binary touches only items it reads with macOS's consent and no value is ever written to disk or
 //! printed. The report is one JSON line per item: what, the two names, whether it was there, and the SHA-256 of the
 //! value (16 hex characters), never the value. `Heimdall --secrets-status` prints the same for Heimdall T3's own items
@@ -13,7 +13,7 @@
 //! The installed build (01c5144f) has no export command (its only secret-printing mode, `--provider-token`, serves the
 //! API providers Heimdall T3 dropped), so it is never run or changed. Its API-provider items stay where they are: their
 //! feature was dropped on purpose and they stay with the rollback. The one exception is the Anthropic API key: Friends'
-//! guest answers friends' questions with it (`friends.rs`, `anthropic_key`), so without it every question went to the user
+//! guest answers friends' questions with it (`friends.rs`, `anthropic_key`), so without it every question went to Toby
 //! (21 Nov round 2: "including friends").
 //!
 //! `--missing` takes only the items Heimdall T3 does not hold yet: its own names are checked first by an attribute-only
@@ -65,7 +65,7 @@ impl Own for keychain::Store {
 
 /// Where the old items are read from: the login Keychain with its dialog (the installed app), or a lab store.
 pub trait Source {
-    /// The item's value, `None` when it does not exist; an error is any refusal (the user's Deny included).
+    /// The item's value, `None` when it does not exist; an error is any refusal (Toby's Deny included).
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
 }
 /// The login Keychain, asking (`keychain::read_other_app`).

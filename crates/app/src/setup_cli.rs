@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// ---- custom1204 ---- `--provider custom`: in the relay-only app the endpoint goes to OpenCode in T3 Code as the Custom
+/// ---- custom1204 ---- `--provider custom`: in Heimdall T3 the endpoint goes to OpenCode in T3 Code as the Custom
 /// Provider panel sends it (`custom_opencode::connect`: models listed and tested, the Keychain, OpenCode's settings,
-/// T3's OpenCode instance), so an agent's setup reaches the same place as a paste (before, this kept only
+/// T3's OpenCode instance), so an agent's setup reaches the same place as a paste (found 4 Dec 21:45: this kept only
 /// the Keychain items, and neither OpenCode nor T3 heard of the endpoint). Other editions verify and keep it.
-/// The T3 instance the endpoint now runs through (OpenCode's), for the app to add to the allowed accounts.
+/// The T3 instance the endpoint now runs through (Heimdall T3: OpenCode's), for the app to add to the allowed accounts.
 pub fn connect_custom(kind: &str, url: &str, key: &str, env: &crate::custom_opencode::Env, host: &dyn crate::custom_opencode::Host) -> Result<Option<crate::custom_opencode::Connected>, String> {
     if crate::custom_opencode::routes(kind) {
         let done = crate::custom_opencode::connect(env, url, key, host)?;
@@ -92,9 +92,9 @@ impl Status {
             };
             StatusRow { key: r.key.clone(), title: r.title.clone(), detail: r.detail.clone(), state: state.into(), why, fix }
         }));
-        // Setup's last step is the user's to say: once every row is green, it needs them.
+        // Setup's last step is the user's to say (Toby, 5 Nov 09:44): once every row is green, it needs them.
         let rest = Status { at_ms: 0, done, rows: rows.clone(), facts: Facts::default() };
-        if !done && rest.ready() {
+        if !done && rest.ready_for_phrase() {
             let phrase = format!("the user says \u{201c}{}, show me what you can do\u{201d} on Getting ready", ui::identity::current().name);
             rows.push(StatusRow { key: PHRASE.into(), title: "Your words".into(), detail: None, state: "needs_user".into(), why: Some(phrase), fix: None });
         }
@@ -104,7 +104,8 @@ impl Status {
     /// Every row green but the last step's phrase, which only the user can say.
     pub fn ready_for_phrase(&self) -> bool {
         let rows: Vec<&StatusRow> = self.rows.iter().filter(|r| r.key != PHRASE).collect();
-        !rows.is_empty() && rows.iter().all(|r| r.state == "ready" || r.state == "optional")
+        !rows.is_empty() && rows.iter().all(|r| r.state == "ready" || r.state == "optional"
+            || (r.key == "agent" && r.state == "working" && r.why.as_deref() == Some(ui::SetupReadiness::FIRST_REPLY)))
     }
 
     pub fn save(&self, data: &Path) -> Result<()> {
@@ -139,11 +140,10 @@ impl Status {
     }
 }
 
-// ---- agent install: what `--verify` reads ("the agent should also have instructions to run all
+// ---- agent install: what `--verify` reads (Toby, 4 Dec 22:16: "the agent should also have instructions to run all
 // of the checks: whether it actually works, whether everything is correct") ----
 
 static SETUP_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static LAST_REPLY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The last T3 Code install's failure (when, the words); cleared when an install starts or succeeds.
 static T3_INSTALL_FAILED: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
 
@@ -151,14 +151,8 @@ static T3_INSTALL_FAILED: std::sync::Mutex<Option<(u64, String)>> = std::sync::M
 pub fn note_t3_install(failed: Option<String>) {
     *T3_INSTALL_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = failed.map(|w| (agent::now_ms(), w));
 }
-static LAST_REPLY_WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A Setup window was asked for since launch (the pipeline's `ShowSetup*`).
 pub fn note_setup_shown() { SETUP_SHOWN.store(true, std::sync::atomic::Ordering::Release) }
-/// The agent's reply went to the voice (`speak`, Speak Replies on): its words counted, never kept.
-pub fn note_reply(words: usize) {
-    LAST_REPLY_WORDS.store(words as u64, std::sync::atomic::Ordering::Release);
-    LAST_REPLY_MS.store(agent::now_ms(), std::sync::atomic::Ordering::Release);
-}
 
 /// The facts the app adds to the status for `--verify` (each heartbeat).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,9 +174,14 @@ pub struct Facts {
     /// What the main agent runs on ("<model> (<account>:<model id>)"), or why not.
     pub agent: Option<String>,
     pub agent_problem: Option<String>,
-    /// When the agent's last reply went to the voice (ms since the epoch) and its word count.
+    /// When the last attributed reply finished playback (ms since the epoch) and its word count.
     pub last_reply_ms: u64,
     pub last_reply_words: u64,
+    /// The latest installer playback stays intact across ordinary replies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_verify_id: Option<String>,
+    pub last_verify_ms: u64,
+    pub last_verify_words: u64,
     /// Background Tasks ▸ Model ("t3:opencode/heimdall-custom/m"), none chosen: None.
     pub background_model: Option<String>,
 }
@@ -198,9 +197,8 @@ pub fn facts(agent: Result<String, String>, t3_connected: bool, t3_answering: bo
         accessibility: state(ui::Permission::Accessibility),
         t3_connected, t3_answering, agent: agent.clone().ok(), agent_problem: agent.err(),
         t3_install_failed: T3_INSTALL_FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        last_reply_ms: LAST_REPLY_MS.load(std::sync::atomic::Ordering::Acquire),
-        last_reply_words: LAST_REPLY_WORDS.load(std::sync::atomic::Ordering::Acquire),
         background_model,
+        ..Default::default()
     }
 }
 
@@ -262,6 +260,7 @@ pub fn verify(status: Option<&Status>, probes: &Probes) -> Vec<Item> {
         (None, _) => push("agent", "FAIL", f.agent_problem.clone().unwrap_or_else(|| "no agent model".into()), Some(no_agent_fix)),
     }
     match &probes.ask {
+        Some(Ok(_)) if !crate::edition::RELAY_ONLY => push("turn", "FAIL", UNVERIFIED_TURN.into(), None),
         Some(Ok(d)) => push("turn", "PASS", d.clone(), None),
         Some(Err(d)) => push("turn", "FAIL", d.clone(), Some("look at the agent's thread in T3 Code (Heimdall's menu > Debug Agent) and <home>/.heimdall/logs/heimdall.log")),
         None => push("turn", "SKIP", "no test turn (run with --ask)".into(), None),
@@ -278,8 +277,9 @@ pub fn verify(status: Option<&Status>, probes: &Probes) -> Vec<Item> {
     }
     let voice_ready = row("voice").is_some_and(|r| r.state == "ready");
     match (voice_ready, f.last_reply_ms) {
-        (true, 0) => push("voice", "PASS", "the voice is loaded; no reply spoken yet (run with --ask to hear one)".into(), None),
-        (true, at) => push("voice", "PASS", format!("the voice is loaded; the agent's last reply ({} words) was spoken {} s ago", f.last_reply_words, agent::now_ms().saturating_sub(at) / 1000), None),
+        (true, 0) => push("voice", "PASS", "the voice is loaded".into(), None),
+        (true, _) if !crate::edition::RELAY_ONLY => push("voice", "PASS", "the voice is loaded".into(), None),
+        (true, at) => push("voice", "PASS", format!("the voice is loaded; the last verified playback ({} words) finished {} s ago", f.last_reply_words, agent::now_ms().saturating_sub(at) / 1000), None),
         (false, _) => push("voice", "FAIL", row("voice").map_or_else(|| "no voice row yet".into(), words), Some("check Speak Replies is on in Heimdall's menu; the voice loads after its download")),
     }
     match &probes.background {
@@ -316,21 +316,40 @@ pub fn background_probe(data: &Path, since_ms: u64) -> Option<Result<String, Str
     Some(Ok(format!("{job} ran on {ran} and answered")))
 }
 
+const UNVERIFIED_TURN: &str = "test turn requested, but this edition cannot verify playback for that turn";
+
+pub(crate) fn answered_probe(facts: &Facts, id: &str, asked: u64) -> bool {
+    !id.is_empty() && facts.last_verify_id.as_deref() == Some(id)
+        && facts.last_verify_ms >= asked && facts.last_verify_ms != 0 && facts.last_verify_words > 0
+}
+
+/// Keep the installer delivery id through the typed turn without putting it in the prompt.
+pub(crate) fn send_verification(tools: &crate::bridge::Tools, id: &str) -> Result<()> {
+    anyhow::ensure!(id.strip_prefix("setup-").and_then(|s| uuid::Uuid::parse_str(s).ok()).is_some(),
+        "invalid verification delivery id");
+    tools.send_typed(ASK.into(), false, id.to_owned())
+}
+
 fn run_verify(a: &Args, data: &Path) -> i32 {
     let now = agent::now_ms();
     let fresh = |s: &Status| s.fresh(agent::now_ms());
     let mut probes = Probes { custom: crate::custom_opencode::probe_saved(&heimdall_home::Env::current().user_home), ..Default::default() };
     if a.ask && Status::load(data).is_some_and(|s| fresh(&s)) {
         let asked = agent::now_ms();
-        probes.ask = Some(match write_request(data, &[Command::Ask { text: ASK.into() }]) {
+        let id = format!("setup-{}", uuid::Uuid::new_v4());
+        // Preserve the audible window test even where playback cannot be attributed.
+        let command = if crate::edition::RELAY_ONLY { Command::VerifyTurn { id: id.clone() } }
+            else { Command::Ask { text: ASK.into() } };
+        probes.ask = Some(match write_request(data, &[command]) {
             Err(e) => Err(format!("the test turn was not sent: {e:#}")),
+            Ok(_) if !crate::edition::RELAY_ONLY => Err(UNVERIFIED_TURN.into()),
             Ok(_) => {
                 let until = std::time::Instant::now() + Duration::from_secs(a.timeout.unwrap_or(120));
                 loop {
                     let s = Status::load(data).filter(|s| fresh(s));
                     match s {
                         None => break Err("Heimdall stopped running during the test turn".into()),
-                        Some(s) if s.facts.last_reply_ms > asked => break Ok(format!("the test turn was answered and spoken ({} words) in {} s", s.facts.last_reply_words, (s.facts.last_reply_ms - asked) / 1000)),
+                        Some(s) if answered_probe(&s.facts, &id, asked) => break Ok(format!("the test turn was answered and spoken ({} words) in {} s", s.facts.last_verify_words, (s.facts.last_verify_ms - asked) / 1000)),
                         Some(_) if std::time::Instant::now() >= until => break Err(format!("no spoken answer within {} s", a.timeout.unwrap_or(120))),
                         Some(_) => std::thread::sleep(Duration::from_secs(2)),
                     }
@@ -384,6 +403,8 @@ pub enum Command {
     },
     /// ---- agent install ---- `--verify --ask`: one typed turn to the agent, as the Debug Agent window sends it.
     Ask { text: String },
+    /// A fixed prompt with a caller-chosen delivery id, never included in the spoken prompt.
+    VerifyTurn { id: String },
     DeciderPrecision { precision: String },
     Voice { name: String },
     UserName { name: String },
@@ -457,7 +478,7 @@ pub fn actions_for(c: &Command, ctx: &Context) -> Vec<ui::UiAction> {
             }
             _ => vec![],
         },
-        Command::CustomConnected { .. } => vec![],
+        Command::CustomConnected { .. } | Command::VerifyTurn { .. } => vec![],
         Command::Ask { text } => vec![A::AgentWindow(ui::AgentWindowAction::Send { text: text.clone(), steer: false })],
         Command::DeciderPrecision { precision } => vec![A::SetDeciderPrecision(precision.clone()), A::StartModelDownloads],
         Command::Voice { name } => vec![A::SpeechVoice(ui::speech_voice::SpeechVoiceAction::SetPreset(name.clone()))],
@@ -802,7 +823,7 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
             Err(why) => { out(a.json, "agent", "failed", &why); return 4; }
         }
     }
-    // Setup ends when the user says its phrase; no agent can say it for them. --finish waits for it.
+    // Setup ends when the user says its phrase (Toby, 5 Nov 09:44); no agent can say it for them. --finish waits for it.
     if a.finish {
         if status.as_ref().is_some_and(|s| s.done) { out(a.json, "finish", "done", "Setup is finished"); return 0; }
         let ready = status.as_ref().is_some_and(Status::ready_for_phrase);

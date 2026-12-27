@@ -7,13 +7,9 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Mutex;
 
-fn png(value: u8) -> Vec<u8> {
-    let mut bytes = std::io::Cursor::new(vec![]);
-    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(4, 4, vec![value; 4 * 4 * 3]).unwrap())
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .unwrap();
-    bytes.into_inner()
-}
+mod support { pub mod fixtures; }
+
+fn png(value: u8) -> Vec<u8> { support::fixtures::solid_png(4, value).unwrap() }
 /// Reads the text it was told each image holds (by the image's first pixel value).
 struct FakeOcr(Mutex<Vec<u8>>);
 impl Ocr for FakeOcr {
@@ -205,4 +201,20 @@ fn image_search_matches_whole_words_only() -> Result<()> {
     assert_eq!(ids(&image_text::search(&db, Match::Phrase("mag 271qpx qd"), None, None, 10)?), [monitors.clone()], "a phrase across a line break");
     assert_eq!(ids(&image_text::search(&db, Match::Words(&["oled".into()]), None, None, 10)?), [monitors]);
     Ok(())
+}
+
+#[test]
+fn shared_solid_png_fixture_matches_legacy_bytes_parity() {
+    let cases = [(4u32, 1u8), (4u32, 2u8), (8u32, 42u8)];
+    let mut checked = 0usize;
+    for (side, val) in cases {
+        let mut legacy = std::io::Cursor::new(vec![]);
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(side, side, vec![val; (side * side * 3) as usize]).unwrap())
+            .write_to(&mut legacy, image::ImageFormat::Png)
+            .unwrap();
+        let shared = support::fixtures::solid_png(side, val).unwrap();
+        assert_eq!(shared, legacy.into_inner());
+        checked += 1;
+    }
+    assert_eq!(checked, cases.len());
 }

@@ -1,6 +1,6 @@
 // Display changes, done only by the display holder (heimdall-workscreen-displays). After the 14 Nov freeze (48
 // virtual displays removed at once stopped every windowed app until a forced restart) every change here is one
-// display at a time, under one lock, followed by a wait until the window server answers quickly again, with the user's
+// display at a time, under one lock, followed by a wait until the window server answers quickly again, with Toby's
 // main display checked before and after; at most `Limits.maxScreens` exist.
 import AppKit
 import CoreGraphics
@@ -22,7 +22,7 @@ public enum Displays {
         return Array(ids.prefix(Int(n)))
     }
 
-    /// The user's main display now.
+    /// Toby's main display now.
     public static func main() -> MainDisplay {
         let id = CGMainDisplayID()
         let b = CGDisplayBounds(id)
@@ -72,7 +72,7 @@ public enum Displays {
         return false
     }
 
-    /// Makes one work screen, placed off the top-right corner of the user's displays. Refuses past the cap, when the window
+    /// Makes one work screen, placed off the top-right corner of Toby's displays. Refuses past the cap, when the window
     /// server is not healthy, and when his main display changed; removes it again if macOS put it beside his display.
     public static func add(width: Int = 1280, height: Int = 800) throws -> (CGDirectDisplayID, CGRect) {
         lock.lock(); defer { lock.unlock() }
@@ -112,7 +112,7 @@ public enum Displays {
         let until = Date().addingTimeInterval(3)
         while Date() < until && CGDisplayBounds(id).origin != origin { usleep(50_000) }
         waitHealthy()
-        // Only the user's own displays matter: another work screen beside this one is harmless (macOS slides work screens
+        // Only Toby's own displays matter: another work screen beside this one is harmless (macOS slides work screens
         // together when one in the middle goes; VM run 14 Nov). His must touch it at a corner at most.
         let his = active().filter { $0 != id && !(CGDisplayVendorNumber($0) == 0x4844 && CGDisplayModelNumber($0) == 0x5653) }.map { CGDisplayBounds($0) }
         if Placement.sharesEdge(CGDisplayBounds(id), with: his) {

@@ -114,7 +114,7 @@ Heimdall, can you send it please
 Heimdall, hi
 Heimdall, listen to Vim and angel sister.
 Heimdall, listen to Vim, let's go.
-Heimdall, listen to Vim, not Dave.
+Heimdall, listen to Vim, not Kuba.
 Heimdall, listen to angel sister too.
 Heimdall, listen to angel sister.
 Heimdall, listen to her.
@@ -162,7 +162,7 @@ Hemp, len i bawelna to wlokna naturalne.
 Hermes sent a parcel to the wrong flat.
 Hey Dolly, the parade starts at noon.
 Hey Heimda, check this
-Hey Heimdall Hey Heimdall, what did User watch video about a thousand years of jihad?
+Hey Heimdall Hey Heimdall, what did Toby watch video about a thousand years of jihad?
 Hey Heimdall, listen to me from now on.
 Hey Heimdall, wake up.
 Hey Hiimdoll
@@ -268,7 +268,7 @@ I found a dull spot on the apple.
 I said I'm dull, today
 I saw Haim at the gym this morning.
 I think the dull part is the paperwork.
-I told Morgan about Heimdall yesterday
+I told Foster about Heimdall yesterday
 I told him Hiimdoll, come on
 I told him to bring the charger.
 I want you to send it
@@ -305,15 +305,15 @@ Mam nadzieje, ze pociag sie nie spozni.
 Mr. Hamdel
 Mr. Hamdel, listen
 My dull old laptop finally died.
-NOT_ALLOWED: a guest's words woke or steered this turn, so it cannot change who you listen to. Finish this turn; User can say it again after it.
-NOT_ALLOWED: only User's own words can change who you listen to, and none woke this turn.
+NOT_ALLOWED: a guest's words woke or steered this turn, so it cannot change who you listen to. Finish this turn; Toby can say it again after it.
+NOT_ALLOWED: only Toby's own words can change who you listen to, and none woke this turn.
 Name: words
 No, wait
 Nudne spotkanie dluzylo sie w nieskonczonosc.
 Oh my god dude. I so I'm running like like remember Heimdall? Like the the thing I was doing?
 Oh my god. Oh my god dude. I so I'm running like like remember Heimdall? Like the the thing I was doing? So it passively like I am sending all of the
-Oh yeah … talking with Alex…
-Oh yeah. Oh yeah, like like we when even talking with Alex, there is like 2,000 jobs for for interns
+Oh yeah … talking with Kanan…
+Oh yeah. Oh yeah, like like we when even talking with Kanan, there is like 2,000 jobs for for interns
 Oh, Heimdall animation is bugged
 Oh, Heimdall animation is bugged. I can still see it.
 Oh, and now you couldn't hear me. Hiimdoll, come on.
@@ -336,7 +336,7 @@ Something else. Haim dal, help
 Something else... Heimda, help
 Something else? Hello Hamdel, help
 Speaker x #1
-Speech may be for Heimdall, but User is still developing the thought; keep it pending.
+Speech may be for Heimdall, but Toby is still developing the thought; keep it pending.
 Sprawdź czy build już przeszedł
 The Haim family rents the flat above ours.
 The U.S. Hamdel office
@@ -351,21 +351,21 @@ The pending speech is meant for Heimdall and complete enough to respond or act n
 The report was dull but the numbers were fine.
 This is so funny, the agent rebuilds itself.
 Through headphones.
-User (typed)
-User addressed Heimdall by name
-User chatting with them
-User is always listened to; that never changes
-User talking past it is his
-User: A new thought
-User: after reboot
-User: new speech
-User: newer
+Toby (typed)
+Toby addressed Heimdall by name
+Toby chatting with them
+Toby is always listened to; that never changes
+Toby talking past it is his
+Toby: A new thought
+Toby: after reboot
+Toby: new speech
+Toby: newer
 Uh, especially when we uh like when I take a screenshot for him to decide whether to send it or not? I think we do, right?
 Vim (listened to)
 Vim B
 Vim is cool.
 Voice bank writer backlog full; clip not kept
-Wait if User is building a thought or has not finished the request. 
+Wait if Toby is building a thought or has not finished the request. 
 Wake up Heimdall
 Will do.
 Yeah send it please
@@ -375,7 +375,7 @@ Yo, Heimdal, can you say something to me?
 Yo, Heimdall, look at this. Uh I want you to spawn a thread
 Yo, Heimdall, …
 Yo, Heimdall. I am going to cook, as you probably heard.
-Yo, could you send it to Morgan?
+Yo, could you send it to Foster?
 Yo, send it, send me, send me.
 You can send it now.
 Zrób zrzut ekranu.
@@ -402,8 +402,8 @@ at 2.5 s of quiet
 bank playback did not arm follow-up
 battery: the bank was never opened
 before reboot
-began before the cue played: User
-began before the cue: User
+began before the cue played: Toby
+began before the cue: Toby
 both edges are inside
 can you send it
 corrected pending
@@ -440,7 +440,7 @@ let's send it
 like we can just decide that okay yeah that's send it that was like a direct question that's sent it you know
 line never settled
 line never started
-listen to Dave
+listen to Kuba
 listen to Vim
 listen to him
 listen to me
@@ -458,7 +458,7 @@ nie słuchaj
 no call line yet
 no cue yet
 no named voice
-no wake of User's in this run
+no wake of Toby's in this run
 not yet played
 nothing played
 nothing told before it plays
@@ -473,8 +473,8 @@ played at 2.5 s of quiet, not before
 posłuchaj go
 previous answer
 prompt to the AR, you know, to the agent. Because right now, as you know I know, The decider decides whether we should send it or not send it.
-ran past the window: User
-renaming Vim would carry his listening to Dave
+ran past the window: Toby
+renaming Vim would carry his listening to Kuba
 resend it later
 resend items
 send generated tokens

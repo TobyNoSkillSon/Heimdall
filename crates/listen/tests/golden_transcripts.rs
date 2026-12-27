@@ -2,7 +2,6 @@
 use listen::{AudioChunk, ListenEngine, ListenEvent, Recognizer};
 use std::path::Path;
 #[test]
-#[ignore = "needs the .wav audio fixtures that are not in the public repository"]
 fn pinned_ultra_whole_clip_goldens() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let gold: serde_json::Value =
@@ -25,7 +24,6 @@ fn pinned_ultra_whole_clip_goldens() {
     }
 }
 #[test]
-#[ignore = "needs the .wav audio fixtures that are not in the public repository"]
 fn engine_stream_goldens_and_revisable_confirmation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let gold: serde_json::Value = serde_json::from_slice(

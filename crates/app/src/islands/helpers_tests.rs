@@ -15,7 +15,7 @@ fn thread(title: &str, status: &str, created: &str, updated: &str, settled: bool
            "settled": settled, "createdAt": created, "updatedAt": updated})
 }
 
-/// The live case (island task-mediadesk-renders, thread mcp:2908c865-3462-4abc-810b-3ae52e381e42, 17 Nov): "Haiku:
+/// The live case (island task-socialhub-renders, thread mcp:2908c865-3462-4abc-810b-3ae52e381e42, 17 Nov): "Haiku:
 /// space-series ideas with primary sources" ran 11:22:32-11:22:43Z and ended interrupted; 8 s later "Haiku: map of
 /// space missions and moments" started. The updates at 12:23, 12:25, 12:27 and 12:30 local showed a red ✗ (the writer
 /// was told "failed") and code's band said done. Now: replaced, never failed or done. The other helpers' start times
@@ -55,15 +55,15 @@ fn the_space_series_helper_stopped_by_a_steer_is_replaced_never_failed_or_done()
     assert_eq!(counts(&hs), json!({"working": 3, "finished": 4, "replaced": 1, "total": 8}));
 }
 
-/// The audit's second case (island task-social-hub, 14 Nov): "Comments that sound like the user" was interrupted at 14:18
+/// The audit's second case (island task-social-hub, 14 Nov): "Comments that sound like Toby" was interrupted at 14:18
 /// local and no helper took its place; the island kept a red ✗ for it until at least 17:11 (the writer's input said
 /// "failed", code's band "done"). Now: stopped, from the list entry alone.
 #[test]
 fn the_comments_helper_interrupted_on_14_nov_is_stopped_not_a_red_cross_for_three_hours() {
     let threads = vec![
-        thread("Comments that sound like User", "interrupted", "2026-11-14T13:02:00Z", "2026-11-14T13:18:00Z", true),
+        thread("Comments that sound like Toby", "interrupted", "2026-11-14T13:02:00Z", "2026-11-14T13:18:00Z", true),
         thread("Fix the Vella Short counter", "completed", "2026-11-14T14:40:00Z", "2026-11-14T15:21:00Z", true),
-        thread("MediaDesk YouTube Shorts: Heimdall and Arsenal", "running", "2026-11-14T15:58:00Z", "2026-11-14T16:11:00Z", false),
+        thread("SocialHub YouTube Shorts: Heimdall and Arsenal", "running", "2026-11-14T15:58:00Z", "2026-11-14T16:11:00Z", false),
     ];
     let hs = read(&[], &threads);
     let comments = hs.iter().find(|h| h.title.starts_with("Comments")).unwrap();

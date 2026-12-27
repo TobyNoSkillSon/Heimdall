@@ -55,6 +55,7 @@ list; Pi lists the new catalog at its first start on that build.
 | Other apps | `computer` | [below](#controlling-apps) |
 | Text at the caret | `write_at_caret` | [below](#text-at-the-caret) |
 | Long results | `more` (the rest of a result cut at 8,000 characters) | [below](#rules-of-the-rebuild-20-nov) |
+| Panels | `panel`, `capabilities` (panels/1, both editions, appended last) | [below](#shared-panels) |
 
 The personal edition adds tools of its own; `mcp_contract.rs` marks them `#[cfg(not(feature = "public"))]`.
 
@@ -303,6 +304,26 @@ Heimdall --schedule-wake [--data-dir DIR] (--in SECONDS | --at HH:MM) --message 
 `DIR` defaults to the app's data folder ([home.md](home.md)); the binary is `Heimdall.app/Contents/MacOS/Heimdall`.
 `--in 0` is due at once; `--id` makes a retried command the same wake. The running app fires it within 30 s of its
 time; a stopped app at its next start, marked late. Check: `list_wakes` shows it.
+
+## Shared panels
+
+A page the user should use on both the Mac and the paired phone is one `panel`, not an `islands_view` plus a
+`phone_show`. The `panel` description (`PANEL` in `crates/agent/src/mcp_contract.rs`) teaches it; the app side is
+`crates/app/src/panels.rs` and `panels_runtime.js`.
+
+- One target: a stable `id`, `source.path` (an absolute HTML file), `target: "both"`.
+- Controls live in the page's own HTML: buttons `data-heimdall-action="<id>"` (optional `data-value`), fields and
+  checkboxes `data-heimdall-input="<key>"`. Every action id is declared in the call's `actions` with its `safety`;
+  the app refuses an action the panel does not declare.
+- To update it, rewrite the same file and call `show` again with the same `id` and `source.path`. What they typed and
+  where they are are kept. Never a new id or a copy of the file.
+- Declarative: the page works with its own scripts off and never relies on them to send or show anything. The panel
+  runtime the app injects does the sending. The page never confirms an action itself: a `confirm` action shows the
+  panel's own bar and waits for their tap on it.
+- Local only: a panel goes to their Mac and their paired phone over the bridge. Showing one shares or publishes nothing.
+- `islands_view` and `phone_show` keep their jobs, and their schemas are unchanged: pages they only look at.
+
+Test: `panel_description_teaches_one_shared_declarative_page` in `crates/agent/tests/mcp_v2.rs`.
 
 ## Tests
 

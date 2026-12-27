@@ -27,7 +27,7 @@ pub const WORKER_RUNTIME: &str = "mlx-swift-0.33.0:mlx-swift-lm-c53d7d48-p033:bf
 pub fn runtime(worker:&str,batch:usize,media:&str) -> String {format!("{worker}:batch{batch}:media-{media}")}
 pub const DIMENSIONS: usize = 768;
 pub fn model() -> Model {Model{id:MODEL_ID.into(),version:MODEL_VERSION.into(),dimensions:DIMENSIONS}}
-/// Live chunks wait until the oldest is this old, then embed in one burst (
+/// Live chunks wait until the oldest is this old, then embed in one burst (Toby, 3 Nov:
 /// "a 10 or 15 minute buffer and then do it all at once"). Zero: embed whenever pending.
 /// Off since the idle benchmark of 4 Nov (measured, M5 Max on AC): a 12-minute buffer
 /// cost 1.60 J per item in bursts against 0.89 J trickled, idle noise 1.17 J, so it saved
@@ -398,7 +398,7 @@ pub fn set_background(pid:i32,on:bool) -> bool {
 
 thread_local! {static FOREGROUND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
 /// While held, index requests made on this thread run the worker at normal priority, not in the Darwin background
-/// state (`set_background`): for a job the user asked to run fast by day, the v2 backfill (8 Dec: with the worker resident
+/// state (`set_background`): for a job Toby asked to run fast by day, the v2 backfill (8 Dec: with the worker resident
 /// and throttled, audio ran at 4 chunks a second while the embedding thread waited 54% of its time on the worker).
 /// Every other caller keeps the background state.
 /// Not `Send`: dropped on another thread it would reset that thread's flag.
@@ -1022,7 +1022,7 @@ mod tests {
         assert!(!worker_background(true,true,0) && !worker_background(true,false,1) && !worker_background(false,false,0));
         {
             let _fast=Foreground::enter();
-            assert!(!worker_background(true,false,0),"a backfill the user asked to run fast stays out of the background state");
+            assert!(!worker_background(true,false,0),"a backfill Toby asked to run fast stays out of the background state");
             {let _again=Foreground::enter();}
             assert!(!worker_background(true,false,0),"a nested guard restores the outer one");
             let other=std::thread::spawn(|| worker_background(true,false,0)).join().unwrap();

@@ -16,13 +16,15 @@ mod support {
 }
 use support::process_cost::{gpu, usage};
 fn main() -> Result<()> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::env::var_os("HEIMDALL_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("vad");
     let path = args
         .get(2)
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("models/smart-turn/owner-turn.onnx"));
+        .unwrap_or_else(|| root.join("models/smart-turn/toby-turn.onnx"));
     let backend = args.get(3).map(String::as_str).unwrap_or("cpu");
     let mut vad = if mode == "vad" {
         Some(Silero::load(&root.join("models/silero/silero_vad.onnx"))?)

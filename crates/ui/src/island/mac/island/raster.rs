@@ -401,12 +401,15 @@ pub(crate) fn draw(content: &Content, size: (f64, f64), scale: f64, notes: &Hash
                 }
             }
         }
-        Content::FadeTop { on } => {
+        Content::FadeTop { on, surface } => {
             if *on {
                 let steps = h.ceil().max(1.0) as usize;
                 for k in 0..steps {
                     let a = (1.0 - (k as f64 + 0.5) / steps as f64).powf(1.6);
-                    NSColor::colorWithWhite_alpha(0.0, a).setFill();
+                    // The blurred continuation above a tinted chat still carries
+                    // the bubble colour. Match its brightness at the join.
+                    let alpha = if *surface == Rgba::BLACK { a } else { a * 0.5 };
+                    color(surface.with_alpha(alpha)).setFill();
                     NSBezierPath::fillRect(rect(PAD, PAD + k as f64, w, 1.0));
                 }
             }

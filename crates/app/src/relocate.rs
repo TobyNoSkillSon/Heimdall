@@ -1,4 +1,4 @@
-//! Move to Applications (public edition; Morgan item 9, 3 Dec). Not `heimdall_home::relocate`, which rewrites the
+//! Move to Applications (public edition; Foster item 9, 3 Dec). Not `heimdall_home::relocate`, which rewrites the
 //! data folder's paths after a home move: this moves the app bundle itself.
 //!
 //! Why: a friend built the public edition from source (`scripts/bundle.sh --adhoc`) and ran
@@ -16,7 +16,7 @@
 //!   updater depend on its signature) and not running; anything else is said and nothing moves.
 //! - Not now keeps running here with the Keychain off, as before, and says once that keys can't be saved. It is
 //!   remembered for that copy's path (`move-offer.json` in the edition's Application Support folder), so the alert
-//!   never comes back for it (the user: no repeated nagging prompts for local, reversible choices).
+//!   never comes back for it (Toby: no repeated nagging prompts for local, reversible choices).
 //!
 //! Which runs: the public edition's live app only. Never a lab, replay, test, `--data-dir`, `HEIMDALL_DATA` or
 //! `HEIMDALL_SECRET_STORE` run, never a bare binary outside a bundle, and never a copy another Heimdall started: the

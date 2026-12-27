@@ -1,6 +1,6 @@
 cask "heimdall" do
-  version "0.2.2"
-  sha256 "1332107f3c05db8ac7a08ea2d4f0a8d18d1a64e63695188fb4f30d56e427497c"
+  version "0.2.3"
+  sha256 "0b9d3fbb2dabc380b2566dcce3bbbe10ef0a6d4209095d9a900ec07390a10402"
 
   url "https://github.com/TobyNoSkillSon/Heimdall/releases/download/v#{version}/Heimdall-Alpha-#{version}-arm64.zip"
   name "Heimdall"
@@ -18,7 +18,7 @@ cask "heimdall" do
 
   app "Heimdall Alpha.app"
 
-  # Heimdall Alpha is ad-hoc signed, not notarised: clear the download flag so Gatekeeper does not block the first
+  # Heimdall Alpha is ad-hoc signed without notarisation: clear the download flag so Gatekeeper does not block the first
   # launch.
   postflight_steps do
     run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Heimdall Alpha.app"]

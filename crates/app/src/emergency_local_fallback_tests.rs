@@ -36,7 +36,7 @@ fn covering(l: &Lab) {
     });
 }
 
-/// morgen, 6 Dec: Qwen through OpenCode stalled and the relay could quietly move on. Now only the local model is tried,
+/// fosta, 6 Dec: Qwen through OpenCode stalled and the relay could quietly move on. Now only the local model is tried,
 /// he is asked once (card and line), "Keep waiting" keeps waiting: the relaunches try the local model again, nothing
 /// else, and the same stall is never asked again.
 #[test]

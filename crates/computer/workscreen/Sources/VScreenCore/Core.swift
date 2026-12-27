@@ -244,6 +244,8 @@ public struct VerbError: Error, Equatable, ExpressibleByStringInterpolation, Cus
 /// The verbs the agent has, parsed from the command line.
 public enum Verb: Equatable {
     case open(app: String, window: String?)
+    case inspect(pid: Int32, app: String)
+    case rollbackInspection(UUID)
     case see
     case click(target: Int?, point: CGPoint?, count: Int, right: Bool)
     case type(text: String)
@@ -274,6 +276,16 @@ public enum Verb: Equatable {
         let double = rest.contains("--double"), right = rest.contains("--right")
         rest.removeAll { $0 == "--double" || $0 == "--right" }
         switch head {
+        case "rollback-inspection":
+            guard rest.count == 1, let token = UUID(uuidString: rest[0]) else {
+                return .failure("missing inspection token")
+            }
+            return .success(.rollbackInspection(token))
+        case "inspect":
+            guard rest.count == 2, let pid = Int32(rest[0]), pid > 0, !rest[1].isEmpty else {
+                return .failure("inspect needs a running process and its name")
+            }
+            return .success(.inspect(pid: pid, app: rest[1]))
         case "open":
             var window: String?
             if let i = rest.firstIndex(of: "--window") {
@@ -318,10 +330,10 @@ public enum Verb: Equatable {
     }
 }
 
-/// Where the work screen goes: diagonally off the top-right corner of everything the user has, touching only at a
+/// Where the work screen goes: diagonally off the top-right corner of everything Toby has, touching only at a
 /// corner, so his pointer can reach it only by running exactly into that corner.
 public enum Placement {
-    /// True when the work screen shares more than a corner point with any of the user's displays.
+    /// True when the work screen shares more than a corner point with any of Toby's displays.
     public static func sharesEdge(_ work: CGRect, with existing: [CGRect]) -> Bool {
         existing.contains { r in
             let i = r.insetBy(dx: -0.5, dy: -0.5).intersection(work)
@@ -339,7 +351,7 @@ public enum Placement {
 // MARK: - Safety (after the 14 Nov 10:15 freeze: 48 virtual displays removed at once froze the window server)
 
 public enum Limits {
-    /// Work screens alive at once ("five screens at the same time maximum … when there is six
+    /// Work screens alive at once (Toby, 14 Nov 11:00: "five screens at the same time maximum … when there is six
     /// tasks that require a screen, then it's just going to wait for one of them to finish").
     public static let maxScreens = 5
     /// How long a sixth `open` waits for a free screen before it says so.
@@ -357,17 +369,30 @@ public final class Admission {
     private var holders = Set<String>()
     private var line: [String] = []
     private let cond = NSCondition()
+    private var stopped = false
+
+    public var stopping: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return stopped
+    }
+
+    public func shutdown() {
+        cond.lock(); defer { cond.unlock() }
+        stopped = true
+        cond.broadcast()
+    }
 
     public init(capacity: Int) { self.capacity = capacity }
 
     /// Blocks until `key` holds a screen (true) or `timeout` passes (false). A key that already holds one gets it at once.
     public func acquire(_ key: String, timeout: Double) -> Bool {
         cond.lock(); defer { cond.unlock() }
+        guard !stopped else { return false }
         if holders.contains(key) { return true }
         line.append(key)
         let deadline = Date().addingTimeInterval(timeout)
-        while !(holders.count < capacity && line.first == key) {
-            if !cond.wait(until: deadline) {
+        while stopped || !(holders.count < capacity && line.first == key) {
+            if stopped || !cond.wait(until: deadline) {
                 line.removeAll { $0 == key }
                 cond.broadcast()
                 return false
@@ -389,7 +414,7 @@ public final class Admission {
     }
 }
 
-/// The user's main display as it must stay: checked before and after every step; any difference aborts.
+/// Toby's main display as it must stay: checked before and after every step; any difference aborts.
 public struct MainDisplay: Equatable, Codable {
     public var id: UInt32
     public var width: Int
@@ -423,5 +448,152 @@ public struct MainDisplay: Equatable, Codable {
 public enum Health {
     public static func healthy(_ samplesMs: [Double], rounds: Int = 3) -> Bool {
         samplesMs.count >= rounds && samplesMs.suffix(rounds).allSatisfy { $0 < Limits.healthyMs }
+    }
+}
+
+/// Crash recovery must never rely on a reusable process ID alone.
+public enum WindowRecovery {
+    /// Once the user switches to a third app the baseline is stale for the rest of the step.
+    public struct FocusGuard {
+        private var yielded = false
+        public init() {}
+        public mutating func shouldRestore(front: Int32, target: Int32, baseline: Int32) -> Bool {
+            if front > 0 && front != target && front != baseline { yielded = true }
+            return !yielded && front == target && target > 0 && baseline > 0 && baseline != target
+        }
+    }
+
+    /// Wine games may be borderless without AXFullScreen, or windowed in a wrapper. The installed Sikarugir wrapper
+    /// runs plain `wine` with no preloader (bug note 2026-12-13T21-59-57), as the Rust game guards already know.
+    public static func gameProcess(name: String, executablePath: String? = nil) -> Bool {
+        func isGame(_ value: String) -> Bool {
+            let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "\\", with: "/")
+            let exe = path.split(separator: "/").last.map(String.init) ?? ""
+            if exe.hasSuffix(".log") { return false }
+            if path.contains("/steamapps/common/") { return true }
+            if ["democracy4.exe", "democracy 4.exe", "democracy 4", "democracy4",
+                "sikarugir", "wine", "wine64", "wine64-preloader", "wine-preloader"].contains(exe) {
+                return true
+            }
+            return ["sikarugir", "democracy 4", "democracy4", "wine64", "wine-preloader"]
+                .contains { path.contains($0) }
+        }
+        return isGame(name) || (executablePath.map(isGame) ?? false)
+    }
+
+    /// A target can be behind another window when the move begins.
+    public static func mayChangeFullScreen(target: Int32, expectedFront: Int32, front: Int32,
+                                            active: Bool, protected: Bool) -> Bool {
+        target > 0 && front > 0 && front != target && expectedFront == front && !active && !protected
+    }
+
+    public static func protectedFront(name: String, frames: [CGRect], main: CGRect,
+                                      executablePath: String? = nil) -> Bool {
+        return gameProcess(name: name, executablePath: executablePath)
+            || (!main.isEmpty && frames.contains { $0.contains(main) })
+    }
+
+    /// A frame write cannot return a normal window to an inactive Space.
+    public static func safeDestination(fullScreen: Bool, spaces: [UInt64], mainSpace: UInt64, protected: Bool) -> Bool {
+        !protected && (fullScreen || (mainSpace != 0 && spaces == [mainSpace]))
+    }
+
+    public static func canInspect(_ window: Snapshot, mainSpace: UInt64, minimized: Bool?) -> Bool {
+        !window.fullScreen && minimized == false && mainSpace != 0 && window.spaces == [mainSpace]
+    }
+
+    public struct Snapshot: Equatable {
+        public let id: UInt32
+        public let frame: CGRect
+        public let spaces: [UInt64]
+        public let fullScreen: Bool
+
+        public init(id: UInt32, frame: CGRect, spaces: [UInt64], fullScreen: Bool) {
+            self.id = id
+            self.frame = frame
+            self.spaces = spaces.sorted()
+            self.fullScreen = fullScreen
+        }
+
+        public func matches(_ current: Snapshot, sameElement: Bool) -> Bool {
+            sameElement && id != 0 && !frame.isEmpty && self == current
+        }
+    }
+
+    /// A temporary foreground change is not evidence that the moved window was lost.
+    public static func deferReturn(force: Bool, ownerAlive: Bool, sameWindow: Bool, onWorkScreen: Bool) -> Bool {
+        !force && ownerAlive && sameWindow && onWorkScreen
+    }
+
+    /// Force limits the wait. It never grants ownership of a window.
+    public static func canRestore(target: Int32, front: Int32, active: Bool, hidden: Bool,
+                                  sameWindow: Bool, onWorkScreen: Bool, rollingBackOpen: Bool,
+                                  fullScreen: Bool, typingPaused: Bool) -> Bool {
+        background(target: target, front: front, active: active, hidden: hidden)
+            && sameWindow && onWorkScreen && (!fullScreen || typingPaused) && (!rollingBackOpen || typingPaused)
+    }
+
+    public static func sameOwner(saved: Double?, current: Double?, name: String, running: String?) -> Bool {
+        guard let saved, let current, saved.isFinite, saved > 0 else { return false }
+        return saved == current && !name.isEmpty && name == running
+    }
+
+    public static func background(target: Int32, front: Int32, active: Bool, hidden: Bool) -> Bool {
+        target > 0 && front > 0 && target != front && !active && !hidden
+    }
+}
+
+/// Compare the controls before numbering, clipping or merging them for display.
+/// Element identity catches replacements with identical labels and geometry.
+public struct InputState<Element: Equatable>: Equatable {
+    public let frame: CGRect
+    public let title: String
+    public let targets: [Target]
+    public let elements: [Element]
+    public let focus: Focus?
+    public let focusedElement: Element?
+    private let verified: Bool
+
+    public init(frame: CGRect, title: String, targets: [Target], elements: [Element],
+                focus: Focus?, focusedElement: Element?, verified: Bool) {
+        self.frame = frame
+        self.title = title
+        self.targets = targets
+        self.elements = elements
+        self.focus = focus
+        self.focusedElement = focusedElement
+        self.verified = verified
+    }
+
+    public func permitsInput(with fresh: Self) -> Bool {
+        verified && fresh.verified && self == fresh
+    }
+}
+
+/// A failed look retires the picture but leaves the original admission's rollback valid.
+public struct Observation {
+    public private(set) var id: UUID?
+    public private(set) var rollback: UUID?
+
+    public init() {}
+
+    public mutating func begin(_ verb: Verb, expected: UUID?) -> Bool {
+        switch verb {
+        case .click, .scroll, .type, .key:
+            guard let id, expected == id else { return false }
+        case .status, .rollbackInspection: return true
+        default: break
+        }
+        id = nil
+        return true
+    }
+
+    public mutating func publish(freshInspection: UUID?) -> UUID {
+        let next = UUID()
+        id = next
+        rollback = freshInspection
+        return next
     }
 }

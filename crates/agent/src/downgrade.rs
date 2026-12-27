@@ -1,6 +1,6 @@
 //! The provider served the agent from another model than the one configured (bug note 2026-11-14T17-22-39).
 //!
-//! "when the model is being downgraded… Heimdall should detect that… this thread right now is no
+//! Toby, 14 Nov 17:22: "when the model is being downgraded… Heimdall should detect that… this thread right now is no
 //! longer Fable as it should be. It was downgraded to Opus… it should pack up the entire history, remove the last line,
 //! insert a message that unfortunately the message triggered… security… and right now you are on a new thread, don't
 //! ask that question."
@@ -18,13 +18,13 @@
 //! plain words, which model answered instead; the message that triggered it is removed from the conversation and
 //! replaced by one line telling the agent not to ask, rephrase or pursue it there; the agent continues on the
 //! configured model (Pi: the same session, edited and reloaded; the relay: a new T3 thread). A second difference
-//! within `AGAIN_TURNS` turns of that recovery stops the automatic recovery and asks the user. Nothing here retries,
+//! within `AGAIN_TURNS` turns of that recovery stops the automatic recovery and asks Toby. Nothing here retries,
 //! rephrases or splits the dropped request: it restores the working session only.
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, io::Write, path::{Path, PathBuf}};
 
-/// Turns after a recovery in which another difference is "again" (the user is asked, nothing recovers by itself).
+/// Turns after a recovery in which another difference is "again" (Toby is asked, nothing recovers by itself).
 pub const AGAIN_TURNS: u64 = 3;
 /// The marker beside Pi's session: a recovery waits for the next agent start (`arm`, `apply_pending`).
 pub const PENDING_FILE: &str = "downgrade-drop.json";
@@ -32,7 +32,8 @@ pub const PENDING_FILE: &str = "downgrade-drop.json";
 pub const RELOAD_REASON: &str = "the provider served your last turn from another model than the configured one, most likely its safety routing after the user's last message; that message is replaced by a note in your history, and you continue on the configured model";
 
 /// A model id as the providers spell it, reduced to compare: lower case, no provider or region prefix, no `[1m]`, no
-/// date suffix (`-20251001`, `-2025-11-13`), dots as dashes (`claude-opus-4.5` is `claude-opus-4-5`).
+/// date suffix (`-20251001`, `-2025-11-13`), no thinking-effort suffix (`-low`, `-medium`, `-high`, `-xhigh`), dots as
+/// dashes (`claude-opus-4.5` is `claude-opus-4-5`).
 pub fn normalize(id: &str) -> String {
     let id = id.trim().to_ascii_lowercase();
     let id = id.trim_end_matches("[1m]");
@@ -48,7 +49,17 @@ pub fn normalize(id: &str) -> String {
     } else if n >= 2 && digits(parts[n - 1], 8) {
         id = parts[..n - 1].join("-");
     }
-    id.trim_end_matches("-latest").to_owned()
+    let mut id = id.trim_end_matches("-latest").to_owned();
+    // Strip trailing thinking-effort suffixes (e.g. `gemini-4-neon-high` == `gemini-4-neon`).
+    for effort in ["-xhigh", "-high", "-medium", "-low"] {
+        if let Some(stem) = id.strip_suffix(effort) {
+            if !stem.is_empty() {
+                id = stem.to_owned();
+                break;
+            }
+        }
+    }
+    id
 }
 /// The same model, spelled two ways.
 pub fn same(asked: &str, served: &str) -> bool {
@@ -95,7 +106,7 @@ pub fn other_model(provider: &str, asked: &str, served: &str) -> String {
     format!("{who} answered with {s} instead of {a}. I can't tell whether that is a lower model, so I've kept the conversation as it is.")
 }
 // ---- end review 19 Nov (S7) ----
-/// A model id as the user hears it: "Fable 5.2", "Opus 5.5", "GPT-5.1"; anything else as it is.
+/// A model id as Toby hears it: "Fable 5.2", "Opus 5.5", "GPT-5.1"; anything else as it is.
 pub fn display(id: &str) -> String {
     let n = normalize(id);
     if let Some(family) = ["fable", "opus", "sonnet", "haiku"].iter().find(|f| n.contains(*f)) {
@@ -112,7 +123,7 @@ pub fn display(id: &str) -> String {
     }
     id.trim().to_owned()
 }
-/// A provider id ("anthropic", "openai-codex", a T3 instance "claudeAgent_2") as a name.
+/// A provider id ("anthropic", "openai-codex", a T3 instance "claudeAgent_claude_code_2") as a name.
 pub fn provider_name(provider: &str) -> &'static str {
     let p = provider.to_ascii_lowercase();
     if p.contains("anthropic") || p.contains("claude") { "Anthropic" } else if p.contains("openai") || p.contains("codex") || p.contains("chatgpt") { "OpenAI" } else { "The provider" }
@@ -136,11 +147,11 @@ pub fn served_of(read: &Value, run: &str) -> Option<(String, String)> {
 /// What one settled turn's comparison asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Nothing to do (the models match, a recovery is still on its way, or the user was already asked).
+    /// Nothing to do (the models match, a recovery is still on its way, or Toby was already asked).
     Nothing,
     /// The first difference: say it once, drop the trigger, continue on the configured model.
     Recover,
-    /// Again within `AGAIN_TURNS` of a recovery: say it once and ask the user; no automatic recovery.
+    /// Again within `AGAIN_TURNS` of a recovery: say it once and ask Toby; no automatic recovery.
     Ask,
     /// Review 19 Nov (S7): a model with no known ranking answered: say it once (`other_model`); nothing is dropped.
     Note,
@@ -194,14 +205,14 @@ fn quote(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= 90 { flat } else { format!("{}…", flat.chars().take(90).collect::<String>().trim_end()) }
 }
-/// Said once, to the user, on the first difference.
+/// Said once, to Toby, on the first difference.
 pub fn announcement(provider: &str, asked: &str, served: &str, dropped: Option<&str>) -> String {
     let (who, a, s) = (provider_name(provider), display(asked), display(served));
     let why = if lower(asked, served) { "most likely its safety routing after your last message" } else { "the reason is not known" };
     let what = dropped.map(str::trim).filter(|d| !d.is_empty()).map_or_else(|| "your last message".to_owned(), |d| format!("your last message (\"{}\")", quote(d)));
     format!("{who} answered with {s} instead of {a}, {why}. I've taken {what} out of the conversation and carried on with {a}; if it was a fair question, ask it somewhere else.")
 }
-/// Said once, to the user, when it happens again right after a recovery.
+/// Said once, to Toby, when it happens again right after a recovery.
 pub fn again(provider: &str, asked: &str, served: &str) -> String {
     let (who, a, s) = (provider_name(provider), display(asked), display(served));
     format!("{who} moved me to {s} again right after the fresh start, so I've stopped recovering by myself. Say whether to start over without more of the conversation, or keep going on {s} instead of {a}.")
@@ -363,7 +374,7 @@ mod tests {
         assert_eq!(display("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(display("claude-haiku-4-5-20251001"), "Haiku 4.5");
         assert_eq!(display("gpt-5.1"), "GPT-5.1");
-        assert_eq!(provider_name("claudeAgent_2"), "Anthropic");
+        assert_eq!(provider_name("claudeAgent_claude_code_2"), "Anthropic");
         assert_eq!(provider_name("openai-codex"), "OpenAI");
     }
 
@@ -412,7 +423,7 @@ mod tests {
         // The same turn's later messages, before the recovery reached the agent: the same trigger.
         assert_eq!(g.mismatch(true), Step::Nothing);
         g.matched();
-        assert_eq!(g.mismatch(false), Step::Ask, "again within a few turns: User is asked");
+        assert_eq!(g.mismatch(false), Step::Ask, "again within a few turns: Toby is asked");
         assert_eq!(g.mismatch(false), Step::Nothing, "asked once");
         // Long enough on the configured model: a new trigger recovers again.
         for _ in 0..=AGAIN_TURNS { g.matched(); }
@@ -467,5 +478,19 @@ mod tests {
         assert_eq!(lines.last().unwrap()["customType"], "heimdall_downgrade_drop");
         // The entries chain on the active branch.
         assert_eq!(edits[0]["parentId"], "a3");
+    }
+
+    #[test]
+    fn normalize_strips_thinking_effort_suffixes_without_folding_distinct_models() {
+        assert_eq!(normalize("gemini-4-neon-high"), "gemini-4-neon");
+        assert_eq!(normalize("gemini-4-neon-medium"), "gemini-4-neon");
+        assert_eq!(normalize("gemini-4-neon-low"), "gemini-4-neon");
+        assert_eq!(normalize("gemini-4-neon-xhigh"), "gemini-4-neon");
+        assert!(same("gemini-4-neon", "gemini-4-neon-high"));
+        assert!(same("gpt-6.3-astra", "gpt-6-3-astra-medium"));
+        assert!(same("claude-opus-5-5", "claude-opus-5-5-high"));
+        assert!(!same("gemini-4-neon", "gemini-4-flash"));
+        assert!(!same("claude-opus-5-5", "claude-sonnet-5-5"));
+        assert!(!same("gemini-4-neon-high", "gemini-4-flash-high"));
     }
 }

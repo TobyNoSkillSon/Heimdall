@@ -1,12 +1,12 @@
-//! ---- t3native ---- Heimdall T3 as the user's daily Heimdall (parity gaps 1, 2, 9, 10; The simplified
+//! ---- t3native ---- Heimdall T3 as Toby's daily Heimdall (parity gaps 1, 2, 9, 10; Toby, 21 Nov 01:29: the simplified
 //! Heimdall should have "all of the features except the ones that we were talking about letting go").
 //!
-//! Two things on this Mac have exactly one owner: the phone's bridge (HeimdallPhone, with its pairing, port and lock in
-//! `~/Library/Application Support/HeimdallPhone`) and the harnesses' deny-list and approval hook. While the installed
+//! Two things on this Mac have exactly one owner: the phone's bridge (HeimdallRemote, with its pairing, port and lock in
+//! `~/Library/Application Support/HeimdallRemote`) and the harnesses' deny-list and approval hook. While the installed
 //! Heimdall (or Heimdall Alpha) runs, it owns both and Heimdall T3 leaves them alone, as when the two ran side by side.
 //! When no other Heimdall runs, Heimdall T3 is the daily Heimdall and takes them:
 //! - the phone: its endpoint, the bridge as its child on the same bridge folder (so the phone keeps its pairing), the
-//!   phone's microphone and presence (`main.rs` hands the starts to [`when_daily`]); the bridge's own `flock` still
+//!   phone's microphone and presence (`main.rs` hands the starts to [`watch_phone`]); the bridge's own `flock` still
 //!   lets only one bridge run, so a Heimdall started later waits for the lock and never runs a second one;
 //! - the hook: the harness pass writes `hook_command(Heimdall T3's CLI, Heimdall T3's data)`, so its deny list, the
 //!   grants its cards write and its GO INSTALL are the ones Claude Code's hook reads. Each file is backed up under
@@ -14,18 +14,20 @@
 //!   `<data>/harness-backups/hook-before-t3.json`. Rollback: the installed Heimdall's own start pass writes its hook
 //!   back (`harness_autonomy::setup`, personal edition), so opening it again restores the old hook.
 //!
-//! "Running" is the other edition's main process, read from the process list (`ps`): its executable with no arguments.
-//! A guardian child (`Heimdall --heimdall-guardian-root …`) or a lab run with `--data-dir` is not it. The check repeats
-//! every [`RECHECK`] until Heimdall T3 takes over; once it has, it keeps the phone and the hook for its life.
-use std::time::Duration;
+//! "Running" is the other edition's main process, read from the process list: its executable with no arguments.
+//! A guardian child (`Heimdall --heimdall-guardian-root …`) or a lab run with `--data-dir` is not it. One shared
+//! watcher thread (`daily-owner`) checks every [`RECHECK`] and drives both the phone and the hook from that single
+//! reading.
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-/// How often Heimdall T3 looks again while another Heimdall runs.
+/// How often Heimdall T3 looks again while checking for another Heimdall.
 pub const RECHECK: Duration = Duration::from_secs(30);
 
 pub use heimdall_emergency::daily::{keep_hook_before, HOOK_BEFORE, UNKNOWN};
 
-/// Asks the process list now. `None` outside Heimdall T3 (the other editions never yield); a failed `ps` counts as
-/// another Heimdall running.
+/// Asks the process list now. `None` outside Heimdall T3 (the other editions never yield); a failed process-list read
+/// counts as another Heimdall running.
 pub fn other_now() -> Option<&'static str> {
     if !crate::edition::COEXIST { return None; }
     heimdall_emergency::daily::other_now()
@@ -38,17 +40,290 @@ pub fn daily_cached() -> bool {
 }
 static DAILY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn set_daily_flag(v: bool) {
+    DAILY.store(v, std::sync::atomic::Ordering::Release);
+}
+
 /// Consecutive checks with no other Heimdall before Heimdall T3 takes over while it was waiting: one gap between
 /// checks (`RECHECK`) is not enough, so a watchdog relaunch or an install's quick restart of the installed Heimdall
 /// never hands the phone or the hook over (review 21 Nov, 1).
 pub const QUIET_CHECKS: u32 = 3;
 
+pub(crate) struct PhoneSlot {
+    what: &'static str,
+    state: Watch,
+    start: Option<Box<dyn FnOnce() + Send>>,
+    release: Box<dyn Fn() + Send>,
+    retake: Box<dyn Fn() + Send>,
+    log: Box<dyn Fn(String) + Send>,
+}
+
+impl PhoneSlot {
+    pub(crate) fn new(
+        what: &'static str,
+        start: impl FnOnce() + Send + 'static,
+        release: impl Fn() + Send + 'static,
+        retake: impl Fn() + Send + 'static,
+        log: impl Fn(String) + Send + 'static,
+    ) -> Self {
+        Self {
+            what,
+            state: Watch::default(),
+            start: Some(Box::new(start)),
+            release: Box::new(release),
+            retake: Box::new(retake),
+            log: Box::new(log),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, running: Option<&'static str>) {
+        let first = !self.state.checked;
+        match self.state.step(running) {
+            Step::Take => match self.start.take() {
+                Some(start) => {
+                    if !first {
+                        (self.log)(format!("{}: no other Heimdall runs; Heimdall takes it now", self.what));
+                    }
+                    start();
+                }
+                None => {
+                    (self.log)(format!("{}: no other Heimdall runs again; Heimdall takes it back", self.what));
+                    (self.retake)();
+                }
+            },
+            Step::Yield(name) => {
+                (self.log)(format!("{}: {name} is running again; Heimdall lets it go", self.what));
+                (self.release)();
+            }
+            Step::Stay if first => {
+                if let Some(name) = running {
+                    (self.log)(format!("{}: {name} is running and owns it; Heimdall takes it once {name} has quit", self.what));
+                }
+            }
+            Step::Stay => {}
+        }
+    }
+}
+
+pub(crate) struct HookSlot {
+    state: Watch,
+    pass: Box<dyn Fn(bool) -> bool + Send>,
+    hand_back: Box<dyn Fn() + Send>,
+    set_daily: Box<dyn Fn(bool) + Send>,
+    log: Box<dyn Fn(String) + Send>,
+}
+
+impl HookSlot {
+    pub(crate) fn new(
+        pass: impl Fn(bool) -> bool + Send + 'static,
+        hand_back: impl Fn() + Send + 'static,
+        set_daily: impl Fn(bool) + Send + 'static,
+        log: impl Fn(String) + Send + 'static,
+    ) -> Self {
+        Self {
+            state: Watch::default(),
+            pass: Box::new(pass),
+            hand_back: Box::new(hand_back),
+            set_daily: Box::new(set_daily),
+            log: Box::new(log),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, running: Option<&'static str>) {
+        let first = !self.state.checked;
+        match self.state.step(running) {
+            Step::Take => {
+                (self.set_daily)(true);
+                (self.log)("deny-list hook: Heimdall is the daily Heimdall; it holds the hook".into());
+                if !(self.pass)(true) {
+                    self.state.failed();
+                    (self.set_daily)(false);
+                    (self.log)("deny-list hook: not written; Heimdall tries again at the next check".into());
+                }
+            }
+            Step::Yield(name) => {
+                (self.set_daily)(false);
+                (self.hand_back)();
+                (self.log)(format!("deny-list hook: {name} is running again and writes its own hook; Heimdall takes it back once {name} has quit"));
+            }
+            Step::Stay if first => {
+                (self.pass)(false);
+            }
+            Step::Stay => {}
+        }
+    }
+}
+
+/// Coordinates the phone and deny-list hook watchers from one `other` reading per scheduled tick.
+#[derive(Default)]
+pub(crate) struct Coordinator {
+    phones: Vec<PhoneSlot>,
+    hook: Option<HookSlot>,
+}
+
+impl Coordinator {
+    #[cfg(test)]
+    pub(crate) fn add_phone(&mut self, slot: PhoneSlot) {
+        self.phones.push(slot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hook(&mut self, slot: HookSlot) {
+        self.hook = Some(slot);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.phones.is_empty() && self.hook.is_none()
+    }
+
+    pub(crate) fn has_unchecked(&self) -> bool {
+        self.hook.as_ref().is_some_and(|h| !h.state.checked) || self.phones.iter().any(|p| !p.state.checked)
+    }
+
+    /// Scheduled tick: reads `other` once and advances every registered watcher.
+    pub(crate) fn tick_all(&mut self, other: &mut impl FnMut() -> Option<&'static str>) {
+        if self.is_empty() { return; }
+        let running = other();
+        if let Some(hook) = self.hook.as_mut() {
+            hook.apply(running);
+        }
+        for phone in &mut self.phones {
+            phone.apply(running);
+        }
+    }
+
+    /// Immediate initial check for newly-registered watchers without advancing already-checked watchers' quiet counts.
+    pub(crate) fn tick_pending(&mut self, other: &mut impl FnMut() -> Option<&'static str>) -> bool {
+        if !self.has_unchecked() { return false; }
+        let running = other();
+        if let Some(hook) = self.hook.as_mut() {
+            if !hook.state.checked {
+                hook.apply(running);
+            }
+        }
+        for phone in &mut self.phones {
+            if !phone.state.checked {
+                phone.apply(running);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    phones: Vec<PhoneSlot>,
+    hook: Option<HookSlot>,
+    shutdown: bool,
+}
+
+/// One shared watcher thread (`daily-owner`) serving both `watch_phone` and `watch_hook`.
+pub(crate) struct SharedWatcher {
+    state: Arc<(Mutex<Inbox>, Condvar)>,
+    #[cfg(test)]
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SharedWatcher {
+    pub(crate) fn spawn(
+        name: &'static str,
+        every: Duration,
+        mut other: impl FnMut() -> Option<&'static str> + Send + 'static,
+    ) -> Self {
+        let state = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
+        let worker = state.clone();
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let (lock, cvar) = &*worker;
+            let mut coord = Coordinator::default();
+            let mut next_tick: Option<Instant> = None;
+            loop {
+                let stop = {
+                    let mut inbox = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    coord.phones.append(&mut inbox.phones);
+                    if let Some(h) = inbox.hook.take() {
+                        coord.hook = Some(h);
+                    }
+                    inbox.shutdown
+                };
+                if stop { break; }
+                if !coord.is_empty() {
+                    let now = Instant::now();
+                    match next_tick {
+                        None => {
+                            coord.tick_all(&mut other);
+                            next_tick = Some(Instant::now() + every);
+                        }
+                        Some(due) if now >= due => {
+                            coord.tick_all(&mut other);
+                            next_tick = Some(Instant::now() + every);
+                        }
+                        Some(_) => {
+                            coord.tick_pending(&mut other);
+                        }
+                    }
+                }
+                let inbox = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if inbox.shutdown { break; }
+                if !inbox.phones.is_empty() || inbox.hook.is_some() { continue; }
+                match next_tick {
+                    Some(due) => {
+                        let wait = due.saturating_duration_since(Instant::now());
+                        if !wait.is_zero() {
+                            drop(cvar.wait_timeout(inbox, wait));
+                        }
+                    }
+                    None => {
+                        drop(cvar.wait(inbox));
+                    }
+                }
+            }
+        });
+        #[cfg(test)]
+        let handle = Mutex::new(spawned.ok());
+        #[cfg(not(test))]
+        let _ = spawned;
+        Self {
+            state,
+            #[cfg(test)]
+            handle,
+        }
+    }
+
+    pub(crate) fn register_phone(&self, slot: PhoneSlot) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).phones.push(slot);
+        cvar.notify_one();
+    }
+
+    pub(crate) fn register_hook(&self, slot: HookSlot) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).hook = Some(slot);
+        cvar.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown(&self) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
+        cvar.notify_all();
+        if let Some(h) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn shared() -> &'static SharedWatcher {
+    static SHARED: std::sync::OnceLock<SharedWatcher> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| SharedWatcher::spawn("daily-owner", RECHECK, other_now))
+}
+
 /// The phone for Heimdall T3's whole life (round 3 review, sol B8): `start` (the endpoint, the bridge, presence) runs
 /// once Heimdall T3 is the daily Heimdall; when another Heimdall comes back, `release` lets the bridge go (its folder
 /// lock frees, so that Heimdall's own bridge takes the phone on the same pairing); after that one has quit for
-/// [`QUIET_CHECKS`] checks in a row, `retake` starts the bridge again. Checks every [`RECHECK`] on a thread of its own.
+/// [`QUIET_CHECKS`] checks in a row, `retake` starts the bridge again. Shares the single `daily-owner` watcher thread
+/// with [`watch_hook`] (one process-list check every [`RECHECK`]).
 pub fn watch_phone(start: impl FnOnce() + Send + 'static, release: impl Fn() + Send + 'static, retake: impl Fn() + Send + 'static) {
-    watch("phone", RECHECK, other_now, start, release, retake, &|l| eprintln!("{l}"));
+    shared().register_phone(PhoneSlot::new("phone", start, release, retake, |l| eprintln!("{l}")));
 }
 
 /// [`watch_phone`] with the check, the pause and the log given (tests).
@@ -62,19 +337,9 @@ pub fn watch(
     log: &'static (dyn Fn(String) + Sync),
 ) {
     let _ = std::thread::Builder::new().name(format!("daily-{what}")).spawn(move || {
-        let mut state = Watch::default();
-        let mut start = Some(start);
+        let mut slot = PhoneSlot::new(what, start, release, retake, move |l| log(l));
         loop {
-            let first = !state.checked;
-            match state.step(other()) {
-                Step::Take => match start.take() {
-                    Some(start) => { if !first { log(format!("{what}: no other Heimdall runs; Heimdall takes it now")); } start(); }
-                    None => { log(format!("{what}: no other Heimdall runs again; Heimdall takes it back")); retake(); }
-                },
-                Step::Yield(name) => { log(format!("{what}: {name} is running again; Heimdall lets it go")); release(); }
-                Step::Stay if first => if let Some(name) = other() { log(format!("{what}: {name} is running and owns it; Heimdall takes it once {name} has quit")); },
-                Step::Stay => {}
-            }
+            slot.apply(other());
             std::thread::sleep(every);
         }
     });
@@ -88,36 +353,12 @@ pub fn watch(
 /// whether its writes went through: a failed one is tried again at the next check, never taken as held (round 3
 /// review, sol S7). When another Heimdall comes back, `hand_back` gives it the hook from before if the hook is still
 /// Heimdall T3's (round 3 review, sol B7: a write that landed just after that Heimdall's own start pass). One watcher
-/// per process: returns whether this call started it (a later call runs nothing).
+/// per process: returns whether this call started it (a later call runs nothing). Shares the single `daily-owner`
+/// watcher thread with [`watch_phone`].
 pub fn watch_hook(pass: impl Fn(bool) -> bool + Send + 'static, hand_back: impl Fn() + Send + 'static) -> bool {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) { return false; }
-    let _ = std::thread::Builder::new().name("daily-hook".into()).spawn(move || {
-        let mut state = Watch::default();
-        loop {
-            let other = other_now();
-            let first = !state.checked;
-            match state.step(other) {
-                Step::Take => {
-                    DAILY.store(true, std::sync::atomic::Ordering::Release);
-                    eprintln!("deny-list hook: Heimdall is the daily Heimdall; it holds the hook");
-                    if !pass(true) {
-                        state.failed();
-                        DAILY.store(false, std::sync::atomic::Ordering::Release);
-                        eprintln!("deny-list hook: not written; Heimdall tries again at the next check");
-                    }
-                }
-                Step::Yield(name) => {
-                    DAILY.store(false, std::sync::atomic::Ordering::Release);
-                    hand_back();
-                    eprintln!("deny-list hook: {name} is running again and writes its own hook; Heimdall takes it back once {name} has quit");
-                }
-                Step::Stay if first => { pass(false); }
-                Step::Stay => {}
-            }
-            std::thread::sleep(RECHECK);
-        }
-    });
+    shared().register_hook(HookSlot::new(pass, hand_back, set_daily_flag, |l| eprintln!("{l}")));
     true
 }
 
@@ -150,85 +391,5 @@ impl Watch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    /// Review 21 Nov (1): the hook is taken at once when nobody else runs, given up while the installed Heimdall is
-    /// back, and taken again only after it has been gone for several checks in a row (a quick restart hands nothing).
-    #[test]
-    fn the_hook_watcher_takes_yields_and_takes_back_after_quiet_checks() {
-        let mut w = Watch::default();
-        assert_eq!(w.step(None), Step::Take, "nobody else at start: at once");
-        assert_eq!(w.step(None), Step::Stay);
-        assert_eq!(w.step(Some("Heimdall")), Step::Yield("Heimdall"));
-        assert_eq!(w.step(Some("Heimdall")), Step::Stay);
-        assert_eq!(w.step(None), Step::Stay, "one gap is a restart, not a quit");
-        assert_eq!(w.step(Some("Heimdall")), Step::Stay);
-        for _ in 1..QUIET_CHECKS { assert_eq!(w.step(None), Step::Stay); }
-        assert_eq!(w.step(None), Step::Take, "gone for QUIET_CHECKS checks in a row");
-        let mut late = Watch::default();
-        assert_eq!(late.step(Some(UNKNOWN)), Step::Stay, "a failed process list takes nothing");
-        for _ in 1..QUIET_CHECKS { assert_eq!(late.step(None), Step::Stay); }
-        assert_eq!(late.step(None), Step::Take);
-    }
-
-    /// Round 3 review (sol S7): a take whose write failed is not held: it is taken again at the next check.
-    #[test]
-    fn a_failed_take_is_tried_again_at_the_next_check() {
-        let mut w = Watch::default();
-        assert_eq!(w.step(None), Step::Take);
-        w.failed();
-        assert_eq!(w.step(None), Step::Take, "the next check tries again");
-        assert_eq!(w.step(None), Step::Stay, "held once written");
-    }
-
-    static OTHER: Mutex<Option<&'static str>> = Mutex::new(None);
-    fn other() -> Option<&'static str> { *OTHER.lock().unwrap() }
-
-    /// Parity gap 1 (21 Nov): never two bridges. While the installed Heimdall runs the phone does not start; once it
-    /// has quit, it starts, once. Round 3 review (sol B8): when it comes back, Heimdall T3 lets the bridge go, and takes
-    /// it back after it has quit again.
-    #[test]
-    fn the_phone_starts_once_no_other_heimdall_runs_and_is_let_go_when_it_comes_back() {
-        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        *OTHER.lock().unwrap() = Some("Heimdall");
-        let (started, released, retaken) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (s, r, t) = (started.clone(), released.clone(), retaken.clone());
-        watch("phone", Duration::from_millis(10), other, move || { s.fetch_add(1, Ordering::SeqCst); }, move || { r.fetch_add(1, Ordering::SeqCst); }, move || { t.fetch_add(1, Ordering::SeqCst); }, &|x| LINES.lock().unwrap().push(x));
-        let wait = |n: &AtomicUsize, want: usize| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while n.load(Ordering::SeqCst) < want && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
-        };
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(started.load(Ordering::SeqCst), 0, "not while the installed Heimdall runs");
-        assert!(LINES.lock().unwrap()[0].contains("Heimdall is running"), "{:?}", LINES.lock().unwrap());
-        *OTHER.lock().unwrap() = None;
-        wait(&started, 1);
-        assert_eq!(started.load(Ordering::SeqCst), 1, "started once it quit");
-        *OTHER.lock().unwrap() = Some("Heimdall");
-        wait(&released, 1);
-        assert_eq!((released.load(Ordering::SeqCst), retaken.load(Ordering::SeqCst)), (1, 0), "let go while it is back");
-        *OTHER.lock().unwrap() = None;
-        wait(&retaken, 1);
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!((started.load(Ordering::SeqCst), released.load(Ordering::SeqCst), retaken.load(Ordering::SeqCst)), (1, 1, 1), "taken back, never started twice");
-    }
-
-    #[test]
-    fn the_hook_from_before_is_kept_once() {
-        let t = tempfile::tempdir().unwrap();
-        let settings = t.path().join("settings.json");
-        let old = "'/A/Heimdall.app/Contents/MacOS/heimdall-emergency' hook permission --data-dir '/old'";
-        std::fs::write(&settings, serde_json::json!({"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":old}]}]}}).to_string()).unwrap();
-        let backups = t.path().join("harness-backups");
-        assert!(keep_hook_before(&settings, &backups).unwrap());
-        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(backups.join(HOOK_BEFORE)).unwrap()).unwrap();
-        assert_eq!(kept["commands"], serde_json::json!([old]));
-        std::fs::write(&settings, "{}").unwrap();
-        assert!(!keep_hook_before(&settings, &backups).unwrap(), "never overwritten");
-        let none = t.path().join("none");
-        assert!(!keep_hook_before(&t.path().join("missing.json"), &none).unwrap() && !none.exists());
-    }
-}
+#[path = "t3native_daily_tests.rs"]
+mod tests;

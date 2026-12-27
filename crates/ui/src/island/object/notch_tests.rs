@@ -1,4 +1,4 @@
-//! Night 1022, floating islands and the notch: the nudge (a floating island newly needs the user) and pulling the last
+//! Night 1022, floating islands and the notch: the nudge (a floating island newly needs Toby) and pulling the last
 //! reply out of the pulled-down notch. State over time, back to rest, nothing moving at rest, and the simulator's
 //! invariants on both.
 
@@ -218,7 +218,7 @@ fn dragging_the_reply_down_stretches_it_and_springs_back_short_of_the_threshold(
 #[test]
 fn dragging_the_reply_past_the_threshold_pulls_it_out_and_the_panel_retracts() {
     let mut i = island();
-    let text = "**The build is green.**\n\n- Dave pushed the audio fix\n- tests pass";
+    let text = "**The build is green.**\n\n- Kuba pushed the audio fix\n- tests pass";
     open_reply(&mut i, 0.0, text);
     i.apply(Event::Pull(Some(PULL_OUT + 1.0)), 3.0);
     let stretched = i.frame(3.05).shape.h;
@@ -228,7 +228,7 @@ fn dragging_the_reply_past_the_threshold_pulls_it_out_and_the_panel_retracts() {
     let pulled = stretched - i.target_size().1;
     assert!(pulled > 0.2 * to && pulled < to, "stretched toward its reach while held: {pulled} of {to}");
     i.apply(Event::Pull(None), 3.05);
-    assert_eq!(i.take_outputs(), vec![Output::PullOut { text: text.into(), notes: vec![] }]);
+    assert_eq!(i.take_outputs(), vec![Output::NotchOpened(None), Output::PullOut { text: text.into(), notes: vec![] }]);
     assert!(!i.reply_open(), "the panel retracts");
     // The retraction starts from the stretched shape (no jump), then nothing draws.
     let after = i.frame(3.05).shape.h;
@@ -256,7 +256,7 @@ fn the_pin_pulls_the_reply_out_and_drags_elsewhere_do_nothing() {
     assert!(band.1.contains(c));
     assert_eq!(i.hit(4.0, c), Some(Target::ReplyPin));
     i.apply(Event::Click(Target::ReplyPin), 4.0);
-    assert_eq!(i.take_outputs(), vec![Output::PullOut { text: "Kept for later.".into(), notes: vec![] }]);
+    assert_eq!(i.take_outputs(), vec![Output::NotchOpened(None), Output::PullOut { text: "Kept for later.".into(), notes: vec![] }]);
     assert!(!i.reply_open());
     run_to(&mut i, 6.0);
     at_rest(&i, 6.0);
@@ -273,7 +273,7 @@ fn a_send_while_dragging_lets_go_without_pulling_out() {
     i.apply(Event::Pull(None), 3.2);
     assert!(i.take_outputs().iter().all(|o| !matches!(o, Output::PullOut { .. })));
     run_to(&mut i, 6.0);
-    // The user's pull-down stays open through his send (bug note 2026-10-26T19-14-48), its stretch sprung back.
+    // Toby's pull-down stays open through his send (bug note 2026-10-26T19-14-48), its stretch sprung back.
     assert!(i.reply_open() && i.class() == Class::Reply);
     assert_eq!(i.stretch(6.0), 0.0);
 }
@@ -368,7 +368,7 @@ fn the_pin_takes_the_turns_table_with_its_reply_and_a_notes_own_pin_takes_it_alo
     let close = i.targets().iter().find(|(t, _)| *t == Target::NoteClose("notice-t".into())).map(|(_, r)| *r).expect("its close X");
     assert!(pin.max_x() <= close.x + 1e-9 && (pin.center().y - close.center().y).abs() < 1e-9, "left of the X, on its row");
     tap(&mut i, &Target::NotePin("notice-t".into()), 5.0);
-    assert_eq!(i.take_outputs(), vec![Output::PullOut { text: String::new(), notes: vec!["notice-t".into()] }]);
+    assert_eq!(i.take_outputs(), vec![Output::NotchOpened(None), Output::PullOut { text: String::new(), notes: vec!["notice-t".into()] }]);
 }
 
 #[test]
@@ -387,10 +387,10 @@ fn day() -> Vec<crate::chat::ChatEntry> {
 }
 
 #[test]
-fn owner_pulls_down_the_conversation_opening_on_his_last_words_and_scrolls_up_to_earlier_turns() {
+fn toby_pulls_down_the_conversation_opening_on_his_last_words_and_scrolls_up_to_earlier_turns() {
     let mut i = island();
     i.apply(Event::Chat(day()), 0.0);
-    // The conversation alone never shows anything: the notch rests until the user pulls it.
+    // The conversation alone never shows anything: the notch rests until Toby pulls it.
     run_to(&mut i, 0.5);
     at_rest(&i, 0.5);
     i.apply(Event::Notice { notice: super::gallery::memory_note(), body: Some((300.0, 126.0)) }, 0.55);
@@ -619,7 +619,7 @@ fn the_conversation_goes_on_under_the_bar_as_a_veil() {
 }
 
 /// Bug note 2026-10-30T22-16-36, the rest of it: a right-click on a message of the pulled-down conversation copies that
-/// message as written (the user's or Heimdall's), one on the reply copies the reply, and ⌘C with nothing selected copies the
+/// message as written (Toby's or Heimdall's), one on the reply copies the reply, and ⌘C with nothing selected copies the
 /// reply. Off the words, at rest or mid-motion there is nothing to copy.
 #[test]
 fn a_message_under_the_pointer_and_the_reply_copy_as_written() {
@@ -631,9 +631,9 @@ fn a_message_under_the_pointer_and_the_reply_copy_as_written() {
     run_to(&mut i, 1.5);
     assert!(i.class() == Class::Reply);
     let copies = i.layout().copies.clone();
-    let owner = "How much memory are the jobs using right now?";
-    let (r, _) = copies.iter().find(|(_, t)| t == owner).expect("his last words can be copied");
-    assert_eq!(i.copy_at(1.5, r.center()).as_deref(), Some(owner));
+    let toby = "How much memory are the jobs using right now?";
+    let (r, _) = copies.iter().find(|(_, t)| t == toby).expect("his last words can be copied");
+    assert_eq!(i.copy_at(1.5, r.center()).as_deref(), Some(toby));
     let (r, _) = copies.iter().find(|(_, t)| t == super::gallery::CHAT_REPLY).expect("the reply can be copied");
     assert_eq!(i.copy_at(1.5, r.center()).as_deref(), Some(super::gallery::CHAT_REPLY));
     // The region is where the reply is drawn: the reply body's top and left edge, as far down as it shows.
@@ -662,4 +662,28 @@ fn the_pulled_down_reply_copies_its_text() {
     assert_eq!(copies, vec![quote.to_string()]);
     assert!(matches!(i.scene(), Scene::Reply { copied: true, .. }), "{:?}", i.scene());
     assert!(i.reply_open(), "copying leaves the reply open");
+}
+
+/// 2026-12-17T14-25-56. A resumed sentence gets its words back, then the notch opens on the whole day.
+#[test]
+fn resumed_speech_then_notch_click_keeps_earlier_turns() {
+    let mut i = island();
+    i.apply(Event::Speaking(true), 0.1);
+    i.apply(Event::SpokenText(Some("Interrupted.".into())), 0.15);
+    i.apply(Event::SpeechCut, 0.4);
+    run_to(&mut i, 1.0);
+    i.apply(Event::Speaking(true), 1.1);
+    i.apply(Event::SpokenText(Some("Resumed.".into())), 1.11);
+    i.apply(Event::Chat(day()), 1.12);
+    run_to(&mut i, 1.8);
+    assert!(matches!(i.scene(), Scene::Speaking { sentences, .. }
+        if sentences.last().is_some_and(|s| s == "Resumed.")));
+    i.apply(Event::Speaking(false), 1.9);
+    i.apply(Event::LastReply(super::gallery::CHAT_REPLY.into()), 2.0);
+    run_to(&mut i, 5.0);
+    i.apply(Event::Click(Target::Token(Token::Reply)), 5.1);
+    run_to(&mut i, 6.0);
+    let Scene::Reply { chat, .. } = i.scene() else { panic!("{:?}", i.scene()) };
+    assert_eq!(chat.before.first(), Some(&day()[0].kind));
+    assert!(i.layout().scroll_max > 0.0);
 }

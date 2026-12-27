@@ -1,5 +1,5 @@
 //! Dictating to Vella (docs/vella.md, Channel 1) through the real `Pipeline` with stubbed models, the dry-run agent and
-//! Vella's notifications injected as the observer delivers them. While the user dictates, his words are archived and given
+//! Vella's notifications injected as the observer delivers them. While Toby dictates, his words are archived and given
 //! to the agent marked `[dictated to Vella]`, but never wake it; afterwards his name wakes it as before.
 use super::plumbing_tests::{barges, hear, rig, speaking, turn, Detect};
 use super::*;
@@ -22,7 +22,7 @@ fn post(a: &mut Pipeline, mut info: serde_json::Value, at: u64) {
     a.hooks.vella_now = Some(received);
     a.vella_notice(crate::vella::Heard { info, at_ns: received, at_unix: EPOCH + received as f64 / 1e9 });
 }
-fn vella(a: &mut Pipeline, state: &str, reason: &str, at: u64) {
+pub(super) fn vella(a: &mut Pipeline, state: &str, reason: &str, at: u64) {
     post(a, notice(state, reason, "⌃⌘N · Toggle"), at);
 }
 /// A rig whose Vella process counts as alive.

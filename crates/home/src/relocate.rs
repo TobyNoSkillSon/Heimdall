@@ -397,13 +397,7 @@ fn new_target(path: &Path, pairs: &[(String, String)]) -> Result<Option<String>,
 }
 
 fn relink(path: &Path, target: &str) -> Result<(), String> {
-    let tmp = path.with_file_name(format!(".{}.relink", path.file_name().unwrap_or_default().to_string_lossy()));
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    crate::replace_link(path, Path::new(target))
 }
 
 /// A folder inside `data` reached only through real folders (no link on the way). `Ok(false)`: not there, or a link.

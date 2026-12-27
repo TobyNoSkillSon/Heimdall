@@ -1,4 +1,4 @@
-//! Can you hear me? The microphone, required (5 Nov): a card with the input in use (macOS's default input
+//! Can you hear me? The microphone, required (Toby, 5 Nov 04:11): a card with the input in use (macOS's default input
 //! until another is chosen), a level meter that moves while sound comes in from it, and a pop-up to choose another,
 //! applied through the menu's own microphone choice (`UiAction::SelectMicrophone`). No input at all reads "No
 //! microphone found", never a spinner.
@@ -173,7 +173,7 @@ impl Drop for Meter {
 mod tests {
     use super::*;
 
-    /// 5 Nov: the input in use by name, every connected input in the pop-up; none at all says so.
+    /// Toby, 5 Nov 04:11: the input in use by name, every connected input in the pop-up; none at all says so.
     #[test]
     fn wizard_the_microphone_card_names_the_input_or_says_there_is_none() {
         let mic = |id: &str, name: &str, connected| Microphone { id: id.into(), name: name.into(), connected, built_in: false };

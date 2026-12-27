@@ -1,4 +1,4 @@
-//! `heimdall-ui-demo --drawing <dir>`: drawing mode and pointing checked in process, without touching the user's
+//! `heimdall-ui-demo --drawing <dir>`: drawing mode and pointing checked in process, without touching Toby's
 //! screen, cursor or keyboard. The overlay is parked outside every display at alpha 0, never key; the island's
 //! windows are parked with it at alpha 0 on a virtual clock. Synthetic events go through `NSWindow.sendEvent`
 //! (AppKit's own hit-testing and dispatch). Send runs end to end with a stand-in capture (a synthetic page) in place
@@ -332,13 +332,13 @@ pub(crate) fn run(dir: &Path) -> Vec<String> {
     c.failed
 }
 
-/// `heimdall-ui-demo --drawing-over-menu <other|own> [secs]`: a live check on the user's display (brief, no pointer
+/// `heimdall-ui-demo --drawing-over-menu <other|own> [secs]`: a live check on Toby's display (brief, no pointer
 /// events): real drawing mode opens over an open menu and every change is printed with its uptime, for a recorder in
 /// another process to line up with its frames. `other`: another app's menu must already be open; the overlay goes up,
 /// takes its still and then the keyboard. `own`: this process's status item opens its menu, which is cancelled after
 /// 0.8 s, and Drawing Mode is chosen as Heimdall's item would be. The stills come from macOS's `screencapture` (this
 /// binary has no Screen Recording path of its own); the windows turn shareable once the still is taken, so the
-/// recorder sees what the user sees. Closes after `seconds` and exits.
+/// recorder sees what Toby sees. Closes after `seconds` and exits.
 /// The main display's screen: the one the lab's stills (`screencapture -D 1`) show.
 fn main_screen(mtm: MainThreadMarker) -> Option<objc2::rc::Retained<NSScreen>> {
     let main = objc2_core_graphics::CGMainDisplayID();

@@ -22,13 +22,13 @@ pub enum Pause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Word,
-    /// Capitalised and not an ordinary sentence-initial word ("Heimdall", "the user's").
+    /// Capitalised and not an ordinary sentence-initial word ("Heimdall", "Toby's").
     Name,
     /// All capitals ("GPU", "CI", "U.S.", "APIs").
     Acronym,
     /// Contains a digit ("240", "3.14", "v2", "M4", "40%").
     Number,
-    /// URL, e-mail, path, file or code name ("https://…", "~/Work", "fast_read.rs", "Plan::retime").
+    /// URL, e-mail, path, file or code name ("https://…", "~/Vault", "fast_read.rs", "Plan::retime").
     Literal,
     /// A standalone symbol ("&", "+", "→").
     Symbol,
@@ -404,9 +404,9 @@ mod tests {
 
     #[test]
     fn keeps_numbers_urls_hyphens_and_contractions_whole() {
-        let t = texts("It's 3.14, $5, 40% and 1,000.50 at 10:30 on 2026-10-18 — see https://example.com/a?b=c. State-of-the-art don't User's.");
-        assert_eq!(t, vec!["It's", "3.14,", "$5,", "40%", "and", "1,000.50", "at", "10:30", "on", "2026-10-18 —", "see", "https://example.com/a?b=c.", "State-of-the-art", "don't", "User's."]);
-        let k = kinds("It's 3.14 https://example.com fast_read.rs ~/Work GPU Heimdall said hello");
+        let t = texts("It's 3.14, $5, 40% and 1,000.50 at 10:30 on 2026-10-18 — see https://example.com/a?b=c. State-of-the-art don't Toby's.");
+        assert_eq!(t, vec!["It's", "3.14,", "$5,", "40%", "and", "1,000.50", "at", "10:30", "on", "2026-10-18 —", "see", "https://example.com/a?b=c.", "State-of-the-art", "don't", "Toby's."]);
+        let k = kinds("It's 3.14 https://example.com fast_read.rs ~/Vault GPU Heimdall said hello");
         assert_eq!(k, vec![Kind::Word, Kind::Number, Kind::Literal, Kind::Literal, Kind::Literal, Kind::Acronym, Kind::Name, Kind::Word, Kind::Word]);
     }
 
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn names_versus_sentence_initial_words() {
-        let t = tokenize("Second, Heimdall asked User. Polska is here.");
+        let t = tokenize("Second, Heimdall asked Toby. Polska is here.");
         assert_eq!(t.iter().map(|t| t.kind).collect::<Vec<_>>(), vec![Kind::Word, Kind::Name, Kind::Word, Kind::Name, Kind::Name, Kind::Word, Kind::Word]);
     }
 

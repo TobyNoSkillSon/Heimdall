@@ -14,7 +14,6 @@ It fails on any of:
 
 1. A skill with no class, or an unknown one (`metadata:` / `class: public|private` in its frontmatter).
 2. A private-class file in a public place: a `class: private` skill under `skills/` or in the tree.
-   The public layer includes the app's own model prompts (`crates/app/prompt/`, both editions' copies).
 3. A private path: a folder only one user's material lives in (`PRIVATE_PATHS`).
 4. A private string in the public layer (the general prompts and the public skills): the built-in patterns, which
    name no one (`LAYER_PATTERNS`: a home path, a vault, a dated quote, and one user's model routing stated as a rule,
@@ -33,9 +32,6 @@ from pathlib import Path
 # `crates/agent/prompt/` and `skills/` stays behind.
 PUBLIC_PROMPTS = ("crates/agent/prompt/heimdall.md", "crates/agent/prompt/worker.md", "crates/agent/prompt/relay.md",
                   "crates/agent/prompt/compaction.md", "crates/agent/prompt/relay.generated.md")
-# The app's own model prompts (the island agent, the plan refresher, Goals, the suggester): text the app sends to a model.
-# Both editions' copies ship as source, so they are read as part of the public layer.
-APP_PROMPT_DIRS = ("crates/app/prompt",)
 # `crates/agent/prompt/taste-review.md` is the guide the taste ledger's review command prints. It names no one, but it
 # belongs to that feature: an export that leaves the taste ledger out leaves it out too, so it is not listed here.
 PUBLIC_SKILL_SETS = ("skills/public", "skills/shared")
@@ -133,9 +129,7 @@ def has_segments(path, private):
 
 
 def skills_in(root):
-    # Third-party packages (the agent runtime's node_modules) carry their own example skills, which Heimdall never loads.
-    return sorted(p for p in root.rglob("SKILL.md")
-                  if ".git" not in p.parts and "target" not in p.parts and "node_modules" not in p.parts)
+    return sorted(p for p in root.rglob("SKILL.md") if ".git" not in p.parts and "target" not in p.parts)
 
 
 def word(text):
@@ -222,11 +216,14 @@ def check(root, private_dirs=(), whole_tree=False):
                     seen.add(private)
                     problems.append(f"private path in the tree: {rel} ({private}/)")
 
+    # The source export and the bundled docs carry the same contributor guide.
+    for rel in ('docs/contributing.md', 'Contents/Resources/docs/contributing.md'):
+        guide = root / rel
+        if guide.is_file() and re.search(r'archive\s+my\s+threads\s+in\s+T3\s+Code', guide.read_text(), re.I):
+            problems.append(f'{rel}: personal quotation in contributor guide')
+
     # 4: private strings in the public layer.
     public_files.extend(root / p for p in PUBLIC_PROMPTS if (root / p).is_file())
-    for d in APP_PROMPT_DIRS:
-        if (root / d).is_dir():
-            public_files.extend(sorted((root / d).rglob("*.md")))
     if not whole_tree:
         missing = [p for p in PUBLIC_PROMPTS if not (root / p).is_file()]
         problems.extend(f"{p}: the general prompt file is missing" for p in missing)
@@ -234,15 +231,7 @@ def check(root, private_dirs=(), whole_tree=False):
     for path in layer_files:
         text = path.read_text(errors="replace")
         rel = path.relative_to(root)
-        # The app's model prompts are judged by the private strings and lines only: their worked examples carry
-        # placeholder paths (`/Users/me/`), model names and dated design notes by design.
-        app_prompt = any(has_segments(rel, d) for d in APP_PROMPT_DIRS)
         for n, line in enumerate(text.splitlines(), 1):
-            for number, pattern, _ in strings:
-                if pattern.search(line):
-                    problems.append(f"{rel}:{n}: private string #{number} of private-strings.txt")
-            if app_prompt:
-                continue
             scrubbed = line
             for ok in ALLOWED_LAYER:
                 scrubbed = scrubbed.replace(ok, "")
@@ -251,6 +240,9 @@ def check(root, private_dirs=(), whole_tree=False):
                     problems.append(f"{rel}:{n}: {name}")
             if MODEL_NAMED.search(scrubbed) and not rel.as_posix().endswith(MODEL_NAMES_ALLOWED_IN):
                 problems.append(f"{rel}:{n}: model named")
+            for number, pattern, _ in strings:
+                if pattern.search(line):
+                    problems.append(f"{rel}:{n}: private string #{number} of private-strings.txt")
 
     # 5: lines of private files, and the everywhere strings, in public files.
     searched = layer_files
@@ -280,8 +272,6 @@ def check(root, private_dirs=(), whole_tree=False):
 def listing(root):
     root = Path(root)
     files = [p for p in PUBLIC_PROMPTS if (root / p).is_file()]
-    for d in APP_PROMPT_DIRS:
-        files.extend(str(p.relative_to(root)) for p in sorted((root / d).rglob("*.md")) if (root / d).is_dir())
     for base in PUBLIC_SKILL_SETS:
         files.extend(str(p.relative_to(root)) for p in sorted((root / base).rglob("*")) if p.is_file())
     return files

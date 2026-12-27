@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "profile.speech.phonon",
+  "title": "Phonon Profile",
+  "capability": "speech",
+  "protocol": 1,
+  "builtin": "phonon",
+  "assets": [],
+  "defaults": {
+    "preset": "Edwin"
+  }
+}

@@ -48,7 +48,7 @@ fn utter_at(db: &Connection, session: i64, id: &str, source: &str, speaker: &str
     )
     .unwrap();
 }
-fn utter(db: &Connection, session: i64, id: &str, words: &[(&str, u64, u64)]) { utter_at(db, session, id, MIC, "User", words, WALL) }
+fn utter(db: &Connection, session: i64, id: &str, words: &[(&str, u64, u64)]) { utter_at(db, session, id, MIC, "Toby", words, WALL) }
 /// Words spread evenly over `[a, b)`.
 fn spread(n: usize, a: u64, b: u64) -> Vec<(&'static str, u64, u64)> {
     let step = (b - a) / n as u64;
@@ -117,8 +117,8 @@ fn sleep_cuts_spans_and_runs() -> Result<()> {
     let _ = b;
     screen_event(db, b, 100 * S, "editor", 7, "unchanged");
     // Speech: words right up to the sleep and right after it (0.2 s apart on the host clock).
-    utter_at(db, fx.session, "u1", MIC, "User", &spread(20, 90 * S, 99_800_000_000), WALL);
-    utter_at(db, fx.session, "u2", MIC, "User", &spread(20, 100 * S, 110 * S), after);
+    utter_at(db, fx.session, "u1", MIC, "Toby", &spread(20, 90 * S, 99_800_000_000), WALL);
+    utter_at(db, fx.session, "u2", MIC, "Toby", &spread(20, 100 * S, 110 * S), after);
     history(db, u64::MAX / 2);
     let spans = items(db, "screen_span");
     assert_eq!(spans.len(), 2, "{spans:#?}");
@@ -134,8 +134,8 @@ fn sleep_cuts_spans_and_runs() -> Result<()> {
     let db = &fx.db;
     blocks(db, fx.seg, MIC, 0, 100 * S, WALL);
     blocks(db, fx.seg, MIC, 100 * S, 110 * S, after);
-    utter_at(db, fx.session, "u1", MIC, "User", &spread(20, 90 * S, 99_800_000_000), WALL);
-    utter_at(db, fx.session, "u2", MIC, "User", &spread(20, 100 * S, 110 * S), after);
+    utter_at(db, fx.session, "u1", MIC, "Toby", &spread(20, 90 * S, 99_800_000_000), WALL);
+    utter_at(db, fx.session, "u2", MIC, "Toby", &spread(20, 100 * S, 110 * S), after);
     live(db, WALL, after + 200 * S);
     let chunks = items(db, "audio_chunk");
     assert_eq!(chunks.len(), 2, "{chunks:#?}");
@@ -330,7 +330,7 @@ fn heimdall_voice_is_never_presence() -> Result<()> {
     assert_eq!(presence::stable_source_from("process:1:1:0", Some(&meta)), presence::HEIMDALL_APP);
     history(db, u64::MAX / 2);
     let chunks = items(db, "audio_chunk");
-    assert_eq!(chunks.len(), 1, "only the user's 3 s line makes a chunk: {chunks:#?}");
+    assert_eq!(chunks.len(), 1, "only Toby's 3 s line makes a chunk: {chunks:#?}");
     assert_eq!(chunks[0].presence_rule.as_deref(), Some("words"));
     Ok(())
 }

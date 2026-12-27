@@ -24,13 +24,16 @@ fn time(ns: u64) -> CMTime {
 fn dict(key: &CFString, value: &CFType) -> CFRetained<CFDictionary<CFString, CFType>> {
     CFDictionary::from_slices(&[key], &[value])
 }
-fn pixel_attributes() -> CFRetained<CFDictionary<CFString, CFType>> {
+fn pixel_attributes_for(pixel_format: u32) -> CFRetained<CFDictionary<CFString, CFType>> {
     unsafe {
         dict(
             kCVPixelBufferPixelFormatTypeKey,
-            CFNumber::new_i32(kCVPixelFormatType_32BGRA as i32).as_ref(),
+            CFNumber::new_i32(pixel_format as i32).as_ref(),
         )
     }
+}
+fn pixel_attributes() -> CFRetained<CFDictionary<CFString, CFType>> {
+    pixel_attributes_for(kCVPixelFormatType_32BGRA)
 }
 
 /// The HEVC format description of a segment's parameter sets.
@@ -102,6 +105,14 @@ pub fn is_420(format: u32) -> Option<bool> {
         f if f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => Some(true),
         _ => None,
     }
+}
+/// BT.709 R'G'B' → Y' luma in 8 bits, video (16–235) or full range; matches `ycbcr709(rgb, full)[0]` bit-for-bit.
+#[inline]
+fn luma709(rgb: [u8; 3], full: bool) -> u8 {
+    let [r, g, b] = rgb.map(|v| v as f32 / 255.);
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let (ys, yo) = if full { (255., 0.) } else { (219., 16.) };
+    (yo + ys * y).round().clamp(0., 255.) as u8
 }
 /// BT.709 R'G'B' → Y'CbCr in 8 bits, video (16–235/240) or full range.
 pub fn ycbcr709(rgb: [u8; 3], full: bool) -> [u8; 3] {
@@ -178,6 +189,57 @@ impl Drop for Yuv420Points<'_> {
         }
     }
 }
+/// Reads RGB points directly out of a locked 32BGRA pixel buffer (for 1 Hz backfill without copying the full frame).
+pub struct BgraPoints<'a> {
+    pixel: &'a CVPixelBuffer,
+    base: *const u8,
+    stride: usize,
+    pub width: usize,
+    pub height: usize,
+}
+impl<'a> BgraPoints<'a> {
+    pub fn lock(pixel: &'a CVPixelBuffer) -> Result<Self> {
+        ensure!(
+            CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA,
+            "not a 32BGRA buffer"
+        );
+        ensure!(
+            unsafe { CVPixelBufferLockBaseAddress(pixel, CVPixelBufferLockFlags::ReadOnly) } == 0,
+            "pixel lock failed"
+        );
+        let points = Self {
+            pixel,
+            base: CVPixelBufferGetBaseAddress(pixel) as *const u8,
+            stride: CVPixelBufferGetBytesPerRow(pixel),
+            width: CVPixelBufferGetWidth(pixel),
+            height: CVPixelBufferGetHeight(pixel),
+        };
+        ensure!(
+            !points.base.is_null()
+                && points.width > 0
+                && points.height > 0
+                && points.stride >= points.width * 4,
+            "invalid 32BGRA buffer"
+        );
+        Ok(points)
+    }
+    /// The RGB at (x, y), clamped to the frame.
+    #[inline]
+    pub fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let (x, y) = (x.min(self.width - 1), y.min(self.height - 1));
+        unsafe {
+            let p = self.base.add(y * self.stride + x * 4);
+            [*p.add(2), *p.add(1), *p]
+        }
+    }
+}
+impl Drop for BgraPoints<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(self.pixel, CVPixelBufferLockFlags::ReadOnly);
+        }
+    }
+}
 /// A bi-planar 4:2:0 buffer of packed RGB in BT.709 (each chroma sample the mean of its 2×2 block), tagged as
 /// ScreenCaptureKit tags the screen's: for a frame that comes as RGB into an encoder fed 4:2:0 (an idle segment's
 /// first frame, re-read from the archive), so one segment keeps one colour signalling, and for tests.
@@ -201,7 +263,7 @@ pub fn yuv420_from_rgb(rgb: &[u8], width: u32, height: u32, full: bool) -> Resul
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let i = ((y + dy) * w + x + dx) * 3;
                     let p = [rgb[i], rgb[i + 1], rgb[i + 2]];
-                    *yp.add((y + dy) * ys + x + dx) = ycbcr709(p, full)[0];
+                    *yp.add((y + dy) * ys + x + dx) = luma709(p, full);
                     for c in 0..3 {
                         sum[c] += p[c] as u32;
                     }
@@ -249,6 +311,67 @@ pub struct Encoder {
     session: CFRetained<VTCompressionSession>,
     width: u32,
     height: u32,
+    /// Cached `Format` for the last `CMFormatDescription` seen from VideoToolbox: keeping the
+    /// `CFRetained<CMFormatDescription>` alive guarantees its address cannot be reused, so pointer
+    /// equality skips redundant CFString/dictionary/hvcC/parameter-set extraction on frames 1..N.
+    cached_format: Option<(CFRetained<CMFormatDescription>, Format)>,
+}
+
+/// Extracts `hvcC` and HEVC parameter sets from a `CMFormatDescription`.
+unsafe fn extract_format(format: &CMFormatDescription) -> Result<Format> {
+    super::count_hevc_format_extraction();
+    let extensions = format.extensions().context("missing HEVC extensions")?;
+    let extensions = &*(&*extensions as *const CFDictionary as *const CFDictionary<CFString, CFType>);
+    let atoms = extensions
+        .get(CFString::from_str("SampleDescriptionExtensionAtoms").as_ref())
+        .context("missing codec atoms")?;
+    let atoms = atoms
+        .downcast_ref::<CFDictionary>()
+        .context("invalid codec atoms")?;
+    let atoms = &*(atoms as *const CFDictionary as *const CFDictionary<CFString, CFType>);
+    let data = atoms
+        .get(CFString::from_str("hvcC").as_ref())
+        .context("missing hvcC")?;
+    let hvcc = data
+        .downcast_ref::<CFData>()
+        .context("invalid hvcC")?
+        .to_vec();
+    let mut parameters = vec![];
+    let mut count = 0;
+    ok(
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            format,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut count,
+            ptr::null_mut(),
+        ),
+        "HEVC parameter count",
+    )?;
+    for i in 0..count {
+        let mut p = ptr::null();
+        let mut len = 0;
+        ok(
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format,
+                i,
+                &mut p,
+                &mut len,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            "HEVC parameter",
+        )?;
+        parameters.push(std::slice::from_raw_parts(p, len).to_vec());
+    }
+    let dims = CMVideoFormatDescriptionGetDimensions(format);
+    Ok(Format {
+        width: dims.width as u32,
+        height: dims.height as u32,
+        hvcc,
+        parameters,
+    })
 }
 impl Encoder {
     pub fn new(width: u32, height: u32, fps: u32, quality: f64) -> Result<Self> {
@@ -314,6 +437,7 @@ impl Encoder {
                 session,
                 width,
                 height,
+                cached_format: None,
             })
         }
     }
@@ -369,9 +493,34 @@ impl Encoder {
         untag(&pixel);
         self.encode_pixels(&pixel, host_ns, end_ns)
     }
+    /// Encodes packed RGB as BT.709 4:2:0 converted here (`yuv420_from_rgb`), returning only the sample when the
+    /// epoch's format has already been captured.
+    pub fn encode_420_sample(&mut self, rgb: &[u8], full: bool, host_ns: u64, end_ns: u64) -> Result<Sample> {
+        if self.width % 2 == 1 || self.height % 2 == 1 {
+            return self.encode(rgb, host_ns, end_ns).map(|(_, s)| s);
+        }
+        let pixel = yuv420_from_rgb(rgb, self.width, self.height, full)?;
+        untag(&pixel);
+        self.encode_pixels_sample(&pixel, host_ns, end_ns)
+    }
     /// Encodes a frame already in a pixel buffer of the encoder's size (a camera frame, 32BGRA or the camera's own
     /// 4:2:0), without a copy through RGB.
     pub fn encode_pixels(&mut self, pixel: &CVPixelBuffer, host_ns: u64, end_ns: u64) -> Result<(Format, Sample)> {
+        let (format, sample) = self.encode_pixels_inner(pixel, host_ns, end_ns, true)?;
+        Ok((format.context("missing HEVC format")?, sample))
+    }
+    /// Like `encode_pixels`, skipping `Format` cloning on frames 1..N of an epoch whose format is already stored.
+    pub fn encode_pixels_sample(&mut self, pixel: &CVPixelBuffer, host_ns: u64, end_ns: u64) -> Result<Sample> {
+        let (_, sample) = self.encode_pixels_inner(pixel, host_ns, end_ns, false)?;
+        Ok(sample)
+    }
+    fn encode_pixels_inner(
+        &mut self,
+        pixel: &CVPixelBuffer,
+        host_ns: u64,
+        end_ns: u64,
+        need_format: bool,
+    ) -> Result<(Option<Format>, Sample)> {
         ensure!(end_ns > host_ns, "invalid encoder frame");
         ensure!(
             CVPixelBufferGetWidth(pixel) == self.width as usize && CVPixelBufferGetHeight(pixel) == self.height as usize,
@@ -381,6 +530,10 @@ impl Encoder {
             self.width,
             self.height
         );
+        let cached_ptr = self
+            .cached_format
+            .as_ref()
+            .map_or(0usize, |(d, _)| (&**d as *const CMFormatDescription) as usize);
         unsafe {
             let (tx, rx) = mpsc::sync_channel(1);
             let block = RcBlock::new(
@@ -389,53 +542,14 @@ impl Encoder {
                         ok(status, "HEVC encode callback")?;
                         let s = sample.as_ref().context("encoder dropped frame")?;
                         let format = s.format_description().context("missing HEVC format")?;
-                        let extensions = format.extensions().context("missing HEVC extensions")?;
-                        let extensions = &*(&*extensions as *const CFDictionary
-                            as *const CFDictionary<CFString, CFType>);
-                        let atoms = extensions
-                            .get(CFString::from_str("SampleDescriptionExtensionAtoms").as_ref())
-                            .context("missing codec atoms")?;
-                        let atoms = atoms
-                            .downcast_ref::<CFDictionary>()
-                            .context("invalid codec atoms")?;
-                        let atoms = &*(atoms as *const CFDictionary
-                            as *const CFDictionary<CFString, CFType>);
-                        let data = atoms
-                            .get(CFString::from_str("hvcC").as_ref())
-                            .context("missing hvcC")?;
-                        let hvcc = data
-                            .downcast_ref::<CFData>()
-                            .context("invalid hvcC")?
-                            .to_vec();
-                        let mut parameters = vec![];
-                        let mut count = 0;
-                        ok(
-                            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                                &format,
-                                0,
-                                ptr::null_mut(),
-                                ptr::null_mut(),
-                                &mut count,
-                                ptr::null_mut(),
-                            ),
-                            "HEVC parameter count",
-                        )?;
-                        for i in 0..count {
-                            let mut p = ptr::null();
-                            let mut len = 0;
-                            ok(
-                                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                                    &format,
-                                    i,
-                                    &mut p,
-                                    &mut len,
-                                    ptr::null_mut(),
-                                    ptr::null_mut(),
-                                ),
-                                "HEVC parameter",
-                            )?;
-                            parameters.push(std::slice::from_raw_parts(p, len).to_vec());
-                        }
+                        let updated_format = if cached_ptr != 0
+                            && (&*format as *const CMFormatDescription) as usize == cached_ptr
+                        {
+                            None
+                        } else {
+                            let extracted = extract_format(&format)?;
+                            Some((format, extracted))
+                        };
                         let buffer = s.data_buffer().context("missing HEVC data")?;
                         let mut bytes = vec![0; buffer.data_length()];
                         ensure!(
@@ -464,14 +578,8 @@ impl Encoder {
                                     })
                             })
                             .unwrap_or(false);
-                        let dims = CMVideoFormatDescriptionGetDimensions(&format);
                         Ok((
-                            Format {
-                                width: dims.width as u32,
-                                height: dims.height as u32,
-                                hvcc,
-                                parameters,
-                            },
+                            updated_format,
                             Sample {
                                 host_ns,
                                 end_ns,
@@ -500,9 +608,19 @@ impl Encoder {
                 self.session.complete_frames(time(host_ns)),
                 "complete HEVC frame",
             )?;
-            rx.recv_timeout(Duration::from_secs(5))
+            let (updated_format, sample) = rx
+                .recv_timeout(Duration::from_secs(5))
                 .context("HEVC encoder timeout")?
-                .map_err(anyhow::Error::msg)
+                .map_err(anyhow::Error::msg)?;
+            if let Some(updated) = updated_format {
+                self.cached_format = Some(updated);
+            }
+            let format = if need_format {
+                self.cached_format.as_ref().map(|(_, f)| f.clone())
+            } else {
+                None
+            };
+            Ok((format, sample))
         }
     }
 }
@@ -515,18 +633,31 @@ impl Drop for Encoder {
 #[derive(Clone, Copy, PartialEq)]
 enum Pixels {
     None,
+    Verify(u32, u32),
     Rgb,
     Bgra,
 }
+struct PixelTransfer(CFRetained<CVPixelBuffer>);
+// SAFETY: sole retained CVPixelBuffer ownership moves from VideoToolbox's decode callback to the caller.
+unsafe impl Send for PixelTransfer {}
+
 pub struct Decoder {
     session: CFRetained<VTDecompressionSession>,
     format: CFRetained<CMFormatDescription>,
 }
 impl Decoder {
     pub fn new(format: &Format) -> Result<Self> {
+        Self::new_with_pixel_format(format, kCVPixelFormatType_32BGRA)
+    }
+    /// Hardware HEVC decoder outputting native bi-planar 4:2:0 (`SCREEN_PIXEL_FORMAT`) IOSurface buffers for
+    /// zero-color-conversion transcoding and idle rotation.
+    pub fn new_420(format: &Format) -> Result<Self> {
+        Self::new_with_pixel_format(format, SCREEN_PIXEL_FORMAT)
+    }
+    fn new_with_pixel_format(format: &Format, pixel_format: u32) -> Result<Self> {
         unsafe {
             let description = description(format)?;
-            let attrs = pixel_attributes();
+            let attrs = pixel_attributes_for(pixel_format);
             let mut raw = ptr::null_mut();
             ok(
                 VTDecompressionSession::create(
@@ -556,58 +687,109 @@ impl Decoder {
         self.decode_inner(sample, Pixels::None)?;
         Ok(())
     }
+    /// Verifies that `sample` decodes cleanly to `expected_width`×`expected_height` without copying pixels to CPU RGB.
+    pub fn verify(&mut self, sample: &Sample, expected_width: u32, expected_height: u32) -> Result<()> {
+        self.decode_inner(sample, Pixels::Verify(expected_width, expected_height))?;
+        Ok(())
+    }
+    /// Decodes `sample` directly into a retained `CVPixelBuffer` (32BGRA) with zero CPU RGB copy, for same-size
+    /// transcoding into `Encoder::encode_pixels`.
+    pub fn decode_pixel_buffer(&mut self, sample: &Sample) -> Result<CFRetained<CVPixelBuffer>> {
+        unsafe {
+            let compressed = self.make_compressed_sample(sample)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let block = RcBlock::new(
+                move |status: i32,
+                      _: VTDecodeInfoFlags,
+                      p: *mut CVImageBuffer,
+                      _: CMTime,
+                      _: CMTime| {
+                    let result = (|| -> Result<PixelTransfer> {
+                        ok(status, "HEVC decode callback")?;
+                        let ptr = NonNull::new(p).context("decoder dropped frame")?;
+                        let pixel = CFRetained::retain(ptr);
+                        let (w, h) = (CVPixelBufferGetWidth(&pixel), CVPixelBufferGetHeight(&pixel));
+                        ensure!(w > 0 && h > 0 && w * h <= 16384 * 16384, "invalid decoded pixels");
+                        Ok(PixelTransfer(pixel))
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(result);
+                },
+            );
+            ok(
+                self.session.decode_frame_with_output_handler(
+                    &compressed,
+                    VTDecodeFrameFlags::empty(),
+                    ptr::null_mut(),
+                    RcBlock::as_ptr(&block) as *mut _,
+                ),
+                "submit HEVC decode",
+            )?;
+            ok(
+                self.session.wait_for_asynchronous_frames(),
+                "wait HEVC decode",
+            )?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .context("HEVC decoder timeout")?
+                .map(|t| t.0)
+                .map_err(anyhow::Error::msg)
+        }
+    }
+    unsafe fn make_compressed_sample(&self, sample: &Sample) -> Result<CFRetained<CMSampleBuffer>> {
+        ensure!(
+            !sample.data.is_empty() && sample.data.len() <= super::MAX_SAMPLE_BYTES,
+            "invalid compressed frame"
+        );
+        let mut raw = ptr::null_mut();
+        ok(
+            CMBlockBuffer::create_with_memory_block(
+                None,
+                ptr::null_mut(),
+                sample.data.len(),
+                None,
+                ptr::null(),
+                0,
+                sample.data.len(),
+                0,
+                NonNull::from(&mut raw),
+            ),
+            "create HEVC block",
+        )?;
+        let data = CFRetained::from_raw(NonNull::new(raw).context("null data block")?);
+        ok(
+            CMBlockBuffer::replace_data_bytes(
+                NonNull::new(sample.data.as_ptr() as *mut _).unwrap(),
+                &data,
+                0,
+                sample.data.len(),
+            ),
+            "fill HEVC block",
+        )?;
+        let timing = CMSampleTimingInfo {
+            duration: time(sample.end_ns - sample.host_ns),
+            presentationTimeStamp: time(sample.host_ns),
+            decodeTimeStamp: time(sample.host_ns),
+        };
+        let mut raw = ptr::null_mut();
+        ok(
+            CMSampleBuffer::create_ready(
+                None,
+                Some(&data),
+                Some(&self.format),
+                1,
+                1,
+                &timing,
+                1,
+                &sample.data.len(),
+                NonNull::from(&mut raw),
+            ),
+            "create HEVC sample",
+        )?;
+        Ok(CFRetained::from_raw(NonNull::new(raw).context("null sample")?))
+    }
     fn decode_inner(&mut self, sample: &Sample, pixels: Pixels) -> Result<Vec<u8>> {
         unsafe {
-            ensure!(
-                !sample.data.is_empty() && sample.data.len() <= super::MAX_SAMPLE_BYTES,
-                "invalid compressed frame"
-            );
-            let mut raw = ptr::null_mut();
-            ok(
-                CMBlockBuffer::create_with_memory_block(
-                    None,
-                    ptr::null_mut(),
-                    sample.data.len(),
-                    None,
-                    ptr::null(),
-                    0,
-                    sample.data.len(),
-                    0,
-                    NonNull::from(&mut raw),
-                ),
-                "create HEVC block",
-            )?;
-            let data = CFRetained::from_raw(NonNull::new(raw).context("null data block")?);
-            ok(
-                CMBlockBuffer::replace_data_bytes(
-                    NonNull::new(sample.data.as_ptr() as *mut _).unwrap(),
-                    &data,
-                    0,
-                    sample.data.len(),
-                ),
-                "fill HEVC block",
-            )?;
-            let timing = CMSampleTimingInfo {
-                duration: time(sample.end_ns - sample.host_ns),
-                presentationTimeStamp: time(sample.host_ns),
-                decodeTimeStamp: time(sample.host_ns),
-            };
-            let mut raw = ptr::null_mut();
-            ok(
-                CMSampleBuffer::create_ready(
-                    None,
-                    Some(&data),
-                    Some(&self.format),
-                    1,
-                    1,
-                    &timing,
-                    1,
-                    &sample.data.len(),
-                    NonNull::from(&mut raw),
-                ),
-                "create HEVC sample",
-            )?;
-            let compressed = CFRetained::from_raw(NonNull::new(raw).context("null sample")?);
+            let compressed = self.make_compressed_sample(sample)?;
             let (tx, rx) = mpsc::sync_channel(1);
             let block = RcBlock::new(
                 move |status: i32,
@@ -621,6 +803,14 @@ impl Decoder {
                             return Ok(Vec::new());
                         }
                         let pixel = p.as_ref().context("decoder dropped frame")?;
+                        if let Pixels::Verify(ew, eh) = pixels {
+                            let (w, h) = (CVPixelBufferGetWidth(pixel), CVPixelBufferGetHeight(pixel));
+                            ensure!(
+                                w == ew as usize && h == eh as usize,
+                                "archival video verification failed"
+                            );
+                            return Ok(Vec::new());
+                        }
                         ok(
                             CVPixelBufferLockBaseAddress(pixel, CVPixelBufferLockFlags::ReadOnly),
                             "lock decoded pixels",
@@ -641,11 +831,13 @@ impl Decoder {
                                 rgb.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), w * 4));
                             }
                         } else if valid {
-                            rgb.reserve(w * h * 3);
-                            for y in 0..h {
-                                for x in 0..w {
-                                    let p = base.add(y * stride + x * 4);
-                                    rgb.extend_from_slice(&[*p.add(2), *p.add(1), *p]);
+                            rgb = vec![0u8; w * h * 3];
+                            for (y, dst_row) in rgb.chunks_exact_mut(w * 3).enumerate() {
+                                let src_row = std::slice::from_raw_parts(base.add(y * stride), w * 4);
+                                for (dst, src) in dst_row.chunks_exact_mut(3).zip(src_row.chunks_exact(4)) {
+                                    dst[0] = src[2];
+                                    dst[1] = src[1];
+                                    dst[2] = src[0];
                                 }
                             }
                         }

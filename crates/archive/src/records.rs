@@ -71,6 +71,7 @@ fn commit_one(db: &Connection, root: &Path, session: i64, record: &Record) -> Re
 }
 /// Inserts one record (payload CAS, evidence row, VAD activity) inside the caller's transaction.
 fn insert_record(db: &Connection, root: &Path, session: i64, record: &Record, compressor: &mut zstd::bulk::Compressor<'_>) -> Result<()> {
+    if crate::forget::forgotten_event(db,session,record)? { return Ok(()) }
     let enriched = crate::diagnostics::enrich(record);
     let record = enriched.as_ref().unwrap_or(record);
     let bytes = serde_json::to_vec(&record.payload)?;
@@ -285,7 +286,10 @@ impl Journal {
     /// live loop 5-25 ms (`lab/opt-1023/REPORT.md`). Command authorizations and anything an action waits on use
     /// `event`.
     pub fn note(&self, kind: &str, source: &str, ids: &[String], host_ns: u64, payload: Value) -> Result<()> {
-        let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns: wall_ns(), payload };
+        self.event_at(kind,source,ids,host_ns,wall_ns(),payload)
+    }
+    pub fn event_at(&self,kind:&str,source:&str,ids:&[String],host_ns:u64,wall_ns:u64,payload:Value)->Result<()> {
+        let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns, payload };
         if crate::seal::diverted(&self.root, &record) { return Ok(()) }
         crate::diagnostics::enqueued(&record);
         self.append_with(&record, false)
@@ -353,15 +357,17 @@ impl Journal {
     /// The blob goes into the hot pack before the writer's transaction (`Prepare`), outside the index lock.
     pub fn image(&self, bytes: &[u8], mime: &str) -> Result<String> {
         let queue = self.queue()?;
+        crate::video::count_image_hash();
         let id = hash(bytes);
         store::image_key(&id, mime)?;
         let bytes = std::sync::Arc::new(bytes.to_vec());
         let (root, mime) = (self.root.clone(), mime.to_owned());
-        let (r, b, m) = (root.clone(), bytes.clone(), mime.clone());
+        let (r, b, m, prep_id) = (root.clone(), bytes.clone(), mime.clone(), id.clone());
         let prepare: crate::live::Prepare = Box::new(move |db| {
-            let _ = prepare_image(db, &r, &b, &m);
+            let _ = prepare_image(db, &r, &prep_id, &b, &m);
         });
-        queue.write_prepared(Some(prepare), move |db| store_image(db, &root, &bytes, &mime))?;
+        let store_id = id.clone();
+        queue.write_prepared(Some(prepare), move |db| store_image(db, &root, &store_id, &bytes, &mime))?;
         Ok(id)
     }
     pub fn image_bytes(&self, id: &str) -> Result<(String, Vec<u8>)> {
@@ -371,17 +377,18 @@ impl Journal {
     /// also gets its `image_text` row in the same write, so OCR and the caption batch find it (`image_text.rs`).
     pub fn incoming_image(&self, bytes: &[u8], mime: &str, origin: &str) -> Result<String> {
         let queue = self.queue()?;
+        crate::video::count_image_hash();
         let id = hash(bytes);
         store::image_key(&id, mime)?;
         let bytes = std::sync::Arc::new(bytes.to_vec());
         let (root, mime, origin) = (self.root.clone(), mime.to_owned(), origin.to_owned());
-        let (r, b, m) = (root.clone(), bytes.clone(), mime.clone());
+        let (r, b, m, prep_id) = (root.clone(), bytes.clone(), mime.clone(), id.clone());
         let prepare: crate::live::Prepare = Box::new(move |db| {
-            let _ = prepare_image(db, &r, &b, &m);
+            let _ = prepare_image(db, &r, &prep_id, &b, &m);
         });
         let image = id.clone();
         queue.write_prepared(Some(prepare), move |db| {
-            store_image(db, &root, &bytes, &mime)?;
+            store_image(db, &root, &image, &bytes, &mime)?;
             crate::image_text::arrived_on(db, &image, &origin)
         })?;
         Ok(id)
@@ -389,23 +396,21 @@ impl Journal {
 }
 /// Before the writer's transaction: an image that is new, or held in another encoding (cold WebP), puts its original
 /// bytes into the hot pack.
-fn prepare_image(db: &Connection, root: &Path, bytes: &[u8], mime: &str) -> Result<()> {
-    let id = hash(bytes);
-    let stored: Option<(String, String)> = db.query_row("SELECT mime,stored_sha256 FROM main.images WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+fn prepare_image(db: &Connection, root: &Path, id: &str, bytes: &[u8], mime: &str) -> Result<()> {
+    let stored: Option<(String, String)> = db.query_row("SELECT mime,stored_sha256 FROM main.images WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     if !stored.is_some_and(|(m, s)| m == mime && s == id) {
-        store::put(root, store::HOT, &[(store::image_key(&id, mime)?, bytes)])?;
+        store::put(root, store::HOT, &[(store::image_key(id, mime)?, bytes)])?;
     }
     Ok(())
 }
 /// The image's catalogue row, in the writer's transaction. `ensure_blob` re-checks the hot blob under the index lock
 /// (the collector may have removed it since `prepare_image`).
-fn store_image(db: &Connection, root: &Path, bytes: &[u8], mime: &str) -> Result<()> {
-    let id = hash(bytes);
-    let key = store::image_key(&id, mime)?;
+fn store_image(db: &Connection, root: &Path, id: &str, bytes: &[u8], mime: &str) -> Result<()> {
+    let key = store::image_key(id, mime)?;
     let stored: Option<(String, String, String)> = db
-        .query_row("SELECT mime,pack,stored_sha256 FROM main.images WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row("SELECT mime,pack,stored_sha256 FROM main.images WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let unchanged = stored.as_ref().is_some_and(|(m, _, s)| m == mime && *s == id);
+    let unchanged = stored.as_ref().is_some_and(|(m, _, s)| m == mime && s.as_str() == id);
     crate::timeline::transaction(db, || {
         if unchanged {
             db.execute("UPDATE main.images SET wall_ns=?2,cold_checked=0 WHERE id=?1", params![id, wall_ns() as i64])?;
@@ -413,7 +418,7 @@ fn store_image(db: &Connection, root: &Path, bytes: &[u8], mime: &str) -> Result
         }
         store::ensure_blob(root, store::HOT, &key, bytes)?;
         if let Some((old_mime, old_pack, _)) = &stored {
-            store::queue_gc(db, old_pack, &store::image_key(&id, old_mime)?)?;
+            store::queue_gc(db, old_pack, &store::image_key(id, old_mime)?)?;
         }
         db.execute(
             "INSERT INTO main.images(id,mime,pack,stored_sha256,wall_ns,cold_checked) VALUES(?1,?2,'hot',?1,?3,0) ON CONFLICT(id) DO UPDATE SET mime=excluded.mime,pack='hot',stored_sha256=excluded.stored_sha256,wall_ns=excluded.wall_ns,cold_checked=0",
@@ -427,12 +432,22 @@ fn store_image(db: &Connection, root: &Path, bytes: &[u8], mime: &str) -> Result
         Ok(())
     })
 }
+#[cfg(test)]
+thread_local! {
+    static VECTOR_VALUES_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_vector_values_calls() -> u64 {
+    VECTOR_VALUES_CALLS.with(|c| c.replace(0))
+}
+
 pub fn vector_values(db: &Connection, id: &str) -> Result<Vec<f32>> {
-    let (n, data): (i64, Vec<u8>) = db.query_row(
-        "SELECT dimensions,data FROM main.vectors WHERE id=?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    #[cfg(test)]
+    VECTOR_VALUES_CALLS.with(|c| c.set(c.get() + 1));
+    let (n, data): (i64, Vec<u8>) = db
+        .prepare_cached("SELECT dimensions,data FROM main.vectors WHERE id=?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     ensure!((1..=32768).contains(&n), "invalid vector dimensions");
     let bytes = zstd::bulk::decompress(&data, n as usize * 4)?;
     ensure!(hash(&bytes) == id, "vector checksum mismatch");
@@ -444,7 +459,8 @@ pub fn image_bytes(db: &Connection, root: &Path, id: &str) -> Result<(String, Ve
     let mut attempt = 0;
     loop {
         let row: Option<(String, String, String)> = db
-            .query_row("SELECT mime,pack,stored_sha256 FROM main.images WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .prepare_cached("SELECT mime,pack,stored_sha256 FROM main.images WHERE id=?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .with_context(|| format!("image {id} is not catalogued"))?;
         let Some((mime, pack, digest)) = row else {
@@ -495,7 +511,10 @@ impl Writer {
         Ok(Self { queue, root: journal.root, session: journal.session, drops, backlog, vad })
     }
     pub fn event(&self, kind: &str, source: &str, ids: &[String], host_ns: u64, payload: Value) -> Result<()> {
-        let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns: wall_ns(), payload };
+        self.event_at(kind,source,ids,host_ns,wall_ns(),payload)
+    }
+    pub fn event_at(&self,kind:&str,source:&str,ids:&[String],host_ns:u64,wall_ns:u64,payload:Value)->Result<()> {
+        let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns, payload };
         if crate::seal::diverted(&self.root, &record) { return Ok(()) }
         // Before the queue: the app log keeps the line even when the archive is stuck or full.
         crate::diagnostics::enqueued(&record);

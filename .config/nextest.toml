@@ -55,8 +55,8 @@ threads-required = "num-test-threads"
 path = "junit.xml"
 
 # Night 8 Nov: both assert wall-clock bounds (the archive's 1.2 s live-event wait under compaction; Jarvis's synthesis
-# finishing every chunk while the user talks) and failed only inside the full parallel run on a loaded Mac (the archive one
+# finishing every chunk while Toby talks) and failed only inside the full parallel run on a loaded Mac (the archive one
 # also on 7 Nov, 23:02 and 23:15). Run them alone; keep every bound and assertion.
 [[profile.default.overrides]]
-filter = 'test(=compaction_never_holds_live_writers) | test(=bridge::hold::tests::jarvis_keeps_his_voice_when_owner_talks_through_synthesis)'
+filter = 'test(=compaction_never_holds_live_writers) | test(=bridge::hold::tests::jarvis_keeps_his_voice_when_toby_talks_through_synthesis)'
 threads-required = "num-test-threads"

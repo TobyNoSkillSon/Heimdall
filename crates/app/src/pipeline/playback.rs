@@ -1,6 +1,6 @@
-//! Playback from the Mac's own output is not the user (bug note 2026-11-12T12-58-51): a YouTube narrator playing from the
+//! Playback from the Mac's own output is not Toby (bug note 2026-11-12T12-58-51): a YouTube narrator playing from the
 //! Mac's speakers ("freedom we have, and the more people who are engaged in democracy…", 12 Nov 12:58:41) came back
-//! through the Shure as "Mic · the user" and woke the agent. The browser's own audio stream had the same words a moment
+//! through the Shure as "Mic · Toby" and woke the agent. The browser's own audio stream had the same words a moment
 //! earlier ("Hey internets…", archived as `audio`). Its voice check had no verdict (the line ran over Heimdall's
 //! reply, and the clip of his kept words came back empty), and no verdict leaves his microphone his.
 //!
@@ -16,7 +16,7 @@
 //!
 //! Measured on the archive (read-only copy of 12 Nov 18:52; the same rule over archived lines, app words of the lines
 //! within a second of each microphone line): of 17,647 lines on his microphones since 20 Oct, 12,067 while an app
-//! spoke, 22 labelled the user fall under the same-words rule. 21 read as playback (Discord friends and browser videos
+//! spoke, 22 labelled Toby fall under the same-words rule. 21 read as playback (Discord friends and browser videos
 //! through the speakers); one ("Heimdall, can you give me the model?" over a friend's "Can you give me the model for
 //! that?") is his and is kept by the name rule. 15 more were a narrator labelled Heimdall's own voice (his voices
 //! score 0.53-0.62 against it); they become "Unknown" too. Playback lines with a voice score (scores are kept since 11

@@ -310,7 +310,7 @@ impl Harness for RecordedAdapter {
     async fn context_tokens(&mut self) -> Result<Option<(Option<u64>, u64)>> { self.inner.context_tokens().await }
     async fn compact_history(&mut self) -> Result<()> { self.inner.compact_history().await }
     fn can_rejoin(&self) -> bool { self.inner.can_rejoin() }
-    /// Night pass H2: the user's words restart a turn that has neither acted nor replied (journalled, like every send);
+    /// Night pass H2: Toby's words restart a turn that has neither acted nor replied (journalled, like every send);
     /// `restarted` false: it had started writing a reply or tool call by then, so his words steer it (review 4).
     async fn rejoin(&mut self) -> Result<bool> {
         let result = self.inner.rejoin().await;

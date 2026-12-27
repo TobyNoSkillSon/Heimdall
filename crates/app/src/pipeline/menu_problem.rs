@@ -1,10 +1,10 @@
-//! The menu's orange line under the tiles: only problems the user can act on, each one plain sentence (
+//! The menu's orange line under the tiles: only problems Toby can act on, each one plain sentence (
 //! "spot all of them and fix them" — it read "Embedding index: 8 c… · Listening interrupted"). Everything else a
 //! component reports (audio gaps, a voice loading, automatic retries and fallbacks, one-off errors) still goes to
 //! the health journal and the island; it is not a menu problem.
 
 /// The sentence the menu shows for `component`'s status `message` (with its journaled `reason`), or `None` when
-/// it is not something the user can act on. A component that recovers sends `None` itself, so the line clears.
+/// it is not something Toby can act on. A component that recovers sends `None` itself, so the line clears.
 pub(crate) fn menu_problem(component: &str, message: &str, reason: Option<&str>) -> Option<String> {
     let sentence = match component {
         "capture" => "Heimdall can\u{2019}t open the microphone or app audio. Turn Listening off and on to retry.",
@@ -18,7 +18,7 @@ pub(crate) fn menu_problem(component: &str, message: &str, reason: Option<&str>)
         "settings-save" => "Heimdall can\u{2019}t save your settings. Check that the disk has free space.",
         "speech" if message == "Speech unavailable" => "Heimdall can\u{2019}t speak right now, so replies only appear on screen.",
         // The index job words its failures ("Search indexing is failing because …"). Only a full disk or a missing
-        // model is the user's to fix; a memory pause, a timeout or one unreadable item is retried by the job itself.
+        // model is Toby's to fix; a memory pause, a timeout or one unreadable item is retried by the job itself.
         "embedding-index" if message.starts_with("Search indexing")
             && (message.contains("disk is full") || message.contains("not installed")) => return Some(message.into()),
         _ => return None,
@@ -47,7 +47,7 @@ mod tests {
 
     /// Every status seen in the 22–23 Oct log, as the menu now shows it.
     #[test]
-    fn only_problems_owner_can_act_on_reach_the_menu() {
+    fn only_problems_toby_can_act_on_reach_the_menu() {
         for (component, message) in [
             ("drama3", "Jarvis voice loading"),
             ("drama3", "Jarvis unloaded to protect free memory; retrying when memory is available."),

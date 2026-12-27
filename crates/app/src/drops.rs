@@ -1,4 +1,4 @@
-//! What the user dropped onto the notch (`ui::drop`), as the agent's message: one line per item with its path, link or
+//! What Toby dropped onto the notch (`ui::drop`), as the agent's message: one line per item with its path, link or
 //! text, and what it is (an image's size, a video's duration, a folder's contents, a small document's text inline).
 //! Images also ride as attachments the model sees. `pipeline/drops.rs` decides when the message goes.
 
@@ -9,13 +9,15 @@ use ui::drop::{DropItem, DropKind, Dropped};
 
 /// A document's text goes inline up to this many bytes.
 pub(crate) const INLINE_MAX: u64 = 8 * 1024;
-/// At most this many images of one drop are attached; the rest go by path.
-pub(crate) const MAX_IMAGES: usize = 6;
+/// At most this many images of one drop are attached; the rest go by path. It is the wire's own inline bound
+/// (`agent::protocol::bound_wake_images`): a lower cap here sent a seventh image by path only (14 Dec), a higher one
+/// would be cut again there. Each image is fitted by `bridge::context_attachment` (2000 px, about 1.5 MB).
+pub(crate) const MAX_IMAGES: usize = agent::protocol::WAKE_IMAGES;
 
 /// A drop ready for the agent.
 #[derive(Clone, Debug)]
 pub(crate) struct Message {
-    /// The lines after "the user dropped onto the notch:".
+    /// The lines after "Toby dropped onto the notch:".
     pub lines: Vec<String>,
     pub images: Vec<Attachment>,
     /// The island's word ("1 image"), for the evidence log.
@@ -23,7 +25,7 @@ pub(crate) struct Message {
 }
 
 impl Message {
-    /// Sent alone: the user's typed message.
+    /// Sent alone: Toby's typed message.
     pub(crate) fn alone(&self) -> String {
         format!("{} dropped onto the notch:\n{}", agent::identity::user_start(), self.lines.join("\n"))
     }
@@ -93,18 +95,22 @@ fn line(item: &DropItem, images: &mut Vec<Attachment>) -> String {
         DropKind::Text => format!("- text:\n```\n{}\n```", item.text.as_deref().unwrap_or_default().trim_end()),
         DropKind::Image => {
             let mut facts = vec![];
-            let attached = path.and_then(|p| (images.len() < MAX_IMAGES).then(|| image_attachment(p)).flatten());
+            let fitted = path.and_then(|p| (images.len() < MAX_IMAGES).then(|| image_attachment(p)).flatten());
+            // The wire keeps one copy of identical bytes (`bound_wake_images`), so a repeat takes no place in the cap.
+            let repeat = fitted.as_ref().is_some_and(|a| images.iter().any(|b| b.bytes == a.bytes));
+            facts.push(match (fitted, repeat) {
+                (Some(_), true) => "attached, the same image as above".to_string(),
+                (Some(a), false) => {
+                    images.push(a);
+                    "attached".into()
+                }
+                (None, _) => "not attached".into(),
+            });
             if let Some((w, h)) = path.and_then(pixel_size) {
                 facts.push(format!("{w}×{h}"));
             }
             if let Some(s) = path.and_then(file_size) {
                 facts.push(s);
-            }
-            if let Some(a) = attached {
-                images.push(a);
-                facts.insert(0, "attached".into());
-            } else {
-                facts.insert(0, "not attached".into());
             }
             // P0 23 Nov 23:19: a browser image's url was its whole `data:` URI (92 KB of base64) and pushed the relay
             // message past T3's limit. The file is saved and named by its path; only a short web address rides along.
@@ -221,13 +227,22 @@ pub(crate) fn inline_text(p: &Path) -> Option<String> {
 }
 
 fn pixel_size(p: &Path) -> Option<(u32, u32)> {
-    // PNG and JPEG by their headers; other formats through Spotlight's metadata.
-    if let Ok(dim) = image::ImageReader::open(p).and_then(|r| r.with_guessed_format()).map_err(|_| ()).and_then(|r| r.into_dimensions().map_err(|_| ())) {
+    // PNG and JPEG by their headers, as they are seen (a camera's "turned 90°" tag swaps the sides, as the attachment
+    // does); other formats through Spotlight's metadata.
+    if let Some(dim) = upright_size(p) {
         return Some(dim);
     }
     let w = mdls(p, "kMDItemPixelWidth")?.parse::<f64>().ok()?;
     let h = mdls(p, "kMDItemPixelHeight")?.parse::<f64>().ok()?;
     Some((w as u32, h as u32))
+}
+
+fn upright_size(p: &Path) -> Option<(u32, u32)> {
+    use image::{metadata::Orientation, ImageDecoder as _};
+    let mut decoder = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(decoder.orientation().unwrap_or(Orientation::NoTransforms), Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH);
+    Some(if turned { (h, w) } else { (w, h) })
 }
 
 /// A media file's duration: Spotlight's, else `afinfo`'s estimate (audio tracks; Spotlight may not have indexed a
@@ -278,7 +293,9 @@ fn run(cmd: &mut std::process::Command) -> Option<Vec<u8>> {
 const TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The image as the agent sees it: a PNG as is (fitted by `context_attachment`); anything else (JPEG, HEIC, TIFF, GIF,
-/// WebP) converted to a PNG by `sips` first, fitted to the context's edge.
+/// WebP) converted to a PNG by `sips` first, fitted to the context's edge. `sips` keeps a camera's orientation tag
+/// in the PNG with the pixels still stored as shot; `context_attachment` turns them upright, once. The dropped file
+/// itself (a phone's original included) is only read, never changed.
 pub(crate) fn image_attachment(p: &Path) -> Option<Attachment> {
     let mut head = [0u8; 8];
     std::io::Read::read_exact(&mut std::fs::File::open(p).ok()?, &mut head).ok()?;
@@ -286,11 +303,25 @@ pub(crate) fn image_attachment(p: &Path) -> Option<Attachment> {
         return crate::bridge::context_attachment(std::fs::read(p).ok()?).ok();
     }
     let out = std::env::temp_dir().join(format!("heimdall-drop-{}-{}.png", std::process::id(), agent::now_ms()));
-    let edge = crate::bridge::CONTEXT_EDGE_PX.to_string();
-    let ok = run(std::process::Command::new("/usr/bin/sips").args(["-s", "format", "png", "-Z", &edge]).arg(p).arg("--out").arg(&out)).is_some();
+    // `-Z` also enlarges, so it is passed only for a photo past the edge (a 300 px photo stays 300 px).
+    let edge = crate::bridge::CONTEXT_EDGE_PX;
+    let mut sips = std::process::Command::new("/usr/bin/sips");
+    sips.args(["-s", "format", "png"]);
+    if sips_long_edge(p).is_none_or(|long| long > edge) {
+        sips.args(["-Z", &edge.to_string()]);
+    }
+    let ok = run(sips.arg(p).arg("--out").arg(&out)).is_some();
     let png = ok.then(|| std::fs::read(&out).ok()).flatten();
     std::fs::remove_file(&out).ok();
     crate::bridge::context_attachment(png?).ok()
+}
+
+/// The longer side of the pixels as stored, by `sips` (it reads HEIC, which the `image` crate here does not).
+fn sips_long_edge(p: &Path) -> Option<u32> {
+    let out = run(std::process::Command::new("/usr/bin/sips").args(["-g", "pixelWidth", "-g", "pixelHeight"]).arg(p))?;
+    let text = String::from_utf8_lossy(&out);
+    let side = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim().parse::<u32>().ok());
+    Some(side("pixelWidth:")?.max(side("pixelHeight:")?))
 }
 
 #[cfg(test)]
@@ -391,7 +422,7 @@ mod tests {
         assert!(l[4].starts_with(&format!("- video: {} (", clip.display())) && l[4].ends_with("2.4 MB)"), "{}", l[4]);
         assert_eq!(l[5], "- link: https://www.apple.com");
         assert_eq!(l[6], "- text:\n```\nselected words\n```");
-        assert!(m.alone().starts_with("The user dropped onto the notch:\n- image: "));
+        assert!(m.alone().starts_with("Toby dropped onto the notch:\n- image: "));
         assert!(m.with_speech().starts_with("[and dropped onto the notch as he said it:\n- image: ") && m.with_speech().ends_with(']'));
     }
 
@@ -441,19 +472,156 @@ mod tests {
         assert_eq!(folder_summary(dir.path()).as_deref(), Some("1 folder"));
     }
 
+    /// `n` tiny PNGs, each a different colour so no two have the same bytes, in a fresh folder.
+    fn tiny_images(dir: &Path, n: usize) -> Vec<(PathBuf, Vec<u8>)> {
+        (0..n)
+            .map(|i| {
+                let p = dir.join(format!("{i}.png"));
+                let img = image::RgbImage::from_pixel(4, 4, image::Rgb([i as u8 * 20, 255 - i as u8 * 20, 7]));
+                let mut bytes = vec![];
+                img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+                std::fs::write(&p, &bytes).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    }
+
+    /// The image blocks the agent receives for a drop sent alone, after the wire's own bound, as raw bytes.
+    fn embedded(m: &Message) -> (Vec<Vec<u8>>, serde_json::Value) {
+        use base64::Engine as _;
+        let mut wire = agent::protocol::message("drop", &m.alone(), &m.images, true, false).unwrap();
+        agent::protocol::bound_wake_images(&mut wire);
+        let blocks = wire["message"]["content"].as_array().unwrap().iter().filter(|b| b["type"] == "image");
+        let bytes = blocks.map(|b| base64::engine::general_purpose::STANDARD.decode(b["source"]["data"].as_str().unwrap()).unwrap()).collect();
+        (bytes, wire["screenshot_overflow"].clone())
+    }
+
+    /// 14 Dec: the cap here was 6, so a seventh dropped image reached the agent only by its path. Seven tiny images
+    /// are now all embedded, in the order they were dropped, and survive the wire's own bound.
+    #[test]
+    fn seven_images_are_all_embedded_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = tiny_images(dir.path(), 7);
+        let items = files.iter().map(|(p, _)| item(DropKind::Image, Some(p.clone()), None, None)).collect();
+        let m = describe(&Dropped { items, at_ms: 0 });
+        let want: Vec<_> = files.iter().map(|(_, b)| b.clone()).collect();
+        assert_eq!(m.images.iter().map(|a| a.bytes.clone()).collect::<Vec<_>>(), want);
+        for (line, (p, _)) in m.lines.iter().zip(&files) {
+            assert!(line.starts_with(&format!("- image: {} (attached, 4×4, ", p.display())), "{line}");
+        }
+        let (sent, overflow) = embedded(&m);
+        assert_eq!(sent, want, "all seven reach the agent as images, in drop order");
+        assert_eq!(overflow, serde_json::json!([]));
+    }
+
+    /// Past the cap the rest go by path, and the cap is the wire's own: nothing attached is cut again downstream.
     #[test]
     fn more_images_than_the_cap_go_by_path() {
+        assert_eq!(MAX_IMAGES, agent::protocol::WAKE_IMAGES);
         let dir = tempfile::tempdir().unwrap();
-        let items: Vec<_> = (0..MAX_IMAGES + 2)
-            .map(|i| {
-                let p = dir.path().join(format!("{i}.png"));
-                std::fs::write(&p, png(8, 8)).unwrap();
-                item(DropKind::Image, Some(p), None, None)
-            })
-            .collect();
+        let files = tiny_images(dir.path(), MAX_IMAGES + 3);
+        let items = files.iter().map(|(p, _)| item(DropKind::Image, Some(p.clone()), None, None)).collect();
         let m = describe(&Dropped { items, at_ms: 0 });
-        assert_eq!(m.images.len(), MAX_IMAGES);
-        assert!(m.lines.last().unwrap().contains("(not attached"));
-        assert_eq!(m.label, format!("{} images", MAX_IMAGES + 2));
+        let want: Vec<_> = files[..MAX_IMAGES].iter().map(|(_, b)| b.clone()).collect();
+        assert_eq!(m.images.iter().map(|a| a.bytes.clone()).collect::<Vec<_>>(), want, "the first ones, in order");
+        for (line, (p, _)) in m.lines[MAX_IMAGES..].iter().zip(&files[MAX_IMAGES..]) {
+            assert!(line.starts_with(&format!("- image: {} (not attached, 4×4, ", p.display())), "{line}");
+        }
+        assert_eq!(m.label, format!("{} images", MAX_IMAGES + 3));
+        let (sent, overflow) = embedded(&m);
+        assert_eq!(sent, want);
+        assert_eq!(overflow, serde_json::json!([]));
+    }
+
+    /// The same picture dropped twice is one image on the wire, so the repeat leaves the cap for a different one.
+    #[test]
+    fn a_repeated_image_takes_no_place_in_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = tiny_images(dir.path(), MAX_IMAGES);
+        let again = dir.path().join("again.png");
+        std::fs::write(&again, &files[0].1).unwrap();
+        let mut items: Vec<_> = files.iter().map(|(p, _)| item(DropKind::Image, Some(p.clone()), None, None)).collect();
+        items.insert(1, item(DropKind::Image, Some(again.clone()), None, None));
+        let m = describe(&Dropped { items, at_ms: 0 });
+        assert!(m.lines[1].starts_with(&format!("- image: {} (attached, the same image as above, 4×4, ", again.display())), "{}", m.lines[1]);
+        let want: Vec<_> = files.iter().map(|(_, b)| b.clone()).collect();
+        assert_eq!(embedded(&m).0, want, "every distinct image reaches the agent once");
+    }
+
+    /// A camera JPEG as stored: 300×100 with the sky (red) in the first 50 columns and orientation 6 ("turn 90°
+    /// clockwise to view"), so the upright photo is 100×300 with the sky on top.
+    fn turned_jpeg(dir: &Path) -> (PathBuf, Vec<u8>) {
+        use image::ImageEncoder as _;
+        let exif = b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00".to_vec();
+        let image = image::RgbImage::from_fn(300, 100, |x, _| if x < 50 { image::Rgb([255, 0, 0]) } else { image::Rgb([255, 255, 255]) });
+        let mut bytes = vec![];
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.write_image(&image, 300, 100, image::ExtendedColorType::Rgb8).unwrap();
+        let p = dir.join("IMG_0001.jpg");
+        std::fs::write(&p, &bytes).unwrap();
+        (p, bytes)
+    }
+
+    /// The attachment stands upright, as a viewer that ignores tags would show it, and carries no tag to turn it again.
+    fn assert_upright(bytes: &[u8]) {
+        use image::ImageDecoder as _;
+        let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+        assert_eq!(decoder.orientation().unwrap(), image::metadata::Orientation::NoTransforms, "no tag left to turn it twice");
+        let i = image::DynamicImage::from_decoder(decoder).unwrap().to_rgb8();
+        assert_eq!(i.dimensions(), (100, 300), "the upright sides");
+        let (top, bottom) = (i.get_pixel(50, 5), i.get_pixel(50, 294));
+        assert!(top[0] > 200 && top[1] < 80 && top[2] < 80, "sky on top: {top:?}");
+        assert!(bottom.0.iter().all(|&c| c > 200), "ground below: {bottom:?}");
+    }
+
+    /// 14 Dec: a phone photo reached the agent sideways. `sips` kept orientation 6 in its PNG and the fit dropped it
+    /// with the pixels still stored as shot; a dropped JPEG went the same way. Both arrive upright, the line gives the
+    /// upright size, and the dropped file keeps its exact bytes.
+    #[test]
+    fn a_turned_jpeg_arrives_upright_and_the_file_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, original) = turned_jpeg(dir.path());
+        let m = describe(&Dropped { items: vec![item(DropKind::Image, Some(p.clone()), None, None)], at_ms: 0 });
+        assert_eq!(m.images.len(), 1, "{:?}", m.lines);
+        assert_upright(&m.images[0].bytes);
+        assert!(m.lines[0].starts_with(&format!("- image: {} (attached, 100×300, ", p.display())), "{}", m.lines[0]);
+        assert_eq!(std::fs::read(&p).unwrap(), original, "the original is only read");
+    }
+
+    /// The phone's HEIC (made here by `sips` from the turned JPEG, as the phone's camera stores it) arrives upright,
+    /// and the original HEIC keeps its bytes.
+    #[test]
+    fn a_turned_heic_arrives_upright_and_the_file_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jpeg, _) = turned_jpeg(dir.path());
+        let heic = dir.path().join("IMG_0001.heic");
+        let made = run(std::process::Command::new("/usr/bin/sips").args(["-s", "format", "heic"]).arg(&jpeg).arg("--out").arg(&heic));
+        assert!(made.is_some() && heic.exists(), "sips makes the HEIC fixture");
+        let original = std::fs::read(&heic).unwrap();
+        let attachment = image_attachment(&heic).expect("attached");
+        assert_eq!(attachment.media_type, "image/png");
+        assert_upright(&attachment.bytes);
+        assert_eq!(std::fs::read(&heic).unwrap(), original, "the original is only read");
+    }
+
+    /// A photo past the context edge is turned and fitted once: upright, 2000 px on its upright long edge.
+    #[test]
+    fn a_large_turned_jpeg_is_fitted_upright() {
+        use image::ImageEncoder as _;
+        let dir = tempfile::tempdir().unwrap();
+        let exif = b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00".to_vec();
+        let image = image::RgbImage::from_fn(4032, 3024, |x, _| if x < 600 { image::Rgb([255, 0, 0]) } else { image::Rgb([255, 255, 255]) });
+        let mut bytes = vec![];
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.write_image(&image, 4032, 3024, image::ExtendedColorType::Rgb8).unwrap();
+        let p = dir.path().join("big.jpg");
+        std::fs::write(&p, &bytes).unwrap();
+        let a = image_attachment(&p).expect("attached");
+        let i = image::load_from_memory(&a.bytes).unwrap().to_rgb8();
+        assert_eq!(i.dimensions(), (1500, 2000));
+        let (top, bottom) = (i.get_pixel(750, 20), i.get_pixel(750, 1980));
+        assert!(top[0] > 200 && top[1] < 80 && bottom.0.iter().all(|&c| c > 200), "sky on top: {top:?} {bottom:?}");
     }
 }

@@ -17,10 +17,15 @@
 //! Nothing is held for good (review 20 Oct): a turn held for its sub-agents is delivered after `SUBAGENT_HOLD_MS`,
 //! one held for background work after `BACKGROUND_HOLD_MS`, each naming what it still waits on. Once such a notice
 //! has named every background command still running, later turns waiting only on them are progress again (bug note
-//! 22-19-38), up to `SUBAGENT_HOLD_MS` after that notice. A sub-agent thread's question or approval is reported as
-//! its task's (`subagent_requests`). A watched run that was queued is followed by its own run id: the turn it waited
-//! behind ending is not its reply.
+//! 22-19-38), up to `SUBAGENT_HOLD_MS` after that notice. A sub-agent's question or approval stays with the worker
+//! that started it (Toby, 14 Dec 18:10, `subagent_requests`): only a job Heimdall manages directly is reported. A
+//! watched run that was queued is followed by its own run id: the turn it waited behind ending is not its reply.
 use super::client::Client;
+/// The phone's worker conversation (`POST /v1/worker_chat`, contract of 14 Dec 20:33): `Workers::phone_chat`.
+#[cfg(not(feature = "public"))]
+mod phone_chat;
+/// A settled task's own claimed build output, cleaned through the user's private tool (`output_cleanup::install`).
+pub mod output_cleanup;
 use agent::{
     actions::Actions,
     delivery::{DeliveryGate, DeliveryPermit},
@@ -46,7 +51,9 @@ enum FailStep {
     Report(String),
 }
 /// The accounts' quota for the failover (`Workers::set_accounts`): `true` when the caller may wait for a fresh reading.
-/// `Err(ACCOUNTS_OFF)`: the user turned the failover off; any other `Err`: no reading, said in the notice.
+/// `Err(ACCOUNTS_OFF)`: Toby turned the failover off; any other `Err`: no reading, said in the notice.
+/// Bug note 2026-12-09T22-56-58: the watchers a thread left running (`watchers::cached`; tests give fake processes).
+pub type WatchersHook = Arc<dyn Fn(&str) -> Vec<crate::watchers::Watcher> + Send + Sync>;
 pub type AccountsHook = Arc<dyn Fn(bool) -> std::result::Result<Vec<agent::accounts::AccountQuota>, String> + Send + Sync>;
 /// The accounts hook's answer when the failover is turned off.
 pub const ACCOUNTS_OFF: &str = "off";
@@ -66,42 +73,78 @@ pub(super) struct Final {
     /// Bug note 2026-11-14T17-22-39: the run's (asked, served) model from `recentRuns` (`agent::downgrade::served_of`).
     models: Option<(String, String)>,
 }
-// --- Steers from Heimdall (bug note 2026-11-08T06-13-58) ---
-/// What every message Heimdall sends a thread (`t3_thread_send`: a steer, a follow-up, `GO INSTALL`) starts with: one
-/// mark for its own tasks, one for the user's other threads. Tasks ignored unmarked steers as injected text (8 Nov
-/// 06:13); the task rules (`prompt/worker.md`, "Messages from Heimdall") say this mark is their orchestrator speaking.
-/// Both name the user as Personalise sets it (`agent::identity::user`: the configured name, "the user" while none is
-/// chosen; 14 Nov: never a hard-coded name). The deny list's GO INSTALL check reads only the `[From Heimdall` prefix.
+// --- Steers from Heimdall (bug note 2026-11-08T06-13-58; Toby, 14 Dec 22:55: the steer's preview and body opened on
+// the mark, not his words) ---
+/// The line every message Heimdall sends a thread (`t3_thread_send`: a steer, a follow-up, `GO INSTALL`, a crewmate's
+/// inbox, a held or joined send, a phone reply) ends with, after a blank line: one mark for its own tasks, one for the
+/// user's other threads. The words come first, so T3's preview and the body open on them; the mark says once who
+/// speaks. Tasks ignored unmarked steers as injected text (8 Nov 06:13); the task rules (`prompt/worker.md`, "Messages
+/// from Heimdall") say this mark is their orchestrator speaking. Both name the user as Personalise sets it
+/// (`agent::identity::user`: the configured name, "the user" while none is chosen; 14 Nov: never a hard-coded name).
+/// T3 Code's own provenance (its "Agent" chip, the line it puts before a relayed message) is T3's and stays as it is.
 pub fn steer_mark() -> String {
-    format!("[From Heimdall, the orchestrator that started this task, speaking for {}]", agent::identity::user())
+    format!("{TRAILER}for {}", agent::identity::user())
 }
 pub fn message_mark() -> String {
-    format!("[From Heimdall, {}'s voice assistant]", agent::identity::user())
+    format!("{TRAILER}{}'s voice assistant", agent::identity::user())
 }
-/// The length of a mark of `from_heimdall` at the start of `start`, whichever name it was written with.
+/// What both marks start with (`steer_mark`, `message_mark`).
+const TRAILER: &str = "\u{2014} Heimdall, ";
+/// Where the mark `from_heimdall` puts at the end of `message` starts (at its blank line): the last paragraph is
+/// exactly `steer_mark` or `message_mark` for the configured name, nothing looser, so a paragraph of the user's own
+/// that merely starts like one ("— Heimdall, for review tomorrow") is their words and stays.
+fn trailer_at(message: &str) -> Option<usize> {
+    let body = message.trim_end();
+    let at = body.rfind("\n\n")?;
+    let last = &body[at + 2..];
+    (last == steer_mark() || last == message_mark()).then_some(at)
+}
+/// The length of the mark Heimdall put in front before 14 Dec (`[From Heimdall, …]`) at the start of `start`: still
+/// read, so a message queued or held across the update keeps one mark.
 fn mark_len(start: &str) -> Option<usize> {
     start.strip_prefix("[From Heimdall, ")?;
     let end = start.find(']')? + 1;
     let mark = &start[..end];
     (mark.contains("orchestrator that started this task, speaking for ") || mark.ends_with("'s voice assistant]")).then_some(end)
 }
-/// `message` with its mark in front (`STEER_MARK` into a task, else `MESSAGE_MARK`), once: a replayed or rejoined send
-/// keeps one mark. An empty message stays empty.
+/// Whether `message` carries Heimdall's mark: at its end, or in front as before 14 Dec.
+pub fn is_marked(message: &str) -> bool {
+    trailer_at(message).is_some() || mark_len(message.trim_start()).is_some()
+}
+/// Whether `message` carries the mark into a task (`steer_mark`), not the one into the user's other threads.
+fn task_marked(message: &str) -> bool {
+    match trailer_at(message) {
+        Some(at) => message.trim_end()[at + 2..] == steer_mark(),
+        None => mark_len(message.trim_start()).is_some_and(|n| message.trim_start()[..n].contains("orchestrator")),
+    }
+}
 /// Lane S (proposal 10): said after the first job island note of a session.
 pub const ISLAND_HINT: &str = " Add details with islands_put on that id.";
 // ---- relay envelope (bug note 2026-11-21T20-25-31) ---- A self-closed task's notice no longer ends with "It closes
 // itself now (archived once nothing of it runs), so no task_cancel; a message to it reopens it." (13 of 230 relay
 // messages on 21 Nov): the prompt says it once (prompt/heimdall.md, "## T3 Code is your orchestrator"), and a task
 // that stays open says why (`text::still`, `text::waits_on_delegated`, `text::waits_open`). ---- end relay envelope ----
+/// `message` with its mark at the end (`steer_mark` into a task, else `message_mark`), once: a replayed or rejoined
+/// send keeps one mark, and one marked before 14 Dec (in front) is left as it is. An empty message stays empty.
 pub fn from_heimdall(message: &str, task: bool) -> String {
-    let start = message.trim_start();
-    if start.is_empty() || mark_len(start).is_some() { return message.to_owned(); }
-    format!("{} {message}", if task { steer_mark() } else { message_mark() })
+    if message.trim().is_empty() || is_marked(message) { return message.to_owned(); }
+    format!("{}\n\n{}", message.trim_end(), if task { steer_mark() } else { message_mark() })
 }
-/// `message` without the mark `from_heimdall` put in front.
+/// `message` without the mark `from_heimdall` put on it (at the end, or in front before 14 Dec).
 pub fn unmarked(message: &str) -> &str {
+    if let Some(at) = trailer_at(message) { return message[..at].trim_end(); }
     let start = message.trim_start();
     mark_len(start).map(|n| &start[n..]).map_or(message, |rest| rest.strip_prefix(' ').unwrap_or(rest))
+}
+/// Messages to one thread sent as one (a join into Heimdall's queued message, held messages resent together): their
+/// words in order, blank-line apart, under one mark at the end, the task's if any of them carried it. Unmarked words
+/// (none of them marked) stay unmarked.
+pub fn joined<'a>(messages: impl IntoIterator<Item = &'a str>) -> String {
+    let messages: Vec<&str> = messages.into_iter().collect();
+    let marked = messages.iter().any(|m| is_marked(m));
+    let task = messages.iter().any(|m| task_marked(m));
+    let words = messages.iter().map(|m| unmarked(m).trim()).filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n\n");
+    if marked { from_heimdall(&words, task) } else { words }
 }
 // --- end steers from Heimdall ---
 
@@ -113,7 +156,8 @@ pub struct Worker {
 }
 pub struct Workers {
     pub client: Arc<Client>,
-    pub(super) db: Mutex<Connection>,
+    pub(super) db: Arc<Mutex<Connection>>,
+    job_controls: Mutex<std::collections::HashMap<String,std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub actions: Arc<Actions>,
     pub(super) changed: tokio::sync::Notify,
     /// Whether this process has completed an observer pass (observer.rs: the first pass is a silent baseline).
@@ -126,6 +170,7 @@ pub struct Workers {
     trail: Mutex<u64>,
     /// `MIN_RUN_MS`; tests shorten it (`set_min_run`).
     min_run: Mutex<i64>,
+    reader_samples: Mutex<ReaderSamples>,
     /// The store's path: the restart notice is once per app process and store (`announce_restart`).
     path: std::path::PathBuf,
     /// One pass at a time: the watcher's passes and wait completions, and `heartbeat` from an app tick.
@@ -144,7 +189,7 @@ pub struct Workers {
     /// The default system prompt for tasks (docs/skills.md, `agent::harness::WORKER_PROMPT`): put above every
     /// `delegate_task` brief, so the rules every brief carries never depend on Heimdall writing them.
     brief_preamble: Mutex<Option<String>>,
-    /// Review 1111: rules put under the preamble for a task whose folder is outside the Work (no Work CLAUDE.md there).
+    /// Review 1111: rules put under the preamble for a task whose folder is outside the Vault (no Vault CLAUDE.md there).
     outside_vault: Mutex<Option<(String, PathBuf)>>,
     /// A task's project folder when `delegate_task` names none: Heimdall's home folder (`set_default_folder`).
     default_folder: Mutex<Option<PathBuf>>,
@@ -158,6 +203,10 @@ pub struct Workers {
     told: Mutex<std::collections::HashSet<&'static str>>,
     /// Lane S (proposal 1): finished tasks close themselves (`closes_itself`); tests about other rules turn it off.
     self_close: Mutex<bool>,
+    /// Bug note 2026-12-15T02-53-07: whether a result whose reply was explicitly missed (NO_REPLY, cut, failed,
+    /// unplayed) is offered again (`told_reoffers`); off: never (the app turns it on where replies are attested,
+    /// `set_reoffers`). The value is not a timer: no result is ever offered again by the clock.
+    pub(super) reoffer: Mutex<Option<u64>>,
     /// Crewmates (crew.rs): the crew layer, once the app attached it (`set_crew`). The crew holds these workers weakly.
     crew: Mutex<Option<Arc<super::crew::Crew>>>,
     /// ---- t3native ---- Where `scan_work` goes on reading each thread the passes do not follow (the relay).
@@ -167,6 +216,15 @@ pub struct Workers {
     settled: Mutex<std::collections::HashMap<String, u64>>,
     /// islands1204: the (thread, run) pairs already logged as held for a live Claude session (`session_live`).
     live_logged: Mutex<std::collections::HashSet<String>>,
+    /// Bug note 2026-12-09T22-56-58: how a thread's watchers are found (`set_watchers`).
+    watchers: Mutex<WatchersHook>,
+    /// Told of each task `archive_if_finished` archived (`output_cleanup`); none: off.
+    output_cleanup: Mutex<Option<output_cleanup::Hook>>,
+    /// bed-1215 (bug note 2026-12-15T00-44-34): per thread, the held run whose reply was read for a finished part, and
+    /// the report pages it names that did not exist yet (`reports_finished_part`): looked at on disk each pass while the
+    /// run is held, so a page written after the reply goes out the moment it exists (`held_report_ready`). In memory: a
+    /// restart reads the held run's reply once more.
+    held_reports: Mutex<std::collections::HashMap<String, (String, Vec<String>)>>,
 }
 /// An approval a followed thread waits on (`Workers::approval_wait`): its run, the card's text (the command and
 /// Claude's reason) when T3 shows the card, and the `t3-thread://` link that opens the thread in T3.
@@ -189,17 +247,20 @@ pub fn new_process_for_tests(path: &std::path::Path) {
     ANNOUNCED.lock().unwrap().retain(|(p, _)| p != path);
 }
 /// A finished turn whose only open work is background commands is reported after this long anyway, naming them:
-/// a preview server left running for the user never ends, and its task must not stay silent for good. Short (bug note
+/// a preview server left running for Toby never ends, and its task must not stay silent for good. Short (bug note
 /// 16-38-55, 21 Oct): a turn that ends "switch Developer Mode on; the Mac waits for the phone" leaves a background
-/// waiter running until the user acts, so a long hold kept the very reply he had to act on for 35 minutes. A build
+/// waiter running until Toby acts, so a long hold kept the very reply he had to act on for 35 minutes. A build
 /// that ends within this long still comes as one notice.
 pub const BACKGROUND_HOLD_MS: u64 = 3 * 60 * 1000;
+/// Maximum accepted by T3 for both owned and observer waits. The HTTP
+/// deadline includes additional transport time and is not the tool timeout.
+pub(crate) const WAIT_MAX_MS: u64 = 45_000;
 /// How long a background command nothing can check (no output file known) still keeps a cleared task from being
 /// archived: archiving stops the thread's Claude session and every process it started (bug note 2026-11-03T23-16-29).
 pub const UNCHECKED_HOLD_MS: u64 = 6 * 60 * 60 * 1000;
 /// After a watched run's result, the thread stays followed this long for the runs T3 starts by itself (a sub-agent
 /// or background command of that work finishing), each reported; reset by each such notice. A run started by a
-/// message (the user's own) ends the following at once (bug note 20-22-34: the 19:53 reply came three such runs after
+/// message (Toby's own) ends the following at once (bug note 20-22-34: the 19:53 reply came three such runs after
 /// the 19:34 one).
 pub const TRAIL_MS: u64 = 60 * 60 * 1000;
 /// Children all closed, the task still on the same finished turn this long: its result is delivered. T3 starts the
@@ -220,6 +281,17 @@ pub const AUTH_RETRY_MS: u64 = 5 * 60 * 1000;
 pub const AUTH_COOLDOWN_MS: u64 = 10 * 60 * 1000;
 /// One automatic retry per sign-in episode: a failure this long after the last one starts a new episode.
 const AUTH_EPISODE_MS: u64 = 2 * 60 * 60 * 1000;
+/// Bug note 2026-12-12T19-53-52: how long a message T3 refused for the task's running background work waits for that
+/// work to end before Heimdall says it was not delivered (`held_resends`).
+pub const HELD_SEND_MAX_MS: u64 = 6 * 60 * 60 * 1000;
+/// A Report Refresh message held behind a task's background work is sent at most this long after it was held: the
+/// app closes the request as failed then (`islands::refresh::HELD_S`), and a later send would refresh a page nobody
+/// waits for (`Workers::expire_held_refreshes`).
+pub const REFRESH_HELD_MS: u64 = 30 * 60 * 1000;
+/// A Report Refresh message the app was told went (its first turn, which T3 then refused for the session's background
+/// work, `hold_refused`) is sent at most this long after that send: the app closes the request as unconfirmed then
+/// (`islands::refresh::UNCONFIRMED_S`).
+pub const REFRESH_SENT_MS: u64 = 10 * 60 * 1000;
 /// What the automatic retry says to the task.
 pub const AUTH_RETRY_MESSAGE: &str = "Heimdall: your last turn failed on a sign-in error before it could work. Carry on with the task from where you left off.";
 /// Activity items per page while following a task, and characters per item (enough to see the background marker
@@ -277,6 +349,9 @@ impl Workers {
         db.execute_batch("CREATE TABLE IF NOT EXISTS auth_failures(thread TEXT PRIMARY KEY,run TEXT NOT NULL,failed_ms INTEGER NOT NULL,due_ms INTEGER NOT NULL,retried_ms INTEGER,reason TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS queued_sends(thread TEXT NOT NULL,run TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(thread,run));
           CREATE TABLE IF NOT EXISTS send_modes(op TEXT PRIMARY KEY,mode TEXT NOT NULL);")?;
+        // Bug note 2026-12-09T22-56-58: tasks closed with a watcher past `watchers::WATCHER_CAP_MS` still running, and
+        // the line the relay is told (`watcher_cap_notices`).
+        db.execute_batch("CREATE TABLE IF NOT EXISTS watcher_outlived(thread TEXT PRIMARY KEY,run TEXT,line TEXT NOT NULL);")?;
         // Review 21 Oct: turns that ended without a notice of their own because a later turn superseded them (T3's
         // hand-over turn, a held turn's successor, runs that ended between passes). Their replies ride in the next
         // notice of the thread, in order (`collect_final`), so no result is lost.
@@ -315,8 +390,8 @@ impl Workers {
         // a run, and whether a thread is one of Heimdall's relay threads (`relay_parents`, read once per parent).
         db.execute_batch("CREATE TABLE IF NOT EXISTS islanded(thread TEXT NOT NULL,run TEXT NOT NULL,ms INTEGER NOT NULL,PRIMARY KEY(thread,run));
           CREATE TABLE IF NOT EXISTS relay_parents(thread TEXT PRIMARY KEY,relay INTEGER NOT NULL);")?;
-        // ("figure out why they are not closing themself after the islands … have been cleared"):
-        // tasks whose job island the user closed, archived by Heimdall itself once finished and reported
+        // Toby, 2 Nov 06:35 ("figure out why they are not closing themself after the islands … have been cleared"):
+        // tasks whose job island Toby closed, archived by Heimdall itself once finished and reported
         // (`archive_cleared`), never by the agent remembering to.
         db.execute_batch("CREATE TABLE IF NOT EXISTS cleared(thread TEXT PRIMARY KEY,ms INTEGER NOT NULL);")?;
         // Bug note 2026-11-13T18-04-30: the exact thread set each batch archive question was asked for (`archive_batch`).
@@ -325,7 +400,7 @@ impl Workers {
         db.execute_batch("CREATE TABLE IF NOT EXISTS kept_for_children(thread TEXT PRIMARY KEY,ms INTEGER NOT NULL);")?;
         // Bug note 2026-11-04T18-30-26: the approval each followed thread waits on now (`approval_wait`).
         db.execute_batch("CREATE TABLE IF NOT EXISTS approval_waits(thread TEXT PRIMARY KEY,run TEXT NOT NULL,call TEXT,text TEXT,link TEXT,ms INTEGER NOT NULL);")?;
-        // Bug note 2026-11-14T09-16-42: what the user was already told about each task (told.rs).
+        // Bug note 2026-11-14T09-16-42: what Toby was already told about each task (told.rs).
         crate::told::schema(&db)?;
         // Review 5 Nov: the runs Heimdall's own messages started (`sent_run`), so one T3 drops before it starts reads
         // cancelled (`threads::followed_run`).
@@ -345,8 +420,32 @@ impl Workers {
         // Bug note 2026-12-07T14-32-33 (job islands, "when would it be done"): how long each background command that
         // finished on its own took, by its command's shape (`command_key`), so a job island can say when the same
         // command running now should end (`background_eta`). Killed ones are no measure.
+        // Bug note 2026-12-12T19-53-52: Heimdall's messages T3 refused to start a turn for while the task's session still
+        // ran background agents or commands (`background_refused`), each by the run that failed (or the operation that
+        // joined them), sent once that work is done (`held_resends`).
+        db.execute_batch("CREATE TABLE IF NOT EXISTS held_sends(thread TEXT NOT NULL,run TEXT NOT NULL,text TEXT NOT NULL,held_ms INTEGER NOT NULL,PRIMARY KEY(thread,run));")?;
+        // Review of fa3ed5fb3: the last resend of a thread's held messages (its run), when they were first held, how
+        // many resends went and when the last did, so a refused resend keeps the first hold time and backs off.
+        // Review of fa3ed5fb3: the threads bound to an island (`set_island_threads`): the observer reports their
+        // questions and approvals even when Heimdall does not follow them.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS island_threads(thread TEXT PRIMARY KEY);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS held_retries(thread TEXT PRIMARY KEY,run TEXT NOT NULL,since_ms INTEGER NOT NULL,tries INTEGER NOT NULL,at_ms INTEGER NOT NULL);")?;
+        // Integrated review, 15 Dec: a resend of held Report Refresh messages (a run of its own) keeps the earliest
+        // deadline of the refreshes it carries (`refresh_deadline`): T3 refusing it again never lengthens their life.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS refresh_deadlines(thread TEXT NOT NULL,run TEXT NOT NULL,until_ms INTEGER NOT NULL,PRIMARY KEY(thread,run));")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS background_runs(key TEXT NOT NULL,ms INTEGER NOT NULL,at_ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS background_runs_key ON background_runs(key,at_ms);")?;
+        // A supervised background job of one exact run (`lab/supervise.sh <name> <log> <command…>; echo "exit=$?"`),
+        // recorded from its own command item (`track`), and its terminal state once its output proved one
+        // (`supervised_state`): kept across restarts and after Claude's output file is gone. `probe` is what the last
+        // writer probe of its output file found ("writer" or "gone") and `probe_ms` when (`settle_background`), so
+        // the synchronous read never runs lsof.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS supervised(thread TEXT NOT NULL,run TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,output TEXT NOT NULL,log TEXT,since_ms INTEGER NOT NULL,state TEXT,probe TEXT,probe_ms INTEGER,PRIMARY KEY(thread,run,id));")?;
+        for (name, kind) in [("probe", "TEXT"), ("probe_ms", "INTEGER")] {
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('supervised') WHERE name=?)", [name], |r| r.get::<_, bool>(0))? {
+                db.execute_batch(&format!("ALTER TABLE supervised ADD COLUMN {name} {kind}"))?;
+            }
+        }
         let column = |name: &str| -> Result<bool> {
             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name=?)", [name], |r| r.get(0))?)
         };
@@ -370,9 +469,19 @@ impl Workers {
         if !column("trail_until")? {
             db.execute_batch("ALTER TABLE workers ADD COLUMN trail_until INTEGER; ALTER TABLE workers ADD COLUMN trail_run TEXT")?;
         }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS job_holds(thread TEXT PRIMARY KEY,mode TEXT NOT NULL,at_ms INTEGER NOT NULL)")?;
+        // Toby, 14 Dec 18:10: which threads are jobs Heimdall manages directly (`surface`), and the repair of relay
+        // verdicts an older build cached by title for Heimdall's own tasks.
+        crate::surface::migrate(&db)?;
+        // The phone's worker conversation: every reply it asked for, bound to its request id (`phone_chat`).
+        #[cfg(not(feature = "public"))]
+        phone_chat::migrate(&db)?;
+        let db = Arc::new(Mutex::new(db));
+        *client.holds.write().unwrap() = Some(db.clone());
         Ok(Self {
             client,
-            db: Mutex::new(db),
+            db,
+            job_controls: Default::default(),
             actions,
             changed: tokio::sync::Notify::new(),
             started: std::sync::atomic::AtomicBool::new(false),
@@ -380,6 +489,7 @@ impl Workers {
             hold: Mutex::new((CLEAR_GRACE_MS, BACKGROUND_HOLD_MS, SUBAGENT_HOLD_MS)),
             trail: Mutex::new(TRAIL_MS),
             min_run: Mutex::new(MIN_RUN_MS),
+            reader_samples: Mutex::default(),
             path: path.to_owned(),
             pass: tokio::sync::Mutex::new(()),
             audit_drain_failing: std::sync::atomic::AtomicBool::new(false),
@@ -394,13 +504,37 @@ impl Workers {
             accounts: Mutex::new(None),
             told: Mutex::new(Default::default()),
             self_close: Mutex::new(true),
+            reoffer: Mutex::new(None),
             crew: Mutex::new(None),
             work_scan: Mutex::new(Default::default()),
             settled: Mutex::new(Default::default()),
             live_logged: Mutex::new(Default::default()),
+            watchers: Mutex::new(Arc::new(crate::watchers::cached)),
+            output_cleanup: Mutex::new(None),
+            held_reports: Mutex::new(Default::default()),
         })
     }
-    // ---- crewmates (crew.rs) ----
+    /// Bug note 2026-12-09T22-56-58: how a thread's watchers are found; tests give fake processes.
+    pub fn set_watchers(&self, hook: WatchersHook) {
+        *self.watchers.lock().unwrap() = hook;
+    }
+    /// The processes `thread` left running after its turn (`watchers`) that are its jobs: those that still hold it
+    /// open, and those past `watchers::WATCHER_CAP_MS`, which no longer do. The apps it opened are not among them
+    /// (`apps_of`, bug note 2026-12-15T00-24-48).
+    pub fn watchers_of(&self, thread: &str) -> (Vec<crate::watchers::Watcher>, Vec<crate::watchers::Watcher>) {
+        let hook = self.watchers.lock().unwrap().clone();
+        let (_, jobs) = crate::watchers::apps_apart(hook(thread));
+        crate::watchers::split(jobs, crate::now_ms())
+    }
+    /// Bug note 2026-12-15T00-24-48: the apps `thread` opened that still run ("Steam" under Wine, opened by the "Open
+    /// Steam Wine" task). No work of the task: never background work, never a wait in its notice, never a running job
+    /// island. Closing the task would end them with its session, so it stays open in T3 while any runs, with no cap
+    /// (Heimdall never quits an app Toby uses), and closes itself once they have quit.
+    pub fn apps_of(&self, thread: &str) -> Vec<crate::watchers::Watcher> {
+        let hook = self.watchers.lock().unwrap().clone();
+        crate::watchers::apps_apart(hook(thread)).0
+    }
+    // ---- crewmates (Toby, 14 Nov 17:09; crew.rs) ----
     /// Attach the crew layer: its tools, its pass after each control-plane pass, and the rules for crew threads (never
     /// self-closed, results recorded, sends only through the crew layer).
     pub fn set_crew(&self, crew: Arc<super::crew::Crew>) {
@@ -408,6 +542,14 @@ impl Workers {
     }
     pub fn crew(&self) -> Option<Arc<super::crew::Crew>> {
         self.crew.lock().unwrap().clone()
+    }
+    /// Worker conversation v1, crew pages: the active crewmate whose body `thread` is, read from the persistent crew
+    /// store attached to these very workers, with whether that store is theirs (`Crew::attached_to`; false: foreign).
+    /// `None` with no crew attached or no active crewmate on `thread` (a retired one's old thread included). A store
+    /// that cannot be read is the error, never a guess.
+    pub fn crew_record(&self, thread: &str) -> Result<Option<(String, bool)>> {
+        let Some(crew) = self.crew() else { return Ok(None) };
+        Ok(crew.store.crewmate_of(thread)?.map(|name| (name, crew.attached_to(self))))
     }
     /// The crewmate whose body `thread` is, if any.
     fn crewmate_of(&self, thread: &str) -> Option<String> {
@@ -424,7 +566,7 @@ impl Workers {
         self.session(thread).is_some_and(|s| s.live(crate::now_ms()))
     }
     // ---- end islands1204 ----
-    /// The user, 17:13: nothing reaches a crewmate except through Heimdall's crew layer. A call from the agent (or the
+    /// Toby, 17:13: nothing reaches a crewmate except through Heimdall's crew layer. A call from the agent (or the
     /// relay, the phone) that would send into, stop, archive, reconfigure or answer for a crew thread is refused here
     /// with the crew tool to use; reads stay free.
     fn crew_guard(&self, name: &str, a: &Value) -> Option<String> {
@@ -443,7 +585,7 @@ impl Workers {
             _ => vec![],
         };
         // ---- night1126 crew-switchover (bug note 2026-11-24T05-42-14) ----
-        // The user, 05:41 on 24 Nov, of T3's sidebar: "this is too many". An idle crew thread (no turn running or starting,
+        // Toby, 05:41 on 24 Nov, of T3's sidebar: "this is too many". An idle crew thread (no turn running or starting,
         // as Heimdall follows it) may be archived or settled like any other: crew_tell reopens an archived one when it
         // next has work. A crew thread with a turn under way stays the crew's.
         let tidy = name == "t3_call"
@@ -463,6 +605,64 @@ impl Workers {
         Ok(open.agents.into_iter().chain(open.commands).chain(open.stale).collect())
     }
     /// One of Heimdall's tasks: (run, status, provider, model, archived).
+    fn control_lock(&self, thread:&str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks=self.job_controls.lock().unwrap();
+        locks.retain(|_,l|l.strong_count()>0);
+        if let Some(lock)=locks.get(thread).and_then(|l|l.upgrade()) {return lock}
+        let lock=Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(thread.into(),Arc::downgrade(&lock));
+        lock
+    }
+    pub fn job_hold(&self, thread: &str) -> Result<Option<(String, u64)>> {
+        Ok(self.db.lock().unwrap().query_row("SELECT mode,at_ms FROM job_holds WHERE thread=?", [thread],
+            |r| Ok((r.get(0)?, r.get::<_,i64>(1)? as u64))).optional()?)
+    }
+
+    /// Persist before any network operation. Never archive a stopped job or clear
+    /// its hold on a transport error. Play is an explicit island gesture only.
+    pub async fn control_job(&self, thread: &str, action: &str) -> Result<()> {
+        let lock=self.control_lock(thread);
+        let _guard=lock.lock().await;
+        ensure!(matches!(action, "pause" | "stop" | "play"), "Unknown job action");
+        ensure!(self.task_row(thread)?.is_some_and(|r| !r.4), "No active owned task");
+        let now = crate::now_ms();
+        if action == "play" {
+            let (mode, at) = self.job_hold(thread)?.context("Job is not held")?;
+            ensure!(mode == "pause" || (mode == "stop" && now.saturating_sub(at) < 90_000), "Stop expired");
+            let r = self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"runLimit":1})).await?;
+            ensure!(r["thread"].is_object(), "Cannot confirm thread state");
+            if r["thread"]["activeRunId"].is_null() {
+                self.client.play(json!({"threadId":thread, "message":"Resume the interrupted work from its last confirmed step. Preserve all prior limits and check uncertain effects before continuing.",
+                    "clientRequestId":format!("island-play:{thread}:{at}")})).await?;
+            }
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction()?;
+            // Play comes from a visible island. Closing the old island must
+            // not archive the resumed run when its next result arrives.
+            if tx.execute("DELETE FROM job_holds WHERE thread=? AND at_ms=?", params![thread,at as i64])? == 1 {
+                tx.execute("DELETE FROM cleared WHERE thread=?", [thread])?;
+            }
+            tx.commit()?;
+        } else {
+            self.db.lock().unwrap().execute("INSERT OR REPLACE INTO job_holds VALUES(?,?,?)", params![thread,action,now as i64])?;
+            if let Some(crew)=self.crew() {crew.store.cancel_recovery(thread)?;}
+            self.interrupt_held(thread).await?;
+        }
+        Ok(())
+    }
+
+    async fn interrupt_held(&self, thread: &str) -> Result<()> {
+        let r = self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"runLimit":1})).await?;
+        ensure!(r["thread"].is_object(), "Cannot confirm thread state");
+        if let Some(run) = r["thread"]["activeRunId"].as_str() {
+            if let Some((_,at)) = self.job_hold(thread)? {
+                self.client.call("t3_thread_interrupt", json!({"threadId":thread,"runId":run,
+                    "clientRequestId":format!("island-hold:{thread}:{at}:{run}")})).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn task_row(&self, thread: &str) -> Result<Option<(Option<String>, String, String, String, bool)>> {
         Ok(self
             .db
@@ -476,7 +676,7 @@ impl Workers {
         let r: Option<Option<String>> = self.db.lock().unwrap().query_row("SELECT result FROM operations WHERE id=? AND state='complete'", [op], |r| r.get(0)).optional()?;
         Ok(r.flatten().and_then(|s| serde_json::from_str(&s).ok()))
     }
-    /// Re-adding (the user, 17:11): an existing T3 thread becomes one of Heimdall's tasks, followed like one it started.
+    /// Re-adding (Toby, 17:11): an existing T3 thread becomes one of Heimdall's tasks, followed like one it started.
     /// `row` is the thread as `t3_thread_read` shows it.
     pub(crate) fn adopt_thread(&self, row: &Value, path: &str, title: &str) -> Result<()> {
         let thread = row["threadId"].as_str().context("thread id missing")?;
@@ -648,7 +848,7 @@ impl Workers {
         }
         Ok(ended)
     }
-    /// T3 refused EU4's move ("The current session is still running background agents or commands")
+    /// Toby, 24 Nov 08:09: T3 refused EU4's move ("The current session is still running background agents or commands")
     /// while its children sat paused on the spent account; archiving the 22 children in one batch let it through. The
     /// children of `thread` whose own run failed or was interrupted (a usage limit's pause is a failed run), and not
     /// archived yet, are archived; finished and live ones are left alone. Returns their titles.
@@ -708,10 +908,10 @@ impl Workers {
     pub fn set_brief_preamble(&self, text: &str) {
         *self.brief_preamble.lock().unwrap() = Some(text.trim().to_owned()).filter(|t| !t.is_empty());
     }
-    /// Review 1111 (worker preamble): rules added under the preamble when the task's folder is outside the Work
-    /// (`agent::harness::WORKER_OUTSIDE_VAULT`), `vault` being the Work's root; "" sets none.
+    /// Review 1111 (worker preamble): rules added under the preamble when the task's folder is outside the Vault
+    /// (`agent::harness::WORKER_OUTSIDE_VAULT`), `vault` being the Vault's root; "" sets none.
     /// The project folder of a task started without `path`: the home folder the user picked (docs/home.md; the owner's
-    /// is `~/Work`). Unset, `delegate_task` asks for a path.
+    /// is `~/Vault`). Unset, `delegate_task` asks for a path.
     pub fn set_default_folder(&self, folder: &Path) {
         *self.default_folder.lock().unwrap() = Some(folder.to_owned());
     }
@@ -731,6 +931,11 @@ impl Workers {
     pub fn on_result_delivered(&self, hook: ResultHook) { *self.result_hook.lock().unwrap() = Some(hook) }
     /// The hook for a started task; its note after a space, or nothing.
     pub(super) fn task_started(&self, thread: &str, title: &str, brief: &str) -> String {
+        // Every caller starts a job Heimdall manages directly (its task, or the relay's T3 child): the verdict is on
+        // record before the hook binds an island or tells the phone (`Workers::worker_surface`).
+        if let Err(e) = self.record_surface(thread, None, true) {
+            eprintln!("t3: job {thread} not recorded as direct: {e:#}");
+        }
         let hook = self.task_hook.lock().unwrap().clone();
         let note = hook.and_then(|h| h(thread, title, brief)).map(|n| format!(" {n}")).unwrap_or_default();
         // Lane S (proposal 10): how to use the island, once per session (the hook names the island every time).
@@ -742,7 +947,7 @@ impl Workers {
         self.told.lock().unwrap().insert(what)
     }
     /// `task_started` for one run of the thread, remembered (`islanded`) so the observer's pass does not run the hook
-    /// again for it: a run whose island the user already dismissed stays without one.
+    /// again for it: a run whose island Toby already dismissed stays without one.
     pub(super) fn run_started(&self, thread: &str, run: Option<&str>, title: &str, brief: &str) -> Result<String> {
         if let Some(run) = run {
             self.db.lock().unwrap().execute("INSERT OR IGNORE INTO islanded VALUES(?,?,?)", params![thread, run, crate::now_ms() as i64])?;
@@ -834,7 +1039,7 @@ impl Workers {
     }
     /// Followed runs that are working: each gets an event-backed wait.
     pub fn active(&self) -> Result<Vec<Worker>> {
-        Ok(self.db.lock().unwrap().prepare("SELECT thread,run,status FROM workers WHERE archived=0 AND status IN ('preparing','queued','starting','running','waiting')")?.query_map([],|r|Ok(Worker{thread:r.get(0)?,run:r.get(1)?,status:r.get(2)?}))?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.db.lock().unwrap().prepare("SELECT thread,run,status FROM workers WHERE archived=0 AND thread NOT IN (SELECT thread FROM job_holds) AND status IN ('preparing','queued','starting','running','waiting')")?.query_map([],|r|Ok(Worker{thread:r.get(0)?,run:r.get(1)?,status:r.get(2)?}))?.collect::<rusqlite::Result<_>>()?)
     }
     fn all(&self) -> Result<Vec<Worker>> {
         Ok(self
@@ -918,7 +1123,7 @@ impl Workers {
             .filter(|p| target["providerInstanceId"].as_str().is_none_or(|id| p["providerInstanceId"] == id))
             .filter(|p| p["models"].as_array().is_some_and(|m| m.iter().any(|m| m["id"] == model_id)))
             .collect();
-        // ---- night1130 accounts-routing ---- "only this, that and that sub is available to you, and
+        // ---- night1130 accounts-routing ---- Toby, 30 Nov 10:05: "only this, that and that sub is available to you, and
         // that will be enforced unless I tell you to change it, or you will ask me if you need it." An account off his
         // list is never used, named or not: the agent asks him, and his yes adds it (settings allowed_accounts).
         let allowed = |p: &&Value| p["providerInstanceId"].as_str().is_some_and(agent::accounts::allowed);
@@ -1012,16 +1217,7 @@ impl Workers {
                 .flatten()
                 .find(|o| o["id"] == id.as_str())
                 .with_context(|| format!("OPTION_UNAVAILABLE: {model_id} has no option {id}. Its options:\n{}", crate::text::catalog_line(&json!({"provider":provider_id,"model":model}))))?;
-            let choices = crate::text::option_choices(supported);
-            if !choices.is_empty() && choices.iter().all(|(v, _)| v.is_boolean()) {
-                ensure!(value.is_boolean(), "OPTION_INVALID: {id} takes true or false");
-            } else {
-                ensure!(
-                    choices.iter().any(|(v, _)| v == value),
-                    "OPTION_INVALID: {id} takes one of {}",
-                    choices.iter().map(|(v, _)| crate::text::choice_text(v)).collect::<Vec<_>>().join("|")
-                );
-            }
+            crate::text::check_option_value(supported, id, value)?;
             options.insert(id.clone(), value.clone());
         }
         // Driver identity identifies a family; unknown drivers only switch within their own instance.
@@ -1067,7 +1263,7 @@ impl Workers {
             }
             cursor = Some(page["nextCursor"].clone());
         }
-        best.with_context(|| format!("PROJECT_NOT_FOUND: no registered T3 project contains {}; use the Work or another registered project folder", path.display()))
+        best.with_context(|| format!("PROJECT_NOT_FOUND: no registered T3 project contains {}; use the Vault or another registered project folder", path.display()))
     }
     pub async fn execute(&self, name: &str, a: Value, op: &str, permit: &DeliveryPermit) -> Result<String> {
         permit.check()?;
@@ -1094,17 +1290,37 @@ impl Workers {
                 let mut a = a;
                 if let (Some(m), Some(t)) = (a["message"].as_str(), a["threadId"].as_str()) { a["message"] = json!(from_heimdall(m, self.owns_task(t)?)); }
                 // night1114 relay: a send while the automatic retry is pending is that retry (`auth_retry_taken`).
-                let retry = a["threadId"].as_str().map(|t| self.auth_retry_pending(t)).transpose()?.flatten();
+                // Integrated review, 15 Dec: never a Report Refresh's send (a task's or a crewmate's, `refresh_send`),
+                // which is no turn of the task's own work: the task's retry still goes when due.
+                let retry = if self.refresh_send(op)? { None } else { a["threadId"].as_str().map(|t| self.auth_retry_pending(t)).transpose()?.flatten() };
                 if let Some(thread) = a["threadId"].as_str() {
                     if let Some(wait) = self.auth_cooldown(thread)? {
                         anyhow::bail!(wait);
+                    }
+                    // Bug note 2026-12-12T19-53-52: while an earlier message waits for the task's background work, a new
+                    // one would be refused the same way: it waits with it (a restart goes its own way).
+                    // Integrated review, 15 Dec (Report Refresh): never for a repeat of an operation that may already
+                    // have gone (its send was tried, or its steer-or-new-turn choice was made): held now, it would go a
+                    // second time with the held ones. One held before answers as then, whether it still waits or went
+                    // with them: never a second send.
+                    if a["mode"] != "restart" {
+                        let kept: Option<String> = self.db.lock().unwrap().query_row("SELECT mode FROM send_modes WHERE op=?", [op], |r| r.get(0)).optional()?;
+                        if kept.as_deref() == Some("held") {
+                            return Ok(crate::text::held_send(thread));
+                        }
+                        if kept.is_none() && !self.send_tried(op)? {
+                            if let Some(line) = self.hold_behind(thread, op, a["message"].as_str().unwrap_or(""))? {
+                                self.db.lock().unwrap().execute("INSERT OR IGNORE INTO send_modes VALUES(?,'held')", [op])?;
+                                return Ok(line);
+                            }
+                        }
                     }
                     // A replay of this operation: a join answers as it did; a send goes the usual way (`t3_call`).
                     let done: Option<(String, Option<String>)> = self.db.lock().unwrap().query_row("SELECT kind,result FROM operations WHERE id=?", [op], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
                     if let Some(("t3_thread_join", Some(result))) = done.as_ref().map(|(k, r)| (k.as_str(), r.clone())) {
                         return Ok(serde_json::from_str::<Value>(&result)?["text"].as_str().unwrap_or_default().to_owned());
                     }
-                    // Bug note 2026-12-04T20-21-01 (his lines go into the running turn): a send with no
+                    // Bug note 2026-12-04T20-21-01 (Toby, 20 Nov: his lines go into the running turn): a send with no
                     // mode into a thread whose turn is active goes as a steer. T3's automatic choice queues behind a
                     // turn still starting (20:20:50, four seconds after the send that started it; the same message
                     // with mode steer went in). Not while Heimdall's own message waits in the queue (it joins that).
@@ -1282,14 +1498,14 @@ impl Workers {
         let now = crate::now_ms();
         // A monitor past its own timeout has stopped, whether or not T3 showed the stop.
         self.db.lock().unwrap().execute("DELETE FROM children WHERE thread=? AND until_ms IS NOT NULL AND until_ms<=?", params![thread, now as i64])?;
-        let rows: Vec<(String, String, i64, bool, Option<i64>, bool)> = self
+        let rows: Vec<(String, String, i64, bool, Option<i64>, bool, Option<String>)> = self
             .db
             .lock()
             .unwrap()
             // A monitor counts as checked: its own timeout bounds it. (Its output file proves nothing: Claude writes a
             // monitor's events there itself, so no process holds it open while the monitor runs; checked 27 Oct.)
-            .prepare("SELECT kind,label,since_ms,output IS NOT NULL OR until_ms IS NOT NULL,noticed_ms,until_ms IS NOT NULL FROM children WHERE thread=? ORDER BY since_ms")?
-            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .prepare("SELECT kind,label,since_ms,output IS NOT NULL OR until_ms IS NOT NULL,noticed_ms,until_ms IS NOT NULL,output FROM children WHERE thread=? ORDER BY since_ms")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let hold = self.hold.lock().unwrap().1;
         let agents = rows.iter().filter(|(k, ..)| k == "subagent").map(|(_, l, ..)| l.clone()).collect();
@@ -1297,7 +1513,7 @@ impl Workers {
         let (fresh, stale): (Vec<_>, Vec<_>) =
             rows.iter().filter(|(k, ..)| k == "background").partition(|(_, _, since, ..)| now.saturating_sub(*since as u64) < hold);
         // Every command past the hold already named by a delivered notice: since the earliest of those notices.
-        let earliest = |rows: &[&(String, String, i64, bool, Option<i64>, bool)]| {
+        let earliest = |rows: &[&(String, String, i64, bool, Option<i64>, bool, Option<String>)]| {
             (!rows.is_empty()).then(|| rows.iter().map(|r| r.4).collect::<Option<Vec<i64>>>()).flatten().and_then(|n| n.into_iter().min()).map(|n| n as u64)
         };
         let repeat_all = earliest(&stale);
@@ -1306,26 +1522,21 @@ impl Workers {
         let repeat = earliest(&stale.iter().copied().filter(|r| !r.5).collect::<Vec<_>>());
         // Past the hold, a command without an output file (recorded before the probe existed, or whose item never
         // named one) is unknown, not running (night pass 3, 21 Oct 04:00: four finished commands reported as running).
-        let (stale, unchecked): (Vec<_>, Vec<_>) = stale.into_iter().partition(|r| r.3);
-        let unchecked_recent = unchecked.iter().filter(|r| now.saturating_sub(r.2 as u64) < UNCHECKED_HOLD_MS).count();
-        // Commands past the hold whose output file is gone (a cleaned /tmp, a path quoted wrongly): notices still name
-        // them, but nothing can ever probe them, so they never keep an island on Background or a cleared task open for
-        // good (`background_work`, `background_open`; fresh review, 4 Nov).
-        let gone: Vec<i64> = self
-            .db
-            .lock()
-            .unwrap()
-            .prepare("SELECT output,since_ms FROM children WHERE thread=? AND kind='background' AND until_ms IS NULL AND output IS NOT NULL AND since_ms<=?")?
-            .query_map(params![thread, now.saturating_sub(hold) as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|(path, _)| !std::path::Path::new(path).exists())
-            .map(|(_, since)| since)
-            .collect();
+        // A gone output can still receive a late completion notice. Keep its original
+        // short-term notice semantics, but exclude it from the live count. After the
+        // uncertainty window it must also disappear from Crew and future notices.
+        let (mut stale, unchecked): (Vec<_>, Vec<_>) = stale.into_iter().partition(|r| r.3);
+        let recent = |since: i64| now.saturating_sub(since as u64) < UNCHECKED_HOLD_MS;
+        let mut stale_live = 0;
+        stale.retain(|r| {
+            let exists = r.5 || r.6.as_ref().is_some_and(|path| Path::new(path).try_exists().unwrap_or(true));
+            stale_live += usize::from(exists);
+            exists || recent(r.2)
+        });
+        let recent_unchecked = unchecked.iter().any(|r| recent(r.2));
         Ok(Open {
-            unchecked_recent,
-            stale_gone: gone.len(),
-            stale_gone_recent: gone.iter().filter(|since| now.saturating_sub(**since as u64) < UNCHECKED_HOLD_MS).count(),
+            stale_live,
+            recent_unchecked,
             agents,
             commands: fresh.iter().map(|(_, l, ..)| l.clone()).collect(),
             stale: stale.iter().map(|(_, l, ..)| l.clone()).collect(),
@@ -1345,42 +1556,54 @@ impl Workers {
     /// note 22-19-38: only those within it were, so a check run and a commit that ended at 21:47 and 21:57 were named
     /// "still running" in every notice of the voice-pipeline task until 22:35).
     async fn settle_background(&self, thread: &str) -> Result<()> {
-        let rows: Vec<(String, String, String)> = self
-            .db
-            .lock()
-            .unwrap()
-            .prepare("SELECT id,output,label FROM children WHERE thread=? AND kind='background' AND output IS NOT NULL")?
-            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let min_run = *self.min_run.lock().unwrap();
-        let since: std::collections::HashMap<String, i64> = self
-            .db
-            .lock()
-            .unwrap()
-            .prepare("SELECT id,since_ms FROM children WHERE thread=? AND kind='background'")?
-            .query_map([thread], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        let rows: Vec<(String, String, String, i64)> = self.db.lock().unwrap()
+            .prepare("SELECT id,output,label,since_ms FROM children WHERE thread=? AND kind='background' AND output IS NOT NULL")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         // Only files that exist: their real paths are what lsof reports.
-        let files: Vec<(String, String, String)> = rows
-            .into_iter()
-            .filter_map(|(id, path, label)| std::fs::canonicalize(&path).ok().map(|real| (id, real.to_string_lossy().into_owned(), label)))
+        let files: Vec<_> = rows.into_iter()
+            .filter_map(|(id, path, label, since)| std::fs::canonicalize(&path).ok()
+                .map(|real| (id, real.to_string_lossy().into_owned(), label, since)))
             .collect();
-        if files.is_empty() {
+        let watched = self.supervised_watch(thread)?;
+        if files.is_empty() && watched.is_empty() {
+            self.reader_samples.lock().unwrap().0.retain(|(owner, ..), _| owner != thread);
             return Ok(());
         }
-        let Some(open) = writers(&files.iter().map(|(_, f, _)| f.clone()).collect::<Vec<_>>()).await else { return Ok(()) };
-        for (id, file, label) in files.iter().filter(|(_, f, _)| !open.contains(f)) {
+        let probed: Vec<String> = files.iter().map(|(_, f, ..)| f.clone()).chain(watched.iter().map(|w| w.3.clone())).collect();
+        let probe = writers(&probed).await;
+        if let Some((_, written, _)) = &probe {
+            self.supervised_probed(thread, &watched, written)?;
+        }
+        self.settle_outputs(thread, &files, probe.as_ref(), crate::now_ms())
+    }
+
+    fn settle_outputs(&self, thread: &str, files: &[(String, String, String, i64)],
+        probe: Option<&OutputProbe>, at: u64) -> Result<()> {
+        let min_run = *self.min_run.lock().unwrap();
+        let has_readers = probe.is_some_and(|(_, _, readers)| !readers.is_empty());
+        let live_owner = if has_readers {
+            let (live, capped) = self.watchers_of(thread);
+            !live.is_empty() || !capped.is_empty() || self.db.lock().unwrap()
+                .query_row("SELECT status FROM workers WHERE thread=?", [thread], |r| r.get::<_, String>(0))
+                .optional()?.is_some_and(|state| !terminal(&state))
+        } else { false };
+        let finished = self.reader_samples.lock().unwrap().finished(
+            thread, files, probe, live_owner, at,
+        );
+        for (id, file, label, from) in files.iter().filter(|(id, ..)| finished.contains(id)) {
             // Bug note 2026-11-18T15-03-35: Claude ends a command it stopped with "[killed]" (the relay moved the
             // latency task to the other account at 14:47:03; T3 restarted its session and its bench was killed at
             // 14:47:05). Not a finish: the task waited for it, and nothing will wake it.
             let killed = was_killed(file);
             eprintln!("t3: background command {id} of {thread} has {} (nothing writes {file})", if killed { "been killed" } else { "finished" });
             let db = self.db.lock().unwrap();
-            db.execute("DELETE FROM children WHERE thread=? AND id=?", params![thread, id])?;
+            if db.execute("DELETE FROM children WHERE thread=? AND id=? AND kind='background' AND since_ms=?",
+                params![thread, id, from])? == 0 { continue; }
             db.execute("INSERT OR REPLACE INTO closes VALUES(?,?)", params![thread, crate::now_ms() as i64])?;
             if killed {
                 db.execute("INSERT OR IGNORE INTO killed(thread,id,label,ms) VALUES(?,?,?,?)", params![thread, id, label, crate::now_ms() as i64])?;
-            } else if let (Some(key), Some(from)) = (command_key(label), since.get(id)) {
+            } else if let Some(key) = command_key(label) {
                 // A finished command's time, for the next run of the same command (`background_eta`).
                 let now = crate::now_ms() as i64;
                 let took = now - from;
@@ -1390,6 +1613,81 @@ impl Workers {
             }
         }
         Ok(())
+    }
+    /// Its supervised jobs not yet proved ended (`supervised_state`): an exit line or "[killed]" settles one by the
+    /// file alone; the rest, within the supervisor's limit, are returned as (run, id, output, real path) for one
+    /// writer probe (`supervised_probed`).
+    fn supervised_watch(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
+        let now = crate::now_ms();
+        let pending: Vec<(String, String, String, i64)> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT run,id,output,since_ms FROM supervised WHERE thread=? AND state IS NULL AND (probe IS NULL OR probe<>'gone')")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut watched = Vec::new();
+        for (run, id, output, since) in pending {
+            match supervised_end(&id, &output) {
+                Some(Some(end)) => self.supervised_settled(thread, &run, &id, end)?,
+                Some(None) if now.saturating_sub(since.max(0) as u64) <= SUPERVISED_LIMIT_MS => {
+                    if let Ok(real) = std::fs::canonicalize(&output) {
+                        watched.push((run, id, output, real.to_string_lossy().into_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(watched)
+    }
+    /// What one writer probe found for the supervised jobs of `supervised_watch`, by writers only (a reader, such as
+    /// a `tail` of the file, is no running job): kept as the job's last probe, or its end if the exit line came.
+    fn supervised_probed(&self, thread: &str, watched: &[(String, String, String, String)], written: &std::collections::HashSet<String>) -> Result<()> {
+        for (run, id, output, real) in watched {
+            let probe = if written.contains(real) {
+                "writer"
+            } else {
+                // The shell may have printed its exit line just now: read once more. Nobody writes it and no exit
+                // line came: it ended without one, which proves no failure either.
+                if let Some(Some(end)) = supervised_end(id, output) {
+                    self.supervised_settled(thread, run, id, end)?;
+                    continue;
+                }
+                "gone"
+            };
+            self.db.lock().unwrap().execute(
+                "UPDATE supervised SET probe=?4,probe_ms=?5 WHERE thread=?1 AND run=?2 AND id=?3 AND state IS NULL",
+                params![thread, run, id, probe, crate::now_ms() as i64],
+            )?;
+        }
+        Ok(())
+    }
+    /// The work an archived thread still runs, for its job island: the passes no longer settle an archived thread's
+    /// record (`settle_background`), so its old output files would count for good by existing (`background_work`).
+    /// Here a background command counts only while a process holds its output file open for writing (one `lsof`
+    /// call, writers only: a reader is no job), plus the watchers it left (`watchers_of`). Its supervised jobs are
+    /// probed in the same call (`supervised_state` reads the result). Read-only for the command record: nothing is
+    /// closed or timed. An error when the probe itself failed: unknown is never zero.
+    pub async fn archived_background_work(&self, thread: &str) -> Result<usize> {
+        let outputs: Vec<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT output FROM children WHERE thread=? AND kind='background' AND output IS NOT NULL")?
+            .query_map([thread], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut files: Vec<String> = outputs.iter().filter_map(|p| std::fs::canonicalize(p).ok()).map(|r| r.to_string_lossy().into_owned()).collect();
+        files.sort();
+        files.dedup();
+        let watched = self.supervised_watch(thread)?;
+        let watchers = self.watchers_of(thread).0.len();
+        if files.is_empty() && watched.is_empty() {
+            return Ok(watchers);
+        }
+        let probed: Vec<String> = files.iter().cloned().chain(watched.iter().map(|w| w.3.clone())).collect();
+        let Some((_, written, _)) = writers(&probed).await else { anyhow::bail!("writer probe of {thread}'s output files failed") };
+        self.supervised_probed(thread, &watched, &written)?;
+        Ok(files.iter().filter(|f| written.contains(*f)).count() + watchers)
     }
     /// Bug note 2026-12-07T14-32-33: background commands of `thread` that Claude killed after `after_ms` (its session
     /// restarted: T3 restarting, the task moved to another account): the work did not finish, so its job island says
@@ -1427,6 +1725,83 @@ impl Workers {
             latest = latest.max(end);
         }
         Ok(Some(latest))
+    }
+    /// The supervised work (`lab/supervise.sh … ; echo "exit=$?"`) that run `run` of `thread` started in the
+    /// background, by its own command item and Claude's output file: "running" while the last writer probe of that
+    /// file (`settle_background`, within `SUPERVISED_PROBE_MS`) found a process writing it (or, with no such probe,
+    /// while the job's log was written within `SUPERVISED_ACTIVE_MS`), "done" once it ends with `exit=0`, "failed" on
+    /// any other exit line or a "[killed]" ending. None when the run started no such work or nothing proves its state
+    /// (output file gone or untrusted, nobody writes it yet no exit line came, no fresh probe and no fresh log, a
+    /// record past the supervisor's own 24-hour limit). A terminal state, once proved, is kept. Several jobs in one
+    /// run: running if any runs, else failed if any failed, else done only when every one is proved done. Reads files
+    /// and the record only: never runs a process.
+    pub fn supervised_state(&self, thread: &str, run: &str) -> Result<Option<&'static str>> {
+        type Row = (String, String, Option<String>, i64, Option<String>, Option<String>, Option<i64>);
+        let rows: Vec<Row> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT id,output,log,since_ms,state,probe,probe_ms FROM supervised WHERE thread=?1 AND run=?2 ORDER BY since_ms,id")?
+            .query_map(params![thread, run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let now = crate::now_ms();
+        let mut states = Vec::with_capacity(rows.len());
+        for (id, output, log, since, stored, probe, probe_ms) in rows {
+            let state = match stored.as_deref() {
+                Some("done") => Some("done"),
+                Some("failed") => Some("failed"),
+                _ => {
+                    let probe = probe.as_deref().zip(probe_ms.map(|m| m.max(0) as u64));
+                    let state = supervised_probe(&id, &output, log.as_deref(), since.max(0) as u64, probe, now);
+                    if let Some(end @ ("done" | "failed")) = state {
+                        self.supervised_settled(thread, run, &id, end)?;
+                    }
+                    state
+                }
+            };
+            states.push(state);
+        }
+        Ok(if states.contains(&Some("running")) {
+            Some("running")
+        } else if states.contains(&Some("failed")) {
+            Some("failed")
+        } else if states.iter().all(|s| *s == Some("done")) {
+            Some("done")
+        } else {
+            None
+        })
+    }
+    /// Keep supervised job `id`'s proved end; a stored end is never replaced.
+    fn supervised_settled(&self, thread: &str, run: &str, id: &str, end: &str) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "UPDATE supervised SET state=?4 WHERE thread=?1 AND run=?2 AND id=?3 AND state IS NULL",
+            params![thread, run, id, end],
+        )?;
+        Ok(())
+    }
+    /// Whether run `run` of `thread` has had its own terminal notice (kind `terminal`, that exact thread and run)
+    /// delivered, and its final is no longer pending (`pending_finals`): a crew, quiet, held or retried ending is not
+    /// one. A notice is recorded before its delivery is tried (`emit_with_short`): only the outbox's delivered row, of
+    /// the notice or of the heartbeat's `:again` resend, counts (as `retire_carried` reads it); one still waiting,
+    /// dropped by an Off/On or too long even in short is not delivered.
+    pub fn terminal_reported(&self, thread: &str, run: &str) -> Result<bool> {
+        let ids: Vec<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT id FROM notices WHERE thread=?1 AND run=?2 AND kind='terminal' AND NOT EXISTS(SELECT 1 FROM pending_finals WHERE thread=?1 AND run=?2)")?
+            .query_map(params![thread, run], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let delivered = |id: &str| -> Result<bool> { Ok(self.actions.outbox_state(id)?.is_some_and(|(d, _)| d == 1)) };
+        for id in ids {
+            if delivered(&id)? || delivered(&format!("{id}:again"))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Bug note 2026-11-18T15-03-35: the line naming the background commands of `thread` that were killed and that
     /// no notice has named yet, with their ids (marked once the notice carrying the line is recorded, `killed_said`).
@@ -1598,7 +1973,11 @@ impl Workers {
             let mut lines = vec![];
             for (thread, title, status, model) in rows.iter().take(20) {
                 let open = self.open_children(thread)?;
-                let state = crate::text::task_state(status, open.agents.len(), open.commands.len());
+                let mut state = crate::text::task_state(status, open.agents.len(), open.commands.len());
+                // Review of fa3ed5fb3: a task whose message T3 refused for its background work has not failed.
+                if self.held_count(thread)? > 0 {
+                    state = crate::text::HELD_STATE.into();
+                }
                 lines.push(crate::text::task_line(thread, title.as_deref(), &state, model));
             }
             let mut out = format!("taskId · title · state · model:\n{}", lines.join("\n"));
@@ -1627,6 +2006,9 @@ impl Workers {
             _ => state,
         };
         // ---- end own work ----
+        // Review of fa3ed5fb3: not "failed" (nor "No reply yet") while Heimdall's message waits for the task's work.
+        let held = self.held_count(id)?;
+        let state = if held > 0 { crate::text::HELD_STATE.to_owned() } else { state };
         let name = self.title(id, t["title"].as_str())?.unwrap_or_else(|| id.to_owned());
         let mut out = format!("'{}' · {state}", crate::text::title(&name));
         if let Some(ago) = t["updatedAt"].as_str().and_then(|u| crate::text::ago(u, crate::now_ms())) {
@@ -1648,7 +2030,7 @@ impl Workers {
             out.push_str(&format!("\nBackground: {}", labels.join("; ")));
         }
         let Some(item) = l.items.last().filter(|i| i["type"] == "assistant_message").cloned() else {
-            out.push_str("\nNo reply yet.");
+            out.push_str(if held > 0 { "\nHeimdall's message goes to it once that work ends." } else { "\nNo reply yet." });
             return Ok(out);
         };
         let (text, whole) = self.whole_text(id, item.clone(), REPLY_BYTES).await?;
@@ -1714,7 +2096,7 @@ impl Workers {
         self.changed.notify_one();
         Ok(text)
     }
-    /// The user closed the job island of `thread`: if it is one of Heimdall's open tasks, it is archived once finished
+    /// Toby closed the job island of `thread`: if it is one of Heimdall's open tasks, it is archived once finished
     /// (`archive_cleared`, now and on every pass). Returns whether it was marked. A running task is never stopped.
     pub fn clear_task(&self, thread: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
@@ -1768,6 +2150,7 @@ impl Workers {
     }
     /// One cleared task whose result went out at `run`: archived when nothing of it is still open.
     async fn archive_if_finished(&self, thread: &str, run: Option<&str>) -> Result<Option<String>> {
+        if self.job_hold(thread)?.is_some() { return Ok(None); }
         // Its background commands first: one whose output file nobody writes any more has ended (bug note 01-28-46).
         if let Err(e) = self.settle_background(thread).await {
             eprintln!("t3: background of cleared task {thread} not checked: {e:#}");
@@ -1808,16 +2191,31 @@ impl Workers {
         if !self.live_delegated(thread).await?.is_empty() {
             return Ok(None);
         }
+        // Bug note 2026-12-09T22-56-58: a watcher it left running would die with its session; it is waited for until it
+        // exits, at most `watchers::WATCHER_CAP_MS` from its start. One past that is said once the task closes.
+        let (watching, outlived) = self.watchers_of(thread);
+        if !watching.is_empty() {
+            return Ok(None);
+        }
+        // Bug note 2026-12-15T00-24-48: an app it opened would quit with the session; never closed under it.
+        if !self.apps_of(thread).is_empty() {
+            return Ok(None);
+        }
         let kept = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM kept_for_children WHERE thread=?)", [thread], |r| r.get::<_, bool>(0))?;
         let changed = t["updatedAt"].as_str().and_then(at).map(|n| (n / 1_000_000) as u64);
         if kept && changed.is_none_or(|c| crate::now_ms().saturating_sub(c) < KEPT_QUIET_MS) {
             return Ok(None);
         }
         // islands1204: archiving closes the Claude session. One still mid-turn (a turn T3 shows no run for) or holding
-        // background tasks would be cut off, its final words lost, as a live task's were twice.
+        // background tasks would be cut off, its final words lost, as the Konin task's were at 17:09 and 19:06 on 4 Dec.
         if t["archived"] != true && self.session_live(thread) {
             return Ok(None);
         }
+        // A pause may have landed during the network checks. Serialize the final
+        // decision with Play and Pause, without delaying them during the reads.
+        let control = self.control_lock(thread);
+        let _guard = control.lock().await;
+        if self.job_hold(thread)?.is_some() || !same(&self.db.lock().unwrap())? { return Ok(None); }
         if t["archived"] != true {
             self.client.call("t3_thread_organize", json!({"threadId":thread,"action":"archive"})).await?;
         }
@@ -1829,7 +2227,15 @@ impl Workers {
         db.execute("DELETE FROM held WHERE thread=?", [thread])?;
         db.execute("DELETE FROM cleared WHERE thread=?", [thread])?;
         db.execute("DELETE FROM kept_for_children WHERE thread=?", [thread])?;
-        Ok(Some(crate::text::title(t["title"].as_str().unwrap_or(thread))))
+        let title = crate::text::title(t["title"].as_str().unwrap_or(thread));
+        if !outlived.is_empty() {
+            let line = crate::text::watcher_outlived(&title, &crate::watchers::names(&outlived));
+            eprintln!("t3: {line}");
+            db.execute("INSERT OR REPLACE INTO watcher_outlived VALUES(?,?,?)", params![thread, run, line])?;
+        }
+        drop(db);
+        self.settled_for_cleanup(thread, run);
+        Ok(Some(title))
     }
     /// A command item cut at `ACTIVITY_CHARS` with its rest, up to `COMMAND_CHARS` more, in one read (bug note
     /// 2026-11-03T23-16-29: the Arsenal task's re-colour was started behind a 1,900-character heredoc, so its "Command
@@ -1858,15 +2264,16 @@ impl Workers {
     /// nothing can check (no output file, or one that is gone) that started within `UNCHECKED_HOLD_MS`. Heimdall never archives a task while this holds.
     pub fn background_open(&self, thread: &str) -> Result<bool> {
         let open = self.open_children(thread)?;
-        let stale_live = open.stale.len().saturating_sub(open.stale_gone);
-        Ok(!open.agents.is_empty() || !open.commands.is_empty() || stale_live > 0 || open.monitors || open.unchecked_recent + open.stale_gone_recent > 0)
+        Ok(!open.agents.is_empty() || !open.commands.is_empty() || !open.stale.is_empty() || open.monitors || open.recent_unchecked)
     }
     /// The background commands and monitors a followed thread still has running, by Heimdall's own record across all
     /// its runs (`children`): what its job island shows as Background after the turn ended (bug note
     /// 2026-11-03T22-49-42: the island read only the latest run's items and said finished while a restore ran).
     pub fn background_work(&self, thread: &str) -> Result<usize> {
         let open = self.open_children(thread)?;
-        Ok(open.commands.len() + open.stale.len().saturating_sub(open.stale_gone))
+        // Bug note 2026-12-09T22-56-58: and the watchers it left running, which keep it open, until they exit or pass
+        // `watchers::WATCHER_CAP_MS` (then it closes and its island is done).
+        Ok(open.commands.len() + open.stale_live + self.watchers_of(thread).0.len())
     }
     /// Heimdall's own stop of a thread: its interrupted or archived ending is not news to Heimdall.
     pub(super) fn quiet_for(&self, thread: &str, ms: u64) -> Result<()> {
@@ -1880,6 +2287,10 @@ impl Workers {
         let kind: Option<String> = db.query_row("SELECT kind FROM workers WHERE thread=?", [thread], |r| r.get(0)).optional()?;
         match kind.as_deref() {
             Some("task") => {
+                // Bug note 2026-12-15T00-44-34: the turn followed until now (a finished turn held behind the worker's
+                // other sub-jobs, or one no pass has reported yet) is never told once the followed run moves on here,
+                // and its hold goes below; it rides in the task's next notice instead.
+                carry_superseded(&db, thread, Some(run), true)?;
                 db.execute("UPDATE workers SET run=?,status=? WHERE thread=?", params![run, status, thread])?;
             }
             Some(_) => {
@@ -1947,7 +2358,7 @@ impl Workers {
         let mut last = Final::default();
         let Some(run) = &w.run else { return Ok(last) };
         let mut args = json!({"threadId":w.thread,"view":"messages","limit":1,"maxCharsPerItem":4000,"runLimit":1});
-        // A watched thread can be long (the user's own): its run's messages are near the end.
+        // A watched thread can be long (Toby's own): its run's messages are near the end.
         if let Some(start) = self.db.lock().unwrap().query_row("SELECT messages_cursor FROM workers WHERE thread=?", [&w.thread], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten() {
             args["afterPosition"] = json!(start);
         }
@@ -2042,7 +2453,7 @@ impl Workers {
         last.carried = carry.iter().filter(|c| earlier.iter().find(|(r, _, _)| r == *c).is_none_or(|(_, p, _)| before(*p))).cloned().collect();
         let replies: Vec<String> = earlier.into_iter().filter(|(_, p, _)| before(*p)).filter_map(|(_, _, reply)| reply).collect();
         // islands1204: the session's own final words, when its turn ended after the last reply T3 recorded for this
-        // run (T3 ended the run early and dropped the rest of the turn: a report's path, seen live). Only
+        // run (T3 ended the run early and dropped the rest of the turn: the Konin report's path at 19:06, 4 Dec). Only
         // for the thread's latest run, so a later run's result never stands in for an earlier one's.
         // Only a completed run (a failed one's notice and its failover read its own words), and only words after the
         // run started.
@@ -2060,6 +2471,52 @@ impl Workers {
         last.reply = with_earlier(&replies, last.reply);
         Ok(last)
     }
+    /// Whether run `run` of `thread`, a Report Refresh's own turn, would carry earlier withheld turns (`withheld`) that
+    /// are someone's outcome to hear, and has no notice yet under its refresh id (once it has one, that stands). A task's
+    /// withheld turn always is; a crewmate's only when it answered the agent (`CrewStore::direct_run`): a routine one
+    /// goes to the crew's history whichever notice carries it.
+    fn refresh_would_carry(&self, thread: &str, run: &str) -> Result<bool> {
+        let (carry, noticed): (Vec<String>, bool) = {
+            let db = self.db.lock().unwrap();
+            let carry = db.prepare("SELECT run FROM withheld WHERE thread=?1 AND run!=?2")?.query_map(params![thread, run], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let noticed = db.query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE thread=?1 AND run=?2 AND substr(id,1,13)='refresh-turn:')", params![thread, run], |r| r.get(0))?;
+            (carry, noticed)
+        };
+        if noticed || carry.is_empty() {
+            return Ok(false);
+        }
+        if self.crewmate_of(thread).is_none() {
+            return Ok(true);
+        }
+        let Some(crew) = self.crew() else { return Ok(true) };
+        for c in &carry {
+            if crew.direct_run(self, thread, c)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// The id of the notice that ends `thread`'s run `run` in `state`: a Report Refresh's own turn (`told::refresh_id`)
+    /// unless it reports earlier outcomes (`told_refresh_reports`), a turn released as progress (`told::progress_id`),
+    /// else its result's milestone (`terminal:`).
+    fn notice_key(&self, thread: &str, run: &str, state: &str) -> Result<String> {
+        Ok(if self.told_refresh(thread, run)? && !self.told_refresh_reports(thread, run)? { crate::told::refresh_id(thread, run, state) }
+            else if self.told_progress(thread, run)? { crate::told::progress_id(thread, run, state) }
+            else { format!("terminal:{thread}:{run}:{state}") })
+    }
+    /// Opus review 15 Dec, finding 2: the one notice of crewmate run `run` of `thread`, a direct assignment that said
+    /// nothing while its sub-jobs ran, now that they ended with no turn after them (`Crew::pass`): told as any result,
+    /// once, under the run's own id (`terminal:`), which says it ended without reporting an outcome.
+    /// True once the notice is recorded (delivered, or waiting in the outbox for its delivery): the owed outcome is
+    /// settled by that exact run only (`CrewStore::outcome_told`).
+    pub(crate) async fn owed_outcome_notice(&self, thread: &str, run: &str, permit: &DeliveryPermit) -> Result<bool> {
+        let _ = self.told_progress_done(thread, run)?;
+        let w = Worker { thread: thread.to_owned(), run: Some(run.to_owned()), status: "completed".into() };
+        let sent = self.terminal_notice(&w, "completed", None, false, permit).await;
+        let key = format!("terminal:{thread}:{run}:completed");
+        let recorded = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&key], |r| r.get::<_, bool>(0))?;
+        if recorded { Ok(true) } else { sent.map(|_| false) }
+    }
     /// The finished notice of a run, once. `still`: what it still waits on (`text::still`: sub-agents past
     /// `SUBAGENT_HOLD_MS`, background work past `BACKGROUND_HOLD_MS`). `keep`: a watched thread stays followed after
     /// the notice (its sub-agents still run, so the turn that reads them is still the answer to Heimdall's message).
@@ -2070,10 +2527,30 @@ impl Workers {
     async fn terminal_notice_as(&self, w: &Worker, state: &str, still: Option<&str>, keep: bool, key: Option<String>, permit: &DeliveryPermit) -> Result<()> {
         let Some(run) = &w.run else { return Ok(()) };
         let usual = key.is_none();
-        let key = key.unwrap_or_else(|| format!("terminal:{}:{run}:{state}", w.thread));
+        // Integrated review, 15 Dec: a turn a Report Refresh message started (`told_refresh_mark`) is the refresh's own
+        // work, context for the agent; a turn released at its sub-agent hold limit as progress (`told_progress_mark`) is
+        // an event. Neither is a result to say or a told-once milestone, also under the heartbeat's `:again` id. A
+        // refresh's turn held for sub-agents is still the refresh's (`notice_key`).
+        // Its purpose and its reporting are apart. `refresh_turn` (purpose): the refresh's own turn, never retried on a
+        // sign-in, moved to another account or resumed, whatever its notice carries. `refresh` (reporting): told as
+        // the refresh's context.
+        let refresh_turn = self.told_refresh(&w.thread, run)?;
+        let mut reports = refresh_turn && self.told_refresh_reports(&w.thread, run)?;
+        // A Refresh's own turn that would carry earlier withheld turns of the task (a held direct outcome a supersede
+        // left for the next notice) is no longer reported as the refresh's alone: told as the task's result
+        // (`terminal:`), so those outcomes are never swallowed into context. Decided once, before its first notice,
+        // so every later check (`notice_key`) names the same notice; the turn stays the refresh's.
+        if refresh_turn && !reports && usual && self.refresh_would_carry(&w.thread, run)? {
+            eprintln!("t3: {} run {run}: a Report Refresh's turn carries earlier withheld turns; told as the task's result", w.thread);
+            self.told_refresh_reports_mark(&w.thread, run)?;
+            reports = true;
+        }
+        let refresh = refresh_turn && !reports;
+        let progress = !refresh && self.told_progress(&w.thread, run)?;
+        let key = match key { Some(k) => k, None => self.notice_key(&w.thread, run, state)? };
         // A sign-in failure waiting for its retry: withheld, its reply rides in the task's next notice.
         let waits: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM notices WHERE id=?", [&key], |r| r.get(0)).optional()?;
-        if matches!(waits.as_deref(), Some("auth-retry" | "failover")) {
+        if matches!(waits.as_deref(), Some("auth-retry" | "failover" | "held-send")) {
             return Ok(());
         }
         let kind = self.kind(&w.thread)?;
@@ -2107,7 +2584,12 @@ impl Workers {
             let mut still = still.map(str::to_owned);
             // Bug note 2026-11-06T12-26-36: a usage limit moves the task to an account with quota (`failover_moves`);
             // not news yet, like the sign-in retry below.
-            let failover = if kind == "task" && usual { self.failover_step(&w.thread, run, state, last.own.as_deref()).await? } else { FailStep::None };
+            // Integrated review, 15 Dec: a Report Refresh's own turn is never moved or resent by Heimdall (no account
+            // failover, no sign-in retry): its request closes in the app, and an automatic resend would run the refresh
+            // late as an ordinary turn. Its end, failed or not, goes as the refresh's context (or as the task's result
+            // when it carries earlier outcomes, still never resent); a refusal for the session's background work is
+            // still held below.
+            let failover = if kind == "task" && usual && !refresh_turn { self.failover_step(&w.thread, run, state, last.own.as_deref()).await? } else { FailStep::None };
             match failover {
                 FailStep::Move => {
                     self.db.lock().unwrap().execute("INSERT OR IGNORE INTO notices VALUES(?1,?2,?3,'failover')", params![key, w.thread, run])?;
@@ -2118,7 +2600,7 @@ impl Workers {
                 FailStep::Report(line) => still = Some(still.map_or(line.clone(), |s| format!("{s} {line}"))),
                 FailStep::None => {}
             }
-            if kind == "task" && usual {
+            if kind == "task" && usual && !refresh_turn {
                 match self.auth_episode(&w.thread, run, state, last.own.as_deref())? {
                     AuthStep::Retry => {
                         // Not news yet: the one automatic retry goes out at `due_ms` (`auth_retries`); this turn's reply
@@ -2132,6 +2614,18 @@ impl Workers {
                     AuthStep::None => {}
                 }
             }
+            // Bug note 2026-12-12T19-53-52: a turn T3 failed at once because the session still runs background agents or
+            // commands and the new turn would end them ("Claude is still running background agents or commands, and
+            // this model or setting change would end them"): the task did not fail, Heimdall's message was not
+            // delivered. It waits for that work to end and goes then (`held_resends`); nothing is news yet.
+            if kind == "task" && usual && state == "failed" {
+                let refused = permit.run(self.background_refused(&w.thread, run)).await?;
+                if !refused.is_empty() {
+                    self.hold_refused(&w.thread, &key, &refused)?;
+                    eprintln!("t3: {} run {run}: T3 refused the turn while the session's background work runs; Heimdall's message waits for that work to end", w.thread);
+                    return Ok(());
+                }
+            }
             // Bug note 2026-11-18T15-03-35: background work killed since the last notice is said plainly ("completed,
             // closes itself" went out at 14:48 for a task whose bench had been killed at 14:47), and with it named the
             // task does not close itself (`still` is set).
@@ -2140,32 +2634,47 @@ impl Workers {
                 still = Some(still.map_or(line.clone(), |s| format!("{s} {line}")));
             }
             // Bug note 2026-11-12T00-19-55: a turn after one kept open for delegated tasks decides afresh; the cleared mark
-            // that keeping set goes (not one the user set by closing its island since).
+            // that keeping set goes (not one Toby set by closing its island since).
             if kind == "task" {
                 let db = self.db.lock().unwrap();
                 db.execute("DELETE FROM cleared WHERE thread=?1 AND ms=(SELECT ms FROM kept_for_children WHERE thread=?1)", [&w.thread])?;
                 db.execute("DELETE FROM kept_for_children WHERE thread=?", [&w.thread])?;
             }
+            // Opus review 15 Dec, finding 2: a completed turn whose reply, and every reply it carries, is empty or the
+            // `NO_REPLY` token, with no background work killed, reported no outcome. Its notice says so and never
+            // passes on the token, nor "completed" as if it had succeeded (`text::finished_with` with no reply).
+            let silent = state == "completed"
+                && killed.is_none()
+                && last.own.as_deref().is_none_or(crate::text::silent_crew_reply)
+                && last.earlier.iter().all(|r| crate::text::silent_crew_reply(r));
+            let told_reply = if silent { None } else { last.reply.as_deref() };
             // Crewmates (crew.rs): every result goes into the crew's history; a routine one (from a schedule or a
             // project's own tool) and a first failure Heimdall resumes by itself reach the agent only in the digest.
             let crewmate = if kind == "task" && usual { self.crewmate_of(&w.thread) } else { None };
             if crewmate.is_some() {
-                let reply = last.own.as_deref().or(last.reply.as_deref());
+                let reply = last.own.as_deref().filter(|r| !r.trim().is_empty()).or(last.reply.as_deref()).filter(|r| !r.trim().is_empty());
                 // Bug note 2026-11-15T22-53-59: a turn T3 itself started (no message did), with only an interim waiting
                 // line, and only such turns carried, wakes nobody (`Crew::on_result`).
                 let started = |r: &str| -> Result<bool> {
-                    let kind: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", params![w.thread, r], |x| x.get(0)).optional()?;
-                    Ok(kind.is_some_and(|k| k != "user_message"))
+                    Ok(self.run_start(&w.thread, r)?.is_some_and(|k| k != "user_message"))
                 };
                 let mut interim = state == "completed" && last.own.as_deref().is_some_and(crate::text::interim) && last.earlier.iter().all(|r| crate::text::interim(r)) && started(run)?;
                 for c in &last.carried {
                     interim = interim && started(c)?;
                 }
-                let quiet = self.crew().map(|c| c.on_result(&w.thread, run, state, reply, still.as_deref(), &last.carried, interim)).unwrap_or(false);
+                let quiet = self.crew().map(|c| c.on_result(&w.thread, run, state, reply, &last.earlier, still.as_deref(), &last.carried, interim, silent)).unwrap_or(false);
                 if quiet {
                     if let Some((_, ids)) = &killed {
                         self.killed_said(&w.thread, ids)?;
                     }
+                    if state == "completed" {
+                        let _ = self.told_progress_done(&w.thread, run);
+                    }
+                    // Opus review 15 Dec, finding 2: a direct assignment run whose own outcome notice is still owed (it
+                    // said nothing while sub-jobs ran, `CrewStore::outcome_owed`) is kept from the crew's history under its
+                    // progress id, so its own notice stays free for when they end (`owed_outcome_notice`).
+                    let owed = self.crew().is_some_and(|c| c.store.outcome_owed(&w.thread, run).unwrap_or(false));
+                    let key = if owed { crate::told::progress_id(&w.thread, run, state) } else { key.clone() };
                     let db = self.db.lock().unwrap();
                     db.execute("INSERT OR IGNORE INTO notices VALUES(?1,?2,?3,'crew')", params![key, w.thread, run])?;
                     for done in last.carried.iter().chain([run]) {
@@ -2184,7 +2693,7 @@ impl Workers {
                 }
             }
             // Lane S (night 10–11 Nov, proposal 1): a task closes itself when its final reply is delivered. A crewmate's
-            // thread never does: it stays open between messages (the user, 16:07: "you never close him, you just steer him").
+            // thread never does: it stays open between messages (Toby, 16:07: "you never close him, you just steer him").
             let close = if kind == "task" && usual && !keep && crewmate.is_none() && state == "completed" && still.is_none() && *self.self_close.lock().unwrap() { self.closes_itself(&w.thread, last.own.as_deref().or(last.reply.as_deref())).await } else { None };
             // Bug note 2026-11-12T00-19-55: a task kept open for its delegated tasks says so instead.
             let close_waits = matches!(close, Some(Close::Waits));
@@ -2202,13 +2711,13 @@ impl Workers {
             let budget = self.actions.notice_budget();
             let (text, short) = if kind == "watch" {
                 (
-                    crate::text::watched(&w.thread, title.as_deref(), state, last.reply.as_deref(), budget, still),
-                    crate::text::watched(&w.thread, title.as_deref(), state, last.reply.as_deref(), 0, still),
+                    crate::text::watched(&w.thread, title.as_deref(), state, told_reply, budget, still),
+                    crate::text::watched(&w.thread, title.as_deref(), state, told_reply, 0, still),
                 )
             } else {
                 (
-                    crate::text::finished_with(&w.thread, title.as_deref(), state, last.reply.as_deref(), budget, still),
-                    crate::text::finished_with(&w.thread, title.as_deref(), state, last.reply.as_deref(), 0, still),
+                    crate::text::finished_with(&w.thread, title.as_deref(), state, told_reply, budget, still),
+                    crate::text::finished_with(&w.thread, title.as_deref(), state, told_reply, 0, still),
                 )
             };
             // Bug note 2026-11-12T00-19-55: the kept task's line after its reply (a closed one says nothing: the prompt's rule).
@@ -2223,25 +2732,23 @@ impl Workers {
                 None => (text, short),
             };
             // ---- end downgrade ----
-            // ---- already told (bug note 2026-11-14T09-16-42): what the user already heard of this task ----
-            let (text, short) = match self.told_annotation(&w.thread, title.as_deref(), state, last.reply.as_deref())? {
-                crate::told::Told::New => (text, short),
-                crate::told::Told::Heard(line) => (crate::text::with_line(&text, &line), crate::text::with_line(&short, &line)),
-                // Review 19 Nov (S1): "nothing new" replaces the restated reply only; what this turn adds beside it (a
-                // killed command, a sign-in or failover line, what still runs, the close or kept line, a model downgrade)
-                // is still said.
-                crate::told::Told::NothingNew(notice) => {
-                    let extra: Vec<&str> = still.into_iter().chain(kept.as_deref().or(waits.as_deref())).chain(downgrade.as_deref()).collect();
-                    let notice = extra.iter().fold(notice, |n, line| crate::text::with_line(&n, line));
-                    (notice.clone(), notice)
-                }
-            };
-            // ---- end already told ----
+            // ---- already told (bug notes 2026-11-14T09-16-42, 2026-12-15T02-53-07) ---- no line here: an earlier
+            // milestone of this task (a progress turn, a summary Toby heard) never says this result reached him, and a
+            // reply that restates earlier words is still this milestone's news (told.rs).
             // Written to the outbox and recorded as sent before the delivery is tried: a delivery that fails now goes
             // out from the outbox later. The turns it carries are retired once it is delivered: at once, or by
             // `retire_carried` when the outbox (or the heartbeat's resend, which carries them again) delivers it
             // (night pass 3, 21 Oct 04:00:52: an unacknowledged delivery left runs 1-24 of the night pass in
             // `withheld` for good).
+            // Bug note 2026-12-15T02-53-07: the result is registered as this exact milestone before it goes, so a reply
+            // to it that comes back during this delivery, or after the outbox delivers it later, is never lost; only
+            // a reply to this delivery attests that Toby heard it, and only an explicit miss offers it again (told.rs).
+            // Every task Heimdall started directly is one: a `delegate_task`, a launch or fork, a crewmate's body.
+            // A turn released as progress (its own sub-agents still run, no finished part reported), or a Report
+            // Refresh's own turn, is no milestone.
+            if kind == "task" && !progress && !refresh {
+                if let Err(e) = self.told_result_offered(&w.thread, run, state, title.as_deref(), told_reply, &key) { eprintln!("t3: told record not kept: {e:#}"); }
+            }
             emitted = self.emit_with_short(&key, w, "terminal", &text, Some(&short), permit).await;
             let recorded = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&key], |r| r.get::<_, bool>(0))?;
             if !recorded {
@@ -2255,10 +2762,6 @@ impl Workers {
             // Review 19 Nov (S1): marked said only once delivered; a failed delivery waits for the outbox's.
             if let Some((_, ids)) = &killed {
                 if emitted.is_ok() { self.killed_said(&w.thread, ids)? } else { self.killed_waits(&key, &w.thread, ids)? }
-            }
-            // Bug note 2026-11-14T09-16-42: the result reached Heimdall; the next reply that speaks of it is what the user heard.
-            if emitted.is_ok() && kind == "task" {
-                if let Err(e) = self.told_result_delivered(&w.thread, title.as_deref(), last.reply.as_deref()) { eprintln!("t3: told record not kept: {e:#}"); }
             }
             // Bug note 2026-11-13T12-27-46: the result reached Heimdall; its job island may leave after a short grace.
             if emitted.is_ok() {
@@ -2318,12 +2821,12 @@ impl Workers {
     // The relay closed 254 of 363 delivered tasks with task_cancel ("Delivered."), 79 of them a step on their own.
     // A task whose run completed with nothing of it still open (no sub-agent or background work named, no question or
     // approval in T3) closes itself: once its final notice is delivered (which no longer says so: the prompt does) it is closed the
-    // way an island the user cleared is (`clear_task`, `archive_if_finished`): archived only when T3 shows no run, question
+    // way an island Toby cleared is (`clear_task`, `archive_if_finished`): archived only when T3 shows no run, question
     // or approval and none of its background work still runs, so nothing it started is cut off. A later message to it
     // unarchives it and starts a turn (`orchestrator::resend_archived`). Returns the notice's line, or None when it stays
     // open (something is open, or T3 could not be asked: then it stays as before, for task_cancel).
     async fn closes_itself(&self, thread: &str, reply: Option<&str>) -> Option<Close> {
-        // Review 1111 S1: a reply that asks the user something or reports a staged build waits on him (`text::waits_on_user`).
+        // Review 1111 S1: a reply that asks Toby something or reports a staged build waits on him (`text::waits_on_user`).
         if reply.is_some_and(crate::text::waits_on_user) {
             return Some(Close::Waits);
         }
@@ -2340,6 +2843,20 @@ impl Workers {
         let live = self.live_delegated(thread).await.ok()?;
         if !live.is_empty() {
             return Some(Close::Kept(crate::text::waits_on_delegated(&live)));
+        }
+        // Bug note 2026-12-09T22-56-58: closing ends the thread's Claude session, and T3 stops the watchers it left
+        // running with it. One still alive (by its process, however quiet) keeps the task open, marked cleared like a
+        // task kept for its delegated tasks, so a later pass closes it once the watcher has exited
+        // (`archive_if_finished`), or once it is past `watchers::WATCHER_CAP_MS`.
+        let (watching, _) = self.watchers_of(thread);
+        if !watching.is_empty() {
+            return Some(Close::Kept(crate::text::waits_on_watchers(&crate::watchers::names(&watching))));
+        }
+        // Bug note 2026-12-15T00-24-48: an app it opened still runs. The task is done; it only stays open in T3, so
+        // closing it does not quit the app, and closes itself once the app has quit (`archive_if_finished`).
+        let apps = self.apps_of(thread);
+        if !apps.is_empty() {
+            return Some(Close::Kept(crate::text::open_for_apps(&crate::watchers::app_names(&apps))));
         }
         // T3's own word (review 22 Nov S5): work Heimdall recorded nothing of. Unread, it stays open.
         if let Some(work) = self.held_in_t3(thread).await.ok()? {
@@ -2407,6 +2924,48 @@ impl Workers {
         *self.self_close.lock().unwrap() = on;
     }
     // ---- end lane S ----
+    /// Bug note 2026-12-15T02-53-07: whether a task result whose reply was explicitly missed (`told_unheard`) is
+    /// offered to Heimdall again (`told_reoffers`). Off by default: only an app that attests replies by the delivery
+    /// they answer (`told_answer`, `told_unheard`) turns it on. Any `Some` turns it on (`told::REOFFER_AFTER_MS` is the
+    /// app's value); it is not a timer: a result nothing showed to be missed is never offered again.
+    pub fn set_reoffers(&self, after_ms: Option<u64>) {
+        *self.reoffer.lock().unwrap() = after_ms;
+    }
+    /// Bug note 2026-12-15T02-53-07: each delivered result whose reply was silent, failed, cut or dropped unheard
+    /// (told.rs `told_due`, an explicit miss only) goes to Heimdall once more as a result notice of its own
+    /// (`{milestone}:reoffer`), with the words that make the relay say it. Never raw speech, never twice for one offer
+    /// (its id is fixed), at most `told::REOFFERS` times; a re-offer missed too is carried forward in the relay's
+    /// context instead. Registered before it goes, so a fast reply to it is never lost. The quiet while another
+    /// Heimdall listens ends it without a word; closing or cancelling the task after its result does not (the relay
+    /// closes tasks it was told of).
+    async fn told_reoffers(&self, permit: &DeliveryPermit) -> Result<()> {
+        if self.reoffer.lock().unwrap().is_none() { return Ok(()) }
+        let now = crate::now_ms();
+        for due in self.told_due(now)? {
+            permit.check()?;
+            // Another Heimdall is the voice: one voice, nothing offered. The task's own quiet mark (`quiet_for`, set
+            // by its self-close after the result and by Heimdall's task_cancel, which the relay uses to close a task
+            // it was told of) is about the task's ending, not this result, and never blocks it.
+            if crate::quiet::on() {
+                self.told_quiet(&due.milestone)?;
+                continue;
+            }
+            let offer = format!("{}{}", due.milestone, crate::told::REOFFER);
+            let w = Worker { thread: due.thread.clone(), run: Some(due.run.clone()), status: due.ended.clone() };
+            let text = crate::told::reoffer_text(&due.thread, due.title.as_deref(), &due.ended, &due.result, self.actions.notice_budget());
+            let short = crate::told::reoffer_text(&due.thread, due.title.as_deref(), &due.ended, &due.result, 0);
+            eprintln!("t3: {} was not heard (its reply was silent, unplayed or cut); offering it to Heimdall once more", due.milestone);
+            self.told_reoffer_offered(&due.milestone, &offer)?;
+            let emitted = self.emit_with_short(&offer, &w, "reoffer", &text, Some(&short), permit).await;
+            // In the outbox, it goes out even if this delivery failed: counted as offered either way.
+            let recorded = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&offer], |r| r.get::<_, bool>(0))?;
+            if recorded {
+                self.told_reoffered(&due.milestone)?;
+            }
+            emitted?;
+        }
+        Ok(())
+    }
     /// Bug note 2026-10-24T23-34-21: what a task's finished turn means for a sign-in episode. A turn failing on its
     /// provider's sign-in (`text::auth_failure`) starts one: not reported, one automatic retry after `AUTH_RETRY_MS`;
     /// more such failures before that retry are the same episode. One after the retry is reported, saying the retry
@@ -2495,6 +3054,286 @@ impl Workers {
         }
         Ok(())
     }
+    // ---- held sends (bug note 2026-12-12T19-53-52) ----
+    /// The messages T3 refused at once because the session still runs background agents or commands (its error item:
+    /// "Claude is still running background agents or commands, and this model or setting change would end them … then
+    /// send the message again"), oldest first, by run: failed run `run` and, before it, every refused run of Heimdall's
+    /// own sends not yet held or reported (review of fa3ed5fb3: two sends before the next pass both fail, and the
+    /// first was lost when only the newest run was read). Empty when `run` was no such refusal.
+    async fn background_refused(&self, thread: &str, run: &str) -> Result<Vec<(String, String)>> {
+        let r = self.client.call("t3_thread_read", json!({"threadId":thread,"view":"activity","limit":40,"maxCharsPerItem":20000,"runLimit":10})).await?;
+        let mut items = r["items"].as_array().cloned().unwrap_or_default();
+        items.sort_by_key(|i| i["position"].as_i64());
+        let mut order: Vec<String> = vec![];
+        for id in items.iter().filter_map(|i| i["runId"].as_str()) {
+            if !order.iter().any(|o| o == id) {
+                order.push(id.to_owned());
+            }
+        }
+        let Some(at) = order.iter().position(|o| o == run) else { return Ok(vec![]) };
+        let mut out = vec![];
+        for (n, id) in order[..=at].iter().enumerate().rev() {
+            if n != at && (!self.sent(thread, id)? || self.held_or_told(thread, id)?) {
+                break;
+            }
+            match self.refused_message(thread, &items, id).await? {
+                Some(text) => out.push((id.clone(), text)),
+                None => break,
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+    /// Whether run `id` of `thread` is already held or had its notice.
+    fn held_or_told(&self, thread: &str, id: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM held_sends WHERE thread=?1 AND run=?2) OR EXISTS(SELECT 1 FROM notices WHERE thread=?1 AND run=?2)",
+            [thread, id],
+            |r| r.get(0),
+        )?)
+    }
+    /// The message of `run` (among `items`) when T3 refused that run for the session's background work, else None.
+    async fn refused_message(&self, thread: &str, items: &[Value], run: &str) -> Result<Option<String>> {
+        if !crate::harness::failure_text(items, Some(run)).is_some_and(|f| background_refusal(&f)) {
+            return Ok(None);
+        }
+        let mine = |i: &&Value| i["runId"].as_str() == Some(run);
+        // A turn that already said something did work: its failure is reported as usual.
+        if items.iter().filter(mine).any(|i| i["type"] == "assistant_message") {
+            return Ok(None);
+        }
+        let Some(message) = items.iter().filter(mine).find(|i| i["type"] == "user_message") else { return Ok(None) };
+        let mut text = message["text"].as_str().unwrap_or("").to_owned();
+        let mut offset = message["nextTextOffset"].as_u64().filter(|_| message["textTruncated"] == true);
+        while let Some(at) = offset {
+            let more = self.client.call("t3_thread_read", json!({"threadId":thread,"view":"activity","itemId":message["itemId"],"textOffset":at,"maxCharsPerItem":20000})).await?;
+            let Some(part) = more["items"].as_array().and_then(|a| a.first()).cloned() else { break };
+            text.push_str(part["text"].as_str().unwrap_or(""));
+            offset = part["nextTextOffset"].as_u64().filter(|_| part["textTruncated"] == true);
+        }
+        Ok((!text.trim().is_empty()).then_some(text))
+    }
+    /// Hold the `refused` messages (oldest first) of `thread`, the last under notice `key`. A refused resend of held
+    /// messages (`held_retries`) keeps their first hold time, so the 6 h limit still comes, and counts as a try.
+    fn hold_refused(&self, thread: &str, key: &str, refused: &[(String, String)]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let retry: Option<(String, i64)> = db.query_row("SELECT run,since_ms FROM held_retries WHERE thread=?", [thread], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let now = crate::now_ms() as i64;
+        let resent = retry.filter(|(r, _)| refused.iter().any(|(id, _)| id == r));
+        if resent.is_none() {
+            // A new refusal, not of a resend: it starts its own count.
+            db.execute("DELETE FROM held_retries WHERE thread=?", [thread])?;
+        }
+        let since = resent.map_or(now, |(_, s)| s.min(now));
+        for (n, (id, text)) in refused.iter().enumerate() {
+            db.execute("INSERT OR IGNORE INTO held_sends VALUES(?,?,?,?)", params![thread, id, text, since])?;
+            let notice = if n + 1 == refused.len() { key.to_owned() } else { format!("terminal:{thread}:{id}:failed") };
+            db.execute("INSERT OR IGNORE INTO notices VALUES(?1,?2,?3,'held-send')", params![notice, thread, id])?;
+            db.execute("DELETE FROM pending_finals WHERE thread=? AND run=?", params![thread, id])?;
+        }
+        Ok(())
+    }
+    /// How many of Heimdall's messages wait for `thread`'s background work (`held_sends`).
+    pub(crate) fn held_count(&self, thread: &str) -> Result<usize> {
+        Ok(self.db.lock().unwrap().query_row("SELECT COUNT(*) FROM held_sends WHERE thread=?", [thread], |r| r.get::<_, i64>(0))? as usize)
+    }
+    /// A send into `thread` while earlier messages wait there for its background work (`held_sends`): this one waits
+    /// with them, as the line that says so. A replay of the same operation answers the same.
+    fn hold_behind(&self, thread: &str, op: &str, message: &str) -> Result<Option<String>> {
+        let db = self.db.lock().unwrap();
+        let key = format!("op:{op}");
+        let held: i64 = db.query_row("SELECT COUNT(*) FROM held_sends WHERE thread=? AND run<>?", params![thread, key], |r| r.get(0))?;
+        if held == 0 {
+            return Ok(None);
+        }
+        db.execute("INSERT OR IGNORE INTO held_sends VALUES(?,?,?,?)", params![thread, key, message, crate::now_ms() as i64])?;
+        Ok(Some(crate::text::held_send(thread)))
+    }
+    /// Whether a send under operation `op` (or its steer's usual-way fallback, `{op}:auto`) was tried: T3 may have
+    /// taken it. A definite refusal (`rejected`) applied nothing.
+    fn send_tried(&self, op: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE id IN (?1,?1||':auto') AND state<>'rejected')",
+            [op],
+            |r| r.get(0),
+        )?)
+    }
+    /// Integrated review, 15 Dec: the held rows of `thread` that are Report Refresh messages past their request's life
+    /// in the app (`refresh_deadline`), dropped, never sent late.
+    fn expire_held_refreshes(&self, thread: &str, rows: &[(String, String, i64)], now: u64) -> Result<usize> {
+        let mut dropped = 0;
+        for (run, _, held) in rows {
+            if self.refresh_deadline(thread, run, *held)?.is_some_and(|until| now >= until) {
+                self.db.lock().unwrap().execute("DELETE FROM held_sends WHERE thread=? AND run=?", params![thread, run])?;
+                eprintln!("t3: a Report Refresh message held for {thread} dropped: its request has closed in the app");
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+    /// When held row `run` of `thread` (held at `held_ms`), a Report Refresh message, stops being worth sending; `None`
+    /// for any other message. A resend of held refreshes T3 refused again keeps the deadline it went with
+    /// (`refresh_deadlines`). One held explicitly behind earlier messages (`explicit_refresh_row`; the app took it as
+    /// held) lives `REFRESH_HELD_MS` from its hold. One T3 refused in the Refresh's own first turn was reported sent
+    /// to the app, which closes it `REFRESH_SENT_MS` after that send (`told_refresh`'s time), however late or often
+    /// the refusal came.
+    fn refresh_deadline(&self, thread: &str, run: &str, held_ms: i64) -> Result<Option<u64>> {
+        let kept: Option<i64> = self.db.lock().unwrap().query_row("SELECT until_ms FROM refresh_deadlines WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?;
+        if let Some(until) = kept {
+            return Ok(Some(until.max(0) as u64));
+        }
+        if self.explicit_refresh_row(run)? {
+            return Ok(Some((held_ms.max(0) as u64).saturating_add(REFRESH_HELD_MS)));
+        }
+        let sent: Option<i64> = self.db.lock().unwrap().query_row("SELECT at_ms FROM told_refresh WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?;
+        Ok(sent.map(|at| (at.max(0) as u64).saturating_add(REFRESH_SENT_MS)))
+    }
+    /// Whether held row `run` is a Report Refresh message held explicitly behind earlier messages (`hold_behind`, keyed
+    /// by its operation: `refresh_send`).
+    fn explicit_refresh_row(&self, run: &str) -> Result<bool> {
+        match run.strip_prefix("op:") { Some(op) => self.refresh_send(op), None => Ok(false) }
+    }
+    /// Whether operation `op` sends a Report Refresh message: the app's own into a task (`told::refresh_op`), or a
+    /// crewmate's exact delivery of one (`crew-send:{id}` of a refresh row, `Crew::deliver_exact`; its steer's
+    /// usual-way fallback `…:auto` too). Known by the operation and the row's source, never by the message's words.
+    pub(crate) fn refresh_send(&self, op: &str) -> Result<bool> {
+        if crate::told::refresh_op(op) {
+            return Ok(true);
+        }
+        let crew_row = op.strip_prefix("crew-send:").and_then(|r| r.split(':').next()).and_then(|id| id.parse::<i64>().ok());
+        Ok(match (crew_row, self.crew()) { (Some(id), Some(crew)) => crew.store.refresh_row(id)?, _ => false })
+    }
+    /// The earliest deadline of `thread`'s held rows when every one is a Report Refresh message (`refresh_deadline`): a
+    /// task's or a crewmate's, held explicitly or refused in a Refresh's own turn. Their resend, a turn of its own, is
+    /// the refreshes' work (`told_refresh_mark`) and keeps that deadline. `None` when any row is genuine work.
+    fn held_rows_refresh_deadline(&self, thread: &str, rows: &[(String, String, i64)]) -> Result<Option<u64>> {
+        let mut earliest: Option<u64> = None;
+        for (run, _, held) in rows {
+            let Some(until) = self.refresh_deadline(thread, run, *held)? else { return Ok(None) };
+            earliest = Some(earliest.map_or(until, |e| e.min(until)));
+        }
+        Ok(earliest)
+    }
+    /// Messages held for a task's background work (`held_sends`), sent in order as one message once nothing of the
+    /// session runs (no active run, no background work T3 lists). A thread archived meanwhile gets nothing; one whose
+    /// work outlasts `HELD_SEND_MAX_MS` is reported: the message was not delivered. A resend T3 refused again waits
+    /// longer each time (`held_backoff`), for work T3 refuses on but does not list.
+    async fn held_resends(&self, permit: &DeliveryPermit) -> Result<()> {
+        let now = crate::now_ms();
+        self.db.lock().unwrap().execute("DELETE FROM held_retries WHERE at_ms<? AND thread NOT IN (SELECT thread FROM held_sends)", [now.saturating_sub(HELD_SEND_MAX_MS) as i64])?;
+        let threads: Vec<String> = self.db.lock().unwrap().prepare("SELECT DISTINCT thread FROM held_sends")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for thread in threads {
+            let read_rows = || -> Result<Vec<(String, String, i64)>> {
+                let rows: Vec<(String, String, i64)> = self.db.lock().unwrap().prepare("SELECT run,text,held_ms FROM held_sends WHERE thread=? ORDER BY held_ms,rowid")?
+                    .query_map([&thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            };
+            let mut rows = read_rows()?;
+            if self.expire_held_refreshes(&thread, &rows, now)? > 0 {
+                rows = read_rows()?;
+            }
+            let Some((first, _, since)) = rows.first().cloned() else { continue };
+            let read = match permit.run(self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1}))).await {
+                Ok(r) => r,
+                Err(e) if crate::crew::gone(&format!("{e:#}")) => json!({"thread":{"archived":true}}),
+                Err(e) => { eprintln!("t3: held message for {thread} waits: {e:#}"); continue }
+            };
+            let t = &read["thread"];
+            let forget = |why: &str| -> Result<()> {
+                let db = self.db.lock().unwrap();
+                db.execute("DELETE FROM held_sends WHERE thread=?", [&thread])?;
+                db.execute("DELETE FROM held_retries WHERE thread=?", [&thread])?;
+                eprintln!("t3: held message for {thread} dropped: {why}");
+                Ok(())
+            };
+            if t["archived"] == true {
+                forget("the task was closed")?;
+                continue;
+            }
+            let busy = t["activeRunId"].is_string() || t["status"] == "waiting" || t["pendingBackgroundTasks"].as_array().is_some_and(|b| !b.is_empty());
+            // Review of fa3ed5fb3: after a refused resend the next one waits (T3 may refuse for work it does not list).
+            let retry: Option<(i64, i64)> = self.db.lock().unwrap().query_row("SELECT tries,at_ms FROM held_retries WHERE thread=?", [&thread], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let backing_off = retry.is_some_and(|(tries, at)| now < (at as u64).saturating_add(held_backoff(tries as u32)));
+            if busy || backing_off {
+                if now.saturating_sub(since as u64) >= HELD_SEND_MAX_MS {
+                    let run: Option<String> = self.db.lock().unwrap().query_row("SELECT run FROM workers WHERE thread=?", [&thread], |r| r.get(0)).optional()?.flatten();
+                    let w = Worker { thread: thread.clone(), run: run.or(Some(first.clone())), status: "failed".into() };
+                    let title = self.title(&thread, t["title"].as_str())?;
+                    let line = crate::text::held_send_expired(&thread, title.as_deref(), HELD_SEND_MAX_MS / 3_600_000, crate::threads::holds_work(t).as_deref());
+                    self.emit(&format!("held:{thread}:{first}"), &w, "held-send", &line, permit).await?;
+                    forget("its background work outlasted the hold")?;
+                }
+                continue;
+            }
+            // One mark for the held messages sent as one (14 Dec: each kept its own, repeated through the body).
+            let text = joined(rows.iter().map(|(_, t, _)| t.as_str()));
+            let key: String = first.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+            let args = json!({"threadId": thread, "message": text, "mode": "auto", "clientRequestId": format!("heimdall-held-{key}")});
+            // Integrated review, 15 Dec: held messages that are all Report Refreshes stay the refreshes' work once resent.
+            let refresh_until = self.held_rows_refresh_deadline(&thread, &rows)?;
+            match permit.run(self.client.call("t3_thread_send", args)).await {
+                Ok(r) => {
+                    // A turn of its own only: a steer into a running turn leaves that turn's result the task's; a mixed
+                    // resend carries genuine work and is never quiet. A crewmate's is the refresh's in the crew's
+                    // record too (its source), so it owes nothing and settles nothing.
+                    if let (Some(until), Some(next)) = (refresh_until.filter(|_| r["delivery"] != "steered"), r["runId"].as_str()) {
+                        self.told_refresh_mark(&thread, next)?;
+                        {
+                            let db = self.db.lock().unwrap();
+                            db.execute("DELETE FROM refresh_deadlines WHERE until_ms<?", [now.saturating_sub(HELD_SEND_MAX_MS) as i64])?;
+                            db.execute("INSERT OR REPLACE INTO refresh_deadlines VALUES(?,?,?)", params![thread, next, until as i64])?;
+                        }
+                        if let (Some(_), Some(crew)) = (self.crewmate_of(&thread), self.crew()) {
+                            crew.store.mark_refresh_run(&thread, next)?;
+                        }
+                    }
+                    // Opus review 15 Dec, finding 2: a crewmate's held direct assignment (its refused run, or its crew
+                    // send held behind it as `op:crew-send:{id}`) is answered by the resend's run, its own or steered.
+                    if let (None, Some(next), Some(_), Some(crew)) = (refresh_until, r["runId"].as_str(), self.crewmate_of(&thread), self.crew()) {
+                        let mut held_assignment = false;
+                        for (held, _, _) in &rows {
+                            let send = held.strip_prefix("op:crew-send:").and_then(|id| id.split(':').next()).and_then(|id| id.parse::<i64>().ok());
+                            held_assignment = held_assignment || crew.store.assigned_run(&thread, held)? || match send { Some(id) => crew.store.assigns(id, &thread)?, None => false };
+                        }
+                        if held_assignment {
+                            crew.store.assign_run(&thread, next)?;
+                        }
+                    }
+                    let db = self.db.lock().unwrap();
+                    db.execute("DELETE FROM held_sends WHERE thread=?", [&thread])?;
+                    if let Some(next) = r["runId"].as_str() {
+                        // Should T3 refuse this resend too, its messages keep their first hold time (`hold_refused`).
+                        let tries = retry.map_or(0, |(t, _)| t) + 1;
+                        db.execute("INSERT OR REPLACE INTO held_retries VALUES(?,?,?,?,?)", params![thread, next, since, tries, now as i64])?;
+                        db.execute("UPDATE workers SET run=?,status=? WHERE thread=? AND kind='task'", params![next, r["status"].as_str().unwrap_or("running"), thread])?;
+                        db.execute("INSERT OR IGNORE INTO sent_runs VALUES(?,?,?)", params![thread, next, now as i64])?;
+                    }
+                    drop(db);
+                    eprintln!("t3: {thread}'s background work is done; sent the {} held message(s)", rows.len());
+                    self.changed.notify_one();
+                }
+                Err(e) => eprintln!("t3: held message for {thread} not sent yet ({e:#}); trying again on the next pass"),
+            }
+        }
+        Ok(())
+    }
+    // ---- end held sends ----
+    /// Review of fa3ed5fb3: the threads bound to islands now (the app's island binding, every sync pass). A question
+    /// or approval on one reaches the relay whoever follows it (`observe`), since the island only says "Asks Heimdall".
+    pub fn set_island_threads(&self, threads: &[String]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let tx = db.unchecked_transaction()?;
+        tx.execute("DELETE FROM island_threads", [])?;
+        for t in threads {
+            tx.execute("INSERT OR IGNORE INTO island_threads VALUES(?)", [t])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn island_threads(&self) -> Result<std::collections::HashSet<String>> {
+        Ok(self.db.lock().unwrap().prepare("SELECT thread FROM island_threads")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
     /// Bug note 2026-10-24T23-42-04: whether Heimdall's send to `thread` should wait (its turns fail on the sign-in),
     /// as the answer that says so.
     fn auth_cooldown(&self, thread: &str) -> Result<Option<String>> {
@@ -2508,7 +3347,7 @@ impl Workers {
         let cooldown = *self.auth_cooldown_ms.lock().unwrap();
         Ok(match row {
             // night1114 relay (bug note 2026-11-13T10-54-06): while the automatic retry is pending, a send goes through
-            // and is that retry (`auth_retry_pending`); the user's restart at 10:48 was refused twice instead.
+            // and is that retry (`auth_retry_pending`); Toby's restart at 10:48 was refused twice instead.
             Some((failed, Some(retried), reason)) if failed >= retried && now.saturating_sub(failed as u64) < cooldown => Some(format!(
                 "NOT_SENT: thread {thread} failed on its sign-in again after Heimdall's automatic retry ({reason}); a message now fails the same way. Send after {} min, once its provider is signed in again in T3.",
                 (failed as u64 + cooldown).saturating_sub(now).div_ceil(60_000)
@@ -2640,7 +3479,7 @@ impl Workers {
     /// The moves `failover_step` planned: the thread is put on the other account (`t3_thread_configure`
     /// `modelSelection`, the relay's own call at 12:26) and resumed with `failover::resume_message`, idempotent by the
     /// failed run. Then one quiet notice says what moved: context for the agent (no wake) and an island notice for
-    /// The user. A task that is working again by itself, or archived, needs no move. A move that cannot be made is retried
+    /// Toby. A task that is working again by itself, or archived, needs no move. A move that cannot be made is retried
     /// on the next pass and reported as the failure after `failover::GIVE_UP_MS`.
     async fn failover_moves(&self, permit: &DeliveryPermit) -> Result<()> {
         type Due = (String, String, String, String, String, String, i64);
@@ -2742,10 +3581,10 @@ impl Workers {
     /// way to the account `failover::choose` names when that one offers the same model. Returns the selection and a
     /// line for the answer saying so; anything that fails keeps the original choice.
     ///
-    /// Bug note 2026-11-30T09-43-35 (09:43: two Haiku tasks named `claudeAgent` went to `claudeAgent_2`,
+    /// Bug note 2026-11-30T09-43-35 (09:43: two Haiku tasks named `claudeAgent` went to `claudeAgent_claude_code_2`,
     /// "no quota left", while main had 15% left and account 2's payment had lapsed): an account named in
     /// `target.providerInstanceId` is always used; a reroute is decided on a fresh reading (a stale record goes); and
-    /// only to an account the user allowed that is not seen dead (`agent::accounts::routable`).
+    /// only to an account Toby allowed that is not seen dead (`agent::accounts::routable`).
     async fn quota_route(&self, target: &Value, selection: Value, family: String, provider: String) -> (Value, String, String, String) {
         let keep = |s: Value, f: String, p: String| (s, f, p, String::new());
         if target["providerInstanceId"].as_str().is_some_and(|p| !p.trim().is_empty()) {
@@ -2836,10 +3675,11 @@ impl Workers {
             self.db.lock().unwrap().execute("DELETE FROM queued_sends WHERE thread=? AND run=?", params![thread, run])?;
         }
         let Some((run, text)) = mine.into_iter().rev().find(|(run, _)| queued.contains(&run.as_str())) else { return Ok(None) };
-        let joined = format!("{}\n\n{}", text.trim_end(), message.trim());
+        // One mark, at the end of the joined words (14 Dec: a mark per message repeated it in the body).
+        let joined = joined([text.as_str(), message]);
         // Already joined (Heimdall stopped between the edit and recording it, review 27 Oct): T3's queued text ends
         // with this message, so nothing is added twice.
-        let already = queued_text(&run).is_some_and(|t| t.trim_end().ends_with(&format!("\n\n{}", message.trim())));
+        let already = queued_text(&run).is_some_and(|t| unmarked(&t).trim_end().ends_with(&format!("\n\n{}", unmarked(message).trim())));
         if already {
             self.db.lock().unwrap().execute("UPDATE queued_sends SET text=? WHERE thread=? AND run=?", params![queued_text(&run).unwrap_or(joined.clone()), thread, run])?;
         } else if let Err(e) = permit.run(self.client.call("t3_queue", json!({"action": "edit", "threadId": thread, "queuedRunId": run, "text": joined}))).await {
@@ -2853,7 +3693,7 @@ impl Workers {
             "Added to your message still queued on thread {thread} (queued run {run}): one turn reads both, and its reply arrives as a notice when it ends."
         )))
     }
-    /// A watched thread is followed for one run: after its result, the thread is the user's again.
+    /// A watched thread is followed for one run: after its result, the thread is Toby's again.
     fn unwatch(&self, thread: &str, kind: &str) -> Result<()> {
         if kind == "watch" {
             self.db.lock().unwrap().execute("UPDATE workers SET archived=1,trail_until=NULL,trail_run=NULL WHERE thread=? AND kind='watch'", [thread])?;
@@ -2978,15 +3818,26 @@ impl Workers {
             }
             _ => {}
         }
-        if let Some(start) = text.find(BACKGROUND_MARK) {
+        if let Some(start) = text.rfind(BACKGROUND_MARK).filter(|_| item["type"] == "command_execution" && item["status"] == "completed" && item["textTruncated"] != true && background_tail(text)) {
             let bg: String = text[start + BACKGROUND_MARK.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
             if !bg.is_empty() {
                 let command = text[..start].trim().strip_prefix("$ ").unwrap_or(text[..start].trim());
                 let label = crate::client::bounded_text(&flat(command), 120);
+                let output = output_file(&text[start..]);
                 db.execute(
                     "INSERT OR IGNORE INTO children(thread,id,kind,label,since_ms,output) VALUES(?1,?2,'background',?3,?4,?5)",
-                    params![thread, bg, label, now, output_file(&text[start..])],
+                    params![thread, bg, label, now, output],
                 )?;
+                // A supervised job, for its exact run (`supervised_state`): only Claude's own output file for this id.
+                // Recorded once per command id: a replay of the item (a restart, a later run's read) never adds it to
+                // another run nor resets an end already proved.
+                let run = item["runId"].as_str().filter(|r| !r.is_empty());
+                if let (Some(run), Some(job), Some(output)) = (run, supervised_command(command), output.filter(|o| trusted_output_path(o, &bg))) {
+                    db.execute(
+                        "INSERT INTO supervised(thread,run,id,name,output,log,since_ms) SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(SELECT 1 FROM supervised WHERE thread=?1 AND id=?3)",
+                        params![thread, run, bg, job.name, output, job.log, now],
+                    )?;
+                }
             }
         } else if item["type"] == "dynamic_tool" && ["KillShell", "KillBash", "TaskStop"].iter().any(|k| text.contains(k)) {
             let ids: Vec<(String, bool)> = db
@@ -3007,7 +3858,7 @@ impl Workers {
     /// that reads finished sub-agents or background work, so the earlier turn was progress). Any other start (a user
     /// message, a pull-request or command notification) is a message. None while that run has neither started nor shown an item, within `CLEAR_GRACE_MS` of the
     /// earlier turn's end (`ended`): decide on a later pass. Otherwise a run without any item seen counts as a message
-    /// (the behaviour before 21 Oct; a queue the user paused never holds a result back for long).
+    /// (the behaviour before 21 Oct; a queue Toby paused never holds a result back for long).
     fn started_by_message(&self, thread: &str, next: &Value, ended: Option<&str>) -> Result<Option<bool>> {
         let run = next["runId"].as_str().unwrap_or("");
         let first: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?;
@@ -3037,7 +3888,7 @@ impl Workers {
         let db = self.db.lock().unwrap();
         for id in ids {
             db.execute(
-                "INSERT OR IGNORE INTO withheld SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM notices WHERE thread=?1 AND run=?2 AND kind IN ('terminal','quiet'))",
+                &format!("INSERT OR IGNORE INTO withheld SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM notices WHERE thread=?1 AND run=?2 AND kind IN {TOLD_KINDS})"),
                 params![thread, id],
             )?;
         }
@@ -3131,6 +3982,7 @@ impl Workers {
         let episode=episode+ i64::from(unavailable && !old);
         if unavailable && !old {
             self.actions.set_monitor(unavailable,episode)?;
+            eprintln!("t3: worker monitoring episode {episode} unavailable");
         }
         if unavailable || old {
             let key=format!("monitor:{episode}:{}",if unavailable{"unavailable"}else{"recovered"});
@@ -3139,11 +3991,44 @@ impl Workers {
             // Island only: the agent is not woken about worker monitoring (E7.6).
             let _=self.db.lock().unwrap().execute("INSERT OR IGNORE INTO notices VALUES(?1,'monitor',NULL,'monitor')",[&key]);
         }
-        if !unavailable && old {self.actions.set_monitor(false,episode)?;}
+        if !unavailable && old {
+            self.actions.set_monitor(false,episode)?;
+            eprintln!("t3: worker monitoring episode {episode} recovered");
+        }
         Ok(())
     }
     /// One followed thread: its new activity (children), its state, its questions, and its result once done.
     async fn scan(&self, w: &Worker, permit: &DeliveryPermit) -> Result<()> {
+        if self.job_hold(&w.thread)?.is_some() {
+            let lock=self.control_lock(&w.thread);
+            let _guard=lock.lock().await;
+            if let Some((mode,at))=self.job_hold(&w.thread)? {
+                if mode=="stop" && crate::now_ms().saturating_sub(at)>=90_000 {
+                    // Confirm a deferred interrupt before retiring this scan. The
+                    // tombstone still blocks automatic sends after the card leaves.
+                    self.interrupt_held(&w.thread).await?;
+                    // An interrupt can advance a queued turn. Never retire enforcement
+                    // while a turn is pending or while the queue cannot be checked.
+                    let queue = match self.client.call("t3_queue", json!({"threadId":w.thread,"action":"list","limit":1})).await {
+                        // Older T3 cannot prove its queue empty. Keep enforcing the
+                        // hold without flagging a lost connection on every pass.
+                        Err(e) if e.to_string().starts_with("T3_CAPABILITY_MISSING:") => return Ok(()),
+                        result => result?,
+                    };
+                    if !queue["items"].as_array().is_some_and(Vec::is_empty) || !queue["nextCursor"].is_null() {
+                        return Ok(());
+                    }
+                    let state = self.client.call("t3_thread_read", json!({"threadId":w.thread,"limit":1,"runLimit":1})).await?;
+                    if !state["thread"].get("activeRunId").is_some_and(Value::is_null) {
+                        return self.interrupt_held(&w.thread).await;
+                    }
+                    self.db.lock().unwrap().execute("UPDATE job_holds SET mode='stopped' WHERE thread=? AND mode='stop'",[&w.thread])?;
+                    return Ok(())
+                }
+                if mode=="stopped" {return Ok(())}
+                return self.interrupt_held(&w.thread).await;
+            }
+        }
         // Open sub-agents change in place: re-read them first, so a child that closed before the state read below
         // is never counted as open while T3 has already started the turn that reads its result.
         self.reread_subagents(&w.thread).await?;
@@ -3219,7 +4104,7 @@ impl Workers {
         // The run the thread is on: a run T3 cancelled before it started is not its state (bug note 2026-11-04T22-25-15).
         let (run, state) = self.followed_run(&w.thread, t, &runs, w.run.as_deref().map(|r| (r, w.status.as_str())))?;
         // islands1204: T3 ended the run while the Claude session behind it still works (a turn T3 opened no run for,
-        // or background tasks the SDK holds). A live task was reported, closed and archived mid-turn twice.
+        // or background tasks the SDK holds). The Konin task was reported, closed and archived mid-turn twice on 4 Dec.
         // It reads as running until the session's turn ends; that turn's own final words then come with its notice
         // (`collect_final`).
         let state = if state == "completed" && t["archived"] != true && self.session_live(&w.thread) {
@@ -3235,7 +4120,7 @@ impl Workers {
         // was cut off there, its work unfinished and its final words never written. The task is told to carry on (a
         // new turn on the same session), once per cut and three times at most, instead of its last progress line
         // going out as its result. Heimdall's own stops are not cut-offs.
-        // Only Heimdall's own tasks (a watched thread is the user's; a crewmate is reached through the crew layer), and only
+        // Only Heimdall's own tasks (a watched thread is Toby's; a crewmate is reached through the crew layer), and only
         // a cut after the followed run started and within `session::LIVE_MS`: an old close is not news.
         let started = run.as_deref().and_then(|r| runs.iter().find(|x| x["runId"] == r)).and_then(|x| x["startedAt"].as_str().or(x["requestedAt"].as_str())).and_then(at).map(|n| (n / 1_000_000).max(0) as u64);
         if state == "completed" && t["archived"] != true && self.kind(&w.thread)? == "task" && self.crewmate_of(&w.thread).is_none() && !self.quiet(&w.thread)? {
@@ -3282,12 +4167,12 @@ impl Workers {
         };
         // The turns since the one followed last pass that ended without a notice (review 21 Oct: "Two of three back:
         // A…, B…; waiting on C", then T3's turn "All done"): their replies ride in the next notice. A watched thread
-        // only once its target run is over (the turns before it are the user's own). One delivered below as answered
+        // only once its target run is over (the turns before it are Toby's own). One delivered below as answered
         // before a queued message drops out of the list with its own notice.
         if let Some(p) = w.run.as_deref().filter(|p| run.as_deref() != Some(*p) && (kind == "task" || target.is_none())) {
             self.withhold(&w.thread, &runs, p, run.as_deref())?;
         }
-        // A watched thread is followed for the run Heimdall messaged; a later run there is the user's own again (unless
+        // A watched thread is followed for the run Heimdall messaged; a later run there is Toby's own again (unless
         // it is the turn T3 starts to read that run's sub-agents, which the hold below covers).
         self.db.lock().unwrap().execute("UPDATE workers SET run=?,status=? WHERE thread=?", params![run, state, w.thread])?;
         // The project, for the sweep of sub-agent questions (`subagent_requests`).
@@ -3321,6 +4206,9 @@ impl Workers {
                     let done = Worker { thread: w.thread.clone(), run: Some(prev.to_owned()), status: status.to_owned() };
                     self.terminal_notice(&done, status, None, true, permit).await?;
                 }
+                // Bug note 2026-12-08T18-49-11: every pass of such a task ends here, so its background commands are
+                // checked here too; else one that ended stays in the record and keeps its job island running for good.
+                self.settle_background(&w.thread).await?;
                 let id = format!("terminal:{}:{dropped}:cancelled", w.thread);
                 let text = format!("{who}: T3 cancelled Heimdall's message before it started, so nothing of it ran; the thread stopped at its earlier turn. Send it again if it still matters.");
                 return self.emit(&id, &current, "terminal", &text, permit).await;
@@ -3405,8 +4293,8 @@ impl Workers {
             }
         }
         if trailing && terminal(&state) && open.agents.is_empty() && open.commands.is_empty() && trail_until.is_some_and(|t| crate::now_ms() as i64 > t) {
-            // Quiet since the last notice for `TRAIL_MS`, its run reported: the thread is the user's again.
-            let key = format!("terminal:{}:{}:{state}", w.thread, run.as_deref().unwrap_or(""));
+            // Quiet since the last notice for `TRAIL_MS`, its run reported: the thread is Toby's again.
+            let key = self.notice_key(&w.thread, run.as_deref().unwrap_or(""), &state)?;
             let noticed = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&key], |r| r.get::<_, bool>(0))?;
             let held = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM held WHERE thread=?)", [&w.thread], |r| r.get::<_, bool>(0))?;
             if noticed && !held {
@@ -3415,8 +4303,17 @@ impl Workers {
             }
         }
         if !terminal(&state) {
-            // Working again (a new turn): any held earlier turn is superseded.
-            self.db.lock().unwrap().execute("DELETE FROM held WHERE thread=?", [&w.thread])?;
+            // Working again (a new turn): any held earlier turn is superseded. Its reply was never told, so it rides in
+            // the thread's next notice like any withheld turn (bug note 2026-12-15T00-44-34: the training crewmate's
+            // "Done: the replacement Jarvis report is ready" at 00:39 was held behind V10's sub-agents, then dropped
+            // when Heimdall's next message started a turn at 00:46; its path never reached the relay). One already
+            // delivered at its hold limit ('released') or with a notice of its own is not carried again.
+            // A watched thread's later turns are Toby's own: nothing of his is carried.
+            let db = self.db.lock().unwrap();
+            if kind == "task" {
+                carry_superseded(&db, &w.thread, run.as_deref(), false)?;
+            }
+            db.execute("DELETE FROM held WHERE thread=?", [&w.thread])?;
             return Ok(());
         }
         let Some(run) = run else { return Ok(()) };
@@ -3443,6 +4340,16 @@ impl Workers {
         let waiting = !open.agents.is_empty() || !open.commands.is_empty();
         if state == "completed" {
             if let Some((_, _, _, clear)) = held.as_ref().filter(|(_, s, _, _)| s == "released") {
+                // A restart can separate releasing the hold from recording its notice. Retry with
+                // the same identity, including progress and refresh notices, until it is recorded.
+                let key = self.notice_key(&w.thread, &run, &state)?;
+                let recorded: bool = self.db.lock().unwrap().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&key], |r| r.get(0))?;
+                if !recorded {
+                    let background: Vec<String> = open.commands.iter().chain(&open.stale).cloned().collect();
+                    let still = crate::text::still_with(&open.agents, &background, &open.unchecked);
+                    return self.terminal_notice(&current, &state, still.as_deref(), true, permit).await;
+                }
                 // Delivered at the hold limit while sub-agents still ran: the turn that reads them is still followed
                 // (a watched thread stays watched); once they close and no such turn comes, following ends quietly.
                 if waiting {
@@ -3456,6 +4363,14 @@ impl Workers {
                     Some(c) if now.saturating_sub(*c as u64) < grace => {}
                     Some(_) => {
                         self.db.lock().unwrap().execute("DELETE FROM held WHERE thread=?", [&w.thread])?;
+                        // Integrated review, 15 Dec: a task Heimdall started, released as progress, and no turn came to
+                        // read its sub-agents: its own milestone was never told, so the worker's end is told now, once,
+                        // as its result. A watched thread (the user's own) has no milestone: its progress notice was its
+                        // notice, and following ends quietly as before.
+                        if self.told_progress_done(&w.thread, &run)? && kind == "task" {
+                            let still = crate::text::still_with(&[], &open.stale, &open.unchecked);
+                            self.terminal_notice(&current, &state, still.as_deref(), false, permit).await?;
+                        }
                         self.unwatch(&w.thread, &kind)?;
                     }
                 }
@@ -3476,10 +4391,32 @@ impl Workers {
                         let still = crate::text::still_with(&open.agents, &background, &open.unchecked);
                         return self.terminal_notice(&current, &state, still.as_deref(), true, permit).await;
                     }
+                    // Bug note 2026-12-15T00-44-34: a turn that reports a finished part (the contract's "Done:",
+                    // "Problem:" or "Question:", or a link to a report page that exists) is news while unrelated
+                    // sub-jobs of the same worker still run: it goes out now, naming them, like an answer above. Read
+                    // once, when the turn is first held; its later turns are followed as after a released hold.
+                    if let Some(why) = permit.run(self.reports_finished_part(&w.thread, &run)).await? {
+                        eprintln!("t3: {} run {run} reports a finished part ({why}); delivered while other work still runs", w.thread);
+                        self.db.lock().unwrap().execute("INSERT OR REPLACE INTO held VALUES(?,?,'released',?,NULL)", params![w.thread, run, now as i64])?;
+                        let background: Vec<String> = open.commands.iter().chain(&open.stale).cloned().collect();
+                        let still = crate::text::still_with(&open.agents, &background, &open.unchecked);
+                        return self.terminal_notice(&current, &state, still.as_deref(), true, permit).await;
+                    }
                     self.db.lock().unwrap().execute("INSERT OR REPLACE INTO held VALUES(?,?,?,?,NULL)", params![w.thread, run, state, now as i64])?;
                     return Ok(());
                 };
                 self.db.lock().unwrap().execute("UPDATE held SET clear_ms=NULL WHERE thread=?", [&w.thread])?;
+                // bed-1215 (bug note 2026-12-15T00-44-34): the report page the held turn names, written after its reply,
+                // or the turn's reply read again after a restart: news now, once, as when first held. Its later turns
+                // are followed as after a released hold, and the worker's final result still goes out as before.
+                if let Some(why) = permit.run(self.held_report_ready(&w.thread, &run)).await? {
+                    eprintln!("t3: {} run {run} reports a finished part ({why}); delivered while other work still runs", w.thread);
+                    self.held_reports.lock().unwrap().remove(&w.thread);
+                    self.db.lock().unwrap().execute("UPDATE held SET state='released',clear_ms=NULL WHERE thread=?", [&w.thread])?;
+                    let background: Vec<String> = open.commands.iter().chain(&open.stale).cloned().collect();
+                    let still = crate::text::still_with(&open.agents, &background, &open.unchecked);
+                    return self.terminal_notice(&current, &state, still.as_deref(), true, permit).await;
+                }
                 // Background commands have their own limit (`open_children`); sub-agents are held this long at most.
                 if !open.commands.is_empty() || now.saturating_sub(since as u64) < agent_hold {
                     return Ok(());
@@ -3492,6 +4429,13 @@ impl Workers {
                     open.agents.join("; ")
                 );
                 self.db.lock().unwrap().execute("UPDATE held SET state='released',clear_ms=NULL WHERE thread=?", [&w.thread])?;
+                // Integrated review, 15 Dec: an unfinished turn still waiting on its own sub-agents is progress: it goes
+                // out as context for the agent, never as a result to say or a told-once milestone. One that reports a
+                // finished part (`Done:`, `Problem:`, `Question:`, or a report page that exists; its first read may
+                // have failed) is news while the rest runs, as when first held.
+                if permit.run(self.reports_finished_part(&w.thread, &run)).await?.is_none() {
+                    self.told_progress_mark(&w.thread, &run)?;
+                }
                 let still = crate::text::still_with(&open.agents, &open.stale, &open.unchecked);
                 return self.terminal_notice(&current, &state, still.as_deref(), true, permit).await;
             }
@@ -3546,7 +4490,7 @@ impl Workers {
         self.terminal_notice(&current, &state, still.as_deref(), false, permit).await
     }
     /// A followed thread's pending questions (each once) and approval wait. An approval holds a running turn: once the
-    /// run has ended T3's leftover count is stale, never the user's to give (bug notes 2026-10-28T02-20-08,
+    /// run has ended T3's leftover count is stale, never Toby's to give (bug notes 2026-10-28T02-20-08,
     /// 2026-11-02T14-56-51: T3 keeps the approval Heimdall's hook answered "pending" until the provider session
     /// closes). Questions T3 still lists are reported whatever the run's state.
     async fn pending_requests(&self, t: &Value, current: &Worker, who: &str, state: &str, permit: &DeliveryPermit) -> Result<()> {
@@ -3582,9 +4526,9 @@ impl Workers {
             Some(call) => format!("approval:{thread}:{run}:{call}"),
             None => format!("approval:{thread}:{run}"),
         };
-        let open = link.map(|l| format!(" Open it: {l}")).unwrap_or_default();
         let asks = approval.text.as_deref().map(|t| format!(" It asks: {t}")).unwrap_or_default();
-        self.emit(&id, current, "approval", &format!("{who} waits for an approval in T3; only {} can give it there.{asks}{open}", agent::identity::user()), permit).await?;
+        let open = crate::text::approval_in_t3(thread, crate::threads::app_link(t).as_deref());
+        self.emit(&id, current, "approval", &format!("{who} waits for an approval in T3.{asks} {open}"), permit).await?;
         Ok(())
     }
     /// Heimdall's own message started run `run` on `thread` (a `t3_thread_send`, the sign-in retry).
@@ -3593,19 +4537,74 @@ impl Workers {
         Ok(())
     }
     /// Bug note 2026-11-18T17-15-37: whether finished run `run` answers a message (Heimdall's own send or steer into
-    /// it, or a user message that started it) while every sub-agent and background command still open was seen before
-    /// the run started: work of an earlier turn, which this turn did not start and does not wait on. Work first seen
-    /// during the run (started by it, or a sub-agent it resumed) keeps the usual hold.
+    /// it, or on a non-crew task a user message that started it) while every sub-agent and background command still
+    /// open was seen before the run started: work of an earlier turn, which this turn did not start and does not wait
+    /// on. Work first seen during the run (started by it, or a sub-agent it resumed) keeps the usual hold. On a crew
+    /// thread an external `user_message` outside `sent_runs` must not break a hold on real assigned work.
     fn answers_message(&self, thread: &str, run: &str, runs: &[Value]) -> Result<bool> {
-        let start: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?;
-        if !(self.sent(thread, run)? || start.as_deref() == Some("user_message")) {
+        let start = self.run_start(thread, run)?;
+        let sent = self.sent(thread, run)?;
+        let crew = self.crewmate_of(thread).is_some();
+        if !(sent || (!crew && start.as_deref() == Some("user_message"))) {
             return Ok(false);
         }
         let Some(started) = runs.iter().find(|x| x["runId"] == run).and_then(|x| x["startedAt"].as_str()).and_then(at).map(|n| n / 1_000_000) else { return Ok(false) };
         let newest: Option<i64> = self.db.lock().unwrap().query_row("SELECT MAX(since_ms) FROM children WHERE thread=?", [thread], |r| r.get(0))?;
         Ok(newest.is_some_and(|n| n < started))
     }
-    fn sent(&self, thread: &str, run: &str) -> Result<bool> {
+    /// Bug note 2026-12-15T00-44-34: why finished run `run`'s own last reply is a finished part of the job
+    /// (`text::finished_part`, or a report page it links that exists on this Mac), None when it is progress. One read of
+    /// the thread's newest messages: T3 answers the newest page (newest first) without a position; both orders are
+    /// read, by position.
+    async fn reports_finished_part(&self, thread: &str, run: &str) -> Result<Option<String>> {
+        // A failed read holds the turn as before (its hold limit still bounds it); it never stops the scan.
+        let r = match self.client.call("t3_thread_read", json!({"threadId":thread,"view":"messages","limit":100,"maxCharsPerItem":4000,"runLimit":1})).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("t3: {thread} run {run}: its reply not read to see whether it reports a finished part ({e:#}); held as before");
+                return Ok(None);
+            }
+        };
+        let reply = r["items"].as_array().into_iter().flatten()
+            .filter(|i| i["runId"] == run && i["type"] == "assistant_message")
+            .max_by_key(|i| i["position"].as_i64().unwrap_or(i64::MIN))
+            .and_then(|i| i["text"].as_str());
+        let Some(reply) = reply else {
+            self.held_reports.lock().unwrap().insert(thread.to_owned(), (run.to_owned(), Vec::new()));
+            return Ok(None);
+        };
+        if crate::text::finished_part(reply) {
+            return Ok(Some("its reply leads with the worker's report marker".into()));
+        }
+        let paths = crate::text::report_paths(reply);
+        if let Some(p) = paths.iter().find(|p| Path::new(p).is_file()) {
+            return Ok(Some(format!("it links the report {p}")));
+        }
+        // bed-1215: pages it names that are not written yet are looked at again while the run is held.
+        self.held_reports.lock().unwrap().insert(thread.to_owned(), (run.to_owned(), paths));
+        Ok(None)
+    }
+    /// bed-1215 (bug note 2026-12-15T00-44-34: "Jarvis replacement ready in TrainingLab thread 00:39, V10 still
+    /// running. No separate handoff reached relay before Toby asked at 00:44"): why held run `run` of `thread` reports a
+    /// finished part now. A report page its reply named that was not written when the run was first held exists now (on
+    /// disk only, no T3 read); with nothing remembered for this run (Heimdall restarted since it was held) its reply is
+    /// read once more, marker or page. None: still progress, held as before.
+    async fn held_report_ready(&self, thread: &str, run: &str) -> Result<Option<String>> {
+        let known = self.held_reports.lock().unwrap().get(thread).filter(|(r, _)| r == run).map(|(_, paths)| paths.clone());
+        match known {
+            Some(paths) => Ok(paths.into_iter().find(|p| Path::new(p).is_file()).map(|p| format!("the report it links is ready: {p}"))),
+            None => {
+                let why = self.reports_finished_part(thread, run).await?;
+                // A failed read remembers nothing; it is not read again before the hold limit's own read.
+                self.held_reports.lock().unwrap().entry(thread.to_owned()).or_insert_with(|| (run.to_owned(), Vec::new()));
+                Ok(why)
+            }
+        }
+    }
+    pub(crate) fn run_start(&self, thread: &str, run: &str) -> Result<Option<String>> {
+        Ok(self.db.lock().unwrap().query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?)
+    }
+    pub(crate) fn sent(&self, thread: &str, run: &str) -> Result<bool> {
         Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM sent_runs WHERE thread=? AND run=?)", [thread, run], |r| r.get(0))?)
     }
     /// Bug note 2026-12-04T10-54-28: the run Heimdall's message went into when T3 cancelled the queued run `dropped`
@@ -3655,7 +4654,7 @@ impl Workers {
             .optional()?)
     }
     /// A watched thread after its result: the runs after `trail_run` (the last one reported). One whose first input
-    /// is a message (the user's own turn), or that ended without any first input seen, ends the following; before that,
+    /// is a message (Toby's own turn), or that ended without any first input seen, ends the following; before that,
     /// the last continuation run that ended unreported is reported (with the ones before it). A run not started yet
     /// (queued, or no item yet) is decided on a later pass. Returns whether the following ended.
     async fn trail_decides(&self, w: &Worker, runs: &[Value], current: Option<&str>, trail_run: Option<&str>, permit: &DeliveryPermit) -> Result<bool> {
@@ -3717,6 +4716,7 @@ impl Workers {
     /// Whether a followed thread needs this pass's full scan: it is working, holds a turn back, waits on children,
     /// asks something, or its latest turn has no notice yet. A settled one costs one state read per pass.
     async fn needs_scan(&self, w: &Worker) -> Result<bool> {
+        if let Some((mode,_))=self.job_hold(&w.thread)? {return Ok(mode!="stopped")}
         if w.run.is_none() || !terminal(&w.status) {
             return Ok(true);
         }
@@ -3734,7 +4734,7 @@ impl Workers {
         if run.as_deref() != w.run.as_deref() || state != w.status || crate::threads::live_requests(t) > 0 {
             return Ok(true);
         }
-        let key = format!("terminal:{}:{}:{}", w.thread, w.run.as_deref().unwrap_or(""), w.status);
+        let key = self.notice_key(&w.thread, w.run.as_deref().unwrap_or(""), &w.status)?;
         Ok(!self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [key], |r| r.get::<_, bool>(0))?)
     }
     /// Every followed thread once: a full scan where `needs_scan` says so. A failure is returned after all threads
@@ -3752,7 +4752,7 @@ impl Workers {
             }
             .await;
             if let Err(e) = r {
-                // A rejected credential is the one the caller must see (it asks the user to connect again).
+                // A rejected credential is the one the caller must see (it asks Toby to connect again).
                 let auth = |e: &anyhow::Error| e.to_string().starts_with("T3_AUTH_REQUIRED");
                 if failed.as_ref().is_none_or(|f| !auth(f)) {
                     failed = Some(e);
@@ -3768,20 +4768,44 @@ impl Workers {
         if let Err(e) = self.auth_retries(permit).await {
             failed.get_or_insert(e);
         }
+        // Messages T3 refused while a task's background work ran, sent once it is done (bug note 2026-12-12T19-53-52).
+        if let Err(e) = self.held_resends(permit).await {
+            failed.get_or_insert(e);
+        }
         // Tasks that failed on a usage limit, moved to an account with quota (bug note 2026-11-06T12-26-36).
         if let Err(e) = self.failover_moves(permit).await {
             failed.get_or_insert(e);
         }
-        // Tasks whose job island the user closed, finished and reported by now: archived.
+        // Tasks whose job island Toby closed, finished and reported by now: archived.
         if let Err(e) = permit.run(self.archive_cleared()).await {
+            failed.get_or_insert(e);
+        }
+        // Bug note 2026-12-09T22-56-58: tasks closed with a watcher past its 24 hours, said to the relay.
+        if let Err(e) = self.watcher_cap_notices(permit).await {
             failed.get_or_insert(e);
         }
         failed.map_or(Ok(()), Err)
     }
+    /// Bug note 2026-12-09T22-56-58: each task closed this pass (or before an earlier notice could go) while a watcher
+    /// it left running was past `watchers::WATCHER_CAP_MS`: the relay hears it plainly, once.
+    async fn watcher_cap_notices(&self, permit: &DeliveryPermit) -> Result<()> {
+        let rows: Vec<(String, Option<String>, String)> =
+            self.db.lock().unwrap().prepare("SELECT thread,run,line FROM watcher_outlived")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (thread, run, line) in rows {
+            let w = Worker { thread: thread.clone(), run: run.clone(), status: "completed".into() };
+            let key = format!("watcher-cap:{thread}:{}", run.as_deref().unwrap_or(""));
+            self.emit(&key, &w, "watcher-cap", &line, permit).await?;
+            self.db.lock().unwrap().execute("DELETE FROM watcher_outlived WHERE thread=?", [&thread])?;
+        }
+        Ok(())
+    }
     /// Questions and approvals of sub-agent threads (T3 `delegate_task` children, `relationshipToParent:
-    /// "subagent"`), reported as their followed ancestor's: T3 counts a child's request only on the child, the
-    /// observer leaves sub-agent threads to their parent, and a result held for that sub-agent would otherwise wait
-    /// on a question nobody hears (review 20 Oct). One list of waiting threads per project with work in flight.
+    /// "subagent"`) under a followed task. Toby, 14 Dec 18:10 ("Workers manage their own T3 subagents ... Keep child
+    /// execution and results with parent."): a sub-agent nested under a worker, at any depth, is that worker's; its
+    /// question or approval, and the text of either, never reaches the relay under the worker's name. The worker sees
+    /// its child's wait in T3 itself, and a result held for that child is bounded by `SUBAGENT_HOLD_MS`. Only a child
+    /// that is a job Heimdall manages directly (`surface_of`) is still reported as its followed ancestor's (review 20
+    /// Oct). One list of waiting threads per project with work in flight.
     async fn subagent_requests(&self, permit: &DeliveryPermit) -> Result<()> {
         let (projects, followed): (Vec<String>, std::collections::HashSet<String>) = {
             let db = self.db.lock().unwrap();
@@ -3822,6 +4846,16 @@ impl Workers {
                     };
                 }
                 let Some(root) = root else { continue };
+                // Toby, 14 Dec 18:10: a nested sub-agent's request stays with its worker; nothing of it is read or
+                // said here. A verdict that cannot be reached this pass forwards nothing either.
+                match self.surface_of(child).await {
+                    Ok(Some(true)) => {}
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("t3: sub-agent {id} of {root} not judged this pass: {e:#}");
+                        continue;
+                    }
+                }
                 if crate::threads::asks(child) {
                     self.subagent_request(&root, id, child, permit).await?;
                 } else {
@@ -3876,7 +4910,8 @@ impl Workers {
             if let Some(approval) = crate::waits_on_approval(&self.client, child, row, counted).await? {
                 let run = row["latestRunId"].as_str().unwrap_or("idle");
                 let asks = approval.text.as_deref().map(|t| format!(" It asks: {t}")).unwrap_or_default();
-                let text = format!("{who}: its sub-agent '{name}' waits for an approval in T3; only {} can give it there [thread {child}].{asks}", agent::identity::user());
+                let open = crate::text::approval_in_t3(child, crate::threads::app_link(row).as_deref());
+                let text = format!("{who}: its sub-agent '{name}' waits for an approval in T3 [thread {child}].{asks} {open}");
                 let id = match approval.call.as_deref() {
                     Some(call) => format!("approval:{child}:{run}:{call}"),
                     None => format!("approval:{child}:{run}"),
@@ -3927,7 +4962,8 @@ impl Workers {
             .collect::<rusqlite::Result<_>>()?;
         let (mut acted, mut failed) = (0, None);
         for (w, _) in rows.into_iter().filter(|(w, busy)| terminal(&w.status) && !busy) {
-            let key = format!("terminal:{}:{}:{}", w.thread, w.run.as_deref().unwrap_or(""), w.status);
+            if self.job_hold(&w.thread)?.is_some() {continue}
+            let key = self.notice_key(&w.thread, w.run.as_deref().unwrap_or(""), &w.status)?;
             let noticed: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM notices WHERE id=?", [&key], |r| r.get(0)).optional()?;
             let r = match noticed.as_deref() {
                 None if rescan => {
@@ -3948,6 +4984,11 @@ impl Workers {
             if let Err(e) = r {
                 failed.get_or_insert(e);
             }
+        }
+        // Bug note 2026-12-15T02-53-07: results Toby has not heard, offered once more. Its failure is logged, never the
+        // pass's: a re-offer left in the outbox goes out with the next drain, one not yet written comes due again.
+        if let Err(e) = self.told_reoffers(permit).await {
+            eprintln!("t3: a result's re-offer did not go out yet: {e:#}");
         }
         failed.map_or(Ok(acted), Err)
     }
@@ -3979,7 +5020,7 @@ impl Workers {
     /// each with its state, so it can re-check them. None when nothing is followed.
     /// ---- relay envelope (bug note 2026-11-21T20-25-31) ---- Only work still running, or finished with its result not
     /// yet reported: a finished task or idle crewmate whose result already reached the agent is one count at the end
-    /// (21 Nov: each restart listed the same six done tasks again, with what the user heard of each), and with only those
+    /// (21 Nov: each restart listed the same six done tasks again, with what Toby heard of each), and with only those
     /// there is no notice.
     pub fn restart_notice(&self, reachable: bool) -> Result<Option<String>> {
         let rows: Vec<(String, Option<String>, String, String, Option<String>)> = self
@@ -4002,13 +5043,16 @@ impl Workers {
             let open = self.open_children(&thread)?;
             let state = crate::text::task_state(&status, open.agents.len(), open.commands.len());
             let waits = state == "done" && self.waits_for_answer(&thread, run.as_deref())?;
-            if state == "done" && !waits && self.result_noticed(&thread, run.as_deref())? {
+            // Bug note 2026-12-15T02-53-07: a result that reached the agent but whose reply Toby missed (silent, cut or
+            // unplayed) is not reported yet: it is carried forward as news.
+            let owed = run.as_deref().map(|r| self.told_owed(&thread, r)).transpose()?.unwrap_or(false);
+            if state == "done" && !waits && !owed && self.result_noticed(&thread, run.as_deref())? {
                 reported += 1;
                 continue;
             }
             let what = if kind == "watch" { "thread" } else { "task" };
-            // Bug note 2026-11-14T09-16-42: what the user already heard of it, so a new relay or a restarted agent knows.
-            let extra = if waits { crate::text::waits_open() } else { String::new() };
+            // Bug note 2026-11-14T09-16-42: what Toby already heard of it, so a new relay or a restarted agent knows.
+            let extra = if waits { crate::text::waits_open() } else if owed { format!(" · its result has not reached {} yet: tell it once", agent::identity::user()) } else { String::new() };
             lines.push(format!("- {what} {}{}", crate::text::task_line(&thread, title.as_deref(), &state, &extra), self.told_suffix(&thread)?));
         }
         // Nothing running and nothing unreported: no news, no notice.
@@ -4124,7 +5168,13 @@ impl Workers {
                             self.pass_done();
                             if permit.check().is_ok(){
                                 let _=self.actions.monitor_failure(&key,result.is_err());
-                                if result.is_err(){let _=self.monitoring(true,&permit).await;}
+                                if let Err(error) = &result {
+                                    if !self.actions.monitor_state().is_ok_and(|(failed, _)| failed) {
+                                        let reason = monitor_reason(error);
+                                        eprintln!("t3: owned wait or scan failed ({reason})");
+                                    }
+                                    let _=self.monitoring(true,&permit).await;
+                                }
                                 // A wait that timed out on a run still working waits again at once: a run ending in the
                                 // gap before the next pass is reported when it ends, not up to 30 s later.
                                 if timed_out && result.is_ok() {
@@ -4154,7 +5204,7 @@ impl Workers {
                     let pass=async {
                         permit.run(self.reconcile_launches(&permit)).await?;
                         permit.run(self.retry_finals(&permit)).await?;
-                        // Connect (pairing automatically) before deciding whether the user must click Connect T3.
+                        // Connect (pairing automatically) before deciding whether Toby must click Connect T3.
                         let reach=self.client.auto_connect().await;
                         let offline=self.reachability(&reach,&permit)?;
                         if self.connection()==super::observer::ConnectionState::SignInRequired || (!offline && self.client.expiry_notice()?) {self.connect_prompt(&permit)?;}
@@ -4191,7 +5241,7 @@ impl Workers {
                             let key=format!("{thread}:{run}");
                             if global_done.contains(&key) || !global_waiting.insert(key.clone()) {continue;}
                             let this=self.clone();let permit=permit.clone();
-                            global.spawn(async move{let r=permit.run(this.client.call_deadline("t3_thread_wait",json!({"threadId":thread,"runId":run,"timeoutMs":55000}),Duration::from_secs(65))).await;(key,r)});
+                            global.spawn(async move{let r=permit.run(this.client.call_deadline("t3_thread_wait",json!({"threadId":thread,"runId":run,"timeoutMs":WAIT_MAX_MS}),Duration::from_secs(65))).await;(key,r)});
                         },
                         Err(e) => super::observer::log_failure(&e),
                     }
@@ -4222,7 +5272,7 @@ impl Workers {
         }
         let (this, permit) = (self.clone(), permit.clone());
         tasks.spawn(async move {
-            let r = permit.run(this.client.call_deadline("t3_thread_wait", json!({"threadId":w.thread,"runId":w.run,"timeoutMs":55000}), Duration::from_secs(65))).await;
+            let r = permit.run(this.client.call_deadline("t3_thread_wait", json!({"threadId":w.thread,"runId":w.run,"timeoutMs":WAIT_MAX_MS}), Duration::from_secs(65))).await;
             (key, w, r)
         });
     }
@@ -4238,7 +5288,7 @@ async fn hold_sleep(due: Option<u64>) {
 /// still waits on (the line naming them; bug note 2026-11-12T00-19-55).
 enum Close {
     Closes,
-    /// It stays open: its reply waits on the user (`text::waits_on_user`).
+    /// It stays open: its reply waits on Toby (`text::waits_on_user`).
     Waits,
     Kept(String),
 }
@@ -4248,6 +5298,7 @@ struct Open {
     agents: Vec<String>,
     commands: Vec<String>,
     stale: Vec<String>,
+    stale_live: usize,
     /// Background commands past the hold that nothing can check (no output file known).
     unchecked: Vec<String>,
     /// Some(ms) when every background command past the hold (`stale` and `unchecked`, at least one) was named by a
@@ -4259,10 +5310,7 @@ struct Open {
     monitors: bool,
     /// `unchecked` commands started within `UNCHECKED_HOLD_MS`: nothing proves they ended, so a cleared task is not
     /// archived over them (`archive_if_finished`).
-    unchecked_recent: usize,
-    /// `stale` commands whose output file no longer exists, and those of them started within `UNCHECKED_HOLD_MS`.
-    stale_gone: usize,
-    stale_gone_recent: usize,
+    recent_unchecked: bool,
 }
 // ---- Lane S (night 10–11 Nov, proposal 5): delegate_task's target is optional. ----
 /// The model a task gets when its brief names none in the personal edition: 79% of 363 delegations named it, with
@@ -4317,7 +5365,7 @@ pub fn catalog_default(catalog: &Value, provider: Option<&str>) -> Option<(Strin
         !disabled && full_access && provider.is_none_or(|id| p["providerInstanceId"] == id)
     };
     let mut providers: Vec<&Value> = catalog["providers"].as_array().into_iter().flatten().filter(|p| usable(p)).collect();
-    // ---- night1130 review 1130 #2 ---- the default comes from the accounts the user allowed and not seen dead first, then
+    // ---- night1130 review 1130 #2 ---- the default comes from the accounts Toby allowed and not seen dead first, then
     // allowed ones (`selection` then says why it cannot run), and an account off his list only last, so `selection`
     // refuses it with ACCOUNT_NOT_ALLOWED rather than "no usable model".
     let now = crate::now_ms();
@@ -4359,7 +5407,7 @@ fn started_line(r: &Value) -> String {
 fn launch_kind(kind: &str) -> bool {
     matches!(kind, "delegate_task" | "t3_worker_start")
 }
-/// Review 1111: whether `path` (a real path) is inside the Work at `vault`, where Claude Code loads its CLAUDE.md.
+/// Review 1111: whether `path` (a real path) is inside the Vault at `vault`, where Claude Code loads its CLAUDE.md.
 fn in_vault(path: &Path, vault: &Path) -> bool {
     std::fs::canonicalize(vault).is_ok_and(|r| path.starts_with(&r) && r.join("CLAUDE.md").is_file())
 }
@@ -4399,7 +5447,7 @@ fn with_preamble(preamble: Option<&str>, task: &str) -> String {
 }
 /// Bug note 2026-11-06T11-57-54, part 2 (fewer approvals): what Claude Code still asks about in full-access mode
 /// (bypassPermissions keeps a few checks; Heimdall's permission hook answers most, but a card it misses stops the task
-/// until the user finds it in T3). Steering, not allowing: no ask is answered automatically here.
+/// until Toby finds it in T3). Steering, not allowing: no ask is answered automatically here.
 pub const AVOID_APPROVALS: &str = "\
 - Claude Code still stops for approval on a few commands even in full-access mode, and nobody is there to click.
   Write commands so it never asks: delete with `rm -rf` on literal absolute paths (no variables, globs, `~`, `..`,
@@ -4410,11 +5458,11 @@ pub const AVOID_APPROVALS: &str = "\
 /// the task (its folder and branch), if any. T3 binds a thread to its project's root, to an existing worktree of the
 /// project's own repository, or to a new worktree made from that repository; a thread has no other working folder,
 /// and T3 provisions a worktree by running git at the project root (bug note 02-50-34: `path` Projects/Heimdall,
-/// isolation worktree, failed in T3's "GitWorkflowService.hasCommit (<the Work>)": the Work is no
+/// isolation worktree, failed in T3's "GitWorkflowService.hasCommit (<the Vault>)": the Vault is no
 /// repository). So:
 /// - isolation worktree, `path` inside the project's own repository (the root is that repository's top): T3's own
 ///   worktree from it.
-/// - isolation worktree, `path` in another repository (a project inside the Work without a T3 project of its own):
+/// - isolation worktree, `path` in another repository (a project inside the Vault without a T3 project of its own):
 ///   Heimdall makes the worktree from the repository holding `path` (`make_worktree`); the thread runs at the root and
 ///   the brief starts by naming the folder in that worktree. Outside any repository: refused (nothing to isolate).
 /// - shared: the root, or the existing worktree of the project's repository that holds `path`. A folder in another
@@ -4463,7 +5511,7 @@ fn main_checkout(top: &Path, common: &Path) -> PathBuf {
     }
 }
 /// A new git worktree of the repository holding `path` (checkout `top`, common git folder `common`): a new branch starts
-/// from the HEAD of that checkout, an existing `branch` is checked out as it is, beside the repository's main checkout as `<main>-<branch>` (the Work's convention: Projects/Heimdall
+/// from the HEAD of that checkout, an existing `branch` is checked out as it is, beside the repository's main checkout as `<main>-<branch>` (the Vault's convention: Projects/Heimdall
 /// and Projects/Heimdall-agent). The branch is `branch`, or `heimdall/<title>-<id>` from the action id, so a replay of
 /// the same call finds the worktree it made and reuses it. Returns the folder matching `path` inside the worktree.
 async fn make_worktree(top: &Path, common: &Path, path: &Path, branch: Option<&str>, title: &str, op: &str) -> Result<(PathBuf, String)> {
@@ -4547,6 +5595,34 @@ const REPLY_PREVIEW_CHARS: usize = 800;
 /// it ended (queued behind it: a message, or T3's own turn for sub-agents that finished meanwhile, which T3 requests
 /// in the same millisecond, 20 Oct 19:18:59.539 before .541; `Workers::started_by_message` tells them apart). None
 /// while it runs or when it is no longer among the recent runs.
+/// Notice kinds that told (or deliberately kept quiet about) a run's end: a run with one is never withheld again, so
+/// its reply is never carried twice. `crew`: a crewmate's result recorded in its history (`Crew::on_result`).
+const TOLD_KINDS: &str = "('terminal','quiet','crew')";
+/// Bug note 2026-12-15T00-44-34: a finished turn Heimdall held (or, with `followed`, the turn it followed until now)
+/// that a newer run `run` supersedes before it was told: withheld, so its reply rides in the thread's next notice
+/// (`terminal_notice` carries withheld turns before its own). Not one released at its hold limit or told some other
+/// way, nor one waiting on its own retry (a sign-in retry, a failover move, a refused turn's held send, a notice whose
+/// delivery failed and `retry_finals` sends again): those carry themselves, so nothing is told twice.
+pub(super) fn carry_superseded(db: &Connection, thread: &str, run: Option<&str>, followed: bool) -> rusqlite::Result<()> {
+    const SKIP: &str = "('terminal','quiet','crew','auth-retry','failover','held-send')";
+    db.execute(
+        &format!("INSERT OR IGNORE INTO withheld SELECT thread,run FROM held WHERE thread=?1 AND run IS NOT ?2 AND state<>'released' \
+                  AND NOT EXISTS(SELECT 1 FROM notices n WHERE n.thread=?1 AND n.run=held.run AND n.kind IN {SKIP}) \
+                  AND NOT EXISTS(SELECT 1 FROM pending_finals f WHERE f.thread=?1 AND f.run=held.run)"),
+        params![thread, run],
+    )?;
+    if followed {
+        db.execute(
+            &format!("INSERT OR IGNORE INTO withheld SELECT thread,run FROM workers WHERE thread=?1 AND run IS NOT NULL AND run IS NOT ?2 \
+                      AND status IN ('completed','failed','interrupted','cancelled','rolled_back') \
+                      AND NOT EXISTS(SELECT 1 FROM notices n WHERE n.thread=?1 AND n.run=workers.run AND n.kind IN {SKIP}) \
+                      AND NOT EXISTS(SELECT 1 FROM pending_finals f WHERE f.thread=?1 AND f.run=workers.run) \
+                      AND NOT EXISTS(SELECT 1 FROM held h WHERE h.thread=?1 AND h.run=workers.run AND h.state='released')"),
+            params![thread, run],
+        )?;
+    }
+    Ok(())
+}
 fn queued_behind(runs: &[Value], run: &str) -> Option<(String, Option<Value>)> {
     let me = runs.iter().find(|x| x["runId"] == run)?;
     let status = me["status"].as_str().filter(|s| terminal(s))?;
@@ -4620,13 +5696,15 @@ fn monitor_tool(text: &str) -> bool {
 }
 /// A reply with the withheld earlier turns' replies before it, in order (review 21 Oct: the turn that said "Two of
 /// three back: A…, B…" was the one that carried A and B).
+/// Opus review 15 Dec, finding 2: a turn that said nothing but `NO_REPLY` adds nothing either (the token is never
+/// passed on beside real words).
 fn with_earlier(earlier: &[String], last: Option<String>) -> Option<String> {
-    let earlier: Vec<&str> = earlier.iter().map(|e| e.trim()).filter(|e| !e.is_empty()).collect();
+    let earlier: Vec<&str> = earlier.iter().map(|e| e.trim()).filter(|e| !crate::text::silent_crew_reply(e)).collect();
     if earlier.is_empty() {
         return last;
     }
     let mut parts: Vec<String> = earlier.iter().map(|e| format!("Earlier turn:\n{e}")).collect();
-    if let Some(l) = last.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+    if let Some(l) = last.as_deref().map(str::trim).filter(|l| !crate::text::silent_crew_reply(l)) {
         parts.push(format!("Last turn:\n{l}"));
     }
     Some(parts.join("\n\n"))
@@ -4637,6 +5715,14 @@ fn with_earlier(earlier: &[String], last: Option<String>) -> Option<String> {
 /// and this change would end them").
 pub(crate) fn background_refusal(error: &str) -> bool {
     error.contains("running background agents or commands")
+}
+/// Review of fa3ed5fb3: how long after its `tries`-th resend T3 refused Heimdall waits before resending held messages
+/// again: 2 min, doubling, at most an hour.
+fn held_backoff(tries: u32) -> u64 {
+    if tries == 0 {
+        return 0;
+    }
+    (2 * 60 * 1000u64 << (tries - 1).min(5)).min(60 * 60 * 1000)
 }
 fn open(state: &str) -> bool {
     matches!(state, "pending" | "running" | "waiting")
@@ -4659,12 +5745,41 @@ fn quoted(text: &str, lead: &str) -> Option<String> {
     let end = rest.rfind('"')?;
     Some(rest[..end].trim_end_matches('…').to_owned())
 }
+// Keep response text, prompts and credentials out of the diagnostics.
+fn monitor_reason(error: &anyhow::Error) -> &'static str {
+    let message = error.to_string();
+    if message.contains("timeoutMs") { "wait parameter rejected" }
+    else if message.contains("T3_AUTH_REQUIRED") { "authentication" }
+    else if message.contains("T3_TIMEOUT") { "timeout" }
+    else if message.contains("T3_UNAVAILABLE") { "transport unavailable" }
+    else { "request failed" }
+}
+
 /// The output file Claude names after a background command's id: "… with ID: b1. Output is being written to:
 /// /private/tmp/claude-501/…/tasks/b1.output. You will be notified …".
 /// Whether a command item's text ends with a background command's own result: a line starting with
 /// `BACKGROUND_MARK`, followed by nothing but that result (Claude's one paragraph about the output file).
 fn background_tail(text: &str) -> bool {
-    text.rfind(BACKGROUND_MARK).is_some_and(|i| (i == 0 || text[..i].ends_with('\n')) && text.len() - i < 600 && !text[i..].trim_end().contains('\n'))
+    let Some((command, result)) = text.trim_end().rsplit_once(BACKGROUND_MARK) else { return false };
+    let Some(command) = command.strip_suffix('\n').and_then(|s| s.strip_prefix("$ ")) else { return false };
+    let result = if let Some((line, suffix)) = result.split_once('\n') {
+        // Claude can append exactly one cwd notice. No arbitrary transcript
+        // text after a marker, and the task id must match its output file.
+        let Some(dir) = suffix.strip_prefix("Session cwd remains /")
+            .and_then(|s| s.strip_suffix("; directory changes made by the backgrounded command do not apply to subsequent commands.")) else { return false };
+        if dir.is_empty() || dir.contains(['\n', '\r']) { return false; }
+        let Some((id, _)) = line.split_once(". Output ") else { return false };
+        if !output_file(line).is_some_and(|p| p.ends_with(&format!("/tasks/{id}.output"))) { return false; }
+        line
+    } else { result };
+    let Some((id, _)) = result.split_once(". Output ") else { return false };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || result.len() >= 600 || result.contains('\n') || command.contains(BACKGROUND_MARK) {
+        return false;
+    }
+    // A transcript search can print a complete historical result as its last line.
+    !command.lines().skip(1).any(|line| line.starts_with("$ ") || line.starts_with("command execution:"))
+
 }
 fn output_file(text: &str) -> Option<String> {
     const MARK: &str = "Output is being written to: ";
@@ -4673,16 +5788,359 @@ fn output_file(text: &str) -> Option<String> {
     let path = rest[..end].trim_end_matches('.');
     path.starts_with('/').then(|| path.to_owned())
 }
-/// Which of `files` (real paths) a process has open, by `lsof` (about 0.2 s; one call for all of them). None when
-/// the probe itself failed: then nothing is concluded.
-async fn writers(files: &[String]) -> Option<std::collections::HashSet<String>> {
-    let run = tokio::process::Command::new("/usr/sbin/lsof").args(["-F", "n", "--"]).args(files).kill_on_drop(true).output();
+type Paths = std::collections::HashSet<String>;
+// All open paths, known writers, and paths with exclusively read-only descriptors.
+type OutputProbe = (Paths, Paths, Paths);
+const READER_GRACE_MS: u64 = 5_000;
+
+#[derive(Default)]
+struct ReaderSamples(std::collections::HashMap<(String, String, i64, String), u64>);
+impl ReaderSamples {
+    fn finished(&mut self, thread: &str, files: &[(String, String, String, i64)],
+        probe: Option<&OutputProbe>,
+        live_owner: bool, now: u64) -> Paths {
+        let mut finished = Paths::new();
+        let mut keep = Vec::new();
+        if let Some((open, _, readers)) = probe {
+            for (id, path, _, start) in files {
+                if !open.contains(path) {
+                    finished.insert(id.clone());
+                } else if readers.contains(path) && !live_owner {
+                    let key = (thread.to_owned(), id.clone(), *start, path.clone());
+                    let first = self.0.get(&key).copied().unwrap_or(now);
+                    if now.saturating_sub(first) >= READER_GRACE_MS {
+                        finished.insert(id.clone());
+                    } else {
+                        keep.push((key, first));
+                    }
+                }
+            }
+        }
+        // An inconclusive sample, new owner or writer breaks the sequence.
+        self.0.retain(|(owner, ..), _| owner != thread);
+        self.0.extend(keep);
+        finished
+    }
+}
+/// Which of `files` (real paths) a process has open at all, and which one has open for writing (access `w` or `u`),
+/// by `lsof` (about 0.2 s; one call for all of them). None when the probe itself failed: then nothing is concluded.
+async fn writers(files: &[String]) -> Option<OutputProbe> {
+    let run = tokio::process::Command::new("/usr/sbin/lsof").args(["-F", "an", "--"]).args(files).kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(5), run).await.ok()?.ok()?;
     // 1 with nothing on stderr: some of the files are open by nobody.
     if !(out.status.success() || (out.status.code() == Some(1) && out.stderr.is_empty())) {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix('n')).map(str::to_owned).collect())
+    Some(open_and_written(&String::from_utf8_lossy(&out.stdout)))
+}
+/// The names `lsof -F an` lists, and those of them held by a descriptor open for writing. Each descriptor's fields
+/// come as `f<fd>`, `a<access>`, `n<name>`; a process line `p<pid>` or a new `f` line starts the next one.
+fn open_and_written(listing: &str) -> OutputProbe {
+    let mut non_readers = Paths::new();
+    let (mut open, mut written) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let mut access = ' ';
+    for line in listing.lines() {
+        if let Some(name) = line.strip_prefix('n') {
+            if access != 'r' { non_readers.insert(name.to_owned()); }
+            if matches!(access, 'w' | 'u') {
+                written.insert(name.to_owned());
+            }
+            open.insert(name.to_owned());
+        } else if let Some(mode) = line.strip_prefix('a') {
+            access = mode.chars().next().unwrap_or(' ');
+        } else if line.starts_with(['p', 'f']) {
+            access = ' ';
+        }
+    }
+    let readers = open.difference(&non_readers).cloned().collect();
+    (open, written, readers)
+}
+/// How long after its log was last written a supervised job counts as running when its output file cannot be
+/// probed (`supervised_state`).
+pub const SUPERVISED_ACTIVE_MS: u64 = 10 * 60 * 1000;
+/// How long a writer found on a supervised job's output file (`settle_background`) still counts as running when no
+/// later probe came (`supervised_state`).
+const SUPERVISED_PROBE_MS: u64 = 10 * 60 * 1000;
+/// `lab/supervise.sh`'s own hard limit (24 hours) and an hour's margin: a record older than this without a proved
+/// end is stale, never running.
+const SUPERVISED_LIMIT_MS: u64 = 25 * 60 * 60 * 1000;
+/// Bytes of Claude's output file read for the exit line; the "[killed]" ending is read from its last 64 bytes.
+const SUPERVISED_HEAD: u64 = 64 * 1024;
+/// A supervised job's command as Claude ran it in the background.
+#[derive(Debug, PartialEq)]
+struct SupervisedJob {
+    name: String,
+    /// Its log, absolute (a relative one joined to the command's own `cd`), or None when that cannot be told.
+    log: Option<String>,
+}
+/// One plain shell word: no quoting, expansion, redirection or control characters.
+fn plain_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-+=,:@%".contains(&c))
+}
+/// Words that, in the commands before the supervisor, could move its directory, put it under a condition, loop or
+/// group, or end the shell before it: such a line is not read as a supervised job.
+const SHELL_CONTROL: [&str; 32] = [
+    "cd", "pushd", "popd", "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
+    "eval", "exec", "source", ".", "exit", "return", "trap", "set", "shopt", "alias", "coproc", "!", "[[", "]]", "logout",
+];
+/// The top-level `;` parts of one shell line, each as written and as its bare shape (every quoted string, escape,
+/// `$(…)`, `${…}` and backquoted part one `_`), or None when a quote or group is left open.
+fn shell_segments(line: &str) -> Option<Vec<(String, String)>> {
+    let c: Vec<char> = line.chars().collect();
+    let (mut out, mut raw, mut bare, mut i) = (Vec::new(), String::new(), String::new(), 0);
+    while i < c.len() {
+        let end = match c[i] {
+            ';' => {
+                out.push((raw.trim().to_owned(), bare.trim().to_owned()));
+                raw.clear();
+                bare.clear();
+                i += 1;
+                continue;
+            }
+            '\'' | '"' | '`' => shell_quote_end(&c, i, 0)?,
+            '\\' => {
+                c.get(i + 1)?;
+                i + 2
+            }
+            '$' if matches!(c.get(i + 1), Some('(' | '{')) => shell_group_end(&c, i + 1, 0)?,
+            ch => {
+                raw.push(ch);
+                bare.push(ch);
+                i += 1;
+                continue;
+            }
+        };
+        raw.extend(&c[i..end]);
+        bare.push('_');
+        i = end;
+    }
+    out.push((raw.trim().to_owned(), bare.trim().to_owned()));
+    Some(out)
+}
+/// How deep quotes and groups may nest in a supervised command line (`shell_quote_end`, `shell_group_end`): the real
+/// one nests four deep; deeper is no supervised job, and the parser's recursion stays bounded.
+const SHELL_DEPTH: usize = 12;
+/// The longest command line read as a supervised job (the real one is under 1 KB).
+const SUPERVISED_COMMAND_MAX: usize = 8 * 1024;
+/// The index just past the quote (`'`, `"` or a backquote) opened at `c[i]`, `depth` levels in, or None when it never
+/// closes or nests past `SHELL_DEPTH`.
+fn shell_quote_end(c: &[char], i: usize, depth: usize) -> Option<usize> {
+    if depth >= SHELL_DEPTH {
+        return None;
+    }
+    let q = c[i];
+    let mut j = i + 1;
+    loop {
+        match *c.get(j)? {
+            ch if ch == q => return Some(j + 1),
+            '\\' if q != '\'' => j += 2,
+            '$' if q == '"' && matches!(c.get(j + 1), Some('(' | '{')) => j = shell_group_end(c, j + 1, depth + 1)?,
+            '`' if q == '"' => j = shell_quote_end(c, j, depth + 1)?,
+            _ => j += 1,
+        }
+    }
+}
+/// The index just past the group (`(…)` or `{…}`) opened at `c[i]`, `depth` levels in, with the groups and quotes
+/// inside it, or None when it never closes or nests past `SHELL_DEPTH`. Bare brackets of the group's own kind inside
+/// it count toward the same limit as quotes and `$(…)` groups: the group itself is level `depth`, each open bracket
+/// one more, and whatever opens inside sits one past the innermost of them.
+fn shell_group_end(c: &[char], i: usize, depth: usize) -> Option<usize> {
+    if depth >= SHELL_DEPTH {
+        return None;
+    }
+    let (open, close) = if c[i] == '(' { ('(', ')') } else { ('{', '}') };
+    // `open_brackets` counts the group's own bracket and any bare ones still open inside it; the innermost open level
+    // is `depth + open_brackets - 1`, and it never reaches `SHELL_DEPTH`.
+    let (mut open_brackets, mut j) = (1usize, i + 1);
+    loop {
+        let inner = depth + open_brackets;
+        match *c.get(j)? {
+            '\'' | '"' | '`' => j = shell_quote_end(c, j, inner)?,
+            '\\' => j += 2,
+            '$' if matches!(c.get(j + 1), Some('(' | '{')) => j = shell_group_end(c, j + 1, inner)?,
+            ch => {
+                if ch == open {
+                    if inner >= SHELL_DEPTH {
+                        return None;
+                    }
+                    open_brackets += 1;
+                } else if ch == close {
+                    open_brackets -= 1;
+                    if open_brackets == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+}
+/// The supervised job a background command line runs, on one line, its quotes and groups closed:
+/// `[cd <abs> && | cd <abs>;] [<commands>;] [<abs>/|./]lab/supervise.sh <name> <log> <command…>; echo "exit=$?"[; …]`.
+/// The supervisor is one top-level part of plain words (no quotes, expansions or redirections), the only one, and the
+/// part right after it is the exit echo. The commands before it may hold quotes and `$(…)` but no grouping, comment,
+/// condition, loop, other `cd` or shell control (`SHELL_CONTROL`); what follows the echo is free. A command that
+/// only names or quotes the supervisor (a grep, an echo, a `$(…)`, a transcript) is none.
+fn supervised_command(command: &str) -> Option<SupervisedJob> {
+    let command = command.trim();
+    if command.contains(['\n', '\r']) || command.len() > SUPERVISED_COMMAND_MAX {
+        return None;
+    }
+    let segments = shell_segments(command)?;
+    let cd_dir = |part: &str| -> Option<String> {
+        let mut words = part.split_whitespace();
+        if words.next()? != "cd" {
+            return None;
+        }
+        let dir = words.next()?;
+        (words.next().is_none() && dir.starts_with('/') && plain_word(dir) && !dir.split('/').any(|p| p == "..")).then(|| dir.to_owned())
+    };
+    let own = |w: &str| w == "lab/supervise.sh" || w == "./lab/supervise.sh" || (w.starts_with('/') && w.ends_with("/lab/supervise.sh"));
+    // Each part as run: a leading plain `cd <abs>` (alone or before `&&`) sets the directory and is dropped.
+    let mut cwd: Option<String> = None;
+    let mut parts: Vec<(&str, &str)> = Vec::with_capacity(segments.len());
+    for (k, (raw, bare)) in segments.iter().enumerate() {
+        let (mut raw, mut bare) = (raw.as_str(), bare.as_str());
+        if k == 0 && raw.split_whitespace().next() == Some("cd") {
+            if raw != bare {
+                return None;
+            }
+            let (cd, rest) = raw.split_once("&&").map_or((raw, ""), |(cd, rest)| (cd, rest.trim()));
+            cwd = Some(cd_dir(cd)?);
+            (raw, bare) = (rest, rest);
+        }
+        parts.push((raw, bare));
+    }
+    let calls: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].0.split_whitespace().next().is_some_and(|w| own(w))).collect();
+    let &[at] = calls.as_slice() else { return None };
+    let first = parts[at].0;
+    let words: Vec<&str> = first.split_whitespace().collect();
+    if words.len() < 4 || !words.iter().all(|w| plain_word(w)) {
+        return None;
+    }
+    let echo = parts.get(at + 1)?.0;
+    if echo != "echo \"exit=$?\"" && echo != "echo exit=$?" {
+        return None;
+    }
+    for (raw, bare) in &parts[..at] {
+        if bare.contains(['(', ')', '{', '}', '#', '`']) || bare.replace(['&', '|'], " ").split_whitespace().any(|w| SHELL_CONTROL.contains(&w)) {
+            return None;
+        }
+        // The first exit line in its output is taken as the echo's (`exit_line`): a part before the supervisor that
+        // could print one of its own would make a stray line authoritative, so such a line is no supervised job.
+        if !quiet_prefix(raw, bare) {
+            return None;
+        }
+    }
+    let (name, log) = (words[1], words[2]);
+    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) || log.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let log = if log.starts_with('/') { Some(log.to_owned()) } else { cwd.as_deref().map(|d| format!("{}/{log}", d.trim_end_matches('/'))) };
+    Some(SupervisedJob { name: name.to_owned(), log })
+}
+/// Whether a part run before the supervisor (as written, and its bare shape from `shell_segments`) is known to print
+/// no `exit=<code>` line: empty, `date`, `true` or `:` with plain arguments, or only variable assignments (a `$(…)`'s
+/// output is captured, not printed). Its text may not name `exit=` at all nor send anything to stderr or a terminal
+/// by hand (`>&2`, `/dev/stderr`, `/dev/fd/…`, `/dev/tty`): a tool's own error line never reads as an exit line.
+/// Anything else (an `echo`, a `cat`, a `tail` of a log the supervisor's earlier run wrote) could, so it is not quiet.
+fn quiet_prefix(raw: &str, bare: &str) -> bool {
+    let squeezed: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if raw.contains("exit=") || squeezed.contains(">&2") || ["/dev/std", "/dev/fd", "/dev/tty"].iter().any(|d| raw.contains(d)) {
+        return false;
+    }
+    let shaped = |w: &str| !w.is_empty() && w.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-+=,:@%".contains(&c));
+    let words: Vec<&str> = bare.split_whitespace().collect();
+    match words.first() {
+        None => true,
+        Some(&("date" | "true" | ":")) => words[1..].iter().all(|w| shaped(w)),
+        Some(_) => words.iter().all(|w| {
+            w.split_once('=').is_some_and(|(name, value)| {
+                name.bytes().next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && (value.is_empty() || shaped(value))
+            })
+        }),
+    }
+}
+/// Whether `path` is where Claude Code writes background command `id`'s output: absolute, no `.` or `..` part,
+/// named `<id>.output` in a `tasks` folder.
+fn trusted_output_path(path: &str, id: &str) -> bool {
+    path.starts_with('/') && !path.split('/').any(|p| p == "." || p == "..") && path.ends_with(&format!("/tasks/{id}.output"))
+}
+/// The head (at most `SUPERVISED_HEAD` bytes, whole lines only unless the file ends there) and whether it ends
+/// "[killed]", of Claude's output file for `id`: only a regular file of this user, opened without following a link
+/// and without blocking. None when it is not that or cannot be read.
+fn read_trusted_output(path: &str, id: &str) -> Option<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if !trusted_output_path(path, id) {
+        return None;
+    }
+    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.uid() != unsafe { libc::getuid() } {
+        return None;
+    }
+    let len = meta.len();
+    let mut head = Vec::new();
+    (&mut f).take(SUPERVISED_HEAD).read_to_end(&mut head).ok()?;
+    if (head.len() as u64) < len {
+        // Only whole lines count: a line cut at the limit could read as another exit code.
+        let keep = head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        head.truncate(keep);
+    }
+    f.seek(SeekFrom::Start(len.saturating_sub(64))).ok()?;
+    let mut tail = Vec::new();
+    f.take(64).read_to_end(&mut tail).ok()?;
+    let killed = String::from_utf8_lossy(&tail).trim_end().rsplit('\n').next().is_some_and(|last| last.trim() == "[killed]");
+    Some((String::from_utf8_lossy(&head).into_owned(), killed))
+}
+/// The first whole `exit=<code>` line of a supervised command's output: what its `echo "exit=$?"` printed.
+fn exit_line(head: &str) -> Option<u32> {
+    head.lines().find_map(|line| {
+        let code = line.trim().strip_prefix("exit=")?;
+        (!code.is_empty() && code.len() <= 3 && code.bytes().all(|c| c.is_ascii_digit())).then(|| code.parse().ok()).flatten()
+    })
+}
+/// Whether a supervised job's log (absolute, a regular file of this user, not a link) was written within
+/// `SUPERVISED_ACTIVE_MS` of `now`.
+fn log_active(log: &str, now: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(log) else { return false };
+    if !meta.file_type().is_file() || meta.uid() != unsafe { libc::getuid() } {
+        return false;
+    }
+    let Some(modified) = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()) else { return false };
+    now.saturating_sub(modified.as_millis() as u64) < SUPERVISED_ACTIVE_MS
+}
+/// What Claude's output file for supervised job `id` proves by itself: `Some(Some(end))` for an exit line ("done" on
+/// 0, else "failed") or a "[killed]" ending ("failed"), `Some(None)` for a readable file without either, None when it
+/// is gone, untrusted or unreadable.
+fn supervised_end(id: &str, output: &str) -> Option<Option<&'static str>> {
+    let (head, killed) = read_trusted_output(output, id)?;
+    Some(match exit_line(&head) {
+        Some(0) => Some("done"),
+        Some(_) => Some("failed"),
+        None if killed => Some("failed"),
+        None => None,
+    })
+}
+/// One supervised job's state now (`supervised_state`), from its output file and `probe`, the last writer probe of
+/// it and when (`settle_background`); never runs a process. A file nobody writes without an exit line proves no
+/// end: None, not "failed".
+fn supervised_probe(id: &str, output: &str, log: Option<&str>, since: u64, probe: Option<(&str, u64)>, now: u64) -> Option<&'static str> {
+    if let Some(end) = supervised_end(id, output)? {
+        return Some(end);
+    }
+    if now.saturating_sub(since) > SUPERVISED_LIMIT_MS {
+        return None;
+    }
+    match probe {
+        Some(("gone", _)) => None,
+        Some(("writer", at)) if now.saturating_sub(at) < SUPERVISED_PROBE_MS => Some("running"),
+        _ => log.filter(|l| log_active(l, now)).map(|_| "running"),
+    }
 }
 /// Whether a finished background command's output file ends with the line Claude Code writes when it stops the command
 /// ("[killed]": the latency bench's bn3yh7xwe.output, 18 Nov 14:47:05, held only that). A command's own output ending
@@ -4771,11 +6229,279 @@ pub fn command_key(label: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The Library embed batch's command line as Claude ran it in the background (14 Dec), as literal data: never run.
+    const SUPERVISED_SHAPE: &str = r##"cd /tmp/Library; date; V0=$(du -sk content/index/lance/vectors.lance | cut -f1); D0=$(df -k / | tail -1 | awk '{print $4}'); S=$(sed -n '$=' lab/out/embed-batch.log); lab/supervise.sh embed-batch lab/out/embed-batch.log .venv/bin/python lab/embed_filler.py --max-seconds 5400; echo "exit=$?"; sed -n "$((S+1)),\$p" lab/out/embed-batch.log | grep -vE "^\s|Traceback|File " | tail -6; echo "batches: $(sed -n "$((S+1)),\$p" lab/out/embed-batch.log | grep -c 'embedded +')"; echo "pauses: $(sed -n "$((S+1)),\$p" lab/out/embed-batch.log | grep -c 'memory guard')"; cat content/index/state/filler.json; echo; V1=$(du -sk content/index/lance/vectors.lance | cut -f1); D1=$(df -k / | tail -1 | awk '{print $4}'); echo "vectors.lance grew $(( (V1-V0)/1024 )) MB; free disk changed $(( (D1-D0)/1024 )) MB"; sysctl vm.swapusage"##;
+    /// The Library embed batch as Claude ran it (13 Dec): its exact shape only, never a command naming it.
+    #[test]
+    fn a_supervised_job_is_only_its_own_command_line() {
+        let real = "cd /Users/t/Workspace/Projects/Library; lab/supervise.sh embed-batch lab/out/embed-batch.log .venv/bin/python lab/embed_filler.py --max-seconds 5400; echo \"exit=$?\"; tail -3 lab/out/embed-batch.log";
+        assert_eq!(supervised_command(real), Some(SupervisedJob { name: "embed-batch".into(), log: Some("/Users/t/Workspace/Projects/Library/lab/out/embed-batch.log".into()) }));
+        assert_eq!(supervised_command("cd /p && lab/supervise.sh job /tmp/j.log sleep 5; echo exit=$?").map(|j| j.log), Some(Some("/tmp/j.log".into())));
+        assert_eq!(supervised_command("lab/supervise.sh job j.log sleep 5; echo \"exit=$?\"").map(|j| j.log), Some(None));
+        for not in [
+            "grep -n \"lab/supervise.sh embed-batch\" notes.md; echo \"exit=$?\"",
+            "echo 'cd /p; lab/supervise.sh a b c; echo \"exit=$?\"'",
+            "cd /p; lab/supervise.sh embed-batch log.txt python x.py",
+            "cd /p; lab/supervise.sh embed-batch log.txt python x.py && echo \"exit=$?\"",
+            "cd /p; lab/supervise.sh embed-batch log.txt python x.py > out; echo \"exit=$?\"",
+            "cd /p; lab/supervise.sh embed-batch log.txt \"$(cat cmd)\"; echo \"exit=$?\"",
+            "cd /p; lab/supervise.sh embed-batch ../log.txt python x.py; echo \"exit=$?\"",
+            "cd p; lab/supervise.sh embed-batch log.txt python x.py; echo \"exit=$?\"",
+            "cd /p; cat old.log\nlab/supervise.sh embed-batch log.txt python x.py; echo \"exit=$?\"",
+            "cd /p; other/supervise.sh embed-batch log.txt python x.py; echo \"exit=$?\"",
+            "cd /p; lab/supervise.sh embed-batch log.txt; echo \"exit=$?\"",
+        ] {
+            assert_eq!(supervised_command(not), None, "{not}");
+        }
+    }
+    /// The Library embed batch as Claude really ran it (14 Dec, shape only): measurements before the supervisor, its
+    /// exit echo, a report after. Quoted, nested, grouped, looped or moved, it is no job.
+    #[test]
+    fn a_supervised_job_may_have_commands_around_it() {
+        let real = SUPERVISED_SHAPE.replace("/tmp/Library", "/Users/t/Workspace/Projects/Library");
+        assert_eq!(supervised_command(&real), Some(SupervisedJob { name: "embed-batch".into(), log: Some("/Users/t/Workspace/Projects/Library/lab/out/embed-batch.log".into()) }));
+        assert_eq!(supervised_command("date; X=$(du -sk a | cut -f1); /p/lab/supervise.sh job /tmp/j.log sleep 5; echo exit=$?").map(|j| j.log), Some(Some("/tmp/j.log".into())));
+        assert_eq!(supervised_command("cd /p && date; lab/supervise.sh job j.log sleep 5; echo \"exit=$?\"").map(|j| j.log), Some(Some("/p/j.log".into())));
+        let call = "lab/supervise.sh embed-batch log.txt python x.py; echo \"exit=$?\"";
+        for not in [
+            format!("grep -n \"{}\" notes.md", call.replace('"', "\\\"")),
+            format!("grep -n '{call}' notes.md; echo \"exit=$?\""),
+            format!("echo \"$(cat <<< '{call}')\""),
+            format!("X=$(cd /p; {call}); echo \"$X\""),
+            format!("$ cat transcript\n{real}"),
+            format!("cd /p; cd sub; {call}"),
+            format!("cd /p; date && cd sub; {call}"),
+            format!("cd /p; (cd sub; {call})"),
+            format!("cd /p; {{ date; {call}; }}"),
+            format!("for i in 1 2; do date; {call}; done"),
+            format!("if true; then date; {call}; fi"),
+            format!("cd /p; date # {call}"),
+            format!("cd /p; eval x; {call}"),
+            format!("cd /p; {call}; {call}"),
+            format!("cd /p; echo \"open; {call}"),
+            format!("cd /p; X=$(date; {call}"),
+            format!("cd \"/p\"; {call}"),
+        ] {
+            assert_eq!(supervised_command(&not), None, "{not}");
+        }
+        assert!(trusted_output_path("/private/tmp/claude-501/x/tasks/b1.output", "b1"));
+        assert!(!trusted_output_path("/private/tmp/claude-501/x/tasks/b2.output", "b1"));
+        assert!(!trusted_output_path("/private/tmp/claude-501/x/tasks/../tasks/b1.output", "b1"));
+        assert!(!trusted_output_path("tasks/b1.output", "b1"));
+    }
+    /// What the output file and the last writer probe prove: the first exit line or a kill ends it, a fresh writer
+    /// runs it; a file nobody writes without an exit line, an old probe, a link or a stale record proves nothing.
+    #[test]
+    fn a_supervised_jobs_output_decides_its_end() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tasks = tmp.path().join("tasks");
+        std::fs::create_dir(&tasks)?;
+        let file = |id: &str, body: &str| -> Result<String> {
+            let path = tasks.join(format!("{id}.output"));
+            std::fs::write(&path, body)?;
+            Ok(path.to_string_lossy().into_owned())
+        };
+        let now = crate::now_ms();
+        let writer = Some(("writer", now));
+        assert_eq!(supervised_probe("b0", &file("b0", "started\nexit=0\n")?, None, now, writer, now), Some("done"));
+        assert_eq!(supervised_probe("b1", &file("b1", "exit=1\nexit=0\n")?, None, now, writer, now), Some("failed"), "the echo's line comes first");
+        assert_eq!(supervised_probe("bk", &file("bk", "started\n[killed]")?, None, now, None, now), Some("failed"));
+        let bn = file("bn", "started\n")?;
+        assert_eq!(supervised_probe("bn", &bn, None, now, writer, now), Some("running"), "written now");
+        assert_eq!(supervised_probe("bn", &bn, None, now, Some(("gone", now)), now), None, "nobody writes it and no exit line came: no end proved");
+        assert_eq!(supervised_probe("bn", &bn, None, now, Some(("writer", now - SUPERVISED_PROBE_MS)), now), None, "an old probe and no log");
+        assert_eq!(supervised_probe("bn", &bn, None, now, None, now), None, "never probed and no log");
+        let log = tmp.path().join("job.log");
+        std::fs::write(&log, "batch 1\n")?;
+        assert_eq!(supervised_probe("bn", &bn, log.to_str(), now, None, now), Some("running"), "never probed, its log fresh");
+        assert_eq!(supervised_probe("bn", &bn, log.to_str(), now, Some(("gone", now)), now), None, "a proved end outweighs the log");
+        assert_eq!(supervised_probe("bn", &bn, None, now - SUPERVISED_LIMIT_MS - 1, writer, now), None, "stale");
+        assert_eq!(supervised_probe("bx", &file("b0", "exit=0\n")?, None, now, writer, now), None, "another id's file");
+        std::os::unix::fs::symlink(tasks.join("b0.output"), tasks.join("bl.output"))?;
+        assert_eq!(supervised_probe("bl", &tasks.join("bl.output").to_string_lossy(), None, now, writer, now), None, "a link is not followed");
+        assert_eq!(supervised_probe("bg", &tasks.join("bg.output").to_string_lossy(), None, now, writer, now), None, "gone");
+        // Writers only: a reader of the file (a `tail`, a Monitor) is no running job.
+        let (open, written, _) = open_and_written("p10\nf1\naw\nn/t/a.output\np11\nf3\nar\nn/t/b.output\nf4\nau\nn/t/c.output\nfcwd\nn/t/b.output\n");
+        assert_eq!(open.len(), 3);
+        assert!(written.contains("/t/a.output") && written.contains("/t/c.output") && !written.contains("/t/b.output"));
+        let cut = format!("{}\nexit=12", "x".repeat(SUPERVISED_HEAD as usize - 7));
+        assert_eq!(exit_line(&read_trusted_output(&file("bc", &format!("{cut}3\n"))?, "bc").unwrap().0), None, "a line cut at the limit is no exit line");
+        Ok(())
+    }
+    /// A terminal notice of the exact run counts; a pending final, a quiet or crew ending, another run does not.
+    #[test]
+    fn terminal_reported_is_the_runs_own_settled_notice() -> Result<()> {
+        struct NoCredential;
+        impl crate::client::CredentialStore for NoCredential {
+            fn load(&self) -> Result<Option<crate::client::Credential>> { panic!() }
+            fn save(&self, _: &crate::client::Credential) -> Result<()> { panic!() }
+        }
+        let tmp = tempfile::tempdir()?;
+        let client = Arc::new(Client::new(tmp.path().join("runtime.json"), Arc::new(NoCredential))?);
+        let workers = Workers::open(&tmp.path().join("workers.db"), client, Arc::new(Actions::open(&tmp.path().join("actions.db"))?))?;
+        {
+            let db = workers.db.lock().unwrap();
+            db.execute("INSERT INTO notices VALUES('terminal:t:r1:completed','t','r1','terminal')", [])?;
+            db.execute("INSERT INTO notices VALUES('terminal:t:r2:failed','t','r2','terminal')", [])?;
+            db.execute("INSERT INTO pending_finals VALUES('t','r2','failed')", [])?;
+            db.execute("INSERT INTO notices VALUES('terminal:t:r3:cancelled','t','r3','quiet')", [])?;
+            db.execute("INSERT INTO notices VALUES('crew:t:r4','t','r4','crew')", [])?;
+        }
+        // Recorded is not delivered: only the outbox's delivered row (or its `:again` resend's) counts.
+        assert!(!workers.terminal_reported("t", "r1")?, "recorded, no outbox row");
+        {
+            let outbox = Connection::open(tmp.path().join("actions.db"))?;
+            for (id, delivered) in [("terminal:t:r1:completed", 0), ("terminal:t:r2:failed", 1), ("terminal:t:r5:completed", -1),
+                                    ("terminal:t:r5:completed:again", 1), ("terminal:t:r6:completed", -2), ("terminal:t:r7:completed", -1)] {
+                outbox.execute("INSERT INTO outbox(id,text,delivered,epoch) VALUES(?1,'x',?2,0)", params![id, delivered])?;
+            }
+            let db = workers.db.lock().unwrap();
+            for r in ["r5", "r6", "r7"] {
+                db.execute("INSERT INTO notices VALUES(?1,'t',?2,'terminal')", params![format!("terminal:t:{r}:completed"), r])?;
+            }
+        }
+        assert!(!workers.terminal_reported("t", "r1")?, "still in the outbox");
+        assert!(workers.terminal_reported("t", "r5")?, "its heartbeat resend was delivered");
+        assert!(!workers.terminal_reported("t", "r6")?, "dropped as too long");
+        assert!(!workers.terminal_reported("t", "r7")?, "dropped by an Off/On, not yet resent");
+        Connection::open(tmp.path().join("actions.db"))?.execute("UPDATE outbox SET delivered=1 WHERE id='terminal:t:r1:completed'", [])?;
+        assert!(workers.terminal_reported("t", "r1")?);
+        assert!(!workers.terminal_reported("t", "r2")?, "its final is still pending");
+        assert!(!workers.terminal_reported("t", "r3")?);
+        assert!(!workers.terminal_reported("t", "r4")?);
+        assert!(!workers.terminal_reported("t", "r")?);
+        assert!(!workers.terminal_reported("u", "r1")?);
+        workers.db.lock().unwrap().execute("DELETE FROM pending_finals WHERE thread='t' AND run='r2'", [])?;
+        assert!(workers.terminal_reported("t", "r2")?);
+        assert_eq!(workers.supervised_state("t", "r1")?, None, "no supervised work");
+        Ok(())
+    }
+    /// Review: the first `exit=` line is taken as the echo's, so a part before the supervisor that could print one
+    /// (an echo, a cat or tail of an old log, a by-hand write to stderr, a date format naming it) makes the line no
+    /// job; the real shape (a `cd`, `date` and assignments of `$(…)`) still is one.
+    #[test]
+    fn a_supervised_job_needs_a_quiet_prefix() {
+        let call = "lab/supervise.sh embed-batch lab/out/embed-batch.log python x.py; echo \"exit=$?\"";
+        for quiet in [format!("cd /p; date; V0=$(du -sk a | cut -f1); S=$(sed -n '$=' l.log); {call}"), format!("cd /p && date +%s; true; : ; A=1 B=x; {call}")] {
+            assert!(supervised_command(&quiet).is_some(), "{quiet}");
+        }
+        assert!(supervised_command(&SUPERVISED_SHAPE.replace("/tmp/Library", "/Users/t/Workspace/Projects/Library")).is_some());
+        for loud in [
+            format!("cd /p; echo exit=0; {call}"),
+            format!("cd /p; echo done; {call}"),
+            format!("cd /p; tail -3 lab/out/embed-batch.log; {call}"),
+            format!("cd /p; cat old.output; {call}"),
+            format!("cd /p; X=$(cat old.log >&2); {call}"),
+            format!("cd /p; X=$(cat old.log > /dev/stderr); {call}"),
+            format!("cd /p; X=$(cat old.log 1>& 2); {call}"),
+            format!("cd /p; date '+exit=0'; {call}"),
+            format!("cd /p; X=\"exit=0\"; {call}"),
+            format!("cd /p; date && echo hi; {call}"),
+            format!("cd /p; 1X=2; {call}"),
+        ] {
+            assert_eq!(supervised_command(&loud), None, "{loud}");
+        }
+    }
+    /// Review: nesting is bounded (no stack overflow on a hostile line) and so is the line's length.
+    #[test]
+    fn supervised_parsing_is_bounded() {
+        let call = "lab/supervise.sh job j.log sleep 5; echo exit=$?";
+        let deep = |n: usize| format!("X={}date{}; {call}", "$(".repeat(n), ")".repeat(n));
+        assert!(supervised_command(&deep(3)).is_some());
+        assert_eq!(supervised_command(&deep(SHELL_DEPTH + 1)), None);
+        assert_eq!(supervised_command(&format!("X={}; {call}", "\"$(".repeat(100_000))), None, "unclosed and deep");
+        assert_eq!(supervised_command(&format!("X={}; {call}", "\"`".repeat(50_000))), None);
+        assert_eq!(shell_segments(&"$(".repeat(200_000)), None);
+        let long = format!("X={}; {call}", "a".repeat(SUPERVISED_COMMAND_MAX));
+        assert_eq!(supervised_command(&long), None);
+    }
+    #[test]
+    fn supervised_command_accepts_only_its_own_cwd_footer() {
+        let marker = format!("$ cd /project; lab/supervise.sh embed-batch log worker\n{BACKGROUND_MARK}b123. Output is being written to: /tmp/tasks/b123.output. You will be notified when it completes.\nSession cwd remains /project; directory changes made by the backgrounded command do not apply to subsequent commands.");
+        assert!(background_tail(&marker));
+        assert!(!background_tail(&marker.replace("b123.output","other.output")));
+        assert!(!background_tail(&format!("{marker}\nmore output")));
+        assert!(!background_tail(&format!("$ cat transcript\n{marker}")));
+    }
+
+    #[test]
+    fn background_tail_rejects_transcript_results() {
+        let marker = format!("{BACKGROUND_MARK}b123. Output …");
+        assert!(background_tail(&format!("$ cat <<EOF\nexample\nEOF\n{marker}")));
+        assert!(!background_tail(&format!("$ grep old transcript\n$ build\n{marker}")));
+        assert!(!background_tail(&format!("$ echo {marker}\n{marker}")));
+    }
+
+    #[test]
+    fn reader_only_retirement_requires_two_clear_probes_after_grace() {
+        let files = vec![("job".to_owned(), "/log".to_owned(), "build".to_owned(), 1)];
+        let reader = open_and_written("f3\nar\nn/log\n");
+        let mut samples = ReaderSamples::default();
+        let mut check = |probe: Option<&OutputProbe>, live, now| {
+            samples.finished("t", &files, probe, live, now).contains("job")
+        };
+        let grace = READER_GRACE_MS;
+        assert!(!check(Some(&reader), false, 0));
+        assert!(!check(Some(&reader), false, grace - 1));
+        assert!(check(Some(&reader), false, grace));
+        for mode in ["aw", "au", "a?", ""] {
+            let mixed = open_and_written(&format!("f3\nar\nn/log\nf4\n{mode}\nn/log\n"));
+            assert!(!check(Some(&reader), false, 0));
+            assert!(!check(Some(&mixed), false, grace));
+            assert!(!check(Some(&reader), false, grace * 2));
+            assert!(!check(None, false, grace * 3));
+        }
+        assert!(!check(Some(&reader), false, 0));
+        assert!(!check(Some(&reader), true, grace));
+        assert!(!check(Some(&reader), false, grace * 2));
+        assert!(!check(None, false, grace * 3));
+        assert!(!check(Some(&reader), false, grace * 4));
+        assert!(check(Some(&reader), false, grace * 5));
+    }
+
+    #[test]
+    fn stale_gone_output_expires_in_crew_too() -> Result<()> {
+        struct NoCredential;
+        impl crate::client::CredentialStore for NoCredential {
+            fn load(&self) -> Result<Option<crate::client::Credential>> { panic!() }
+            fn save(&self, _: &crate::client::Credential) -> Result<()> { panic!() }
+        }
+        let tmp = tempfile::tempdir()?;
+        let client = Arc::new(Client::new(tmp.path().join("runtime.json"), Arc::new(NoCredential))?);
+        let workers = Workers::open(&tmp.path().join("workers.db"), client, Arc::new(Actions::open(&tmp.path().join("actions.db"))?))?;
+        workers.set_hold_timing(0, 0);
+        let path = tmp.path().join("gone.output");
+        for (thread, since) in [("old", 0), ("recent", crate::now_ms())] {
+            workers.db.lock().unwrap().execute(
+                "INSERT INTO children(thread,id,kind,label,since_ms,output) VALUES(?,'job','background','build',?,?)",
+                params![thread, since as i64, path.to_string_lossy()])?;
+        }
+        assert!(workers.open_work("old")?.is_empty());
+        assert!(!workers.background_open("old")?);
+        assert_eq!(workers.open_work("recent")?, ["build"]);
+        assert!(workers.background_open("recent")?);
+        workers.db.lock().unwrap().execute("INSERT INTO children(thread,id,kind,label,since_ms) VALUES('unknown','job','background','build',?)", [crate::now_ms() as i64])?;
+        assert!(workers.open_work("unknown")?.is_empty());
+        assert!(workers.background_open("unknown")?, "archiving still waits for an unknown result");
+        std::fs::write(&path, "still here")?;
+        assert_eq!(workers.open_work("old")?, ["build"]);
+        workers.set_watchers(Arc::new(|_| Vec::new()));
+        let real = path.canonicalize()?.to_string_lossy().into_owned();
+        let reader = open_and_written(&format!("f3\nar\nn{real}\n"));
+        let files = vec![("job".to_owned(), real, "build".to_owned(), 0)];
+        workers.settle_outputs("old", &files, Some(&reader), 0)?;
+        assert!(workers.background_open("old")?);
+        workers.settle_outputs("old", &files, Some(&reader), READER_GRACE_MS)?;
+        assert!(!workers.background_open("old")?);
+        assert!(workers.open_work("old")?.is_empty());
+        assert!(workers.background_open("recent")?);
+        Ok(())
+    }
     /// Bug note 2026-12-07T14-32-33: the same command, however it is wrapped, is one shape; runs compare by it.
     #[test]
     fn a_command_has_one_shape_however_it_is_wrapped() {
-        assert_eq!(command_key("jobboard refresh --full").as_deref(), Some("jobboard refresh --full"));
-        assert_eq!(command_key("cd /Users/t/Work/Projects/JobBoard && nohup jobboard refresh --full > /tmp/r.log 2>&1 &").as_deref(), Some("jobboard refresh --full"));
+        assert_eq!(command_key("jobradar refresh --full").as_deref(), Some("jobradar refresh --full"));
+        assert_eq!(command_key("cd /Users/t/Workspace/Projects/JobRadar && nohup jobradar refresh --full > /tmp/r.log 2>&1 &").as_deref(), Some("jobradar refresh --full"));
         assert_eq!(command_key("cd ~/x; env -u CLAUDE_CONFIG_DIR RUST_LOG=info cargo build -p app --release 2>&1 | tail -5").as_deref(), Some("cargo build -p app"));
         assert_eq!(command_key("python3 -I /Users/t/lab/bench.py results.jsonl --rounds 5").as_deref(), Some("python3 -I bench.py results.jsonl"));
         assert_eq!(command_key("/usr/local/bin/blender -b b29.blend -a"), command_key("blender -b b29.blend -a"));
@@ -4860,6 +6586,8 @@ mod tests {
             Some("Earlier turn:\nTwo of three back: A is 12, B is 9.\n\nEarlier turn:\nC is late.\n\nLast turn:\nAll done: C is 4.")
         );
         assert_eq!(with_earlier(&["A is 12.".into()], None).as_deref(), Some("Earlier turn:\nA is 12."));
+        assert_eq!(with_earlier(&["NO_REPLY".into(), "A is 12.".into()], Some("**NO_REPLY**".into())).as_deref(), Some("Earlier turn:\nA is 12."));
+        assert_eq!(with_earlier(&["NO_REPLY".into()], Some("Done: B is 9.".into())).as_deref(), Some("Done: B is 9."));
         assert_eq!(flat("until grep -q x;\n  do sleep 15; done"), "until grep -q x; do sleep 15; done");
         assert!(open("running") && open("pending") && !open("completed") && !open("failed"));
     }

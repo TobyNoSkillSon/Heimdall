@@ -23,10 +23,11 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
 /// Capture stops at the free-space floor (plus a 16 MiB margin), so battery compaction
 /// starts this far above it, before recording would stop.
 pub const COMPACT_DISK_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
-/// Compaction runs while the Mac is idle on AC power (no input for `heimdall_night::gate::IDLE_SECONDS`), or when the
-/// disk nears its floor. `idle_on_ac`: power and input state, failing closed.
-pub fn compaction_allowed(idle_on_ac: Result<bool>, free: Result<u64>, floor: u64) -> bool {
-    idle_on_ac.unwrap_or(false)
+/// Compaction runs while the Mac is idle on AC power (no input for `heimdall_night::gate::IDLE_SECONDS`) and no other job
+/// holds the night pass's GPU lock (`gpu_lock`, bug note 2026-12-13T04-05-43), or when the disk nears its floor.
+/// `idle_on_ac`: power and input state, failing closed.
+pub fn compaction_allowed(idle_on_ac: Result<bool>, gpu_locked: bool, free: Result<u64>, floor: u64) -> bool {
+    (idle_on_ac.unwrap_or(false) && !gpu_locked)
         || free.is_ok_and(|free| free < floor.saturating_add(COMPACT_DISK_MARGIN))
 }
 /// The live gate handed to the archive compactor: power source and idle time, free space, current floor.
@@ -37,6 +38,7 @@ pub fn compaction_gate(
     move || {
         compaction_allowed(
             heimdall_night::gate::state().map(|s| s.eligible()),
+            crate::gpu_lock::held(),
             free_bytes(&root),
             floor.load(std::sync::atomic::Ordering::Acquire),
         )
@@ -257,19 +259,24 @@ mod tests {
         let gib = 1024 * 1024 * 1024u64;
         let floor = 10 * gib;
         // AC: always, whatever the disk says.
-        assert!(compaction_allowed(Ok(true), Ok(500 * gib), floor));
-        assert!(compaction_allowed(Ok(true), Err(anyhow::anyhow!("statvfs")), floor));
+        assert!(compaction_allowed(Ok(true), false, Ok(500 * gib), floor));
+        assert!(compaction_allowed(Ok(true), false, Err(anyhow::anyhow!("statvfs")), floor));
         // Battery with plenty of space waits.
-        assert!(!compaction_allowed(Ok(false), Ok(500 * gib), floor));
-        assert!(!compaction_allowed(Ok(false), Ok(floor + COMPACT_DISK_MARGIN), floor));
+        assert!(!compaction_allowed(Ok(false), false, Ok(500 * gib), floor));
+        assert!(!compaction_allowed(Ok(false), false, Ok(floor + COMPACT_DISK_MARGIN), floor));
         // Battery near or below the floor runs: capture stops at the floor otherwise.
-        assert!(compaction_allowed(Ok(false), Ok(floor + COMPACT_DISK_MARGIN - 1), floor));
-        assert!(compaction_allowed(Ok(false), Ok(floor - 1), floor));
-        assert!(compaction_allowed(Ok(false), Ok(0), floor));
+        assert!(compaction_allowed(Ok(false), false, Ok(floor + COMPACT_DISK_MARGIN - 1), floor));
+        assert!(compaction_allowed(Ok(false), false, Ok(floor - 1), floor));
+        assert!(compaction_allowed(Ok(false), false, Ok(0), floor));
         // Unknown power counts as battery; unknown space does not open the gate.
-        assert!(!compaction_allowed(Err(anyhow::anyhow!("power")), Ok(500 * gib), floor));
-        assert!(compaction_allowed(Err(anyhow::anyhow!("power")), Ok(gib), floor));
-        assert!(!compaction_allowed(Ok(false), Err(anyhow::anyhow!("statvfs")), floor));
+        assert!(!compaction_allowed(Err(anyhow::anyhow!("power")), false, Ok(500 * gib), floor));
+        assert!(compaction_allowed(Err(anyhow::anyhow!("power")), false, Ok(gib), floor));
+        assert!(!compaction_allowed(Ok(false), false, Err(anyhow::anyhow!("statvfs")), floor));
+        // Another job holds the night pass's GPU lock (bug note 2026-12-13T04-05-43): an idle Mac on AC waits; the disk
+        // floor still opens the gate.
+        assert!(!compaction_allowed(Ok(true), true, Ok(500 * gib), floor));
+        assert!(compaction_allowed(Ok(true), true, Ok(floor - 1), floor));
+        assert!(compaction_allowed(Ok(false), true, Ok(floor - 1), floor));
         // The floor is read live: raising it above free space opens the gate on battery.
         let t = tempfile::tempdir().unwrap();
         let live = Arc::new(std::sync::atomic::AtomicU64::new(0));

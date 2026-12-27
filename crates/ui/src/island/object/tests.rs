@@ -1,4 +1,4 @@
-//! Island object tests: the recon bugs as scenarios (each red before its fix), the user's flows, and the simulator's
+//! Island object tests: the recon bugs as scenarios (each red before its fix), Toby's flows, and the simulator's
 //! generators (grid pairs, a triple slice, seeded random sequences, adversarial text widths) under every invariant.
 
 use super::sim::{self, Config, Scenario, Step, Text};
@@ -45,7 +45,7 @@ fn voice_slots(f: &FrameModel) -> usize {
 
 // ---------------------------------------------------------------- recon bugs (18 Oct evening)
 
-/// Recon 17:54 crash: `light.rs` indexed `track.paths.len() - 1` on an empty track while the user drew. The track is a
+/// Recon 17:54 crash: `light.rs` indexed `track.paths.len() - 1` on an empty track while Toby drew. The track is a
 /// non-empty type and every frame of drawing mode's open, Send and close has one.
 #[test]
 fn drawing_opens_on_an_empty_track() {
@@ -317,7 +317,7 @@ fn the_drawing_light_runs_on_the_islands_clock() {
     assert_eq!(i.needs_frames(6.0), FrameNeed::None);
 }
 
-// ---------------------------------------------------------------- the user's flows
+// ---------------------------------------------------------------- Toby's flows
 
 /// ("That is an animation, but also speech"): the send arrow and the thinking dots wait for the
 /// spoken ack's moment (`Event::Hold`), held longer while he talks; then the arrow gets its full time and the dots
@@ -390,7 +390,7 @@ fn a_whole_turn_morphs_vertically_and_ends_by_retracting() {
             ev(0.2, Event::Activity(Some(Activity::Thinking))),
             ev(1.2, line("w", "On it", NoticeKind::Working)),
             ev(5.0, Event::Speaking(true)),
-            ev(5.1, Event::SpokenText(Some("Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.".into()))),
+            ev(5.1, Event::SpokenText(Some("Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.".into()))),
             ev(6.0, Event::Activity(None)),
             ev(9.0, Event::Speaking(false)),
         ],
@@ -511,9 +511,9 @@ fn run_to(i: &mut Island, t: f64) {
     settle(i, t);
 }
 
-/// 18:38: the agent's `island_notice` with a detail opened as a note and stayed open, which the user took for a stuck
+/// 18:38: the agent's `island_notice` with a detail opened as a note and stayed open, which Toby took for a stuck
 /// island. The pull-down an agent's note opened pulls itself up after `NOTE_UNATTENDED` without the pointer over it
-/// and leaves nothing beside the notch; the notch opens it again, and then it is the user's.
+/// and leaves nothing beside the notch; the notch opens it again, and then it is Toby's.
 #[test]
 fn an_agents_note_pulls_itself_up_when_nobody_is_at_it() {
     let mut i = island();
@@ -525,15 +525,15 @@ fn an_agents_note_pulls_itself_up_when_nobody_is_at_it() {
     run_to(&mut i, 1.0 + scene::NOTE_UNATTENDED);
     assert_eq!(i.class(), Class::Rest, "pulled up, nothing left beside the notch: {:?}", i.scene());
     assert!(i.targets().iter().any(|(t, _)| *t == Target::Token(Token::Reply)), "the notch opens it again");
-    // Opened again by the user from the notch: his, it stays.
+    // Opened again by Toby from the notch: his, it stays.
     i.apply(Event::Click(Target::Token(Token::Reply)), 20.0);
     assert_eq!(i.class(), Class::Reply);
     run_to(&mut i, 20.0 + 3.0 * scene::NOTE_UNATTENDED);
-    assert_eq!(i.class(), Class::Reply, "a pull-down User opened waits for him");
+    assert_eq!(i.class(), Class::Reply, "a pull-down Toby opened waits for him");
     // The agent updates the note he has open: still his.
     i.apply(Event::Notice { notice: agent_note("d1"), body: Some((344.0, 140.0)) }, 70.0);
     run_to(&mut i, 70.0 + 2.0 * scene::NOTE_UNATTENDED);
-    assert_eq!(i.class(), Class::Reply, "an update keeps User's pull-down open");
+    assert_eq!(i.class(), Class::Reply, "an update keeps Toby's pull-down open");
     // He pulls it up; a new note from the agent is the agent's again.
     i.apply(Event::Click(Target::ReplyBand), 100.0);
     assert_eq!(i.class(), Class::Rest);
@@ -589,13 +589,13 @@ fn an_agents_note_under_a_question_reads_in_full_after_it() {
     assert_eq!(i.class(), Class::Rest);
 }
 
-/// The whole flow under every invariant (I22 included): the agent's note after a spoken reply pulls itself up, the user
+/// The whole flow under every invariant (I22 included): the agent's note after a spoken reply pulls itself up, Toby
 /// opens the turn from the notch and it stays, the pointer holds the next one.
 #[test]
-fn agent_and_owner_notes_under_the_simulator() {
+fn agent_and_toby_notes_under_the_simulator() {
     assert_clean(&Scenario::new(
         "note-unattended",
-        "the agent's note pulls itself up; the pointer holds it; User's stays",
+        "the agent's note pulls itself up; the pointer holds it; Toby's stays",
         vec![
             (0.2, Step::Ev(Event::Speaking(true))),
             (0.3, Step::Ev(Event::SpokenText(Some("The Ornith thread is closed.".into())))),
@@ -861,7 +861,7 @@ fn the_pull_down_never_passes_the_bitmap_limit() {
     let d = Display::MBP16;
     let notes: Vec<NoteView> = ["old", "mid", "new"].iter().map(|id| NoteView { id: id.to_string(), rev: 1, icon: Glyph::new("tablecells"), title: "Jobs".into(), body: (600.0, 3000.0) }).collect();
     let paragraphs = vec!["Sentence after sentence. ".repeat(60); 30];
-    let l = layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs, notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, attached: vec![], working: false, persona: None }, &d, &Approx);
+    let l = layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs, notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, composer_lines: 1, attached: vec![], working: false, persona: None }, &d, &Approx);
     let mut kept = vec![];
     for (_, c) in l.items.iter().filter(|i| i.id.starts_with("reply.")).map(|i| (i.id.clone(), (*i.content).clone())) {
         if let Content::Body { notes, .. } = &c {
@@ -1070,7 +1070,7 @@ fn rest_runs_nothing() {
     assert_eq!(i.needs_frames(0.0), FrameNeed::None);
     assert_eq!(i.deadline(), None);
     assert!(!i.frame(0.0).visible);
-    i.apply(line("n", "Dave's fix landed", NoticeKind::Info), 1.0);
+    i.apply(line("n", "Kuba's fix landed", NoticeKind::Info), 1.0);
     let mut t = 1.0;
     while let Some(d) = i.deadline() {
         t = d;
@@ -1217,7 +1217,7 @@ fn thread_cpu_s() -> f64 {
 }
 
 /// Speed: the model tier runs well over a thousand average sequences a second on one core (TOOLING.md §1.6). Timed in
-/// the thread's own CPU time (islands1204 check: 20.07 ms of wall time per sequence while the full check
+/// the thread's own CPU time (islands1204 check, 4 Dec 20:09: 20.07 ms of wall time per sequence while the full check
 /// and a load of 27 shared the cores, 3.7 ms alone; bug note 2026-12-04T02-10-00: speed bounds must hold under load).
 #[test]
 fn the_simulator_is_fast() {
@@ -1421,7 +1421,7 @@ fn trace_a_card() {
     eprintln!("{}", sim::trace(&c.scenario, 120.0, from, to));
 }
 
-// ---------------------------------------------------------------- fix round 19 Oct (the user: simpler, faster animations; the
+// ---------------------------------------------------------------- fix round 19 Oct (Toby: simpler, faster animations; the
 // reply's words stay and add up; the last reply pulls down)
 
 /// Plays `steps` and returns every frame at 120 Hz up to `end`.
@@ -1479,7 +1479,7 @@ fn gallery_speech(t: f64, sentences: &[(&str, f64)]) -> Vec<(f64, Step)> {
 /// starts over; words a moment before their audio belong to it.
 #[test]
 fn sentences_accumulate_and_never_shrink_mid_speech() {
-    let s = ["The build is green.", "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.", "Say the word."];
+    let s = ["The build is green.", "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.", "Say the word."];
     let mut i = island();
     i.apply(Event::Speaking(true), 0.0);
     i.apply(Event::SpokenText(Some(s[0].into())), 0.1);
@@ -1666,7 +1666,7 @@ fn a_new_spoken_reply_never_shows_the_last_turns_written_reply() {
     i.apply(Event::Speaking(true), 50.7);
     assert_eq!(i.reply(), ["Checking the logs.", "The speak tool failed twice."]);
     i.apply(Event::Speaking(false), 53.0);
-    // A reply cut by the user, then a new update a few seconds later: the cut reply's written text goes too.
+    // A reply cut by Toby, then a new update a few seconds later: the cut reply's written text goes too.
     i.apply(Event::LastReply("A long answer.".into()), 60.0);
     i.apply(Event::Speaking(true), 60.5);
     i.apply(Event::SpokenText(Some("A long answer.".into())), 60.6);
@@ -1754,7 +1754,7 @@ fn every_motion_keeps_apples_pace() {
 }
 
 /// The pull-down's body scrolls in place: before, every wheel step started a motion and the body cross-faded into
-/// itself (a flicker per scroll). A note arriving while the user has the reply open joins it, and the wheel scrolls both.
+/// itself (a flicker per scroll). A note arriving while Toby has the reply open joins it, and the wheel scrolls both.
 #[test]
 fn a_note_scrolls_in_place() {
     let mut i = island();
@@ -1903,7 +1903,7 @@ fn text_and_ears_size_the_shape() {
     // up to the screen-bound maximum, never past it.
     let turn = |bw: f64, title: &str| {
         let notes = vec![NoteView { id: "n".into(), rev: 1, icon: Glyph::new("photo"), title: title.into(), body: (bw, 80.0) }];
-        layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs: vec![], notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, attached: vec![], working: false, persona: None }, &d, &m)
+        layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs: vec![], notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, composer_lines: 1, attached: vec![], working: false, persona: None }, &d, &m)
     };
     assert_eq!(turn(344.0, "Disk").w, 344.0 + 2.0 * layout::PAD_MAX);
     assert!(turn(120.0, "Disk").w < 344.0 && turn(120.0, "Disk").w >= 285.0, "{}", turn(120.0, "Disk").w);
@@ -1948,10 +1948,10 @@ fn size_table() {
 
 // ---------------------------------------------------------------- night pass 1022
 
-/// Bug note 2026-10-26T19-14-48 (reversing 2026-10-21T18-50-16): the conversation the user pulled down stays open through
+/// Bug note 2026-10-26T19-14-48 (reversing 2026-10-21T18-50-16): the conversation Toby pulled down stays open through
 /// his sends, the thinking and the next send; only a pull-down an agent's note opened pulls itself up on a send.
 #[test]
-fn a_send_keeps_owners_chat_open() {
+fn a_send_keeps_tobys_chat_open() {
     let mut i = island();
     i.apply(Event::LastReply("The build is green. All tests passed.".into()), 0.0);
     settle(&mut i, 1.0);
@@ -1983,7 +1983,7 @@ fn a_send_keeps_owners_chat_open() {
     // The whole flow under every invariant.
     let s = Scenario::new(
         "send_keeps_the_chat_open",
-        "User's pulled-down turn stays open when his words are sent and while the agent thinks",
+        "Toby's pulled-down turn stays open when his words are sent and while the agent thinks",
         vec![
             ev(0.0, Event::LastReply("The build is green.\n\nAll 222 tests passed.\n- one\n- two".into())),
             ev(0.5, Event::Click(Target::Token(Token::Reply))),
@@ -2230,7 +2230,7 @@ fn the_peek_lip_goes_when_the_pointer_leaves_without_an_exit_event() {
     assert_eq!(i.scene(), &Scene::Lip(Lip::Peek));
 }
 
-/// Night 1022 review (4): a final reply skipped at the speaker (the user was talking) leaves the pull-down: no peek lip,
+/// Night 1022 review (4): a final reply skipped at the speaker (Toby was talking) leaves the pull-down: no peek lip,
 /// nothing to open. A withdrawal naming an older reply leaves a later one alone.
 #[test]
 fn a_withdrawn_reply_leaves_the_pull_down() {

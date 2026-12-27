@@ -37,7 +37,7 @@ pub fn request_in(env: &Env, loc: &Location, new_home: &Path) -> Result<MovePlan
         return Err("This Heimdall was started on a named data folder; its home can't be changed here.".into());
     }
     let plan = plan_in(env, loc, new_home)?;
-    if std::fs::symlink_metadata(&plan.from).is_ok() {
+    if heimdall_home::source_present(&plan)? {
         heimdall_home::request_move(env, loc, &plan)?;
     } else {
         heimdall_home::set_home(env, &plan.to_home)?;
@@ -73,17 +73,30 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
     exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
 }
 
+pub type MoveOutcome = Option<Result<Option<Applied>, String>>;
+
+// A failed move can be logged later only if the original profile is still safe to open.
+// Check after recovery, before migration, folder setup or diagnostics can write anything.
+fn prepare_profile(env: &Env, explicit: Option<&Path>) -> Result<MoveOutcome, String> {
+    if explicit.is_some() || env.data_override.is_some() {
+        return Ok(None);
+    }
+    let moved = heimdall_home::apply_pending(env);
+    heimdall_home::ensure_available(env)?;
+    Ok(Some(moved))
+}
+
 /// App start, single-threaded and before anything opens the data folder: performs a move asked for last run (only
 /// the app on its own profile; never with `--data-dir` or an inherited `HEIMDALL_DATA`), fixes this process's
 /// location (`explicit` wins) and exports it, so every child (agent, workers, CLIs, islands) uses the same folders;
 /// in the public edition that includes the islands folder (`FLOATING_ISLANDS_DIR`).
 /// Returns the move's outcome for the log, which is not open yet.
-pub fn start(explicit: Option<&Path>) -> Option<Result<Option<Applied>, String>> {
+pub fn start(explicit: Option<&Path>) -> Result<MoveOutcome, String> {
     forget_inherited();
     forget_agent_session();
     let env = Env::current();
-    let moved = (explicit.is_none() && env.data_override.is_none()).then(|| heimdall_home::apply_pending(&env));
-    // ---- rename (pub1204/rename) ---- Heimdall T3 became Heimdall: its data folder `Heimdall T3`
+    let moved = prepare_profile(&env, explicit)?;
+    // ---- rename (pub1204/rename) ---- Heimdall T3 became Heimdall (Toby, 4 Dec 09:58): its data folder `Heimdall T3`
     // is renamed in place to `Heimdall Data` once, with a link left at the old name, before anything resolves or opens
     // it (`heimdall_home::rename`). Only the live app on its own folder; a refused rename leaves it on `Heimdall T3`.
     if crate::edition::T3_IDENTITY && explicit.is_none() && env.data_override.is_none() {
@@ -114,7 +127,7 @@ pub fn start(explicit: Option<&Path>) -> Option<Result<Option<Applied>, String>>
     crate::t3native_folder::start(&loc.data, &loc.home, &env.user_home, loc.source == Source::Env);
     // ---- end t3native ----
     heimdall_home::init(loc);
-    moved
+    Ok(moved)
 }
 
 /// ---- rename ---- What this start's data folder rename did, logged by `log_start` once the log is open.
@@ -167,7 +180,7 @@ pub fn agent_session_keys(keys: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// The start's log lines: where Heimdall lives, and what a pending move did.
-pub fn log_start(moved: Option<Result<Option<Applied>, String>>) {
+pub fn log_start(moved: MoveOutcome) {
     let loc = heimdall_home::current();
     eprintln!("Heimdall home: {} (data {}, {:?})", loc.home.display(), loc.data.display(), loc.source);
     match moved {
@@ -191,3 +204,47 @@ pub fn log_start(moved: Option<Result<Option<Applied>, String>>) {
 #[cfg(test)]
 #[path = "home_change_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn unavailable_pending_profile_blocks_start_until_the_original_returns() {
+    use std::fs;
+    let user = tempfile::tempdir().unwrap();
+    let mut env = Env {
+        user_home: user.path().to_owned(), bundle_id: heimdall_home::PUBLIC_ID.into(),
+        data_override: None, home_override: None,
+    };
+    let loc = heimdall_home::resolve_in(&env);
+    fs::create_dir_all(&loc.data).unwrap();
+    fs::write(loc.data.join("settings.json"), b"original").unwrap();
+    let destination = user.path().join("destination");
+    fs::create_dir(&destination).unwrap();
+    let plan = request_in(&env, &loc, &destination).unwrap();
+    let pointer = fs::read(env.pointer_path()).unwrap();
+    let offline = user.path().join("offline");
+    fs::rename(&plan.from, &offline).unwrap();
+
+    assert!(prepare_profile(&env, None).is_err());
+    assert!(!plan.from.exists());
+    assert_eq!(fs::read(env.pointer_path()).unwrap(), pointer);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+
+    fs::create_dir(&plan.from).unwrap();
+    assert!(prepare_profile(&env, None).is_err());
+    let lab = user.path().join("lab");
+    assert_eq!(prepare_profile(&env, Some(&lab)), Ok(None));
+    env.data_override = Some(lab);
+    assert_eq!(prepare_profile(&env, None), Ok(None));
+    env.data_override = None;
+    assert_eq!(fs::read_dir(&plan.from).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    assert_eq!(fs::read(env.pointer_path()).unwrap(), pointer);
+
+    fs::rename(&plan.from, user.path().join("replacement")).unwrap();
+    fs::rename(&offline, &plan.from).unwrap();
+    assert!(matches!(prepare_profile(&env, None), Ok(Some(Ok(Some(_))))));
+    let after = heimdall_home::resolve_in(&env);
+    assert_eq!(after.home, plan.to_home);
+    assert_eq!(fs::read(after.data.join("settings.json")).unwrap(), b"original");
+    assert!(heimdall_home::read_pointer(&env).unwrap().pending.is_none());
+}

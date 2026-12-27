@@ -1,4 +1,4 @@
-//! The clip's native muxer: AVAssetWriter with the hardware H.264/HEVC encoder, one AAC track per archived audio
+//! The clip's native muxer: AVAssetWriter with the hardware H.264/HEVC encoder, one audio track per archived audio
 //! source (QuickTime track names), and a 3GPP timed-text subtitle track. No ffmpeg, no external process.
 //!
 //! Media is queued per input and handed over only while that input is ready. The subtitle track is complete before
@@ -187,25 +187,30 @@ impl Writer {
             let mut audio_formats = vec![];
             for (rate, channels, title) in &layout.audio {
                 let format = lpcm_format(*rate, *channels)?;
-                // AVFAudio's AVFormatIDKey / AVSampleRateKey / AVNumberOfChannelsKey. At 44.1 kHz and up AAC runs at
-                // 192 kb/s mono or 256 kb/s stereo (AVEncoderBitRateKey), transparent for the capture-rate audio the
-                // archive keeps of voice sources since 13 Nov; the default (about 64 kb/s mono) was audibly worse
-                // (bug note 2026-11-12T13-49-07). Below that the encoder picks the bitrate that suits the rate (a fixed
-                // 192 kb/s is refused at 16 kHz).
-                let (aac, r, c) = (int(0x6161_6320), number(*rate as f64), int(*channels as i64));
-                let bitrate = int(if *channels > 1 { 256_000 } else { 192_000 });
-                let (aac, r, c, bitrate): (&AnyObject, &AnyObject, &AnyObject, &AnyObject) = (&aac, &r, &c, &bitrate);
-                let mut entries = vec![
-                    (NSString::from_str("AVFormatIDKey"), aac),
-                    (NSString::from_str("AVSampleRateKey"), r),
-                    (NSString::from_str("AVNumberOfChannelsKey"), c),
-                ];
-                if *rate >= 44_100 {
-                    entries.push((NSString::from_str("AVEncoderBitRateKey"), bitrate));
-                }
-                let refs: Vec<_> = entries.iter().map(|(k, v)| (&**k, *v)).collect();
-                let settings = dictionary(&refs);
-                let input = AVAssetWriterInput::initWithMediaType_outputSettings_sourceFormatHint(AVAssetWriterInput::alloc(), AVMediaTypeAudio.context("audio")?, Some(&settings), Some(&format));
+                let input = if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
+                    // Pass through the interleaved Float32 sample buffers with no codec.
+                    AVAssetWriterInput::initWithMediaType_outputSettings_sourceFormatHint(AVAssetWriterInput::alloc(), AVMediaTypeAudio.context("audio")?, None, Some(&format))
+                } else {
+                    // AVFAudio's AVFormatIDKey / AVSampleRateKey / AVNumberOfChannelsKey. At 44.1 kHz and up AAC runs at
+                    // 192 kb/s mono or 256 kb/s stereo (AVEncoderBitRateKey), transparent for the capture-rate audio the
+                    // archive keeps of voice sources since 13 Nov; the default (about 64 kb/s mono) was audibly worse
+                    // (bug note 2026-11-12T13-49-07). Below that the encoder picks the bitrate that suits the rate (a fixed
+                    // 192 kb/s is refused at 16 kHz).
+                    let (aac, r, c) = (int(0x6161_6320), number(*rate as f64), int(*channels as i64));
+                    let bitrate = int(if *channels > 1 { 256_000 } else { 192_000 });
+                    let (aac, r, c, bitrate): (&AnyObject, &AnyObject, &AnyObject, &AnyObject) = (&aac, &r, &c, &bitrate);
+                    let mut entries = vec![
+                        (NSString::from_str("AVFormatIDKey"), aac),
+                        (NSString::from_str("AVSampleRateKey"), r),
+                        (NSString::from_str("AVNumberOfChannelsKey"), c),
+                    ];
+                    if *rate >= 44_100 {
+                        entries.push((NSString::from_str("AVEncoderBitRateKey"), bitrate));
+                    }
+                    let refs: Vec<_> = entries.iter().map(|(k, v)| (&**k, *v)).collect();
+                    let settings = dictionary(&refs);
+                    AVAssetWriterInput::initWithMediaType_outputSettings_sourceFormatHint(AVAssetWriterInput::alloc(), AVMediaTypeAudio.context("audio")?, Some(&settings), Some(&format))
+                };
                 input.setExpectsMediaDataInRealTime(false);
                 track_name(&input, title);
                 ensure!(writer.canAddInput(&input), "the writer refused audio track {title}");
@@ -393,7 +398,7 @@ fn lpcm_format(rate: u32, channels: u16) -> Result<CFRetained<CMFormatDescriptio
         mReserved: 0,
     };
     let mut layout: AudioChannelLayout = unsafe { std::mem::zeroed() };
-    layout.mChannelLayoutTag = if channels == 1 { (100 << 16) | 1 } else { (101 << 16) | 2 }; // Mono / Stereo
+    layout.mChannelLayoutTag = match channels { 1 => (100 << 16) | 1, 2 => (101 << 16) | 2, n => (147 << 16) | u32::from(n) }; // DiscreteInOrder
     unsafe {
         let mut raw = ptr::null();
         ok(
@@ -482,7 +487,7 @@ mod tests {
             let out = dir.path().join(format!("clip.{ext}"));
             let layout = Layout { width: 1728, height: 1116, codec: VideoCodec::H264, fps_hint: 5, video_title: "Screen".into(), audio: vec![(48_000, 1, "Mic: test".into()), (16_000, 2, "App: test".into())], subtitles: true, duration_ns: 2_000_000_000 };
             let mut w = Writer::create(&out, &layout).unwrap();
-            w.text(100_000_000, 900_000_000, "User: hello").unwrap();
+            w.text(100_000_000, 900_000_000, "Toby: hello").unwrap();
             w.text(1_200_000_000, 3_000_000_000, "Vim: hi").unwrap();
             let frame = [40u8, 80, 120, 255].repeat(1728 * 1116);
             std::thread::sleep(Duration::from_millis(500));
@@ -490,13 +495,21 @@ mod tests {
                 w.video(t, (i != 1).then_some(&frame[..])).unwrap();
             }
             w.audio(0, 0, &vec![0.1; 48_000]).unwrap();
-            w.audio(1, 0, &vec![0.1; 32_000]).unwrap();
+            let signature = [-0.0f32, 0.0000001, -1.125, 1.25, 0.23456789, -0.5];
+            let mut stereo = vec![0.1; 32_000];
+            stereo[..signature.len()].copy_from_slice(&signature);
+            w.audio(1, 0, &stereo).unwrap();
             w.window(1_000_000_000).unwrap();
             w.audio(0, 48_000, &vec![0.1; 48_000]).unwrap();
             w.audio(1, 16_000, &vec![0.1; 32_000]).unwrap();
             w.window(2_000_000_000).unwrap();
             assert!(w.finish().unwrap(), "{ext}: the subtitle track is written");
             assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+            if ext == "mov" {
+                let bytes = std::fs::read(&out).unwrap();
+                let expected = crate::audio::pcm_bytes(&signature);
+                assert!(bytes.windows(expected.len()).any(|s| s == expected), "native interleaved bits in MOV");
+            }
             assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("partial")));
         }
     }
@@ -529,9 +542,9 @@ mod long_subtitles {
     #[test]
     fn twenty_seconds_of_subtitles_beside_audio_and_video_never_stall() {
         let s = 1_000_000_000u64;
-        let live = [(0, 1_697_359_876, "ego lite: Remember.\nOwner: like very well executed music"), (1_697_359_876, 5_100_549_209, "User: like very well executed music"), (5_100_549_209, 10_593_749_209, "User: videos or like just in"), (10_593_749_209, 16_086_949_209, "User: general videos. You know it's"), (16_086_949_209, 20 * s, "User: just that this one is")];
+        let live = [(0, 1_697_359_876, "ego lite: Remember.\nToby: like very well executed music"), (1_697_359_876, 5_100_549_209, "Toby: like very well executed music"), (5_100_549_209, 10_593_749_209, "Toby: videos or like just in"), (10_593_749_209, 16_086_949_209, "Toby: general videos. You know it's"), (16_086_949_209, 20 * s, "Toby: just that this one is")];
         run_with(&live, "n.mp4", false).unwrap();
         run(&live, "a.mp4").unwrap();
-        run(&[(s, 3 * s, "User: a"), (4 * s, 20 * s, "User: b")], "d.mov").unwrap();
+        run(&[(s, 3 * s, "Toby: a"), (4 * s, 20 * s, "Toby: b")], "d.mov").unwrap();
     }
 }

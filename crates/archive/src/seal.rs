@@ -1,5 +1,5 @@
 //! Loki's diversion (Heimdall's private mode, the app's docs/personal/loki.md). While Loki is on air, the records of
-//! The user's words and Loki's own (`private_source`: his microphones, his phone, typed lines, Loki's speech and switch)
+//! Toby's words and Loki's own (`private_source`: his microphones, his phone, typed lines, Loki's speech and switch)
 //! that may carry words and are bound for the main store go to Loki's own store instead (`divert`), before they are
 //! queued here and before the app's log hook sees them. Everything else keeps going to the main store: the raw signal
 //! (audio, screen, input, camera), the word-free records (`stays_in_main`: capture gaps, VAD, speaker probabilities,
@@ -45,17 +45,17 @@ pub fn diverting() -> bool {
     !DIVERSION.read().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
-/// Sources whose words are the user's or Loki's though their id does not say so (Heimdall's own audio while Loki is on air
+/// Sources whose words are Toby's or Loki's though their id does not say so (Heimdall's own audio while Loki is on air
 /// is Loki's speech heard back): the app adds them as capture reports them (`mark_private`).
 static PRIVATE: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
-/// The source `id` carries the user's or Loki's words (the app's own audio): diverted like his microphones.
+/// The source `id` carries Toby's or Loki's words (the app's own audio): diverted like his microphones.
 pub fn mark_private(id: &str) {
     let mut all = PRIVATE.write().unwrap_or_else(|e| e.into_inner());
     if !all.iter().any(|s| s == id) { all.push(id.to_owned()); while all.len() > 64 { all.remove(0); } }
 }
 
-/// Whether records of `source` follow Loki while he is on air: the user's microphones (`mic:`) and phone (`phone:`), his
+/// Whether records of `source` follow Loki while he is on air: Toby's microphones (`mic:`) and phone (`phone:`), his
 /// typed lines, Loki's own (`loki`), and the sources marked private. Not app audio and calls (`process:`), screen text,
 /// Heimdall's agent, tasks and notices.
 pub fn private_source(source: &str) -> bool {
@@ -101,10 +101,10 @@ mod tests {
         assert!(!stays_in_main(&r("a_kind_added_next_year", serde_json::json!({}))));
     }
 
-    /// Re-review 24 Nov (item 5): only records of the user's words and Loki's own go to Loki's store; screen text, a call's
+    /// Re-review 24 Nov (item 5): only records of Toby's words and Loki's own go to Loki's store; screen text, a call's
     /// guests, app audio and Heimdall's task and notice records stay in the main one.
     #[test]
-    fn only_owners_and_lokis_records_are_diverted() {
+    fn only_tobys_and_lokis_records_are_diverted() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("archive");
         let got: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();

@@ -1,10 +1,10 @@
 //! Harness simulator (lab/testing/TOOLING.md §2): the real `Bridge` (durable spool, wake/steer/queue policy, notice
 //! pacing, start context, Stop, provider-error resolution) driven on a virtual clock against an in-process Pi
-//! (`fake_pi`), a scripted T3 source and the user's scripted speech. Nothing sleeps, spawns or calls a provider; a
+//! (`fake_pi`), a scripted T3 source and Toby's scripted speech. Nothing sleeps, spawns or calls a provider; a
 //! fifteen-minute session replays in milliseconds. `Sim::pump` is the supervisor's per-event step (handle the event,
 //! add the start context when idle, flush what may go out), so the same order runs here and in the app.
 //!
-//! Every scenario checks the two global properties of lab/harness/SCENARIOS.md: G1 no the user utterance reaches the model
+//! Every scenario checks the two global properties of lab/harness/SCENARIOS.md: G1 no Toby utterance reaches the model
 //! twice or is lost without a recorded reason, G2 no tool side effect happens twice; and no turn says more than one
 //! final reply (the reply path, `reply_scenarios`).
 pub mod fake_pi;
@@ -64,7 +64,7 @@ pub fn t3_policy(event: &T3Event) -> Option<(String, String)> {
     }
 }
 
-/// What reached the user (heard with Speaking on, read on the island with it off), in order.
+/// What reached Toby (heard with Speaking on, read on the island with it off), in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Heard {
     pub at: u64,
@@ -82,7 +82,7 @@ pub struct Sim {
     start: Option<StartContext>,
     /// Lines the next start's catch-up takes from the archive (speech the spool never held), `(id, at, labelled)`.
     pub archive: Vec<(String, u64, String)>,
-    /// Every the user utterance by id: (at, words, addressed).
+    /// Every Toby utterance by id: (at, words, addressed).
     pub said: Vec<(String, u64, String, bool)>,
     pub threshold: u64,
     pub resolutions: Vec<crate::Resolution>,
@@ -164,28 +164,28 @@ impl Sim {
     fn observation(&mut self, speaker: &str, text: &str) -> Observation {
         Observation { id: self.id(), timestamp_ms: self.now(), source: "mic:primary".into(), speaker: speaker.into(), language: "en".into(), text: text.into() }
     }
-    /// The user addresses Heimdall (decider `send`, name, follow-up window): the utterance and a wake.
+    /// Toby addresses Heimdall (decider `send`, name, follow-up window): the utterance and a wake.
     pub fn say(&mut self, text: &str) -> String {
         self.say_with(text, &[])
     }
     pub fn say_with(&mut self, text: &str, images: &[Attachment]) -> String {
-        let o = self.observation("User", text);
+        let o = self.observation("Toby", text);
         let id = o.id.clone();
         self.said.push((id.clone(), self.now(), text.into(), true));
         self.rt.block_on(self.bridge.observe(o)).unwrap();
-        let result = self.rt.block_on(self.bridge.wake_keyed_through(None, "Act on User's latest request.", images, true, None, Some(&id), crate::Speaker::Owner));
+        let result = self.rt.block_on(self.bridge.wake_keyed_through(None, "Act on Toby's latest request.", images, true, None, Some(&id), crate::Speaker::Toby));
         result.unwrap();
         self.pump();
         id
     }
     /// The decider sends someone else's line (call or system audio, 19 Oct: 12 such sends in 85 min): a wake, but not
-    /// the user addressing Heimdall (`crate::Speaker::Other`).
+    /// Toby addressing Heimdall (`crate::Speaker::Other`).
     pub fn false_wake(&mut self, speaker: &str, text: &str) -> String {
         let mut o = self.observation(speaker, text);
         o.source = "Discord".into();
         let id = o.id.clone();
         self.rt.block_on(self.bridge.observe(o)).unwrap();
-        self.rt.block_on(self.bridge.wake_keyed_through(None, "Act on User's latest request.", &[], false, None, Some(&id), crate::Speaker::Other)).unwrap();
+        self.rt.block_on(self.bridge.wake_keyed_through(None, "Act on Toby's latest request.", &[], false, None, Some(&id), crate::Speaker::Other)).unwrap();
         self.pump();
         id
     }
@@ -193,7 +193,7 @@ impl Sim {
     pub fn aside(&mut self, speaker: &str, text: &str) -> String {
         let o = self.observation(speaker, text);
         let id = o.id.clone();
-        if speaker == "User" { self.said.push((id.clone(), self.now(), text.into(), false)); }
+        if speaker == "Toby" { self.said.push((id.clone(), self.now(), text.into(), false)); }
         self.rt.block_on(self.bridge.observe(o)).unwrap();
         self.pump();
         id
@@ -234,7 +234,7 @@ impl Sim {
             None => false,
         }
     }
-    /// The user's Stop (window, island, or an approved spoken stop phrase): the harness stops, the model is not asked.
+    /// Toby's Stop (window, island, or an approved spoken stop phrase): the harness stops, the model is not asked.
     pub fn stop(&mut self) {
         self.bridge.stop().unwrap();
         self.world.lock().unwrap().abort();
@@ -331,7 +331,7 @@ impl Sim {
             _ => {}
         }
     }
-    /// The words the user got, in order.
+    /// The words Toby got, in order.
     pub fn heard_texts(&self) -> Vec<String> {
         self.heard.iter().map(|h| h.text.clone()).collect()
     }
@@ -360,7 +360,7 @@ impl Sim {
         self.bridge.db.query_row("SELECT dropped FROM observations WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
     }
 
-    /// G1 and G2 (SCENARIOS.md): every the user utterance reached the model at most once (a marked resend of a delivery
+    /// G1 and G2 (SCENARIOS.md): every Toby utterance reached the model at most once (a marked resend of a delivery
     /// that failed before any tool ran is not a second copy) and is never lost without a reason; every tool call ran
     /// once and no tool-bearing delivery was prompted again.
     pub fn check_global(&self) {
@@ -369,8 +369,8 @@ impl Sim {
             .filter(|r| matches!(r.outcome, crate::Resolved::Retrying | crate::Resolved::Failed | crate::Resolved::Rejected))
             .map(|r| r.id.clone()).collect();
         for (id, _, words, _) in &self.said {
-            // The utterance as a transcript line: `[HH:MM:SS Mic · User] words` at the end of a line.
-            let line = format!("User] {words}\n");
+            // The utterance as a transcript line: `[HH:MM:SS Mic · Toby] words` at the end of a line.
+            let line = format!("Toby] {words}\n");
             let carries = |i: &&Input| i.text.contains(&line) || i.text.ends_with(&line[..line.len() - 1]);
             let copies = inputs.iter().filter(carries)
                 .filter(|i| !i.id.as_ref().is_some_and(|d| failed_untouched.contains(d)) || i.text.contains("(resent after a delivery interruption"))

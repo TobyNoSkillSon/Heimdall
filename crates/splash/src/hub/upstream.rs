@@ -190,22 +190,29 @@ fn split_gguf(files: &BTreeSet<String>, variant: &str) -> Result<Option<Vec<Stri
     split_order(&names, &format!("the split GGUF in {variant}/")).map(Some)
 }
 
-/// NAME-0000K-of-0000N.gguf -> (K, N).
-fn split_number(name: &str) -> Option<(u32, u32)> {
+/// NAME-0000K-of-0000N.gguf -> (NAME, K, N).
+fn split_number(name: &str) -> Option<(&str, u32, u32)> {
     let base = name.strip_suffix(".gguf")?;
-    let tail = base.get(base.len().checked_sub(15)?..)?;
+    let (prefix, tail) = base.split_at_checked(base.len().checked_sub(15)?)?;
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
     let (k, n) = (tail.get(1..6)?, tail.get(10..15)?);
-    (tail.starts_with('-') && &tail[6..10] == "-of-" && digits(k) && digits(n)).then(|| (k.parse().ok(), n.parse().ok())).and_then(|(k, n)| Some((k?, n?)))
+    if !tail.starts_with('-') || &tail[6..10] != "-of-" || !digits(k) || !digits(n) {
+        return None;
+    }
+    Some((prefix, k.parse().ok()?, n.parse().ok()?))
 }
 
 /// The files of one split GGUF in split order: every part from 1 to N present once.
 pub fn split_order(names: &[&String], split: &str) -> Result<Vec<String>> {
     let mut parts: BTreeMap<u32, (u32, String)> = BTreeMap::new();
+    let mut first = None;
     for name in names {
-        let (number, count) = split_number(name).ok_or_else(|| {
+        let (prefix, number, count) = split_number(name).ok_or_else(|| {
             Error::model(format!("{name} is not one part of a split GGUF (NAME-0000K-of-0000N.gguf)"))
         })?;
+        if *first.get_or_insert(prefix) != prefix {
+            return Err(Error::model(format!("{split} contains different model names: {} and {name}", names[0])));
+        }
         if let Some((_, other)) = parts.get(&number) {
             return Err(Error::model(format!("{other} and {name} are both part {number} of {split}")));
         }
@@ -1179,6 +1186,15 @@ mod tests {
         assert_eq!(select_gguf(&one, Some("Q4_K_M")).unwrap(), (vec!["Model-UD-Q4_K_M.gguf".into()], false));
         let gap = names(&["Q8/M-00001-of-00003.gguf", "Q8/M-00003-of-00003.gguf"]);
         assert!(select_gguf(&gap, Some("Q8")).unwrap_err().to_string().contains("is incomplete"));
+    }
+
+    #[test]
+    fn split_parts_must_belong_to_one_model() {
+        let mixed = names(&["Q/A-00001-of-00002.gguf", "Q/B-00002-of-00002.gguf"]);
+        assert!(select_gguf(&mixed, Some("Q")).unwrap_err().to_string().contains("different model names"));
+        let a = "Q/A-00001-of-00002.gguf".to_owned();
+        let b = "Q/A-00002-of-00002.gguf".to_owned();
+        assert_eq!(split_order(&[&b, &a], "Q").unwrap(), vec![a, b]);
     }
 
     #[test]

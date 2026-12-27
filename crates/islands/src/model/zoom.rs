@@ -1,7 +1,7 @@
 //! The viewer's zoom (bug note 2026-11-04T19-07-48): pinch, ⌘+ / ⌘− / ⌘0, and fit-to-width when the viewer's width
 //! changes, remembered per file. Pure maths and the small JSON memory; the AppKit side is `mac::viewer`.
 //!
-//! Two numbers: the **zoom** the user chose (1 = as the viewer first laid the file out, remembered per path) and the
+//! Two numbers: the **zoom** Toby chose (1 = as the viewer first laid the file out, remembered per path) and the
 //! **fit** factor, the viewport width over the width the content was first laid out at (1 until the viewer's width
 //! changes). What the view shows is `zoom × fit`, so a wider viewer scales its content up instead of reflowing it.
 
@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::file::{IslandFile, Paths};
 use super::Json;
 
-/// The zoom range for content that can sit smaller than its frame (text, PDF, web pages): half to 8× (the user, 24 Nov
+/// The zoom range for content that can sit smaller than its frame (text, PDF, web pages): half to 8× (Toby, 24 Nov
 /// 00:51: pinch "as much as I want"; it was 4×, and WebKit's own pinch stopped a page at 3×).
 pub const MIN: f64 = 0.5;
 pub const MAX: f64 = 8.0;
@@ -180,10 +180,10 @@ pub fn picture_range(whole: f64) -> Range {
     Range { min, max: MAX }
 }
 
-// MARK: Pictures past their fit ("zoom in on those islands ... like in the browser")
+// MARK: Pictures past their fit (Toby, 24 Nov 00:27: "zoom in on those islands ... like in the browser")
 //
 // A big picture (a character sheet) fits the viewer smaller than its own pixels, so 4× its fit was barely 2× its
-// pixels. A picture zooms in to 16× its own pixels and at least 16× its fit (`PICTURE_OVER`; 
+// pixels. A picture zooms in to 16× its own pixels and at least 16× its fit (`PICTURE_OVER`; Toby, 24 Nov 00:51:
 // "as much as I want"), with its 100 % (one picture pixel on one screen pixel) a stop for ⌘+ / ⌘− and the
 // double-click.
 

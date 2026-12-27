@@ -1,4 +1,4 @@
-//! New-voice suggestions ("it would be nice to get a little suggestion"; voice card v3, 3 Nov
+//! New-voice suggestions (Toby, 3 Nov 17:40: "it would be nice to get a little suggestion"; voice card v3, 3 Nov
 //! 19:22). A coded voice talking in an open call gets one silent island card: "New voice: “<a sentence it just said>”",
 //! up to two guessed names as one-click chips only when there is a real guess, a name field to type or correct the
 //! spelling (3 Nov 18:50: "There should be an input so I can choose how to spell it"), and Not important last. The
@@ -124,8 +124,8 @@ Heimdall, his assistant, labelled it with a code such as \"Speaker Fri 23 Oct 21
 lines are marked VOICE. Other lines carry their speaker: {user_label}, a known person's name, or another code.
 
 List the names this voice may have, most likely first, at most three. Evidence, strongest first:
-- the voice says its own name (\"it's Dave\", \"Dave here\");
-- someone addresses a person by name and the VOICE answers next (\"Dave, you there?\" then VOICE: \"yeah\");
+- the voice says its own name (\"it's Kuba\", \"Kuba here\");
+- someone addresses a person by name and the VOICE answers next (\"Kuba, you there?\" then VOICE: \"yeah\");
 - others talk to or about the voice by name in a way only it fits.
 Not evidence: a name the VOICE itself says to someone else (that is another person); a name in a story, a game, a \
 stream or a song. ASR may misspell names; use the spelling the transcript uses most. Never answer {user} or Heimdall. \
@@ -160,10 +160,10 @@ pub fn system() -> String {
 }
 
 pub fn call<'a>(model: &str, system: &'a str, prompt: &str) -> crate::background_call::Call<'a> {
-    crate::background_call::Call { job: namer::JOB, model: model.to_owned(), system, schema: schema(), effort: "medium", prompt: prompt.into(), history: Vec::new(), session: None }
+    crate::background_call::Call { job: namer::JOB, model: model.to_owned(), system, schema: schema(), effort: "low", prompt: prompt.into(), history: Vec::new(), session: None }
 }
 
-pub fn ask_model(e: &crate::plan_refresher::Endpoint, prompt: &str) -> Result<String> {
+pub fn ask_model(e: &crate::background_call::Endpoint, prompt: &str) -> Result<String> {
     let model = e.model.clone().unwrap_or_else(crate::background_model::anthropic_model);
     Ok(crate::background_call::ask_blocking(e, &call(&model, &system(), prompt))?.text)
 }

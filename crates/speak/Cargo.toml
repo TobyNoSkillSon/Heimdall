@@ -9,6 +9,7 @@ license.workspace = true
 public = []
 [dependencies]
 anyhow = "1"
+heimdall-engines = { path = "../engines" }
 base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -26,9 +27,14 @@ cpal = "0.17"
 half = "2"
 # Phonon S (gradium/phonon-31m-en) runtime. Pinned; `hf` = JSON tokenizer only. No `hub`: it never downloads.
 ptts = { git = "https://github.com/gradium-ai/xn-ptts", rev = "49b9033e44ab0fbb935973eca3213757644d1bbb", default-features = false, features = ["hf"] }
+# Pokka 1.0 (bgub/pokka, Apache-2.0) local multilingual TTS runtime with precompiled M5 NAX + M1-M4 Metal Q8 + CPU.
+pokka-core = { path = "../pokka-core", features = ["parallel", "metal"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.32"
 objc = "0.2"
+# Mac reply speech routing: a pinned reply's HAL output unit, bound to one device (playback.rs `PinnedCoreAudio`).
+# The version and features cpal 0.17 already uses.
+coreaudio-rs = { version = "0.14", default-features = false, features = ["core_audio", "audio_toolbox"] }
 
 [dev-dependencies]
 tempfile = "3"

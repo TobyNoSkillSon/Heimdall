@@ -31,16 +31,19 @@ pub(crate) fn white(alpha: f64) -> Retained<NSColor> {
 pub(crate) const BLUE: u32 = 0x0A84FF;
 pub(crate) const GREEN: u32 = 0x30D158;
 pub(crate) const ORANGE: u32 = 0xFF9F0A;
+pub(crate) const INDIGO: u32 = 0x5E5CE6;
+pub(crate) const PURPLE: u32 = 0xBF5AF2;
+pub(crate) const TEAL: u32 = 0x30B0C7;
 /// `.mcard .mr em`: "Suggested".
 pub(crate) const YELLOW: u32 = 0xFFD60A;
-/// The window (`#win`).
-pub(crate) const BACKGROUND: u32 = 0x1F1F22;
-pub(crate) fn t1() -> Retained<NSColor> { white(0.92) }
-pub(crate) fn t2() -> Retained<NSColor> { white(0.62) }
-pub(crate) fn t3() -> Retained<NSColor> { white(0.40) }
-pub(crate) fn sep() -> Retained<NSColor> { white(0.09) }
-pub(crate) fn fill() -> Retained<NSColor> { white(0.06) }
-pub(crate) fn fill2() -> Retained<NSColor> { white(0.10) }
+/// The window (`#win`): refined Apple-dark obsidian canvas (zero banding, crisp tonal separation).
+pub(crate) const BACKGROUND: u32 = 0x0B0D12;
+pub(crate) fn t1() -> Retained<NSColor> { white(0.96) }
+pub(crate) fn t2() -> Retained<NSColor> { white(0.70) }
+pub(crate) fn t3() -> Retained<NSColor> { white(0.50) }
+pub(crate) fn sep() -> Retained<NSColor> { white(0.095) }
+pub(crate) fn fill() -> Retained<NSColor> { white(0.064) }
+pub(crate) fn fill2() -> Retained<NSColor> { white(0.125) }
 pub(crate) fn blue() -> Retained<NSColor> { hex(BLUE, 1.0) }
 
 pub(crate) fn weight(size: f64, w: f64) -> Retained<NSFont> {
@@ -172,10 +175,10 @@ impl Plate {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    /// `.card`: white 6% with a 5% inner ring.
+    /// `.card`: elevated dark-glass surface with crisp hairline and subtle top specular edge.
     pub(crate) fn card(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let p = Self::new(frame, 12.0, mtm);
-        p.set_ring(Some((white(0.05), 1.0)));
+        let p = Self::new(frame, 14.0, mtm);
+        p.set_ring(Some((white(0.13), 0.75)));
         p
     }
 
@@ -229,20 +232,71 @@ impl Plate {
         if let Some((color, width)) = self.ivars().ring.borrow().as_ref() {
             ring(b, radius, color, *width);
         }
+        // Subtle 0.5pt top inner specular sheen on dark-glass cards (T2 greyscale depth).
+        if self.ivars().fill.borrow().is_some() && radius >= 12.0 && b.size.height >= 40.0 {
+            white(0.085).setFill();
+            objc2_app_kit::NSRectFillUsingOperation(rect(radius, 0.75, (b.size.width - 2.0 * radius).max(0.0), 0.5), NSCompositingOperation::SourceOver);
+        }
     }
 }
 
 /// A model card's icon (`.mcard .mic`): a 40-pt rounded square in a blue-to-indigo gradient with a white symbol.
 pub(crate) fn model_icon(parent: &NSView, symbol_name: &str, x: f64, y: f64, side: f64, mtm: MainThreadMarker) -> Retained<Plate> {
-    let plate = Plate::new(rect(x, y, side, side), side / 4.0, mtm);
+    badge_icon(parent, symbol_name, BLUE, x, y, side, mtm)
+}
+
+/// Refined frameless Apple-native glyph holder (zero colored squircle boxes).
+pub(crate) fn badge_icon(parent: &NSView, symbol_name: &str, _rgb: u32, x: f64, y: f64, side: f64, mtm: MainThreadMarker) -> Retained<Plate> {
+    let plate = Plate::new(rect(x, y, side, side), 0.0, mtm);
     plate.set_fill(None);
-    plate.set_gradient(Some((hex(0x4F7BFF, 1.0), hex(0x5E3BEE, 1.0))));
-    plate.set_ring(Some((white(0.15), 0.5)));
-    let glyph = side * 0.6;
-    let image = image_view(rect((side - glyph) / 2.0, (side - glyph) / 2.0, glyph, glyph), symbol(symbol_name, side * 0.5, unsafe { objc2_app_kit::NSFontWeightMedium }), Some(&NSColor::whiteColor()), mtm);
+    plate.set_ring(None);
+    let glyph = (side * 0.72).clamp(18.0, 24.0).round();
+    let image = image_view(
+        rect(((side - glyph) / 2.0).round(), ((side - glyph) / 2.0).round(), glyph, glyph),
+        symbol(symbol_name, glyph * 0.82, unsafe { objc2_app_kit::NSFontWeightMedium }),
+        Some(&white(0.84)),
+        mtm,
+    );
     plate.addSubview(&image);
     parent.addSubview(&plate);
     plate
+}
+
+/// Updates an existing frameless glyph plate's symbol or real product logo in place.
+pub(crate) fn set_badge_icon(plate: &Plate, symbol_name: &str, _rgb: u32) {
+    let side = plate.bounds().size.width.max(24.0);
+    let glyph = (side * 0.72).clamp(18.0, 24.0).round();
+    plate.set_fill(None);
+    plate.set_gradient(None);
+    plate.set_ring(None);
+    if let Some(iv) = plate.subviews().iter().filter_map(|v| v.downcast::<objc2_app_kit::NSImageView>().ok()).next() {
+        iv.setImage(symbol(symbol_name, glyph * 0.82, unsafe { objc2_app_kit::NSFontWeightMedium }).as_deref());
+        iv.setContentTintColor(Some(&white(0.84)));
+    }
+}
+
+/// Sets a real bundled product logo image inside a frameless icon plate (e.g. Muse, T3 Code).
+pub(crate) fn set_badge_image(plate: &Plate, image: Option<Retained<NSImage>>, tint: Option<&NSColor>) {
+    plate.set_fill(None);
+    plate.set_gradient(None);
+    plate.set_ring(None);
+    if let Some(iv) = plate.subviews().iter().filter_map(|v| v.downcast::<objc2_app_kit::NSImageView>().ok()).next() {
+        iv.setImage(image.as_deref());
+        iv.setContentTintColor(tint);
+    }
+}
+
+/// A compact rounded capsule badge (for language coverage, "Recommended", section counts).
+pub(crate) fn pill_view(parent: &NSView, label: &str, rgb: u32, alpha: f64, fg: &NSColor, mtm: MainThreadMarker) -> (Retained<Plate>, Retained<NSTextField>) {
+    let font = semibold(11.5);
+    let w = (super::super::util::text_width(label, &font) + 14.0).ceil();
+    let h = 21.0;
+    let p = Plate::new(rect(0.0, 0.0, w, h), h / 2.0, mtm);
+    p.set_fill(Some(hex(rgb, alpha)));
+    p.set_ring(Some((hex(rgb, (alpha * 1.8).min(0.65)), 0.75)));
+    let tf = text(&p, label, &font, fg, 0.0, ((h - line_height(&font)) / 2.0).round(), w, NSTextAlignment::Center, mtm);
+    parent.addSubview(&p);
+    (p, tf)
 }
 
 pub(crate) fn image_view(frame: NSRect, image: Option<Retained<NSImage>>, tint: Option<&NSColor>, mtm: MainThreadMarker) -> Retained<objc2_app_kit::NSImageView> {
@@ -314,17 +368,24 @@ pub(crate) fn spinner(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSProgre
 pub(crate) enum Look {
     /// `.tile`, 132 × 96: a mark (a template tinted white, or an app icon as it is), the title, a caption under it.
     Tile { image: Option<Retained<NSImage>>, image_side: f64, title: String, caption: Option<(String, Retained<NSColor>)> },
-    /// `.vt`, a voice: the initial on its colour, the name.
-    Voice { color: Retained<NSColor>, name: String },
+    /// `.vt`, a voice speaker tile: crisp native flag, speaker name, subtle timbre detail, and active acoustic bars.
+    Voice { name: String, flag: String, lang: Option<String> },
+    /// Level-1 language selector pill in the two-level Language -> Speaker Voice picker.
+    LangPill { flag: String, name: String },
     /// `.mk`, 40 × 40: one mark.
     Mark(Icon),
     /// `.btn`: primary (blue) or secondary; `small` is `.btn.sm`.
     Button { title: String, primary: bool, small: bool },
+    /// Interactive checkbox row for the Dynamic Copy Agent Setup Prompt builder (real product asset or clean glyph).
+    CheckRow { image: Option<Retained<NSImage>>, symbol: String, title: String, summary: String, checked: bool },
+    /// Selectable voice pack card (Pokka Mini vs. Pokka Full) with visual language flags.
+    PackCard { symbol: String, title: String, subtitle: String, size: String, flags: String, suggested: bool },
 }
 
 pub struct PadIvars {
     look: RefCell<Look>,
     selected: Cell<bool>,
+    hovered: Cell<bool>,
 }
 
 define_class!(
@@ -356,16 +417,56 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             self.draw();
         }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            for area in self.trackingAreas().iter() {
+                self.removeTrackingArea(&area);
+            }
+            let opts = objc2_app_kit::NSTrackingAreaOptions::MouseEnteredAndExited
+                | objc2_app_kit::NSTrackingAreaOptions::ActiveInKeyWindow
+                | objc2_app_kit::NSTrackingAreaOptions::InVisibleRect;
+            let area = unsafe {
+                objc2_app_kit::NSTrackingArea::initWithRect_options_owner_userInfo(
+                    objc2_app_kit::NSTrackingArea::alloc(),
+                    NSRect::ZERO,
+                    opts,
+                    Some(AsRef::<AnyObject>::as_ref(self)),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &objc2_app_kit::NSEvent) {
+            if !self.ivars().hovered.replace(true) {
+                self.redraw();
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
+            if self.ivars().hovered.replace(false) {
+                self.redraw();
+            }
+        }
     }
 );
 
 impl Pad {
     pub(crate) fn new(frame: NSRect, look: Look, target: &AnyObject, action: Sel, tag: isize, mtm: MainThreadMarker) -> Retained<Self> {
         let title = match &look {
-            Look::Tile { title, .. } | Look::Voice { name: title, .. } | Look::Button { title, .. } => title.clone(),
+            Look::Tile { title, .. }
+            | Look::Voice { name: title, .. }
+            | Look::LangPill { name: title, .. }
+            | Look::Button { title, .. }
+            | Look::CheckRow { title, .. }
+            | Look::PackCard { title, .. } => title.clone(),
             Look::Mark(icon) => super::super::personalise::mark_title(icon),
         };
-        let this = Self::alloc(mtm).set_ivars(PadIvars { look: RefCell::new(look), selected: Cell::new(false) });
+        let this = Self::alloc(mtm).set_ivars(PadIvars { look: RefCell::new(look), selected: Cell::new(false), hovered: Cell::new(false) });
         let pad: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         pad.setTitle(&ns(&title));
         pad.setBordered(false);
@@ -429,7 +530,13 @@ impl Pad {
 
     pub(crate) fn set_look(&self, look: Look) {
         // VoiceOver reads the button's title: it follows the drawn one.
-        if let Look::Tile { title, .. } | Look::Voice { name: title, .. } | Look::Button { title, .. } = &look {
+        if let Look::Tile { title, .. }
+            | Look::Voice { name: title, .. }
+            | Look::LangPill { name: title, .. }
+            | Look::Button { title, .. }
+            | Look::CheckRow { title, .. }
+            | Look::PackCard { title, .. } = &look
+        {
             self.setTitle(&ns(title));
         }
         *self.ivars().look.borrow_mut() = look;
@@ -439,6 +546,7 @@ impl Pad {
     fn draw(&self) {
         let b = self.bounds();
         let on = self.ivars().selected.get();
+        let hovered = self.ivars().hovered.get();
         let enabled = self.isEnabled();
         let pressed = self.isHighlighted();
         let Some(context) = NSGraphicsContext::currentContext() else { return };
@@ -473,21 +581,158 @@ impl Pad {
                     draw_centered(caption, &caption_font, color, cx, top + 30.0 + gap + title_h, b.size.width - 12.0);
                 }
             }
-            Look::Voice { color, name } => {
+            Look::Voice { name, flag, lang } => {
                 let path = rounded(b, 11.0);
-                (if on { hex(BLUE, 0.14) } else { fill() }).setFill();
+                let bg = if on { hex(BLUE, 0.17) } else if hovered && enabled { white(0.085) } else { white(0.048) };
+                bg.setFill();
                 path.fill();
-                if on { ring(b, 11.0, &blue(), 2.0) } else { ring(b, 11.0, &white(0.05), 1.0) }
-                let side = 22.0;
-                let av = rect(8.0, ((b.size.height - side) / 2.0).round(), side, side);
-                color.setFill();
-                NSBezierPath::bezierPathWithOvalInRect(av).fill();
-                let initial: String = name.chars().take(1).collect();
-                let font = semibold(11.5);
-                draw_centered(&initial, &font, &NSColor::whiteColor(), av.origin.x + side / 2.0, av.origin.y + (side - line_height(&font)) / 2.0, side);
-                let font = medium(12.5);
-                let x = av.origin.x + side + 8.0;
-                draw_truncated(name, &font, &t1(), rect(x, ((b.size.height - line_height(&font)) / 2.0).round(), (b.size.width - x - 8.0).max(0.0), line_height(&font)));
+                if on {
+                    ring(b, 11.0, &hex(BLUE, 0.90), 1.5);
+                } else if hovered && enabled {
+                    ring(b, 11.0, &white(0.18), 0.75);
+                } else {
+                    ring(b, 11.0, &white(0.095), 0.75);
+                }
+                // Left: crisp native country/language flag.
+                let flag_font = regular(17.0);
+                let fh = line_height(&flag_font);
+                draw_centered(flag, &flag_font, &NSColor::whiteColor(), 21.0, ((b.size.height - fh) / 2.0).round() - 1.0, 24.0);
+                // Right: luminous blue 3-bar mini acoustic indicator when selected.
+                let mut right_limit = b.size.width - 10.0;
+                if on {
+                    let bx = b.size.width - 22.0;
+                    let mid = b.size.height / 2.0;
+                    let heights = [7.0_f64, 13.0, 9.0];
+                    blue().setFill();
+                    for (k, h) in heights.iter().enumerate() {
+                        rounded(rect(bx + k as f64 * 4.5, mid - h / 2.0, 2.5, *h), 1.25).fill();
+                    }
+                    right_limit = bx - 6.0;
+                }
+                let x = 37.0;
+                let tw = (right_limit - x).max(20.0);
+                if let Some(sub) = lang.as_deref().filter(|s| !s.is_empty()) {
+                    let nf = semibold(13.5);
+                    let sf = regular(11.0);
+                    draw_truncated(name, &nf, &*if on { NSColor::whiteColor() } else { t1() }, rect(x, 7.0, tw, line_height(&nf)));
+                    draw_truncated(sub, &sf, &*if on { white(0.76) } else { t2() }, rect(x, 25.0, tw, line_height(&sf)));
+                } else {
+                    let font = medium(13.5);
+                    draw_truncated(name, &font, &*if on { NSColor::whiteColor() } else { t1() }, rect(x, ((b.size.height - line_height(&font)) / 2.0).round(), tw, line_height(&font)));
+                }
+            }
+            Look::LangPill { flag, name } => {
+                let r = b.size.height / 2.0;
+                let path = rounded(b, r);
+                let bg = if on { hex(BLUE, 0.22) } else if hovered && enabled { white(0.09) } else { white(0.05) };
+                bg.setFill();
+                path.fill();
+                if on {
+                    ring(b, r, &hex(BLUE, 0.90), 1.25);
+                } else if hovered && enabled {
+                    ring(b, r, &white(0.18), 0.75);
+                } else {
+                    ring(b, r, &white(0.095), 0.75);
+                }
+                let ff = regular(12.0);
+                let fh = line_height(&ff);
+                draw_centered(flag, &ff, &NSColor::whiteColor(), 13.0, ((b.size.height - fh) / 2.0).round() - 0.5, 16.0);
+                let nf = if on { semibold(11.0) } else { medium(11.0) };
+                let nh = line_height(&nf);
+                draw_truncated(name, &nf, &*if on { NSColor::whiteColor() } else { t1() }, rect(22.0, ((b.size.height - nh) / 2.0).round(), (b.size.width - 26.0).max(20.0), nh));
+            }
+            Look::CheckRow { image, symbol: sym, title, summary, checked } => {
+                let path = rounded(b, 10.0);
+                if hovered && enabled {
+                    white(0.045).setFill();
+                    path.fill();
+                } else if pressed {
+                    white(0.08).setFill();
+                    path.fill();
+                }
+                // Left: real product asset or clean frameless monochrome glyph (ZERO colored squircle box).
+                let icon_side = 22.0;
+                let ir = rect(14.0, ((b.size.height - icon_side) / 2.0).round(), icon_side, icon_side);
+                let fg = if *checked { white(0.92) } else { white(0.42) };
+                if let Some(img) = image {
+                    draw_image(img, ir, Some(&fg));
+                } else if let Some(img) = symbol(sym, 17.0, unsafe { objc2_app_kit::NSFontWeightMedium }) {
+                    draw_image(&img, ir, Some(&fg));
+                }
+                // Right checkbox rounded-square toggle (18x18) — reads as a configurable section selector, not a completed step (`R2`).
+                let cb_side = 18.0;
+                let cb = rect(b.size.width - 14.0 - cb_side, ((b.size.height - cb_side) / 2.0).round(), cb_side, cb_side);
+                let cbp = rounded(cb, 5.0);
+                if *checked {
+                    hex(BLUE, 0.22).setFill();
+                    cbp.fill();
+                    ring(cb, 5.0, &hex(BLUE, 0.85), 1.25);
+                    if let Some(chk) = symbol("checkmark", 9.5, unsafe { objc2_app_kit::NSFontWeightBold }) {
+                        draw_image(&chk, inset(cb, 3.5), Some(&hex(BLUE, 1.0)));
+                    }
+                } else {
+                    white(0.04).setFill();
+                    cbp.fill();
+                    ring(cb, 5.0, &white(0.24), 1.0);
+                }
+                let tx = 48.0;
+                let tw = (cb.origin.x - tx - 12.0).max(60.0);
+                let tf = semibold(13.5);
+                let sf = regular(12.0);
+                draw_truncated(title, &tf, &*if *checked { t1() } else { t2() }, rect(tx, 8.0, tw, line_height(&tf)));
+                draw_truncated(summary, &sf, &t2(), rect(tx, 26.0, tw, line_height(&sf)));
+            }
+            Look::PackCard { symbol: sym, title, subtitle, size, flags, suggested } => {
+                let path = rounded(b, 14.0);
+                let bg = if on { hex(BLUE, 0.16) } else if hovered && enabled { white(0.08) } else { white(0.05) };
+                bg.setFill();
+                path.fill();
+                if on {
+                    ring(b, 14.0, &hex(BLUE, 0.90), 1.5);
+                } else if hovered && enabled {
+                    ring(b, 14.0, &white(0.18), 0.75);
+                } else {
+                    ring(b, 14.0, &white(0.105), 0.75);
+                }
+                // Top-left: clean frameless glyph.
+                let ir = rect(14.0, 14.0, 22.0, 22.0);
+                let icon_c = if on { blue() } else { white(0.84) };
+                if let Some(img) = symbol(sym, 18.0, unsafe { objc2_app_kit::NSFontWeightMedium }) {
+                    draw_image(&img, ir, Some(&icon_c));
+                }
+                // Top-right: reserved checkmark slot + size + optional Suggested label (NEVER collides with bottom flag strip).
+                let check_slot = 24.0;
+                if on {
+                    let cb = rect(b.size.width - 14.0 - 18.0, 14.0, 18.0, 18.0);
+                    blue().setFill();
+                    NSBezierPath::bezierPathWithOvalInRect(cb).fill();
+                    if let Some(chk) = symbol("checkmark", 9.5, unsafe { objc2_app_kit::NSFontWeightBold }) {
+                        draw_image(&chk, inset(cb, 4.0), Some(&NSColor::whiteColor()));
+                    }
+                }
+                let sz_font = tabular(14.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
+                let sz_w = attributed(size, &sz_font, &NSColor::whiteColor()).size().width.ceil() + 2.0;
+                let sg_font = medium(11.0);
+                let sg_w = if *suggested { attributed("Suggested", &sg_font, &t2()).size().width.ceil() + 2.0 } else { 0.0 };
+                let right_x = b.size.width - 14.0 - if on { check_slot } else { 0.0 };
+                let right_w = sz_w.max(sg_w) + if on { check_slot } else { 0.0 };
+                attributed(size, &sz_font, &NSColor::whiteColor()).drawInRect(rect(right_x - sz_w, 14.0, sz_w, line_height(&sz_font)));
+                if *suggested {
+                    let sg_color = if on { hex(BLUE, 0.95) } else { t2() };
+                    attributed("Suggested", &sg_font, &sg_color).drawInRect(rect(b.size.width - 14.0 - sg_w, 34.0, sg_w, line_height(&sg_font)));
+                }
+                // Title + subtitle next to glyph.
+                let tx = 44.0;
+                let tw = (b.size.width - tx - right_w - 18.0).max(70.0);
+                let tf = semibold(15.0);
+                draw_truncated(title, &tf, &NSColor::whiteColor(), rect(tx, 11.0, tw, line_height(&tf)));
+                let sf = regular(12.0);
+                draw_truncated(subtitle, &sf, &t2(), rect(tx, 31.0, tw, line_height(&sf)));
+                // Bottom: full-width visual row of all supported language flags (zero truncation).
+                let fl_font = regular(12.0);
+                let fl_h = line_height(&fl_font);
+                let fl_rect = rect(14.0, b.size.height - fl_h - 10.0, (b.size.width - 28.0).max(60.0), fl_h + 2.0);
+                draw_truncated(flags, &fl_font, &t1(), fl_rect);
             }
             Look::Mark(icon) => {
                 let path = rounded(b, 10.0);
@@ -514,7 +759,10 @@ impl Pad {
                     ring(b, radius, &white(0.08), 0.5);
                 }
                 if pressed {
-                    white(0.14).setFill();
+                    white(0.16).setFill();
+                    path.fill();
+                } else if hovered && enabled {
+                    white(if *primary { 0.10 } else { 0.06 }).setFill();
                     path.fill();
                 }
                 let font = medium(if *small { 13.0 } else { 14.0 });
@@ -532,12 +780,16 @@ impl Pad {
 pub struct DotsIvars {
     count: Cell<usize>,
     current: Cell<usize>,
-    /// The footer's width the buttons take at the right: the dots stay centred unless that would reach them.
+    /// Optional continuous fill fraction during step transitions (`H4` smooth footer morph).
+    frac_override: Cell<Option<f64>>,
+    /// Whether the current step is optional (renders a quiet `· Optional` suffix).
+    optional: Cell<bool>,
+    /// Kept for API compatibility; progress is anchored cleanly at left so it never jumps.
     reserve: Cell<f64>,
 }
 
 define_class!(
-    /// `#dots`: one 7-pt dot a page, 8 pt apart, the current one white 85%, the others 18%.
+    /// Footer progress bar anchored cleanly at the left edge so it never jumps when buttons change (`H1`).
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "HeimdallSetupDots"]
@@ -554,30 +806,174 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
             let (n, current) = (self.ivars().count.get(), self.ivars().current.get());
-            let dw = Self::width(n);
-            let x0 = ((b.size.width - dw) / 2.0).min(b.size.width - self.ivars().reserve.get() - 24.0 - dw).max(22.0).round();
-            for i in 0..n {
-                (if i == current { white(0.85) } else { white(0.18) }).setFill();
-                NSBezierPath::bezierPathWithOvalInRect(rect(x0 + i as f64 * (DOT + DOT_GAP), ((b.size.height - DOT) / 2.0).round(), DOT, DOT)).fill();
+            if n == 0 {
+                return;
+            }
+            let bar_w = 132.0_f64;
+            let bar_h = 5.0_f64;
+            let label = if self.ivars().optional.get() {
+                format!("Step {} of {n}  \u{b7}  Optional", (current + 1).min(n))
+            } else {
+                format!("Step {} of {n}", (current + 1).min(n))
+            };
+            let font = medium(11.5);
+            let lw = attributed(&label, &font, &t2()).size().width.ceil() + 2.0;
+            let x0 = 24.0_f64;
+            let by = ((b.size.height - bar_h) / 2.0).round();
+            // Track
+            white(0.14).setFill();
+            rounded(rect(x0, by, bar_w, bar_h), bar_h / 2.0).fill();
+            // Filled progress (smoothly interpolated during step transitions when `frac_override` is set).
+            let frac = self.ivars().frac_override.get().unwrap_or_else(|| ((current + 1).min(n) as f64) / (n as f64));
+            let fill_w = (bar_w * frac).max(12.0);
+            blue().setFill();
+            rounded(rect(x0, by, fill_w, bar_h), bar_h / 2.0).fill();
+            // Step counter label
+            let ly = ((b.size.height - line_height(&font)) / 2.0).round();
+            attributed(&label, &font, &t2()).drawInRect(rect(x0 + bar_w + 10.0, ly, lw, line_height(&font)));
+        }
+    }
+);
+
+/// A bespoke curved acoustic waveform view seeded per voice (`M1`, `R2`, `T3`):
+/// draws a smooth organic Bézier envelope curve over distinct voice-specific harmonic bars.
+pub struct WaveIvars {
+    seed: Cell<u32>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HeimdallSetupWave"]
+    #[ivars = WaveIvars]
+    pub struct WaveView;
+
+    impl WaveView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            let seed = self.ivars().seed.get();
+            let mut amps = [0.0_f64; 22];
+            for (i, a) in amps.iter_mut().enumerate() {
+                let x = i as f64 / 21.0;
+                let env = (x * std::f64::consts::PI).sin().powf(0.75);
+                let phase1 = (seed as f64 * 0.37) + x * 9.5;
+                let phase2 = (seed as f64 * 0.71) + x * 17.3;
+                let modv = 0.52 + 0.30 * phase1.sin() + 0.18 * phase2.cos();
+                *a = (env * modv).clamp(0.16, 1.0);
+            }
+            let n = amps.len() as f64;
+            let bar_w = 3.0;
+            let gap = ((b.size.width - n * bar_w) / (n - 1.0).max(1.0)).clamp(2.5, 4.5);
+            let total = n * bar_w + (n - 1.0) * gap;
+            let x0 = ((b.size.width - total) / 2.0).max(0.0);
+            let mid = b.size.height / 2.0;
+            let max_h = (b.size.height - 4.0).max(8.0);
+            // Smooth curved acoustic spline behind the bars (`T3` organic curvature).
+            let spline = NSBezierPath::bezierPath();
+            for (i, &a) in amps.iter().enumerate() {
+                let px = x0 + i as f64 * (bar_w + gap) + bar_w / 2.0;
+                let py = mid - (max_h * a * 0.45);
+                if i == 0 {
+                    spline.moveToPoint(NSPoint::new(px, py));
+                } else {
+                    let prev_x = x0 + (i - 1) as f64 * (bar_w + gap) + bar_w / 2.0;
+                    let prev_y = mid - (max_h * amps[i - 1] * 0.45);
+                    let cx = (prev_x + px) / 2.0;
+                    spline.curveToPoint_controlPoint1_controlPoint2(
+                        NSPoint::new(px, py),
+                        NSPoint::new(cx, prev_y),
+                        NSPoint::new(cx, py),
+                    );
+                }
+            }
+            spline.setLineWidth(1.5);
+            hex(ORANGE, 0.55).setStroke();
+            spline.stroke();
+            for (i, &a) in amps.iter().enumerate() {
+                let h = (max_h * a).max(4.0);
+                let x = x0 + i as f64 * (bar_w + gap);
+                let c = if i < 12 { blue() } else { hex(TEAL, 0.85) };
+                c.setFill();
+                rounded(rect(x, mid - h / 2.0, bar_w, h), bar_w / 2.0).fill();
             }
         }
     }
 );
 
-const DOT: f64 = 7.0;
-const DOT_GAP: f64 = 8.0;
+impl WaveView {
+    pub(crate) fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(WaveIvars { seed: Cell::new(1) });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    pub(crate) fn set_voice_seed(&self, name: &str) {
+        let hash = name.bytes().fold(17u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        self.ivars().seed.set(hash);
+        self.setNeedsDisplay(true);
+    }
+}
+
+define_class!(
+    /// Clean, banding-free Apple-dark obsidian backdrop with subtle footer hairline divider.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HeimdallSetupAmbientBackdrop"]
+    pub struct AmbientBackdrop;
+
+    impl AmbientBackdrop {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            hex(BACKGROUND, 1.0).setFill();
+            NSBezierPath::fillRect(b);
+            // Subtle macOS sheet footer hairline divider (clean separation without banding).
+            let footer_y = (b.size.height - super::FOOTER).max(0.0);
+            white(0.08).setFill();
+            objc2_app_kit::NSRectFillUsingOperation(rect(0.0, footer_y, b.size.width, 0.75), NSCompositingOperation::SourceOver);
+        }
+    }
+);
+
+impl AmbientBackdrop {
+    pub(crate) fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+        view
+    }
+}
 
 impl Dots {
     pub(crate) fn new(frame: NSRect, count: usize, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(DotsIvars { count: Cell::new(count), current: Cell::new(0), reserve: Cell::new(0.0) });
+        let this = Self::alloc(mtm).set_ivars(DotsIvars { count: Cell::new(count), current: Cell::new(0), frac_override: Cell::new(None), optional: Cell::new(false), reserve: Cell::new(0.0) });
         unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
-    pub(crate) fn width(n: usize) -> f64 {
-        n as f64 * DOT + n.saturating_sub(1) as f64 * DOT_GAP
     }
     pub(crate) fn set_current(&self, i: usize) {
         self.ivars().current.set(i);
+        self.ivars().frac_override.set(None);
         self.setNeedsDisplay(true);
+    }
+    #[cfg(feature = "lab")]
+    pub(crate) fn set_transition_progress(&self, display_step: usize, frac: f64) {
+        self.ivars().current.set(display_step);
+        self.ivars().frac_override.set(Some(frac.clamp(0.0, 1.0)));
+        self.setNeedsDisplay(true);
+    }
+    pub(crate) fn set_optional(&self, opt: bool) {
+        if self.ivars().optional.replace(opt) != opt {
+            self.setNeedsDisplay(true);
+        }
     }
     pub(crate) fn set_reserve(&self, w: f64) {
         self.ivars().reserve.set(w);
@@ -595,6 +991,8 @@ pub struct TileIvars {
     margin: Cell<f64>,
     /// `.halo` (Customise): a radial graphite; otherwise `.apptile`'s vertical one.
     radial: Cell<bool>,
+    /// Optional semantic accent RGB (e.g. `BLUE` on Welcome, `GREEN` on all-green Ready) for rich Apple depth (`T4`).
+    accent: Cell<Option<u32>>,
     /// The mark's share of the side.
     mark: Cell<f64>,
 }
@@ -630,9 +1028,15 @@ impl AppTile {
             radius: Cell::new(radius),
             margin: Cell::new(margin),
             radial: Cell::new(radial),
+            accent: Cell::new(None),
             mark: Cell::new(0.56),
         });
         unsafe { msg_send![super(this), initWithFrame: rect(x - margin, y - margin, side + 2.0 * margin, side + 2.0 * margin)] }
+    }
+    pub(crate) fn set_accent(&self, rgb: Option<u32>) {
+        if self.ivars().accent.replace(rgb) != rgb {
+            self.setNeedsDisplay(true);
+        }
     }
     pub(crate) fn set_icon(&self, icon: &Icon) {
         *self.ivars().icon.borrow_mut() = icon.clone();
@@ -662,7 +1066,13 @@ impl AppTile {
         hex(0x161618, 1.0).setFill();
         path.fill();
         NSGraphicsContext::restoreGraphicsState_class();
-        if self.ivars().radial.get() {
+        if let Some(rgb) = self.ivars().accent.get() {
+            let (top, bot) = if rgb == GREEN { (hex(0x163529, 1.0), hex(0x0D1B16, 1.0)) } else { (hex(0x192B4D, 1.0), hex(0x0E1626, 1.0)) };
+            if let Some(g) = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &top, &bot) {
+                g.drawInBezierPath_angle(&path, 90.0);
+            }
+            ring(tile, radius, &hex(rgb, 0.55), 1.0);
+        } else if self.ivars().radial.get() {
             if let Some(g) = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &hex(0x2C2C30, 1.0), &hex(0x161618, 1.0)) {
                 g.drawInBezierPath_relativeCenterPosition(&path, NSPoint::new(0.0, 0.3));
             }

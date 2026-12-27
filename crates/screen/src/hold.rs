@@ -27,7 +27,7 @@ pub const MAX_HOLDS: usize = 32;
 /// it, full-resolution supplements are released oldest hold first, then oldest holds.
 pub const MAX_HELD_BYTES: usize = 512 * 1024 * 1024;
 
-/// A full-resolution grab this long after the phrase's trigger word no longer shows the moment the user spoke: the
+/// A full-resolution grab this long after the phrase's trigger word no longer shows the moment Toby spoke: the
 /// phrase-time frame from the recording is attached beside it, first.
 pub const FULL_RESOLUTION_SAME_MOMENT_NS: u64 = 1_500_000_000;
 /// True when `shot` is a full-resolution grab taken too late to stand in for the phrase-time frame.

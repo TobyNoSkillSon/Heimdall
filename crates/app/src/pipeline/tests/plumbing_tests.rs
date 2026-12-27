@@ -26,7 +26,7 @@ pub(crate) struct Hooks {
     pub(crate) decider_v3: Option<bool>,
     /// v3 sends for the next finals: the line d1 picked with its send (None: plain send).
     pub(crate) send_v3: VecDeque<Option<String>>,
-    /// The user starts talking again between a wake and d1's verdict on its words (pipeline/ack.rs `late_ack`).
+    /// Toby starts talking again between a wake and d1's verdict on its words (pipeline/ack.rs `late_ack`).
     pub(crate) talk_before_verdict: bool,
     /// The own-voice check's best cosine against Heimdall's voices for the next barge-in windows; None fails the
     /// check (pipeline/heimdall_voice.rs).
@@ -65,7 +65,7 @@ pub(crate) struct Hooks {
     pub(crate) suggest_allowed: bool,
     /// The profile's real user voice decides whether d1 may wake (`Pipeline::user_voice_known`); false: assumed known.
     pub(crate) no_user_voice: bool,
-    /// ---- night1130 voice-identity: the user's rule of 29 Nov 08:17 (only a voice identified as his, or a listened
+    /// ---- night1130 voice-identity: Toby's rule of 29 Nov 08:17 (only a voice identified as his, or a listened
     /// speaker's, has authority) is on (`Pipeline::voice_identity_on`). Off in the older rigs, which hand their lines
     /// no voice verdict and so keep the rule from before (no verdict: his microphone is his). ----
     pub(crate) voice_identity: bool,
@@ -96,7 +96,7 @@ use decide::{CommandIntent as I, CommandSelection as C};
 pub(crate) fn mock_harness() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../agent/tests/fixtures/mock-adapter.py")
 }
-/// A replay pipeline with the user's primary mic, a Discord app source, and two displays showing
+/// A replay pipeline with Toby's primary mic, a Discord app source, and two displays showing
 /// second `t` from t = 0 to 60 s (pixel: [t, display, 7]). Agent on runs the fake Pi harness.
 pub(crate) fn rig(agent_on: bool) -> (tempfile::TempDir, Pipeline, String) {
     let t = tempfile::tempdir().unwrap();
@@ -140,7 +140,7 @@ pub(crate) enum Detect {
     /// nothing else).
     Partial,
 }
-/// One turn on the user's mic starting at `at`; the command phrase is its first `phrase_words` words.
+/// One turn on Toby's mic starting at `at`; the command phrase is its first `phrase_words` words.
 /// `send` is d1's SendNow answer when the final reaches the decision. The capture clock stands `quiet` past the last word; `during` runs after
 /// his speech starts.
 #[allow(clippy::too_many_arguments)]
@@ -315,7 +315,7 @@ fn every_fixed_command_runs_once_via(path: Detect) -> usize {
     cases
 }
 
-/// The user's live test, 13 Oct (session-1791882699718-6cdddd31), reworded to Decider V5's two commands. A phrase a
+/// Toby's live test, 13 Oct (session-1791882699718-6cdddd31), reworded to Decider V5's two commands. A phrase a
 /// partial transcript carries shows its tentative cue at once and is decided at the turn's final; a rejection clears
 /// it. A Polish screen phrase is no longer a command (V5 learned none; Polish dropped, 28 Oct 20:53).
 #[test]
@@ -337,8 +337,8 @@ fn live_session_commands_show_tentative_detection_then_approved_result_or_reject
     assert_eq!(count(&r, "command_action"), 1);
     // Each chain asked exactly V5's trained question for its command.
     let asked: Vec<_> = chains.iter().map(|c| c.payload["steps"][0]["instructions"].to_string()).collect();
-    assert!(asked[0].contains("Did User, right now, ask Heimdall to look at his screen?"), "{}", asked[0]);
-    assert!(asked[1].contains("Did User, right now, ask Heimdall to take a screenshot?"), "{}", asked[1]);
+    assert!(asked[0].contains("Did the user, right now, ask Heimdall to look at their screen?"), "{}", asked[0]);
+    assert!(asked[1].contains("Did the user, right now, ask Heimdall to take a screenshot?"), "{}", asked[1]);
     let cues: Vec<_> = a.hooks.ui.lock().unwrap().iter().filter_map(|u| match u { ui::UiUpdate::Command(c) => Some(c.clone()), _ => None }).collect();
     let look = ui::CommandKind::LookAtThis;
     assert_eq!(cues, [
@@ -536,9 +536,9 @@ impl Speech {
     }
 }
 
-/// Bug note 2026-10-27T20-20-25 (the user, 20:20: "barge-in doesn't cut speech that comes through the cover's speak"):
+/// Bug note 2026-10-27T20-20-25 (Toby, 20:20: "barge-in doesn't cut speech that comes through the cover's speak"):
 /// the relay's `speak` arrives through its own scoped server and the CLI, and is the same agent speech Pi's is:
-/// The user talking over it is judged by the barge-in and stops it, and Stop cuts it.
+/// Toby talking over it is judged by the barge-in and stops it, and Stop cuts it.
 #[test]
 fn relay_speech_is_cut_by_barge_in_and_stop_like_pi_s() {
     struct NoOwn;
@@ -576,8 +576,8 @@ fn relay_speech_is_cut_by_barge_in_and_stop_like_pi_s() {
     rt.block_on(server.shutdown());
 }
 
-/// Agent on: the user's voice over a reply stops it (decision 31: by voice, no transcript, no decider). "Cancel task",
-/// "stop completely", "stop speaking" and "open ..." are no longer commands (cancel removed 29 Oct;
+/// Agent on: Toby's voice over a reply stops it (decision 31: by voice, no transcript, no decider). "Cancel task",
+/// "stop completely", "stop speaking" and "open ..." are no longer commands (cancel removed 29 Oct; Toby, 28 Oct
 /// 20:55): ordinary speech that reaches the agent with everything said since the last wake, exactly once, and nothing
 /// cancels its run.
 #[test]
@@ -629,7 +629,7 @@ fn stop_cancels_the_speed_sample_too() {
     assert_eq!(played.load(Ordering::SeqCst), 0);
 }
 
-/// "Heimdall, stop everything" is no longer a harness stop (the cancel family left the command list, 29 Oct): the user's
+/// "Heimdall, stop everything" is no longer a harness stop (the cancel family left the command list, 29 Oct): Toby's
 /// name wakes Heimdall with it, as any request; the agent decides what stopping means.
 #[test]
 #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
@@ -667,7 +667,6 @@ async fn rpc_as(server: &agent::mcp::McpServer, mut call: serde_json::Value, op:
 
 /// Taste ledger (24 Oct): `taste_note` writes one entry into this profile's ledger, timed from the archived line he
 /// said it in; a replayed call (same operation id) answers the same line and adds nothing; `taste_search` finds it.
-#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn taste_note_records_once_per_call_and_taste_search_finds_it() {
     let (_t, mut a, mic) = rig(true);
@@ -696,7 +695,6 @@ fn taste_note_records_once_per_call_and_taste_search_finds_it() {
 
 /// MCP v2 on the real host: literal timeline attribution, recorded screen evidence,
 /// durable speech receipts, barge-in interruption and Speaking-off refusal.
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[test]
 fn mcp_tools_search_the_archive_take_screenshots_and_speak() {
     let (_t, mut a, mic) = rig(true);
@@ -722,7 +720,7 @@ fn mcp_tools_search_the_archive_take_screenshots_and_speak() {
     // tool-output (19 Oct): one plain line per hit, never raw JSON.
     let rows = found["content"][0]["text"].as_str().unwrap();
     // Token diet (26 Oct 21:43): a short source label and a handle, never the device string or the full id.
-    assert!(rows.lines().any(|l|l.contains(" · Mic · User · [h")&&l.ends_with("] look at this the chart is wrong")),"{rows}");
+    assert!(rows.lines().any(|l|l.contains(" · Mic · Toby · [h")&&l.ends_with("] look at this the chart is wrong")),"{rows}");
     assert!(!rows.contains("mic:replay"),"{rows}");
 
     let chunks = rt.block_on(rpc(&server, serde_json::json!({"name":"timeline_search","arguments":{"query":"chart is wrong","kinds":["text"],"tags":[{"key":"speaker","value":"User"}]}})));
@@ -769,7 +767,7 @@ fn mcp_tools_search_the_archive_take_screenshots_and_speak() {
     assert!(spoken["content"][0]["text"].as_str().unwrap().starts_with("Speech queued"), "{spoken}");
     assert_eq!(speech.started.recv_timeout(Duration::from_secs(5)).unwrap(), "Done.");
     speech.played(1);
-    // The user starts talking: the reply stops.
+    // Toby starts talking: the reply stops.
     rt.block_on(rpc(&server, serde_json::json!({"name":"speak","arguments":{"text":"hold reply"}})));
     assert_eq!(speech.started.recv_timeout(Duration::from_secs(5)).unwrap(), "hold reply");
     a.audio.insert(mic.clone(), AudioRing { start: 29 * S, samples: vec![0.01; 16000].into() });
@@ -864,7 +862,7 @@ fn speaking_off_stops_immediately_and_listening_off_leaves_speech_playing() {
     assert!(a.barge.is_none());
 }
 
-/// Heimdall starts a reply while the user is already talking: that is a barge-in too, and his voice stops it.
+/// Heimdall starts a reply while Toby is already talking: that is a barge-in too, and his voice stops it.
 #[test]
 fn heimdall_starting_over_ongoing_speech_is_judged() {
     let (_t, mut a, mic) = rig(false);
@@ -976,7 +974,7 @@ fn rolling_send_keeps_wait_and_asides_until_a_trigger_and_journals_every_final()
     for words in ["thinking","Alex are you coming","Heimdal move"] {assert_eq!(log.matches(words).count(),1,"each observation is supplied once");}
 }
 
-/// D2 (19 Oct 18:45:00): with "Start a thread on one test desktop widget?" up, the user's "Yes, but let's keep it as a
+/// D2 (19 Oct 18:45:00): with "Start a thread on one test desktop widget?" up, Toby's "Yes, but let's keep it as a
 /// separate project" scored send 0.41 / not_for_heimdall 0.51 and reached the agent only because it named Heimdall.
 /// Review 20 Oct: d1 stays in the loop. Inside the card's minute his talk is sent at the card's lower bar; a filler
 /// d1 would send, an aside below the bar, talk before the card and talk after the window do not wake the agent; and
@@ -995,7 +993,7 @@ fn talk_while_a_question_card_is_up_goes_through_d1_at_the_cards_lower_bar() {
     ] {
         // ---- night1206 silentsend ---- the send at 30 s opened his turn (pipeline/silent_send.rs), which the hold
         // times on the real clock: the 170 s before the last line pass here.
-        if start == 200 * S { a.tools.owner.close_turn("test: 170 s later"); }
+        if start == 200 * S { a.tools.toby.close_turn("test: 170 s later"); }
         turn(&mut a, &mic, start, text, Detect::Final, 0, Some(p), 3 * S, |_| {});
     }
     a.agent.as_ref().unwrap().barrier().unwrap();
@@ -1022,7 +1020,7 @@ fn talk_while_a_question_card_is_up_goes_through_d1_at_the_cards_lower_bar() {
 #[test]
 fn no_follow_up_window_with_or_without_a_card() {
     let (_t, mut a, mic) = rig(true);
-    let card = a.tools.test_open_card("Delete Atlas's heavy files and archive the rest?", 20 * S);
+    let card = a.tools.test_open_card("Delete AllForOne's heavy files and archive the rest?", 20 * S);
     a.tools.playback_ended(20 * S);
     turn(&mut a, &mic, 22 * S, "Oh shit, that's my mom calling", Detect::Final, 0, Some(0.2), 3 * S, |_| {});
     a.agent.as_ref().unwrap().barrier().unwrap();
@@ -1099,7 +1097,7 @@ fn a_send_clears_pending_speech_and_speech_during_work_stays_pending() {
     // ---- night1206 silentsend ---- the send opened his turn (pipeline/silent_send.rs), and words in it would steer
     // the run: the 16 s gap below is fake host time, so let the turn end for real before he goes on.
     let began=std::time::Instant::now();
-    while a.tools.owner.turn_open() { assert!(began.elapsed()<std::time::Duration::from_secs(40),"the turn never ended"); std::thread::sleep(std::time::Duration::from_millis(10)); }
+    while a.tools.toby.turn_open() { assert!(began.elapsed()<std::time::Duration::from_secs(40),"the turn never ended"); std::thread::sleep(std::time::Duration::from_millis(10)); }
     // ---- end ----
     // While it works he goes on: never sent, so pending, and the answered request is history, not pending.
     turn(&mut a,&mic,30*S,"Oh and the subtitles too",Detect::Final,0,Some(0.),3*S,|_|{});
@@ -1226,7 +1224,7 @@ fn speak_and_ask_enter_decider_context_in_both_modes_and_only_playback_opens_the
 }
 
 /// Queued speech that is never heard (Speaking switched off mid-line, or synthesis failed) is shown once as the
-/// island line and enters the decider's conversation; the user talking over a line stops it and shows nothing.
+/// island line and enters the decider's conversation; Toby talking over a line stops it and shows nothing.
 #[test]
 fn unheard_speech_falls_back_to_one_island_line_and_a_heimdall_turn() {
     let (_t,a,_)=rig(true);
@@ -1238,7 +1236,7 @@ fn unheard_speech_falls_back_to_one_island_line_and_a_heimdall_turn() {
         let began=Instant::now();
         while !done(a) && began.elapsed()<Duration::from_secs(3) {a.tools.speech_status();std::thread::sleep(Duration::from_millis(20));}
     };
-    // The user talks over it (Speaking still on): stopped on purpose; even if Speaking goes off before the
+    // Toby talks over it (Speaking still on): stopped on purpose; even if Speaking goes off before the
     // cancellation is drained, nothing is shown for it.
     speech.say(&a,"hold barged");
     a.tools.interrupt();speech.cancelled("hold barged");
@@ -1299,7 +1297,7 @@ fn failed_synthesis_does_not_arm_the_follow_up_trigger() {
     agent::mcp::ToolHost::speak(a.tools.as_ref(),"Never spoken.","en",&permit).unwrap();
     a.tools.test_finish_speech().unwrap();a.tools.speech_status();
     assert!(a.tools.send_context.lock().unwrap().finished_ns.is_none());
-    // The user still gets the line: shown on the island, and the decider has it as a Heimdall turn.
+    // Toby still gets the line: shown on the island, and the decider has it as a Heimdall turn.
     let db=rusqlite::Connection::open(a.data.join("agent/mcp-actions.sqlite")).unwrap();
     let shown:Vec<String>=db.prepare("SELECT body FROM receipts WHERE kind='notice'").unwrap().query_map([],|r|r.get(0)).unwrap().map(Result::unwrap).collect();
     assert!(shown.len()==1 && shown[0].contains("Never spoken."),"{shown:?}");
@@ -1370,7 +1368,7 @@ fn marked_screenshot_waits_for_the_decider_send_and_rides_once() {
         assert_eq!(count(&r, "marked_screenshot"), 1, "{label}: archived");
         assert_eq!(count(&r, "agent_send"), 0, "{label}: Send never wakes the agent");
         assert!(a.tools.send_context.lock().unwrap().snapshot().pending.is_empty(), "{label}: the decider is told nothing");
-        // The user talks; the decider holds the first sentence, then sends.
+        // Toby talks; the decider holds the first sentence, then sends.
         turn(&mut a, &mic, 2 * S, "hmm hold on", Detect::Final, 0, Some(0.), S / 2, |_| {});
         assert_eq!(a.attachment_batch.len(), 1, "{label}: still waiting while the decider waits");
         let context = serde_json::to_string(&a.tools.send_context.lock().unwrap().snapshot().pending.iter().map(|t| t.text.clone()).collect::<Vec<_>>()).unwrap();

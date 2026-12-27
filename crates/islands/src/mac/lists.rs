@@ -3,7 +3,7 @@
 //! discussed work on the Today ribbon's 10 pt track; Scheduled the week ahead with a mark per due item; Settled the
 //! week's finished work as day columns (its own module, `settled.rs`); Today the day itself. Rows share one anatomy: a lead column (tick ring, due time, day or start time), a mark (the
 //! project's symbol or the block's rail) and the title with one quiet line under it. State is colour and symbol, never
-//! a header: orange waits on the user, blue runs, green is decided, white is soon. An empty list shows its graphic empty
+//! a header: orange waits on Toby, blue runs, green is decided, white is soon. An empty list shows its graphic empty
 //! and its own symbol, large and dim. Nothing moves at rest.
 
 use std::collections::HashSet;
@@ -140,7 +140,7 @@ pub fn echoes(title: &str, line: &str) -> bool {
     hits * 2 >= l.len()
 }
 
-/// What a waiting item asks of the user: its `kind`, else read from its answers, explanation and title.
+/// What a waiting item asks of Toby: its `kind`, else read from its answers, explanation and title.
 pub fn ask_kind(it: &PlanItem) -> &'static str {
     const KINDS: [&str; 9] = ["approve", "test", "pick", "send", "decide", "review", "write", "fix", "answer"];
     if let Some(k) = it.live.kind.as_deref().and_then(|k| KINDS.iter().find(|x| **x == k)) {
@@ -281,14 +281,14 @@ fn countdown_ring(left: f64, d: f64) -> Retained<CALayer> {
     c
 }
 
-/// Who acts next on a waiting item: its `next`, else Heimdall once the user answered, else the user.
+/// Who acts next on a waiting item: its `next`, else Heimdall once Toby answered, else Toby.
 pub fn actor(it: &PlanItem) -> String {
-    it.live.next.clone().unwrap_or_else(|| if it.chosen.is_some() { "heimdall".into() } else { "owner".into() })
+    it.live.next.clone().unwrap_or_else(|| if it.chosen.is_some() { "heimdall".into() } else { "toby".into() })
 }
 
 pub fn actor_color(a: &str) -> Retained<NSColor> {
     match a {
-        "owner" => waiting_color(),
+        "toby" => waiting_color(),
         "heimdall" => running_color(),
         _ => discussed_color(),
     }
@@ -460,7 +460,7 @@ pub fn button_widths(natural: &[f64], avail: f64, gap: f64) -> Vec<f64> {
 }
 
 /// The plan lists. To do: the share graphic, then running, waiting and discussed rows (`Plan::display_order`), the
-/// groups set apart by a hairline, each row's state in its ring: dashed blue runs, lit orange waits on the user, grey was
+/// groups set apart by a hairline, each row's state in its ring: dashed blue runs, lit orange waits on Toby, grey was
 /// discussed. Scheduled: the week graphic, then rows with their due time in the lead column (said once for a run of the
 /// same; due within the hour, orange with a draining ring). Settled draws itself (`settled.rs`). A row is its lead,
 /// the project's symbol and the title (two lines at most) with the first line of its explanation under it when that adds to the title; an answered To do row shows the answer on its right. Only
@@ -469,13 +469,7 @@ pub fn button_widths(natural: &[f64], avail: f64, gap: f64) -> Vec<f64> {
 #[allow(clippy::too_many_arguments)]
 pub fn build_plan(island: &Island, root: &CALayer, y0: f64, width: f64, scale: f64, open_items: &HashSet<String>, body: &mut Body, cal: &Cal) -> f64 {
     let list = island.list().unwrap_or_else(|| "todo".into());
-    if list == "goals" {
-        return super::goals::build(island, root, y0, width, scale, open_items, body);
-    }
     let all = island.plan_items();
-    if list == "settled" {
-        return super::settled::build(&island.raw, time::now(), cal, root, y0, width, scale, open_items, body);
-    }
     if list == "scheduled" {
         return super::scheduled::build(island, root, y0, width, scale, open_items, body, cal);
     }
@@ -639,7 +633,7 @@ pub fn build_plan(island: &Island, root: &CALayer, y0: f64, width: f64, scale: f
                 _ => ink3(),
             };
             // Due within the hour: the mark is an orange ring that drains as the minutes run out. A waiting To do row's
-            // mark is what it asks (approve, test, pick, send…) in the colour of who acts next: orange the user, blue
+            // mark is what it asks (approve, test, pick, send…) in the colour of who acts next: orange Toby, blue
             // Heimdall (once he answered), grey anyone else.
             let next = actor(it);
             let mark = match (list.as_str(), tone, it.due) {
@@ -820,7 +814,7 @@ pub(crate) mod tests {
         assert_eq!(ask_kind(&it), "test");
         assert_eq!(ask_kind(&item("iPad sale: send the photos", None)), "send");
         assert_eq!(ask_kind(&item("Something odd", None)), "answer");
-        assert_eq!(actor(&it), "owner");
+        assert_eq!(actor(&it), "toby");
         it.chosen = Some("later".into());
         assert_eq!(actor(&it), "heimdall");
         it.live.next = Some("ania".into());
@@ -830,12 +824,12 @@ pub(crate) mod tests {
 
     #[test]
     fn the_live_fields_parse_when_present_and_stay_empty_otherwise() {
-        let o = crate::jobj! {"title": "a", "kind": "Approve", "asked": 100, "next": "Owner", "stage": "Building", "progress": 1.7, "started": "50",
+        let o = crate::jobj! {"title": "a", "kind": "Approve", "asked": 100, "next": "Toby", "stage": "Building", "progress": 1.7, "started": "50",
             "segments": [{"title": "Testing", "secs": 30}, {"secs": 4}, {"title": "Building", "secs": -3}]};
         let l = crate::model::ItemLive::parse(&o);
         assert_eq!(l.kind.as_deref(), Some("approve"));
         assert_eq!((l.asked, l.started, l.progress), (Some(100.0), Some(50.0), Some(1.0)));
-        assert_eq!(l.next.as_deref(), Some("owner"));
+        assert_eq!(l.next.as_deref(), Some("toby"));
         assert_eq!(l.segments, vec![("Testing".to_owned(), 30.0), ("Building".to_owned(), 0.0)]);
         assert_eq!(crate::model::ItemLive::parse(&crate::jobj! {"title": "a"}), crate::model::ItemLive::default());
     }

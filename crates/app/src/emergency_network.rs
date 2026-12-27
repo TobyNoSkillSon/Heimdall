@@ -1,14 +1,14 @@
 //! ---- night1201 network ---- The relay while the internet is down (bug note 2026-11-30T16-06-00).
 //!
 //! 30 Nov 15:47-16:02: every relay run failed with "Can't reach the API server (ENOTFOUND)". Heimdall checked every
-//! account, showed switch cards and said "did not answer", while nothing was wrong with any account; the user switched models
-//! by hand and asked why. The user's expectation, in the note: Heimdall knows it is the network, holds his words, says so
+//! account, showed switch cards and said "did not answer", while nothing was wrong with any account; Toby switched models
+//! by hand and asked why. Toby's expectation, in the note: Heimdall knows it is the network, holds his words, says so
 //! once, and the moment api.anthropic.com answers again puts the held words into the same relay thread within seconds,
 //! with their context, with no switch and no card.
 //!
 //! The harness engine holds the relay (`t3::harness::NetHold`: no retry, no outage, no account check) and says after
 //! every pass where the hold stands (`Emergency::relay_net`). Here, the controller:
-//! - on a hold, says one line ("The network is down; I'll carry on when it's back.") and keeps every input, the user's words
+//! - on a hold, says one line ("The network is down; I'll carry on when it's back.") and keeps every input, Toby's words
 //!   and the wakes, in order. The same happens when an input arrives while the relay's own provider's host is known
 //!   down (`agent::net::for_name` of its instance; review 1201 #1) before any relay run failed;
 //! - once the host answers, sends one message into the same thread: what happened with its times, then every held input
@@ -325,6 +325,10 @@ impl Running {
         // ---- fix1203 net ---- the drop's real times (bug note 2026-12-03T13-16-20).
         let episode = self.relay_episode(h.since_ms, back_ms);
         let one = held_message(&items, &arrived, h.since_ms, back_ms, failed, episode.as_ref());
+        // Its phone images keep their provenance (emergency_phone_images.rs `carry`).
+        if let Some(one) = &one { crate::emergency::phone_images::carry(&self.em.data, &items, one); }
+        // Bug note 2026-12-15T02-53-07 (review of the second fix): the task results it carries, kept for it.
+        if let Some(one) = &one { self.em.note_folded(&one.id, &items); }
         t3::harness::network_resumed(thread, back_ms);
         crate::harness_t3n::wake();
         self.side.cue(ui::HealthCue::Notice { part: ui::Part::Agent, label: "Network back · carrying on".into() });

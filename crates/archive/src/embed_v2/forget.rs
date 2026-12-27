@@ -24,9 +24,9 @@ pub fn forget_range(db: &Connection, start_wall_ns: u64, end_wall_ns: u64, kinds
     }
     let items: Vec<String> = db
         .prepare(
-            "SELECT id FROM main.embed_items WHERE kind='screen_span' AND start_wall_ns<?2 AND (coalesce(end_wall_ns,9223372036854775807)>?1 OR start_wall_ns>=?1)",
+            "SELECT id FROM main.embed_items WHERE (kind='screen_span' OR ?3) AND start_wall_ns<?2 AND (coalesce(end_wall_ns,9223372036854775807)>?1 OR start_wall_ns>=?1)",
         )?
-        .query_map(params![start_wall_ns as i64, end_wall_ns as i64], |r| r.get(0))?
+        .query_map(params![start_wall_ns as i64, end_wall_ns as i64,kinds.contains(&crate::forget::Kind::All)], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     forget_items(db, &items, report)
 }

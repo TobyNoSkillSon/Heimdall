@@ -1,11 +1,11 @@
-//! Engine ▸ Add Model ▸ a model: its precisions ( and 18:3x: "When we choose, for example, int4 for
+//! Engine ▸ Add Model ▸ a model: its precisions (Toby, 28 Oct 17:33 and 18:3x: "When we choose, for example, int4 for
 //! the Qwen, we click it and download it, and below that precision there's a trash icon so we can delete it"; moved
 //! out of the agent's picker into the Engine section on 30 Oct).
 //!
 //! A precision row: its name (a click downloads one not on this Mac), then at the trailing edge the RAM it needs when
 //! that is over the engine's ceiling (orange), and its download (size first), its progress with a stop, or its trash.
 //! The trash asks once: a red Delete pill with the size in its place; the second press deletes. Nothing downloads until
-//! The user presses a download or the name.
+//! Toby presses a download or the name.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;

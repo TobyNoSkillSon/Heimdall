@@ -11,7 +11,7 @@ const S: u64 = 1_000_000_000;
 /// His pause while a scenario looks at the open turn: long, so a slow pipeline (a loaded machine) never ends the turn
 /// before the scenario has looked.
 const OPEN: Duration = Duration::from_secs(20);
-/// The release the scenario then sets (`OwnerVoice::set_quiet`), instead of the real 2.2 s.
+/// The release the scenario then sets (`TobyVoice::set_quiet`), instead of the real 2.2 s.
 const QUIET: Duration = Duration::from_millis(400);
 
 fn records(a: &Pipeline, kind: &str) -> Vec<serde_json::Value> {
@@ -45,7 +45,7 @@ fn silent_rig() -> (tempfile::TempDir, Pipeline, String, Arc<AtomicUsize>, Arc<s
     let count = played.clone();
     a.tools.speech_policy.set_player(Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }));
     let log = crate::voice_bank::tests::probe(&a.tools, Duration::from_millis(1));
-    a.tools.owner.set_quiet(OPEN);
+    a.tools.toby.set_quiet(OPEN);
     // The agent runs before his first line, so its start (the fake Pi's launch) is not inside his pause.
     a.agent = Some(AgentRuntime::start(a.settings.clone(), a.data.clone(), a.session.clone(), a.tools.clone(), a.ui).unwrap());
     a.agent.as_ref().unwrap().barrier().unwrap();
@@ -79,7 +79,7 @@ fn the_send_starts_the_agent_at_once_and_his_further_words_steer_it_while_the_ac
     until("the wake", Duration::from_secs(10), || wakes(&a) == 1);
     let decisions = records(&a, "send_decision");
     assert_eq!((decisions[0]["outcome"].as_str(), decisions[0]["turn_hold"].as_str()), (Some("send"), Some("opened")), "{:#}", decisions[0]);
-    assert!(a.tools.owner.turn_open() && a.tools.voice_bank.ack_waiting() && log.lock().unwrap().is_empty(), "the agent works, nothing heard yet");
+    assert!(a.tools.toby.turn_open() && a.tools.voice_bank.ack_waiting() && log.lock().unwrap().is_empty(), "the agent works, nothing heard yet");
     // He goes on after the pause, talking for a while.
     a.hooks.send_choices.push_back(decide::send::Choice::Wait);
     turn(&mut a, &mic, 13 * S, "and the deploy one too", Detect::Final, 0, None, 0, |_| std::thread::sleep(Duration::from_millis(250)));
@@ -91,11 +91,11 @@ fn the_send_starts_the_agent_at_once_and_his_further_words_steer_it_while_the_ac
     assert!(log.lock().unwrap().is_empty() && a.tools.voice_bank.ack_waiting(), "the ack waited through his words");
     std::thread::sleep(Duration::from_millis(200));
     assert!(log.lock().unwrap().is_empty(), "nothing in his pause");
-    a.tools.owner.set_quiet(QUIET);
+    a.tools.toby.set_quiet(QUIET);
     until("the ack", Duration::from_secs(5), || log.lock().unwrap().len() == 1);
-    let quiet = a.tools.owner.spoke_ago().unwrap();
+    let quiet = a.tools.toby.spoke_ago().unwrap();
     assert!(quiet >= QUIET, "the ack came after his turn ended, {quiet:?} after his last words");
-    assert!(!a.tools.owner.turn_open());
+    assert!(!a.tools.toby.turn_open());
     std::fs::remove_file(&hold).unwrap();
     settle(&a);
     let ack = acks(&a);
@@ -122,9 +122,9 @@ fn the_wake_sound_of_a_plain_send_waits_for_the_end_of_his_turn() {
     until("the wake", Duration::from_secs(10), || wakes(&a) == 1);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(cue.load(Ordering::SeqCst), 0, "silent while his turn is open");
-    a.tools.owner.set_quiet(QUIET);
+    a.tools.toby.set_quiet(QUIET);
     until("the sound", Duration::from_secs(5), || cue.load(Ordering::SeqCst) == 1);
-    let quiet = a.tools.owner.spoke_ago().unwrap();
+    let quiet = a.tools.toby.spoke_ago().unwrap();
     assert!(quiet >= QUIET, "at the turn's end, {quiet:?} after his last words");
     std::fs::remove_file(&hold).unwrap();
     settle(&a);
@@ -132,7 +132,7 @@ fn the_wake_sound_of_a_plain_send_waits_for_the_end_of_his_turn() {
     assert_eq!(cue.load(Ordering::SeqCst), 1, "once");
 }
 
-/// Bug note 2026-12-07T15-52-56 (7 Dec 15:50:52, "Wake sound: skipped: owner_talking"): the send's turn hit its 30 s
+/// Bug note 2026-12-07T15-52-56 (7 Dec 15:50:52, "Wake sound: skipped: toby_talking"): the send's turn hit its 30 s
 /// limit while he was still talking, and the wake sound was dropped, so the send had no cue although wake_sound was
 /// on. Now the sound waits for the gap in his speech and rings once; while he talks it never cuts in (within
 /// `CUE_TALK_WAIT`), and with wake_sound off it stays silent.
@@ -147,15 +147,15 @@ fn a_send_whose_turn_hits_its_limit_while_he_talks_still_has_its_cue() {
         a.hooks.send_v3.push_back(None);
         turn(&mut a, &mic, 10 * S, "what time is it in Tokyo", Detect::Final, 0, None, 0, |_| {});
         until("the wake", Duration::from_secs(10), || wakes(&a) == 1);
-        assert!(a.tools.owner.wake_sound_waiting() && a.tools.owner.turn_open());
+        assert!(a.tools.toby.wake_sound_waiting() && a.tools.toby.turn_open());
         // He talks on (the room conversation of 15:50), and the turn reaches its limit mid-speech.
-        a.tools.owner.set_cue_wait(Duration::from_secs(120));
+        a.tools.toby.set_cue_wait(Duration::from_secs(120));
         a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 20 * S }).unwrap();
-        a.tools.owner.set_turn_max(Duration::from_millis(1));
-        until("the turn's limit", Duration::from_secs(5), || !a.tools.owner.turn_open());
+        a.tools.toby.set_turn_max(Duration::from_millis(1));
+        until("the turn's limit", Duration::from_secs(5), || !a.tools.toby.turn_open());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(cue.load(Ordering::SeqCst), 0, "never over his words");
-        assert!(!records(&a, crate::bridge::speech_gate::KIND).iter().any(|r| r["line"] == "wake" && r["reason"] == "owner_talking"), "not dropped");
+        assert!(!records(&a, crate::bridge::speech_gate::KIND).iter().any(|r| r["line"] == "wake" && r["reason"] == "toby_talking"), "not dropped");
         // The gap in his speech: the cue.
         a.listen(ListenEvent::SpeechEnd { source: mic.clone(), host_time_ns: 25 * S }).unwrap();
         if sound_on {
@@ -194,7 +194,7 @@ fn a_reply_held_for_his_turn_survives_his_steer_and_is_said_after() {
     a.hooks.send_v3.push_back(None);
     turn(&mut a, &mic, 10 * S, "look at the failing test", Detect::Final, 0, None, 0, |_| {});
     a.agent.as_ref().unwrap().barrier().unwrap();
-    assert!(a.tools.owner.turn_open());
+    assert!(a.tools.toby.turn_open());
     let line = "Opening the test log.";
     agent::mcp::ToolHost::speak(&*a.tools, line, "en", &a.tools.agent_enabled.permit().unwrap()).unwrap();
     a.hooks.send_choices.push_back(decide::send::Choice::Wait);
@@ -206,16 +206,16 @@ fn a_reply_held_for_his_turn_survives_his_steer_and_is_said_after() {
         a.tools.send_context.lock().unwrap().snapshot().turns.iter().filter(|t| t.speaker == "Heimdall").map(|t| t.text.clone()).collect()
     };
     assert!(!said(&a).iter().any(|t| t == line), "not heard while his turn is open");
-    assert!(a.tools.owner.turn_open());
+    assert!(a.tools.toby.turn_open());
     until("the steer's delivery", Duration::from_secs(10), || {
         a.index.evidence.records().unwrap().iter().any(|r| r.kind == "agent_send" && r.payload.to_string().contains("the one in the parser"))
     });
     let steer = a.index.evidence.records().unwrap().into_iter().rev().find(|r| r.kind == "agent_send" && r.payload.to_string().contains("the one in the parser")).unwrap().payload.to_string();
     assert!(!steer.contains("shown on the island as text") && !steer.contains(line), "the steer dropped nothing: {steer}");
     assert!(!said(&a).iter().any(|t| t == line), "still held after the steer");
-    a.tools.owner.set_quiet(QUIET);
+    a.tools.toby.set_quiet(QUIET);
     until("the line said", Duration::from_secs(10), || said(&a).iter().any(|t| t == line));
-    assert!(!a.tools.owner.turn_open());
+    assert!(!a.tools.toby.turn_open());
     settle(&a);
     assert_eq!(said(&a).iter().filter(|t| *t == line).count(), 1, "said once");
 }
@@ -226,7 +226,7 @@ fn agent_off_opens_no_turn() {
     let (_t, mut a, mic) = rig(false);
     a.hooks.send_choices.push_back(decide::send::Choice::Send);
     turn(&mut a, &mic, 10 * S, "check the build log", Detect::Final, 0, None, 0, |_| {});
-    assert!(!a.tools.owner.turn_open());
+    assert!(!a.tools.toby.turn_open());
     assert!(records(&a, "send_decision")[0].get("turn_hold").is_none());
 }
 
@@ -251,10 +251,10 @@ fn a_line_d1_calls_not_for_heimdall_inside_the_open_turn_is_not_steered() {
     assert_eq!((decisions[1]["choice"].as_str(), decisions[1]["outcome"].as_str()), (Some("not_for_heimdall"), Some("not_for_heimdall")), "{:#}", decisions[1]);
     assert!(decisions[1]["trigger"].is_null() && decisions[1].get("turn_hold").is_none(), "{:#}", decisions[1]);
     assert_eq!(wakes(&a), 1, "not steered");
-    assert!(a.tools.owner.turn_open(), "the turn stays open for its remaining time");
+    assert!(a.tools.toby.turn_open(), "the turn stays open for its remaining time");
     assert!(a.tools.send_context.lock().unwrap().pending_text().contains("down for dinner"), "kept as before: pending");
-    a.tools.owner.set_quiet(QUIET);
-    until("the turn's end", Duration::from_secs(5), || !a.tools.owner.turn_open());
+    a.tools.toby.set_quiet(QUIET);
+    until("the turn's end", Duration::from_secs(5), || !a.tools.toby.turn_open());
     std::fs::remove_file(&hold).unwrap();
     settle(&a);
 }
@@ -273,7 +273,7 @@ fn no_turn_opens_in_a_call() {
     let decisions = records(&a, "send_decision");
     assert_eq!(decisions[0]["outcome"], "send", "{:#}", decisions[0]);
     assert!(decisions[0].get("turn_hold").is_none(), "{:#}", decisions[0]);
-    assert!(!a.tools.owner.turn_open() && !a.tools.owner.wake_sound_waiting());
+    assert!(!a.tools.toby.turn_open() && !a.tools.toby.wake_sound_waiting());
     settle(&a);
 }
 
@@ -288,7 +288,7 @@ fn a_call_starting_inside_the_open_turn_stops_the_steering() {
     a.hooks.send_v3.push_back(None);
     turn(&mut a, &mic, 10 * S, "check the build log", Detect::Final, 0, None, 0, |_| {});
     until("the wake", Duration::from_secs(10), || wakes(&a) == 1);
-    assert!(a.tools.owner.turn_open(), "the send opened his turn");
+    assert!(a.tools.toby.turn_open(), "the send opened his turn");
     a.tools.speech_policy.other_line(capture::host_now_ns());
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "the call is live");
     a.hooks.send_choices.push_back(decide::send::Choice::Wait);
@@ -299,8 +299,8 @@ fn a_call_starting_inside_the_open_turn_stops_the_steering() {
     assert_ne!(decisions[1]["turn_hold"], "steer", "{:#}", decisions[1]);
     assert_ne!(decisions[1]["trigger"], "open_turn", "{:#}", decisions[1]);
     assert_eq!(wakes(&a), 1, "not steered");
-    a.tools.owner.set_quiet(QUIET);
-    until("the turn's end", Duration::from_secs(5), || !a.tools.owner.turn_open());
+    a.tools.toby.set_quiet(QUIET);
+    until("the turn's end", Duration::from_secs(5), || !a.tools.toby.turn_open());
     std::fs::remove_file(&hold).unwrap();
     settle(&a);
 }
@@ -316,13 +316,13 @@ fn agent_off_after_the_send_gives_up_the_waiting_wake_sound() {
     a.hooks.send_v3.push_back(None);
     turn(&mut a, &mic, 10 * S, "what time is it in Tokyo", Detect::Final, 0, None, 0, |_| {});
     until("the wake", Duration::from_secs(10), || wakes(&a) == 1);
-    assert!(a.tools.owner.wake_sound_waiting() && a.tools.owner.turn_open());
+    assert!(a.tools.toby.wake_sound_waiting() && a.tools.toby.turn_open());
     a.tools.menu_intent(agent::delivery::StopReason::Agent, false);
     a.action(ui::UiAction::SetDryRun(true)).unwrap();
-    until("the sound gives up", Duration::from_secs(5), || !a.tools.owner.wake_sound_waiting());
-    assert!(a.tools.owner.turn_open(), "gave up before the turn's end");
-    a.tools.owner.set_quiet(QUIET);
-    until("the turn's end", Duration::from_secs(5), || !a.tools.owner.turn_open());
+    until("the sound gives up", Duration::from_secs(5), || !a.tools.toby.wake_sound_waiting());
+    assert!(a.tools.toby.turn_open(), "gave up before the turn's end");
+    a.tools.toby.set_quiet(QUIET);
+    until("the turn's end", Duration::from_secs(5), || !a.tools.toby.turn_open());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(cue.load(Ordering::SeqCst), 0, "no sound after Agent Off");
     let wake: Vec<_> = records(&a, crate::bridge::speech_gate::KIND).into_iter().filter(|r| r["line"] == "wake").collect();

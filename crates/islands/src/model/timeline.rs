@@ -55,12 +55,26 @@ impl Block {
     pub fn discloses(&self) -> bool { !self.meta.is_empty() }
 }
 
+/// One zero-token completed T3 worker run folded into Today's Shipped Today section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shipped {
+    pub id: String,
+    pub title: String,
+    pub outcome: Option<String>,
+    pub at: Option<f64>,
+    pub open: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Timeline {
     /// The ribbon's span: whole hours around the blocks and now.
     pub from: f64,
     pub to: f64,
     pub now: f64,
+    /// Lazy on-open state: `"fresh"`, `"loading"`, or `"idle"`.
+    pub status: String,
+    pub updated: Option<f64>,
+    pub shipped: Vec<Shipped>,
     pub blocks: Vec<Block>,
 }
 
@@ -84,12 +98,31 @@ impl Timeline {
             })
             .collect();
         blocks.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let shipped: Vec<Shipped> = j::objs(p.get("shipped"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| {
+                let title = j::nonempty(s.get("title"))?.to_owned();
+                let id = j::nonempty(s.get("id")).unwrap_or(&title).to_owned();
+                Some(Shipped {
+                    id,
+                    title,
+                    outcome: j::nonempty(s.get("outcome")).map(str::to_owned),
+                    at: j::num(s.get("at")),
+                    open: j::nonempty(s.get("open")).map(str::to_owned),
+                })
+            })
+            .collect();
+        let status = j::nonempty(p.get("status"))
+            .unwrap_or(if blocks.is_empty() { "idle" } else { "fresh" })
+            .to_owned();
+        let updated = j::num(p.get("updated"));
         // No blocks yet: from the day's start (at most three hours back) to now.
         let first = blocks.first().map(|b| b.start).unwrap_or_else(|| j::num(p.get("from")).unwrap_or(now).max(now - 3.0 * 3600.0));
         let last = blocks.iter().map(|b| b.end).fold(now, f64::max);
         let from = (first / 3600.0).floor() * 3600.0;
         let to = ((last / 3600.0).ceil() * 3600.0).max(from + 3.0 * 3600.0);
-        Some(Timeline { from, to, now, blocks })
+        Some(Timeline { from, to, now, status, updated, shipped, blocks })
     }
 
     /// Where `t` sits on a ribbon `width` wide.
@@ -205,10 +238,10 @@ mod tests {
     #[test]
     fn a_blocks_details_are_read_and_open_only_when_there_are_some() {
         let t = Timeline::parse(&part(json!({"now": 7200, "blocks": [
-            {"start": 0, "end": 600, "kind": "build", "title": "A", "meta": {"about": "Merged.", "tags": ["Heimdall", ""], "people": ["Morgan"], "files": [], "decisions": ["Keep it"]}},
+            {"start": 0, "end": 600, "kind": "build", "title": "A", "meta": {"about": "Merged.", "tags": ["Heimdall", ""], "people": ["Foster"], "files": [], "decisions": ["Keep it"]}},
             {"start": 900, "end": 1200, "kind": "web", "title": "B"}]}))).unwrap();
         let m = &t.blocks[0].meta;
-        assert_eq!((m.about.as_deref(), m.tags.clone(), m.people.clone()), (Some("Merged."), vec!["Heimdall".to_string()], vec!["Morgan".to_string()]));
+        assert_eq!((m.about.as_deref(), m.tags.clone(), m.people.clone()), (Some("Merged."), vec!["Heimdall".to_string()], vec!["Foster".to_string()]));
         assert_eq!(m.lists().iter().map(|l| l.0).collect::<Vec<_>>(), vec!["person.2", "checkmark.seal"]);
         assert!(t.blocks[0].discloses() && !t.blocks[1].discloses());
         assert_eq!(t.blocks[1].key(), "tl:900");

@@ -2,21 +2,17 @@
 //! synthesis and output, and the level, words and speaking taps the island reads.
 use super::*;
 
-/// Load the synthesizer on its own worker only after the first requested reply. Replies and the bank fill share
-/// one loaded model.
+/// Load the synthesizer on its own worker only after the first requested reply. Fallback uses the shared Phonon model.
 pub(crate) struct LazySynth {
     pub(super) drama3: Option<Arc<speak::drama3::Service>>,
     pub(super) session: PathBuf,
-    pub(super) models: PathBuf,
-    pub(super) model: Arc<Mutex<Option<speak::Supertonic>>>,
-    pub(super) backend: String,
     /// Keep each synthesized chunk in the voice bank store as training data (agent replies).
     pub(super) record: Option<(Arc<crate::voice_bank::Bank>, voicebank::Origin)>,
     /// Voice speed in percent (Speaking ▸ Speed), read at each utterance.
     pub(super) speed: Arc<AtomicU16>,
     /// The Speed slider's sample: Jarvis only, loading him first if he is not resident (`None`: agent speech).
     pub(super) sample: Option<SampleVoice>,
-    /// Speaking ▸ the voice (night 1022 menu), read per utterance; `None` (bank fill, tests): Jarvis, then Supertonic.
+    /// Speaking ▸ the voice (night 1022 menu), read per utterance; `None` (tests): Jarvis, then Phonon S.
     pub(super) voices: Option<Arc<crate::speech_voice::Voices>>,
 }
 /// The Speed slider's sample voice ("the speed test … doesn't have a Jarvis voice"): the sample waits for
@@ -49,6 +45,7 @@ pub(super) const SAMPLE_KEEP: std::time::Duration = std::time::Duration::from_se
 /// plays, none otherwise). Display signals, not journalled.
 pub(crate) fn attach_speech_level(ui: Option<ui::Ui>, tools: std::sync::Weak<Tools>) {
     *SPEECH_CUT_UI.write().unwrap() = ui.clone();
+    *UI_VOICE_ON.lock().unwrap() = false;
     speak::set_level_hook(ui.map(|u| Arc::new(move |level: f32| {
         u.send(ui::UiUpdate::SpeechLevel((level.clamp(0., 1.) * 1000.).round() as u16));
     }) as speak::LevelHook));
@@ -73,18 +70,16 @@ pub(crate) fn attach_speech_level(ui: Option<ui::Ui>, tools: std::sync::Weak<Too
             }
         });
         if let Some(u) = ui {
-            // Whose sentence it is goes with it: only the persona's own lines wear his disc and name.
-            if text.is_some() { u.send(ui::UiUpdate::SpokenByPersona(persona_line)); }
-            u.send(ui::UiUpdate::SpokenText(text.map(str::to_owned)));
+            emit_spoken_text(Some(u), text, persona_line, &UI_VOICE_ON);
         }
     }) as speak::SpokenTextHook));
     // One flag for agent speech and the Speed sample: `speak` raises it when the first sample reaches the speaker
     // and drops it when the last one has passed.
-    super::hold::HOOKED.store(true, Ordering::Release);
+    with_tools(&tools, |t| t.toby.hook());
     // Also the latency map's first-audio mark (lab/latency), with or without a UI.
     speak::set_speaking_hook(Some(Arc::new(move |on: bool| {
-        // Speech starting while Heimdall is audible is not the user's turn by itself (`hold`).
-        super::hold::AUDIBLE.store(on, Ordering::Release);
+        // Speech starting while Heimdall is audible is not Toby's turn by itself (`hold`).
+        with_tools(&tools, |t| t.toby.set_audible(on));
         if !on { with_tools(&tools, |t| t.speech_policy.voice_stopped(capture::host_now_ns())); }
         // The latency map's first audible answer: an acknowledgement playing is logged apart.
         if on {
@@ -92,16 +87,18 @@ pub(crate) fn attach_speech_level(ui: Option<ui::Ui>, tools: std::sync::Weak<Too
             with_tools(&tools, |t| ack = t.voice_bank.ack_playing());
             if ack { crate::latency::ack_audible() } else { crate::latency::audio() }
         }
-        if let Some(u) = ui { u.send(ui::UiUpdate::HeimdallSpeaking(on)); }
+        if let Some(u) = ui { emit_speaking(u, on, &UI_VOICE_ON); }
     }) as speak::SpeakingHook));
     install_call_voice_hook(&echo_for_calls);
 }
-/// Bug note 2026-11-05T02-32-17, narrowed later: only a guest the user listens to (`listen_to`) can stop Heimdall. With
-/// nobody listened to, no call voice does. While the user listens to a guest, a voice still open `GUEST_CUT_AFTER` later
-/// while Heimdall is audible waits for the speaker tracker's verdict and cuts only when the tracker names the listened
-/// guest in it (`Tools::listened_guest_tick`, bridge/call_interrupt.rs); an unnamed voice or no verdict never does. A
-/// voice never holds a reply waiting to start, and a cut leaves nothing queued (calls hold nothing). Nothing runs while
-/// Heimdall is silent.
+/// Bug note 2026-11-05T02-32-17 (Toby, 02:31: "stop as soon as ANYONE talks, guests included"), restored night 1128
+/// (bug note 2026-11-28T05-39-06 item 1), narrowed night 1130 (bug note 2026-11-29T08-17-16; Toby, 29 Nov 08:17: "a
+/// voice of someone who I'm supposed to listen to… Anything else doesn't interrupt you and doesn't stop you"): only a
+/// guest Toby listens to (`listen_to`) can stop him. With nobody listened to, no call voice does. While he listens to
+/// a guest, a voice still open `GUEST_CUT_AFTER` later waits for the speaker tracker's verdict and cuts only when the
+/// tracker names the listened guest in it (`Tools::listened_guest_tick`, bridge/call_interrupt.rs); an unnamed voice
+/// or no verdict never does. A cut leaves protected answers queued. A voice never holds a reply waiting to start (night 1127:
+/// calls hold nothing). Nothing runs while Heimdall is silent.
 pub(crate) fn install_call_voice_hook(tools: &std::sync::Weak<Tools>) {
     let Some(t) = tools.upgrade() else { return };
     let weak = tools.clone();
@@ -138,11 +135,43 @@ fn with_tools(tools: &std::sync::Weak<Tools>, f: impl FnOnce(&Tools)) {
 }
 /// The island's handle for cut audio (`cut_speech`), set with the speech hooks.
 static SPEECH_CUT_UI: std::sync::RwLock<Option<ui::Ui>> = std::sync::RwLock::new(None);
+/// Whether the island currently thinks Heimdall's voice is playing. Guarded by a mutex across flag update and
+/// `Ui::send` so `HeimdallSpeechCut`, `HeimdallSpeaking(true)`, and `SpokenText(Some)` reach the UI queue in a
+/// strictly consistent order (bug note 2026-12-17T14-25-56).
+static UI_VOICE_ON: Mutex<bool> = Mutex::new(false);
+fn emit_speaking(ui: ui::Ui, on: bool, state: &Mutex<bool>) {
+    let mut voice_on = state.lock().unwrap_or_else(|e| e.into_inner());
+    *voice_on = on;
+    ui.send(ui::UiUpdate::HeimdallSpeaking(on));
+}
+fn emit_spoken_text(ui: Option<ui::Ui>, text: Option<&str>, persona_line: bool, state: &Mutex<bool>) {
+    emit_spoken_text_with(text, persona_line, state, |update| {
+        if let Some(u) = ui { u.send(update); }
+    });
+}
+fn emit_spoken_text_with(text: Option<&str>, persona_line: bool, state: &Mutex<bool>, mut send: impl FnMut(ui::UiUpdate)) {
+    let mut voice_on = state.lock().unwrap_or_else(|e| e.into_inner());
+    let has_words = text.is_some_and(|s| !s.trim().is_empty());
+    if has_words && !*voice_on {
+        // A cut cleared the island's speaking flag while `speak` kept its global claim active (so `Speaking(true)`
+        // did not re-fire). Restore it before the sentence so the notch shows the spoken text.
+        *voice_on = true;
+        send(ui::UiUpdate::HeimdallSpeaking(true));
+    }
+    // Whose sentence it is goes with it: only the persona's own lines wear his disc and name.
+    if text.is_some() { send(ui::UiUpdate::SpokenByPersona(persona_line)); }
+    send(ui::UiUpdate::SpokenText(text.map(str::to_owned)));
+}
+fn emit_cut_speech(state: &Mutex<bool>, mut send: impl FnMut(ui::UiUpdate)) {
+    let mut voice_on = state.lock().unwrap_or_else(|e| e.into_inner());
+    *voice_on = false;
+    send(ui::UiUpdate::HeimdallSpeechCut);
+}
 /// Heimdall's audio is being cut by an interrupt: the island ends the speaking look at once. Call before the cut, so
 /// the speaking flag's fall (which follows it) finds the look already over.
 pub(super) fn cut_speech() {
     if let Some(u) = SPEECH_CUT_UI.read().unwrap().as_ref() {
-        u.send(ui::UiUpdate::HeimdallSpeechCut);
+        emit_cut_speech(&UI_VOICE_ON, |update| u.send(update));
     }
 }
 /// What the Speed slider plays when released.
@@ -153,11 +182,28 @@ pub(super) const JARVIS_LOAD_WAIT: std::time::Duration = std::time::Duration::fr
 /// How long a Jarvis line waits for the residency tick to claim him (the tick runs every 2 s).
 pub(super) const JARVIS_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
 impl speak::Synthesizer for LazySynth {
-    /// Both voices are stretched to the user's speed after synthesis: playback's pre-buffer sizes itself by it.
+    /// Both voices are stretched to Toby's speed after synthesis: playback's pre-buffer sizes itself by it.
     fn pace(&self) -> f32 { self.rate() }
-    /// Night 1127 review: Arsenal's red only while Drama 3 says the reply, not for the lighter voice or Loki's.
-    fn gpu_heavy(&self) -> bool { self.drama3.as_ref().is_some_and(|d| d.ready()) && self.route() == crate::speech_voice::Route::Jarvis }
+    /// Night 1127 review: Arsenal's red only while Drama 3 says the reply, not for the lighter voice, external speech or Loki's.
+    fn gpu_heavy(&self) -> bool { self.gpu_heavy_with(&speak::engine::GlobalTransport) }
     fn synthesize(&mut self, t: &str, l: &str, c: &dyn Fn() -> bool) -> Result<speak::Audio> {
+        self.synthesize_with_transport(&speak::engine::GlobalTransport, t, l, c)
+    }
+    fn stream_packets(&mut self, t:&str, l:&str, c:&dyn Fn()->bool, emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>) -> Result<speak::Audio> {
+        self.stream_packets_with_transport(&speak::engine::GlobalTransport, t, l, c, emit)
+    }
+}
+impl LazySynth {
+    pub(super) fn gpu_heavy_with<T: speak::engine::SpeechTransport>(&self, transport: &T) -> bool {
+        !transport.active() && self.drama3.as_ref().is_some_and(|d| d.ready()) && self.route() == crate::speech_voice::Route::Jarvis
+    }
+    pub(super) fn synthesize_with_transport<T: speak::engine::SpeechTransport>(
+        &mut self,
+        transport: &T,
+        t: &str,
+        l: &str,
+        c: &dyn Fn() -> bool,
+    ) -> Result<speak::Audio> {
         if c() {
             anyhow::bail!("speech interrupted");
         }
@@ -173,13 +219,37 @@ impl speak::Synthesizer for LazySynth {
                 said => said,
             };
         }
+        if self.voices.is_some() && transport.active() && !speak::engine::in_fallback() {
+            let settings = speak::engine::VoiceSettings::with_rate(self.rate());
+            return speak::engine::synthesize_or_fallback_with(
+                transport,
+                t,
+                l,
+                &settings,
+                speak::engine::DEFAULT_TIMEOUT,
+                c,
+                |text, lang, cancel| self.synthesize_legacy(text, lang, cancel),
+            );
+        }
+        match self.route() {
+            r @ (crate::speech_voice::Route::Mini
+            | crate::speech_voice::Route::PokkaMini(_)
+            | crate::speech_voice::Route::PokkaFull(_)) => {
+                return self.streamed_line(&r, t, l, c, &mut |_| Ok(()), false);
+            }
+            _ => {}
+        }
+        self.synthesize_legacy(t, l, c)
+    }
+    fn synthesize_legacy(&mut self, t: &str, l: &str, c: &dyn Fn() -> bool) -> Result<speak::Audio> {
+        let started=heimdall_archive::wall_ns();
         let plain=speak::drama3::normalize(t);let t=plain.as_str();
         anyhow::ensure!(!t.is_empty(),"no spoken text");
         if let Some(drama3) = self.drama3.as_ref().filter(|_| self.route() == crate::speech_voice::Route::Jarvis) {
             if drama3.ready() {
                 match drama3.render(t, c) {
                     Ok(mut audio) => {
-                        self.record_drama3(t, l, &audio);
+                        self.record_drama3(t, l, &audio,started);
                         audio.samples = speak::stretch::stretch(&audio.samples, self.rate());
                         return Ok(audio);
                     },
@@ -193,59 +263,70 @@ impl speak::Synthesizer for LazySynth {
                 }
             }
         }
-        // Public edition: Phonon S is the lighter voice too (that bundle has no Supertonic).
-        if crate::edition::PUBLIC {
-            return self.phonon_lighter(t, c);
-        }
-        let mut inner = self.model.lock().unwrap();
-        if inner.is_none() {
-            let mut model = match self.backend.as_str() {
-                "cpu" => speak::Supertonic::load_with_backend(&self.models, speak::TtsBackend::Cpu)?,
-                "metal" => speak::Supertonic::load_with_backend(&self.models, speak::TtsBackend::Metal)?,
-                _ => speak::Supertonic::load(&self.models)?,
-            };
-            let evidence = speech_evidence(&self.session);
-            let mut invocation = 0_u64;
-            model.set_evidence_hook(Box::new(move |mut payload| {
-                invocation += 1;
-                payload["invocation"] = json!(invocation);
-                evidence.send("tts_model_output", payload);
-                Ok(())
-            }));
-            *inner = Some(model);
-        }
-        let model = inner.as_mut().unwrap();
-        let result=speak::Synthesizer::synthesize(model, t, l, c);
-        if let Err(e)=&result {
-            // Noted, never in the way: the voice's own error is what the line reports.
-            speech_evidence(&self.session).send("tts_error", json!({"text":t,"language":l,"error":format!("{e:#}")}));
-        }
-        if let (Ok(audio), Some((bank, origin))) = (&result, &self.record) {
-            bank.record(voicebank::ClipMeta { origin: *origin, line_id: None, text: t.into(), language: l.into(), voice: model.voice().into(),
-                generator: crate::voice_bank::GENERATOR.into(), settings: voicebank::supertonic_settings(&self.backend) }, audio.clone());
-        }
-        // Kept at natural speed above; heard at the user's speed, stretched like Jarvis (pitch kept).
-        result.map(|mut audio| { audio.samples = speak::stretch::stretch(&audio.samples, self.rate()); audio })
+        self.phonon_lighter(t, c).inspect_err(|error| {
+            speech_evidence(&self.session).send("tts_error", json!({"text":t,"language":l,"error":format!("{error:#}")}));
+        })
     }
-    fn stream_packets(&mut self, t:&str, l:&str, c:&dyn Fn()->bool, emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>) -> Result<speak::Audio> {
+    pub(super) fn stream_packets_with_transport<T: speak::engine::SpeechTransport>(
+        &mut self,
+        transport: &T,
+        t: &str,
+        l: &str,
+        c: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(speak::SpeechPacket) -> Result<()>,
+    ) -> Result<speak::Audio> {
         // A line of Loki's (`speech_voice::with_route`): his stock voice says all of it, never Jarvis.
         if let Some((route, rest)) = crate::speech_voice::take_route(t) {
             let written = speak::drama3::strip_tags(rest);
             return self.streamed_line(&route, &written, l, c, emit, true);
         }
         // `written` keeps the punctuation for the island's text; each voice says the plain form. Jarvis alone is
-        // handed `source`, the line with Drama 3's delivery tags (`speak_line`): the island, the
+        // handed `source`, the line with Drama 3's delivery tags (`speak_line`; Toby, 21 Nov 20:05): the island, the
         // phone's parts and every other voice get it without them.
         let source=t;
         let written=speak::drama3::strip_tags(t);
         let plain=speak::drama3::normalize(t);let t=plain.as_str();
         anyhow::ensure!(!t.is_empty(),"no spoken text");
-        // Speaking ▸ the voice (night 1022 menu): Supertonic alone, or a streaming voice; Jarvis below as before.
+        // External speech engine short-circuit: never waits on Drama 3 load/claim, never falls back on cancel or
+        // after audio begins, and never makes an unrequested remote failover on pre-audio fallback.
+        if self.voices.is_some() && transport.active() && !speak::engine::in_fallback() {
+            if let Some(sample) = &self.sample {
+                sample.show(None);
+            }
+            let settings = speak::engine::VoiceSettings::with_rate(self.rate());
+            return speak::engine::stream_line_or_fallback_with(
+                transport,
+                &written,
+                l,
+                &settings,
+                speak::engine::DEFAULT_TIMEOUT,
+                c,
+                emit,
+                |sentence, _plain, cancel, emit| self.stream_packets_legacy(sentence, l, cancel, emit, true),
+            );
+        }
+        self.stream_packets_legacy(source, l, c, emit, false)
+    }
+    fn stream_packets_legacy(
+        &mut self,
+        source: &str,
+        l: &str,
+        c: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(speak::SpeechPacket) -> Result<()>,
+        local_only_fallback: bool,
+    ) -> Result<speak::Audio> {
+        let written=speak::drama3::strip_tags(source);
+        let plain=speak::drama3::normalize(source);let t=plain.as_str();
+        anyhow::ensure!(!t.is_empty(),"no spoken text");
         // A persona's line (its voice span) goes to Drama 3 whatever voice is chosen while persona mode holds it.
-        let route=if drama_route(&self.route(), speak::drama3::without_voice_tags(source)!=source, crate::persona::live()) { crate::speech_voice::Route::Jarvis } else { self.route() };
+        let base_route = if local_only_fallback {
+            local_fallback_route(&self.route()).unwrap_or_else(|| crate::speech_voice::Route::Phonon(speak::phonon::DEFAULT_PRESET.into()))
+        } else {
+            self.route()
+        };
+        let route=if drama_route(&base_route, speak::drama3::without_voice_tags(source)!=source, crate::persona::live()) { crate::speech_voice::Route::Jarvis } else { base_route };
         match &route {
             crate::speech_voice::Route::Jarvis => {},
-            crate::speech_voice::Route::Supertonic => return self.lighter_line(&written,l,c,emit),
             streamed => { let streamed=streamed.clone(); return self.streamed_line(&streamed,&written,l,c,emit,false); },
         }
         if let Some(sample)=self.sample.clone() {
@@ -274,45 +355,56 @@ impl speak::Synthesizer for LazySynth {
             // Jarvis says the line; a sentence he cannot say goes to the lighter voice alone and he goes on, and every
             // switch reaches the island (`speak_line`). The lighter voice never tries Jarvis again through synthesize().
             let slot=self.drama3.take();
-            // Held out for memory (bug note 2026-11-03T22-38-44): Phonon S says the lines, not Supertonic; asked per
-            // sentence, so a give-way mid-line moves the rest of it to Phonon S too.
-            let result=speak::drama3::speak_line(&drama3,&mut LineVoices{synth:self,language:l,service:&drama3},source,c,emit);
+            let result=speak::drama3::speak_line(&drama3,&mut LineVoices{started:heimdall_archive::wall_ns(),synth:self,language:l},source,c,emit);
             self.drama3=slot;
             return result;
         }
-        // No Jarvis in this build (tests, bank fill).
+        // No Jarvis in this build (tests).
         self.lighter_line(&written,l,c,emit)
     }
 }
 impl Tools {
     /// The synthesizer replies are said with: Speaking ▸ the voice, Jarvis waiting for his load and giving a sentence
-    /// he cannot say to the lighter voice, at the user's speed. The Mac's speech queue and the phone's speech
+    /// he cannot say to the lighter voice, at Toby's speed. The Mac's speech queue and the phone's speech
     /// (`render_for_phone_parts`) both use it, so the phone hears exactly the voice, and the fallback, the Mac would use now.
     pub(crate) fn reply_synth(&self) -> Result<LazySynth> {
         Ok(LazySynth {
             drama3: Some(self.drama3.clone()),
             session: self.archive_session.lock().unwrap().clone().context("speech archive session missing")?,
-            models: self.models.clone(),
-            model: self.tts_model.clone(),
-            backend: self.tts_backend.lock().unwrap().clone(),
             record: Some((self.voice_bank.clone(), voicebank::Origin::Agent)),
             speed: self.voice_speed.clone(),
             sample: None,
             voices: Some(self.speech_voices.clone()),
         })
     }
-    /// The title of the voice saying replies now: the chosen one, or the lighter voice while the Mac is on its fallback
-    /// (Jarvis chosen and not loaded: Phonon S while he is held out for memory, else Supertonic).
+    /// The title of the voice saying replies now: the active external speech engine if selected, else the chosen
+    /// legacy/builtin voice (or the lighter voice while the Mac is on its fallback for Jarvis).
     pub(crate) fn voice_now(&self) -> String {
-        use crate::speech_voice::Route;
-        let route = self.speech_voices.route();
-        if route == Route::Jarvis && !crate::edition::PUBLIC {
-            if let Some(lighter) = lighter_now(self.drama3.ready(), self.drama3.memory_held().is_some(), self.drama3.wanted(), self.drama3.loading()) {
-                return match lighter { Lighter::Phonon => format!("Phonon S · {}", self.speech_voices.choice().phonon_preset), Lighter::Supertonic => ui::speech_voice::LocalVoice::Supertonic.title().into() };
+        let external = self.speech_voices.engine_active().then(|| self.speech_voices.active_engine_title()).flatten();
+        voice_now_for(external, || {
+            use crate::speech_voice::Route;
+            let route = self.speech_voices.route();
+            if route == Route::Jarvis && !crate::edition::PUBLIC {
+                if let Some(Lighter::Phonon) = lighter_now(self.drama3.ready(), self.drama3.memory_held().is_some(), self.drama3.wanted(), self.drama3.loading()) {
+                    return format!("Phonon S · {}", self.speech_voices.choice().phonon_preset);
+                }
             }
-        }
-        crate::remote_settings::route_title(&route, &self.speech_voices.ui_state())
+            crate::remote_settings::route_title(&route, &self.speech_voices.ui_state())
+        })
     }
+}
+/// Safe fallback route when a local external speech engine fails before audio: keeps fallback local and never
+/// triggers an unrequested remote API call (`ElevenLabs` / `Own`).
+pub(crate) fn local_fallback_route(route: &crate::speech_voice::Route) -> Option<crate::speech_voice::Route> {
+    use crate::speech_voice::Route;
+    match route {
+        Route::Mini | Route::Jarvis | Route::Phonon(_) | Route::PokkaMini(_) | Route::PokkaFull(_) => Some(route.clone()),
+        Route::ElevenLabs(_) | Route::Own(_) | Route::None => None,
+    }
+}
+/// Effective `voice_now` label: active external speech engine title when running, else legacy/builtin label.
+pub(crate) fn voice_now_for(active_external: Option<String>, legacy: impl FnOnce() -> String) -> String {
+    active_external.unwrap_or_else(legacy)
 }
 /// Where a sentence of Loki's goes when his chosen voice cannot say it: his stock voice (`loki::app::LOKI_VOICE`, a
 /// Phonon S preset), unless that is the voice that failed. Never the lighter voice, never Jarvis (Heimdall's).
@@ -333,27 +425,27 @@ pub(crate) fn drama_route(route: &crate::speech_voice::Route, has_voice: bool, p
 }
 /// The lighter voice Jarvis's lines go to now.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Lighter { Phonon, Supertonic }
+pub(crate) enum Lighter { Phonon }
 /// Whether the Mac is on its fallback for Jarvis: held out for memory (Phonon S says the lines), or neither loaded,
-/// wanted nor loading (Supertonic). A normal load (wanted or loading, at most `JARVIS_LOAD_WAIT`) is not a fallback:
+/// wanted nor loading (Phonon S). A normal load (wanted or loading, at most `JARVIS_LOAD_WAIT`) is not a fallback:
 /// the line waits for him (review 8 Nov).
 pub(crate) fn lighter_now(ready: bool, memory_held: bool, wanted: bool, loading: bool) -> Option<Lighter> {
     if memory_held { return Some(Lighter::Phonon); }
     if ready || wanted || loading { return None; }
-    Some(Lighter::Supertonic)
+    Some(Lighter::Phonon)
 }
 impl LazySynth {
-    /// The public edition's lighter voice: the chosen Phonon S preset says the whole text, stretched to the user's speed.
+    /// The lighter voice: the chosen Phonon S preset says the whole text, stretched to Toby's speed.
     fn phonon_lighter(&self, t: &str, c: &dyn Fn() -> bool) -> Result<speak::Audio> {
         let voices = self.voices.clone().context("no voice choice")?;
         let preset = match voices.route() { crate::speech_voice::Route::Phonon(p) => p, _ => voices.choice().phonon_preset };
         voices.speak_sentence(&crate::speech_voice::Route::Phonon(preset), t, t, self.rate(), c, &mut |_| Ok(()))
     }
-    /// Which voice says the next utterance (Jarvis without a voice choice: bank fill, tests).
+    /// Which voice says the next utterance (Jarvis without a voice choice: tests).
     pub(super) fn route(&self) -> crate::speech_voice::Route {
         self.voices.as_ref().map_or(crate::speech_voice::Route::Jarvis, |v| v.route())
     }
-    /// A line through Phonon S or ElevenLabs, sentence by sentence at the user's speed. A sentence the voice cannot say
+    /// A line through Phonon S or ElevenLabs, sentence by sentence at Toby's speed. A sentence the voice cannot say
     /// (model missing, network down, key refused) is said by the lighter voice instead, with one log line; one it
     /// stops partway through is left there and the line goes on. `lokis`: a line of Loki's, whose failed sentence goes
     /// to his stock voice (`loki_fallback`), never the lighter voice (Jarvis, Heimdall's); when that fails too the line
@@ -361,23 +453,47 @@ impl LazySynth {
     pub(super) fn streamed_line(&mut self, route:&crate::speech_voice::Route, written:&str, l:&str, c:&dyn Fn()->bool,
         emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>, lokis:bool) -> Result<speak::Audio> {
         let voices=self.voices.clone().context("no voice choice")?;
-        let label=match route { crate::speech_voice::Route::ElevenLabs(_)=>"ElevenLabs", crate::speech_voice::Route::Own(_)=>"Own Engine", _=>"Phonon S" };
+        let label=match route {
+            crate::speech_voice::Route::Mini=>"Jarvis Mini",
+            crate::speech_voice::Route::PokkaMini(_)=>"Pokka Mini",
+            crate::speech_voice::Route::PokkaFull(_)=>"Pokka Full",
+            crate::speech_voice::Route::ElevenLabs(_)=>"ElevenLabs",
+            crate::speech_voice::Route::Own(_)=>"Own Engine",
+            _=>"Phonon S"
+        };
         // The lighter voice never tries Jarvis meanwhile.
         let drama3=self.drama3.take();
         let result=(|| -> Result<speak::Audio> {
             let mut all=speak::Audio{samples:vec![],sample_rate:speak::voice::PLAYBACK_RATE,first_audio_ms:0.,synthesis_ms:0.};
             for sentence in speak::drama3::display_sentences(written) {
                 anyhow::ensure!(!c(),"speech interrupted");
-                let plain=speak::drama3::normalize(&sentence);
+                let plain=if matches!(route, crate::speech_voice::Route::Mini) {
+                    speak::drama3::normalize_mini(&sentence)
+                } else { speak::drama3::normalize(&sentence) };
                 if plain.is_empty() {continue;}
                 let mut heard=false;
-                let said=voices.speak_sentence(route,&sentence,&plain,self.rate(),c,&mut |packet| {
+                let mut forward=|packet| {
                     if matches!(packet,speak::SpeechPacket::Audio(_)) {heard=true;}
                     emit(packet)
-                });
+                };
+                let said=if matches!(route, crate::speech_voice::Route::Mini) && !lokis && self.record.is_some() {
+                    let started=heimdall_archive::wall_ns();
+                    let mut source=MiniSource(speak::mini::RecordingMini(speak::mini::Mini(voices.mini_models()?), Vec::new()), Vec::new());
+                    let result=speak::voice::stream_sentence(&mut source,&sentence,&plain,self.rate(),c,&mut forward);
+                    if let (Ok(_), Some((bank,origin)))=(&result,&self.record) {
+                        bank.record(voicebank::ClipMeta {
+                            origin:*origin, line_id:None, text:plain.clone(), language:l.into(),
+                            voice:"Jarvis Mini".into(), generator:"Mini Jarvis Engine".into(),
+                            settings:serde_json::json!({"written":sentence,"numeric":plain.bytes().any(|b| b.is_ascii_digit()),
+                                "worker_prompts":source.0.1, "source":"native-f32","seed":4211,"dac":"causal-step-v1"}),
+                        },speak::Audio{samples:source.1,sample_rate:44100,first_audio_ms:0.,synthesis_ms:0.},started);
+                    }
+                    result
+                } else { voices.speak_sentence(route,&sentence,&plain,self.rate(),c,&mut forward) };
                 let audio=match said {
                     Ok(audio)=>audio,
                     Err(_) if c()=>anyhow::bail!("speech interrupted"),
+                    Err(e) if heard && matches!(route, crate::speech_voice::Route::Mini)=>return Err(e.context("Mini stopped mid-sentence")),
                     Err(e) if heard=>{eprintln!("voice: {label} stopped partway through \"{}\": {e:#}",sentence.chars().take(160).collect::<String>());continue;},
                     Err(e) if lokis=>{
                         let stock=loki_fallback(route).with_context(|| format!("Loki's voice could not say it: {e:#}"))?;
@@ -388,7 +504,7 @@ impl LazySynth {
                     Err(e)=>{
                         eprintln!("voice: {label} could not say \"{}\", the lighter voice said it: {}",sentence.chars().take(160).collect::<String>(),
                             format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" "));
-                        let audio=speak::Synthesizer::synthesize(self,&sentence,l,c)?;
+                        let audio=self.synthesize_legacy(&sentence,l,c)?;
                         if c() {break;}
                         emit(speak::SpeechPacket::Sentence(sentence))?;
                         emit(speak::SpeechPacket::Audio(audio.clone()))?;
@@ -403,7 +519,7 @@ impl LazySynth {
         self.drama3=drama3;
         result
     }
-    /// The lighter voice (Supertonic) says the line: one sentence at a time, so each reaches the island as it starts
+    /// The lighter voice (Phonon S) says the line: one sentence at a time, so each reaches the island as it starts
     /// playing.
     pub(super) fn lighter_line(&mut self, written:&str, l:&str, c:&dyn Fn()->bool,
         emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>) -> Result<speak::Audio> {
@@ -426,35 +542,27 @@ impl LazySynth {
         result
     }
 }
-/// A line's two voices for `speak_line`: Jarvis stretched to the user's speed, the lighter voice through `synthesize`
+/// A line's two voices for `speak_line`: Jarvis stretched to Toby's speed, the lighter voice through `synthesize`
 /// (Jarvis taken out of the synthesizer meanwhile, so it is never asked twice).
-struct LineVoices<'a> { synth: &'a mut LazySynth, language: &'a str, service: &'a speak::drama3::Service }
+struct LineVoices<'a> { started:u64, synth: &'a mut LazySynth, language: &'a str }
 impl speak::drama3::Voices for LineVoices<'_> {
     fn jarvis(&mut self, service:&speak::drama3::Service, written:&str, resumed:bool, c:&dyn Fn()->bool, emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>)
         -> (Result<speak::Audio>, bool) {
+        self.started=heimdall_archive::wall_ns();
         self.synth.jarvis_packets(service,written,resumed,c,emit)
     }
     fn lighter(&mut self, sentence:&str, c:&dyn Fn()->bool) -> Result<speak::Audio> {
-        // Jarvis gave way to free memory: Phonon S (about 300 MB) speaks, as the user asked; Supertonic if it cannot.
-        if self.service.memory_held().is_some() && self.synth.voices.is_some() {
-            match self.synth.phonon_lighter(sentence,c) {
-                Ok(audio)=>return Ok(audio),
-                Err(e) if c()=>return Err(e),
-                Err(e)=>eprintln!("voice: Phonon S could not say \"{}\" while Jarvis is off for memory, the lighter voice said it: {}",
-                    sentence.chars().take(160).collect::<String>(),format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" ")),
-            }
-        }
-        speak::Synthesizer::synthesize(self.synth,sentence,self.language,c)
+        self.synth.synthesize_legacy(sentence, self.language, c)
     }
     fn jarvis_said(&mut self, text:&str, audio:&speak::Audio) {
-        self.synth.record_drama3(text,self.language,audio);
+        self.synth.record_drama3(text,self.language,audio,self.started);
     }
 }
 impl LazySynth {
     pub(super) fn rate(&self) -> f32 {
         self.speed.load(Ordering::Acquire) as f32 / 100.
     }
-    /// Jarvis says `written`, his verified PCM time-stretched to the user's speed on its way to playback (WSOLA, pitch
+    /// Jarvis says `written`, his verified PCM time-stretched to Toby's speed on its way to playback (WSOLA, pitch
     /// kept; Jarvis has no rate control of his own); a cut first sentence restarts the stretcher with it. Also
     /// whether playback refused a packet. `resumed`: the rest of a line after other sentences (`stream_resumed`).
     pub(super) fn jarvis_packets(&self, drama3:&speak::drama3::Service, written:&str, resumed:bool, c:&dyn Fn()->bool, emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>)
@@ -504,17 +612,48 @@ impl LazySynth {
             anyhow::bail!("Jarvis unavailable for the voice sample: {}", drama3.status().unwrap_or_else(|| "not loaded".into()));
         }
         sample.show(None);
+        let started=heimdall_archive::wall_ns();
         let (result,_)=self.jarvis_packets(&drama3,written,false,c,emit);
         let audio=result?;
-        self.record_drama3(t,l,&audio);
+        self.record_drama3(t,l,&audio,started);
         Ok(audio)
     }
-    pub(super) fn record_drama3(&self,t:&str,l:&str,audio:&speak::Audio) {
+    pub(super) fn record_drama3(&self,t:&str,l:&str,audio:&speak::Audio,started:u64) {
         if let Some((bank,origin))=&self.record {
             bank.record(voicebank::ClipMeta {origin:*origin,line_id:None,text:t.into(),language:l.into(),
-                voice:speak::drama3::VOICE.into(),generator:speak::drama3::GENERATOR.into(),settings:speak::drama3::settings()},audio.clone());
+                voice:speak::drama3::VOICE.into(),generator:speak::drama3::GENERATOR.into(),settings:speak::drama3::settings()},audio.clone(),started);
         }
     }
+}
+// Keep the generator's exact samples before playback rate conversion. Bank::record
+// enforces private-mode and forgotten-range exclusions and writes off the audio thread.
+struct MiniSource<V>(V, Vec<f32>);
+impl<V: speak::voice::StreamingVoice> speak::voice::StreamingVoice for MiniSource<V> {
+    fn stream_sentence(&mut self, text:&str, cancel:&dyn Fn()->bool,
+        emit:&mut dyn FnMut(&[f32],u32)->Result<()>) -> Result<()> {
+        let samples=&mut self.1;
+        self.0.stream_sentence(text,cancel,&mut |chunk,hz| {
+            anyhow::ensure!(hz==44100,"unexpected Mini source rate");
+            samples.extend_from_slice(chunk);
+            emit(chunk,hz)
+        })
+    }
+}
+
+#[test]
+fn mini_source_keeps_native_bits_before_playback() -> Result<()> {
+    use speak::voice::StreamingVoice;
+    struct Fixture;
+    impl StreamingVoice for Fixture {
+        fn stream_sentence(&mut self,_:&str,_:&dyn Fn()->bool,emit:&mut dyn FnMut(&[f32],u32)->Result<()>) -> Result<()> {
+            emit(&[-0.0, f32::from_bits(1)],44100)?;
+            emit(&[0.12345679],44100)
+        }
+    }
+    let mut source=MiniSource(Fixture,Vec::new());
+    source.stream_sentence("6.5",&||false,&mut |_,_|Ok(()))?;
+    assert_eq!(source.1.iter().map(|x|x.to_bits()).collect::<Vec<_>>(),[(-0.0f32).to_bits(),1,0.12345679f32.to_bits()]);
+    Ok(())
 }
 // A queue belongs to the original intent generation, including MCP lifetime.
 // Off/On never revives held synthesis, queued jobs or playback in that queue.
@@ -583,7 +722,7 @@ const SPEECH_EVIDENCE_QUEUE: usize = 64;
 /// archive's 60 s lock wait, so a held lock was 118 s without audio and "lighter voice failed: database is locked".
 #[derive(Clone)]
 pub(crate) struct SpeechEvidence {
-    tx: crossbeam_channel::Sender<(String, u64, serde_json::Value, Vec<Vec<f32>>)>,
+    tx: crossbeam_channel::Sender<(String, u64, u64, serde_json::Value, Vec<Vec<f32>>)>,
     dropped: Arc<AtomicU64>,
 }
 /// Moves every `tensor_values` array out of `value` into `out` as floats, leaving `tensor_slot` (its index) in place.
@@ -626,13 +765,13 @@ fn put_tensors(value: &mut serde_json::Value, tensors: &[Vec<f32>], journal: &he
 }
 impl SpeechEvidence {
     fn start(session: PathBuf) -> Self {
-        let (tx, rx) = crossbeam_channel::bounded::<(String, u64, serde_json::Value, Vec<Vec<f32>>)>(SPEECH_EVIDENCE_QUEUE);
+        let (tx, rx) = crossbeam_channel::bounded::<(String, u64, u64, serde_json::Value, Vec<Vec<f32>>)>(SPEECH_EVIDENCE_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let lost = dropped.clone();
         let spawned = std::thread::Builder::new().name("heimdall-speech-evidence".into()).spawn(move || {
             let mut journal: Option<heimdall_archive::Journal> = None;
             let mut reported: Option<std::time::Instant> = None;
-            for (kind, host_ns, mut payload, tensors) in rx {
+            for (kind, host_ns, wall_ns, mut payload, tensors) in rx {
                 let skipped = lost.swap(0, Ordering::AcqRel);
                 if skipped > 0 {
                     payload["dropped_before"] = json!(skipped);
@@ -643,7 +782,7 @@ impl SpeechEvidence {
                     }
                     let j = journal.as_ref().unwrap();
                     put_tensors(&mut payload, &tensors, j)?;
-                    j.event(&kind, "heimdall:synthesis", &[], host_ns, payload)
+                    j.event_at(&kind, "heimdall:synthesis", &[], host_ns,wall_ns, payload)
                 })();
                 if let Err(e) = written {
                     if reported.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
@@ -666,7 +805,7 @@ impl SpeechEvidence {
         }
         let mut tensors = vec![];
         take_tensors(&mut payload, &mut tensors);
-        if self.tx.try_send((kind.to_owned(), capture::host_now_ns(), payload, tensors)).is_err() {
+        if self.tx.try_send((kind.to_owned(), capture::host_now_ns(), heimdall_archive::wall_ns(),payload, tensors)).is_err() {
             self.dropped.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -696,6 +835,219 @@ mod speech_evidence_tests {
         assert!(!queued.to_string().contains("tensor_values"));
         put_tensors(&mut queued, &tensors, &journal)?;
         assert_eq!(queued, expected);
+        let id = queued["output"]["vector_ids"][0].as_str().unwrap();
+        assert_eq!(journal.vector_values(id)?, vec![0.5_f32, -0.25, 1.0]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod engine_speech_hooks_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    struct StubTransport {
+        active: std::sync::atomic::AtomicBool,
+        chunks: Mutex<Vec<serde_json::Value>>,
+        final_frame: Mutex<Result<serde_json::Value, String>>,
+        invalidations: Mutex<Vec<String>>,
+    }
+
+    impl StubTransport {
+        fn active_with(chunks: Vec<serde_json::Value>, final_frame: Result<serde_json::Value, String>) -> Self {
+            Self {
+                active: std::sync::atomic::AtomicBool::new(true),
+                chunks: Mutex::new(chunks),
+                final_frame: Mutex::new(final_frame),
+                invalidations: Mutex::new(vec![]),
+            }
+        }
+    }
+
+    impl speak::engine::SpeechTransport for StubTransport {
+        fn active(&self) -> bool {
+            self.active.load(Ordering::Acquire)
+        }
+        fn builtin(&self) -> Option<(String, serde_json::Value)> {
+            None
+        }
+        fn request(
+            &self,
+            _data: serde_json::Value,
+            _timeout: std::time::Duration,
+            cancelled: &dyn Fn() -> bool,
+            chunk: &mut dyn FnMut(serde_json::Value) -> Result<()>,
+        ) -> Result<serde_json::Value> {
+            let items = self.chunks.lock().unwrap().clone();
+            for item in items {
+                anyhow::ensure!(!cancelled(), "cancelled");
+                chunk(item)?;
+            }
+            anyhow::ensure!(!cancelled(), "cancelled");
+            self.final_frame.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
+        }
+        fn invalidate(&self, reason: &str) {
+            self.invalidations.lock().unwrap().push(reason.to_owned());
+            self.active.store(false, Ordering::Release);
+        }
+    }
+
+    fn s16_b64(sample: i16, count: usize) -> String {
+        let bytes: Vec<u8> = std::iter::repeat(sample.to_le_bytes()).take(count).flatten().collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn test_synth(dir: &Path, voices: Arc<crate::speech_voice::Voices>) -> LazySynth {
+        LazySynth {
+            drama3: Some(speak::drama3::Service::new(dir.join("no-drama3"))),
+            session: dir.join("session"),
+            record: None,
+            speed: Arc::new(AtomicU16::new(100)),
+            sample: None,
+            voices: Some(voices),
+        }
+    }
+
+    #[test]
+    fn external_speech_bypasses_drama3_wait_and_clears_gpu_heavy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let said = Arc::new(Mutex::new(vec![]));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let voices = Arc::new(crate::speech_voice::tests::fake_voices(said.clone(), loads));
+        let mut synth = test_synth(dir.path(), voices);
+
+        let chunk = json!({"pcm_b64": s16_b64(8192, 2400), "sample_rate": 24_000});
+        let transport = StubTransport::active_with(vec![chunk.clone(), chunk], Ok(json!({"sample_rate": 24_000})));
+        assert!(!synth.gpu_heavy_with(&transport));
+
+        let started = std::time::Instant::now();
+        let mut packets = vec![];
+        let audio = synth.stream_packets_with_transport(&transport, "Fast external reply.", "en", &|| false, &mut |p| {
+            packets.push(p);
+            Ok(())
+        })?;
+        assert!(started.elapsed() < JARVIS_CLAIM_WAIT, "must not wait on Drama 3 claim/load");
+        assert!(matches!(&packets[0], speak::SpeechPacket::Sentence(s) if s == "Fast external reply."));
+        assert!(!audio.samples.is_empty());
+        assert!(said.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn external_speech_fallback_before_and_after_audio_and_cancel_in_lazy_synth() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let said = Arc::new(Mutex::new(vec![]));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let voices = Arc::new(crate::speech_voice::tests::fake_voices(said.clone(), loads));
+        let mut choice = crate::speech_voice::VoiceChoice::default();
+        choice.apply(&ui::speech_voice::SpeechVoiceAction::SetPreset("Edwin".into()));
+        voices.set_choice(choice);
+        let mut synth = test_synth(dir.path(), voices);
+
+        // 1. Failure before audio falls back cleanly to local Phonon once (no duplicate audio).
+        let bad_before = StubTransport::active_with(
+            vec![json!({"pcm_b64": "%%%bad%%%", "sample_rate": 24_000})],
+            Ok(json!({})),
+        );
+        let mut labels = vec![];
+        let audio = synth.stream_packets_with_transport(&bad_before, "Fallback sentence.", "en", &|| false, &mut |p| {
+            if let speak::SpeechPacket::Sentence(s) = p { labels.push(s); }
+            Ok(())
+        })?;
+        assert_eq!(*said.lock().unwrap(), vec!["Edwin: Fallback sentence."]);
+        assert_eq!(labels, vec!["Fallback sentence."]);
+        assert_eq!(*bad_before.invalidations.lock().unwrap(), vec![speak::engine::INVALID_OUTPUT]);
+        assert!(!audio.samples.is_empty());
+
+        // 2. Failure after first audio chunk never duplicates sentence 1; sentence 2 falls back locally.
+        said.lock().unwrap().clear();
+        let bad_after = StubTransport::active_with(
+            vec![
+                json!({"pcm_b64": s16_b64(4096, 2400), "sample_rate": 24_000}),
+                json!({"pcm_b64": "%%%bad%%%", "sample_rate": 24_000}),
+            ],
+            Ok(json!({})),
+        );
+        let mut labels2 = vec![];
+        let _ = synth.stream_packets_with_transport(&bad_after, "First cut. Second fallback.", "en", &|| false, &mut |p| {
+            if let speak::SpeechPacket::Sentence(s) = p { labels2.push(s); }
+            Ok(())
+        })?;
+        assert_eq!(labels2, vec!["First cut.", "Second fallback."]);
+        assert_eq!(*said.lock().unwrap(), vec!["Edwin: Second fallback."], "sentence 1 must not replay");
+
+        // 3. Cancellation stops without fallback or invalidation.
+        said.lock().unwrap().clear();
+        let cancel_t = StubTransport::active_with(
+            vec![json!({"pcm_b64": s16_b64(4096, 2400), "sample_rate": 24_000})],
+            Ok(json!({"sample_rate": 24_000})),
+        );
+        assert!(synth.stream_packets_with_transport(&cancel_t, "Cancelled.", "en", &|| true, &mut |_| Ok(())).is_err());
+        assert!(said.lock().unwrap().is_empty());
+        assert!(cancel_t.invalidations.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn external_fallback_avoids_unrequested_remote_failover_and_voice_now_prefers_external_title() {
+        use crate::speech_voice::Route;
+        assert_eq!(local_fallback_route(&Route::Jarvis), Some(Route::Jarvis));
+        assert_eq!(local_fallback_route(&Route::Mini), Some(Route::Mini));
+        assert_eq!(local_fallback_route(&Route::Phonon("Edwin".into())), Some(Route::Phonon("Edwin".into())));
+        assert_eq!(local_fallback_route(&Route::ElevenLabs("v1".into())), None);
+        assert_eq!(local_fallback_route(&Route::Own("af_heart".into())), None);
+        assert_eq!(voice_now_for(Some("Example Tone Speech".into()), || "Drama 3".into()), "Example Tone Speech");
+        assert_eq!(voice_now_for(None, || "Drama 3".into()), "Drama 3");
+    }
+}
+
+#[cfg(test)]
+mod speech_ui_tests {
+    use super::*;
+
+    /// Bug note 2026-12-17T14-25-56: when `cut_speech` clears the island's speaking flag while `speak`'s global
+    /// claim stays held (so `Speaking(true)` never re-fires), the next live sentence must re-emit
+    /// `HeimdallSpeaking(true)` before `SpokenText(Some)` so the notch appears with its words.
+    #[test]
+    fn spoken_text_after_cut_restores_heimdall_speaking_once() {
+        let state = Mutex::new(true);
+        let mut sent = Vec::new();
+        // Normal speech while the flag is already on: no duplicate HeimdallSpeaking(true).
+        emit_spoken_text_with(Some("First sentence."), false, &state, |u| sent.push(u));
+        assert_eq!(sent, vec![
+            ui::UiUpdate::SpokenByPersona(false),
+            ui::UiUpdate::SpokenText(Some("First sentence.".into())),
+        ]);
+        sent.clear();
+        // Cut clears the UI's speaking flag.
+        emit_cut_speech(&state, |u| sent.push(u));
+        assert_eq!(sent, vec![ui::UiUpdate::HeimdallSpeechCut]);
+        assert!(!*state.lock().unwrap());
+        sent.clear();
+        // Whitespace-only or None does not revive the speaking look.
+        emit_spoken_text_with(Some("   "), false, &state, |u| sent.push(u));
+        emit_spoken_text_with(None, false, &state, |u| sent.push(u));
+        assert_eq!(sent, vec![
+            ui::UiUpdate::SpokenByPersona(false),
+            ui::UiUpdate::SpokenText(Some("   ".into())),
+            ui::UiUpdate::SpokenText(None),
+        ]);
+        assert!(!*state.lock().unwrap());
+        sent.clear();
+        // Next live sentence without a new Speaking(true) restores HeimdallSpeaking(true) first.
+        emit_spoken_text_with(Some("Second sentence."), false, &state, |u| sent.push(u));
+        assert_eq!(sent, vec![
+            ui::UiUpdate::HeimdallSpeaking(true),
+            ui::UiUpdate::SpokenByPersona(false),
+            ui::UiUpdate::SpokenText(Some("Second sentence.".into())),
+        ]);
+        assert!(*state.lock().unwrap());
+        sent.clear();
+        // Subsequent sentence in the same reply does not duplicate HeimdallSpeaking(true).
+        emit_spoken_text_with(Some("Third sentence."), true, &state, |u| sent.push(u));
+        assert_eq!(sent, vec![
+            ui::UiUpdate::SpokenByPersona(true),
+            ui::UiUpdate::SpokenText(Some("Third sentence.".into())),
+        ]);
     }
 }

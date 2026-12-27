@@ -1,4 +1,4 @@
-//! "write …" spoken (12:44-12:47): "you are supposed to just copy and then paste. You're not supposed to
+//! "write …" spoken (Toby, 16 Nov 12:44-12:47): "you are supposed to just copy and then paste. You're not supposed to
 //! target any boxes… I select the field and you just blindly paste in… One quick command, just send it."
 //!
 //! The paste is checked (17 Nov): a refused or unreached write goes to the agent so it says so, an unconfirmed one is
@@ -84,7 +84,7 @@ impl Pipeline {
     /// The write command in his line on `source`, if it is one he may give: his primary microphone, his role, and his
     /// voice print verified (`voice`, mic_voice.rs).
     pub(super) fn write_command(&self, source: &str, role: &decide::Role, voice: Option<heimdall_voice::MicVoice>, text: &str) -> Option<decide::write::WriteCommand> {
-        let his = matches!(role, decide::Role::Owner) && voice == Some(heimdall_voice::MicVoice::Owner);
+        let his = matches!(role, decide::Role::Toby) && voice == Some(heimdall_voice::MicVoice::Owner);
         (his && self.primary_mic(source)).then(|| decide::write::write_command(text)).flatten()
     }
 

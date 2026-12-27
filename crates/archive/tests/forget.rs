@@ -18,6 +18,8 @@ use rusqlite::{params, Connection};
 use serde_json::json;
 use std::{collections::BTreeSet, path::Path};
 
+mod support { pub mod fixtures; }
+
 const S: u64 = 1_000_000_000;
 /// The wall time of host 0: a whole number of 45 s moments, so moment windows fall on 0, 45, 90, 135 s; in the past
 /// (Aug 2025), since a forget reads an end after now as now and refuses a range that starts in the future.
@@ -25,12 +27,7 @@ const W: u64 = 1_755_000_000 * S;
 const SESSION: &str = "session-forget-fixture";
 const MODEL: &str = "test-model";
 
-fn png(value: u8) -> Result<Vec<u8>> {
-    let mut bytes = std::io::Cursor::new(vec![]);
-    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(8, 8, vec![value; 8 * 8 * 3]).unwrap())
-        .write_to(&mut bytes, image::ImageFormat::Png)?;
-    Ok(bytes.into_inner())
-}
+fn png(value: u8) -> Result<Vec<u8>> { support::fixtures::solid_png(8, value) }
 fn key() -> vector_index::Key {
     vector_index::Key { model_id: MODEL.into(), model_version: "1".into(), dimensions: 768, scheme: vector_index::Scheme::Chunks }
 }
@@ -718,7 +715,7 @@ fn input_records_in_flight_during_a_forget_leave_none_in_its_range() -> Result<(
     Ok(())
 }
 
-/// The camera lives under Seeing: one `screen` forget takes its footage (epochs of the camera display,
+/// The camera lives under Seeing (Toby, 17 Nov): one `screen` forget takes its footage (epochs of the camera display,
 /// cut like the screen's), the gaze samples, gaps, calibration clicks and face counts in the range, and gaze rows
 /// still in flight when it runs are dropped when they land. The screen's own footage beside it is counted apart.
 #[test]
@@ -799,5 +796,239 @@ fn a_journal_screenshot_goes_with_the_forget_unless_used_outside_the_range() -> 
     let waiting: i64 = db.query_row("SELECT count(*) FROM gc_blobs", [], |r| r.get(0))?;
     assert_eq!(waiting, 0, "its blob was collected");
     assert_eq!(forget::screen_ranges(root)?, [(W + 70 * S, W + 150 * S)]);
+    Ok(())
+}
+
+/// The camera's frames (host times) left in the store, and the blobs still queued for collection.
+fn camera_frames(root: &Path) -> Result<(Vec<u64>, i64)> {
+    let db = store::open(root)?;
+    let frames: Vec<i64> = db
+        .prepare("SELECT v.host_ns FROM video_samples v JOIN video_segments s ON s.id=v.segment WHERE s.display=?1 ORDER BY v.host_ns")?
+        .query_map([video::CAMERA_DISPLAY], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let waiting: i64 = db.query_row("SELECT count(*) FROM gc_blobs", [], |r| r.get(0))?;
+    Ok((frames.into_iter().map(|h| h as u64).collect(), waiting))
+}
+fn camera_frame(i: u64, key: bool) -> video::Sample {
+    video::Sample { host_ns: i * S, end_ns: (i + 1) * S, key, data: vec![i as u8, 9, 9] }
+}
+
+/// Review of note 2026-12-13T20-27-27 (14 Dec): a camera frame taken inside the range but handed to the writer only after
+/// the forget committed (still in the footage thread's channel or encoder) begins a new epoch at its own time, as the
+/// footage thread does when the forget generation moves. None of the forgotten time is kept, its blobs wait for
+/// collection, and the frames after the range stay. Frames that decode alone.
+#[test]
+fn a_late_camera_frame_beginning_a_new_epoch_inside_the_range_is_not_kept() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let videos = video::Writer::open(&root.join(SESSION))?;
+    let format = video::Format { width: 64, height: 36, hvcc: vec![], parameters: vec![] };
+    let geometry = video::Geometry { display: video::CAMERA_DISPLAY, x: 0., y: 0., width: 64, height: 36 };
+    let first = videos.begin(&geometry, &format, 0, W, 10)?;
+    for i in 0..20u64 {
+        videos.append(first, &camera_frame(i, true))?;
+    }
+    let (from, to) = (W + 10 * S, W + 30 * S);
+    let report = forget::run(root, &Request::new(from, to, &[Kind::Screen], "test")?, true)?;
+    assert_eq!(report.rows("camera_samples"), 10, "{report:?}");
+    let late = videos.begin(&geometry, &format, 20 * S, W + 20 * S, 10)?;
+    for i in 20..40u64 {
+        videos.append(late, &camera_frame(i, i == 20))?;
+    }
+    videos.close(late)?;
+    let db = store::open(root)?;
+    let key: bool = db.query_row("SELECT keyframe FROM video_samples WHERE segment=?1 ORDER BY host_ns LIMIT 1", [late], |r| r.get(0))?;
+    assert!(key, "the late epoch begins at its first kept frame");
+    let (frames, waiting) = camera_frames(root)?;
+    assert!(frames.iter().all(|h| *h < 10 * S || *h >= 30 * S), "a frame of the forgotten time landed late: {frames:?}");
+    assert_eq!(frames.iter().filter(|h| **h >= 30 * S).count(), 10, "the frames after the range stay: {frames:?}");
+    assert_eq!(waiting, 10, "the late frames' blobs wait for collection");
+    assert_eq!(forget::collect(root)?.1, 0, "and are collected");
+    Ok(())
+}
+
+/// The same with frames that decode only from their keyframe (HEVC): the late epoch's keyframe lies in the range, so the
+/// frames after the range in that epoch cannot decode and go too; the next epoch, from its own keyframe, stays.
+#[test]
+fn a_late_dependent_camera_epoch_inside_the_range_keeps_nothing_until_its_next_keyframe() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let videos = video::Writer::open(&root.join(SESSION))?;
+    let format = video::Format { width: 64, height: 36, hvcc: vec![1], parameters: vec![vec![0x40, 1], vec![0x42, 1], vec![0x44, 1]] };
+    let geometry = video::Geometry { display: video::CAMERA_DISPLAY, x: 0., y: 0., width: 64, height: 36 };
+    let first = videos.begin(&geometry, &format, 0, W, 10)?;
+    for i in 0..20u64 {
+        videos.append(first, &camera_frame(i, i == 0))?;
+    }
+    let (from, to) = (W + 10 * S, W + 30 * S);
+    forget::run(root, &Request::new(from, to, &[Kind::Screen], "test")?, true)?;
+    let late = videos.begin(&geometry, &format, 20 * S, W + 20 * S, 10)?;
+    for i in 20..40u64 {
+        // Refused once the guard closed the epoch: the footage thread then begins a new one.
+        let _ = videos.append(late, &camera_frame(i, i == 20));
+    }
+    let _ = videos.close(late);
+    let next = videos.begin(&geometry, &format, 40 * S, W + 40 * S, 10)?;
+    for i in 40..45u64 {
+        videos.append(next, &camera_frame(i, i == 40))?;
+    }
+    videos.close(next)?;
+    let (frames, _) = camera_frames(root)?;
+    assert_eq!(frames, (0..10).chain(40..45).map(|i| i * S).collect::<Vec<_>>(), "nothing of the late epoch is kept");
+    assert_eq!(forget::collect(root)?.1, 0);
+    Ok(())
+}
+
+/// The samples of `segment` as (host, end), and the hosts of its screen observations.
+fn epoch_cover(root: &Path, segment: i64) -> Result<(Vec<(u64, u64)>, u64, Vec<u64>)> {
+    let db = store::open(root)?;
+    let samples: Vec<(i64, i64)> = db
+        .prepare("SELECT host_ns,end_ns FROM video_samples WHERE segment=?1 ORDER BY host_ns")?
+        .query_map([segment], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let end: i64 = db.query_row("SELECT end_ns FROM video_segments WHERE id=?1", [segment], |r| r.get(0))?;
+    let events: Vec<i64> = db
+        .prepare("SELECT host_ns FROM video_screen_events WHERE segment=?1 ORDER BY host_ns")?
+        .query_map([segment], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((samples.into_iter().map(|(h, e)| (h as u64, e as u64)).collect(), end as u64, events.into_iter().map(|h| h as u64).collect()))
+}
+fn seen(app: &str) -> Observation {
+    Observation { context: Context { app: Some(app.into()), window_title: "seen".into(), window_id: Some(1) }, change: ScreenChange::VisualChange }
+}
+
+/// An open screen epoch whose last frame ends where a forget's range begins is not cut by it, so it stays open. Its
+/// recorder then sees an idle screen and only extends the last frame: that frame's old pixels never stretch into or
+/// across the forgotten time, and the next frame after the range is kept. Frames that decode only from their keyframe.
+#[test]
+fn an_idle_extension_never_stretches_the_last_frame_across_a_forgotten_range() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let videos = video::Writer::open(&root.join(SESSION))?;
+    let format = video::Format { width: 8, height: 8, hvcc: vec![1], parameters: vec![vec![0x40, 1], vec![0x42, 1], vec![0x44, 1]] };
+    let geometry = video::Geometry { display: 1, x: 0., y: 0., width: 8, height: 8 };
+    // Session timing: host 0 of this epoch is wall W + 100 s, so the range is dated by the epoch's own wall origin.
+    let id = videos.begin(&geometry, &format, 0, W + 100 * S, 10)?;
+    for i in 0..10u64 {
+        videos.append(id, &video::Sample { host_ns: i * S, end_ns: (i + 1) * S, key: i == 0, data: vec![i as u8, 7] })?;
+    }
+    settle(root)?;
+    let report = forget::run(root, &Request::new(W + 110 * S, W + 130 * S, &[Kind::Screen], "test")?, true)?;
+    assert_eq!(report.open_epochs_closed, 0, "the epoch ends where the range begins: {report:?}");
+    videos.extend(id, 20 * S)?;
+    videos.extend(id, 40 * S)?;
+    videos.append(id, &video::Sample { host_ns: 40 * S, end_ns: 41 * S, key: false, data: vec![40, 7] })?;
+    videos.close(id)?;
+    let (samples, end, _) = epoch_cover(root, id)?;
+    assert!(samples.iter().all(|(h, e)| *e <= 10 * S || *h >= 30 * S), "a frame covers forgotten time: {samples:?}");
+    assert_eq!(samples[9], (9 * S, 10 * S), "the last frame before the range ends at it");
+    assert_eq!(samples.last(), Some(&(40 * S, 41 * S)), "the frame after the range stays");
+    assert_eq!(end, 41 * S);
+    Ok(())
+}
+
+/// Frames taken inside the range but written late are refused (`append_screen`), and the idle extensions and screen
+/// observations that come with them are bounded the same way: the kept frame before the range does not cover it, no
+/// observation of the forgotten time is written, and an observation after the range is kept. Frames that decode alone.
+#[test]
+fn late_extensions_and_observations_inside_a_forgotten_range_are_not_kept() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let videos = video::Writer::open(&root.join(SESSION))?;
+    let format = video::Format { width: 8, height: 8, hvcc: vec![], parameters: vec![] };
+    let geometry = video::Geometry { display: 1, x: 0., y: 0., width: 8, height: 8 };
+    let id = videos.begin(&geometry, &format, 0, W, 10)?;
+    for i in 0..10u64 {
+        videos.append_screen(id, &video::Sample { host_ns: i * S, end_ns: (i + 1) * S, key: true, data: png(i as u8)? }, Some(&seen("before")))?;
+    }
+    settle(root)?;
+    forget::run(root, &Request::new(W + 10 * S, W + 30 * S, &[Kind::Screen], "test")?, true)?;
+    for i in 10..15u64 {
+        videos.append_screen(id, &video::Sample { host_ns: i * S, end_ns: (i + 1) * S, key: true, data: png(i as u8)? }, Some(&seen("inside")))?;
+    }
+    videos.extend_screen_at(id, 25 * S, Some(&seen("inside")), Some(24 * S))?;
+    videos.extend_screen(id, 26 * S, Some(&seen("inside")))?;
+    videos.extend_screen_at(id, 36 * S, Some(&seen("after")), Some(35 * S))?;
+    videos.close(id)?;
+    let (samples, end, events) = epoch_cover(root, id)?;
+    assert_eq!(samples, (0..10).map(|i| (i * S, (i + 1) * S)).collect::<Vec<_>>(), "nothing stretches into the range");
+    assert_eq!(end, 10 * S);
+    assert!(events.iter().all(|h| *h < 10 * S || *h >= 30 * S), "an observation of forgotten time landed: {events:?}");
+    assert!(events.contains(&(35 * S)), "the observation after the range stays: {events:?}");
+    Ok(())
+}
+
+/// The chat's write counters (`store::CHAT_CHANGES`) as (bucket, count), epoch first.
+fn chat_counts(db: &Connection) -> Result<Vec<(i64, i64)>> {
+    let mut q = db.prepare(&format!("SELECT bucket, n FROM {} ORDER BY bucket", store::CHAT_CHANGES))?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+/// A line of `speaker` on the mic ending at wall `ms`; with `span_ms`, it began that long before and holds one timed
+/// word at its end (so a forget can keep that edge).
+fn line(db: &Connection, id: &str, speaker: &str, ms: i64, span_ms: i64) -> Result<()> {
+    let end_ns = span_ms * 1_000_000;
+    let words = json!([{ "text": "edge", "start_ns": end_ns - 50_000_000, "end_ns": end_ns }]);
+    db.execute(
+        "INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES (1,?1,?2,'mic:shure',?3,0,?4,'words',?5)",
+        params![id, ms, speaker, end_ns, if span_ms > 0 { words.to_string() } else { "[]".into() }],
+    )?;
+    Ok(())
+}
+
+/// Review of chat_sync (14 Dec): after a Forget of everything, the chat's per-quarter-hour write counters kept saying
+/// when Toby had spoken in the forgotten time, the Forget's own deletes included. They go with it: every quarter hour
+/// the range touches and the one where each of his deleted lines ended (a line ending after the range too), whole.
+/// Other quarter hours, other voices and a screen-only forget leave them alone; a dry run changes nothing; edits after
+/// the forget, a same-length one included, are counted again.
+#[test]
+fn a_forget_of_everything_takes_tobys_chat_counters_over_the_range_with_it() -> Result<()> {
+    const B: i64 = store::CHAT_BUCKET_MS;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = store::open(root)?;
+    let m = (W / 1_000_000) as i64;
+    let b = m / B;
+    assert_eq!(m % B, 0, "the fixture starts on a quarter hour");
+    let (from, to) = ((m + 2 * B + 300_000) as u64 * 1_000_000, (m + 3 * B + 600_000) as u64 * 1_000_000);
+    line(&db, "before", "Toby", m + 100_000, 0)?; // bucket b: kept
+    line(&db, "edge", "Toby", m + 2 * B + 100_000, 0)?; // bucket b+2, before the range: kept, its bucket dropped
+    line(&db, "inside", "Toby", m + 2 * B + 400_000, 0)?; // bucket b+2: forgotten
+    line(&db, "edited", "Toby", m + 3 * B + 100_000, 0)?; // bucket b+3: forgotten after a same-length edit
+    db.execute("UPDATE utterances SET text='sword' WHERE id='edited'", [])?;
+    line(&db, "long", "Toby", m + 4 * B + 100_000, B)?; // ends in b+4, began in the range: forgotten, its edge kept
+    line(&db, "kuba", "Kuba", m + 5 * B + 100_000, 3 * B)?; // another voice ending in b+5, began in the range
+    line(&db, "near", "Toby", m + 5 * B + 200_000, 0)?; // bucket b+5: kept
+    line(&db, "after", "Toby", m + 6 * B, 0)?; // bucket b+6: kept
+    let before = chat_counts(&db)?;
+    let epoch = before[0];
+    assert_eq!(epoch.0, store::CHAT_EPOCH);
+    assert_eq!(&before[1..], [(b, 1), (b + 2, 2), (b + 3, 3), (b + 4, 1), (b + 5, 1), (b + 6, 1)]);
+
+    let all = Request::new(from, to, &[Kind::All], "test")?;
+    assert!(forget::dry_run(root, &all)?.rows("utterances") >= 3);
+    assert_eq!(chat_counts(&db)?, before, "a dry run changes no counter");
+    forget::run(root, &Request::new(from, to, &[Kind::Screen], "test")?, true)?;
+    assert_eq!(chat_counts(&db)?, before, "a screen-only forget leaves the voice counters alone");
+
+    let report = forget::run(root, &all, true)?;
+    assert!(report.rows("utterances") >= 4, "{report:?}");
+    let kept: BTreeSet<String> = db.prepare("SELECT id FROM utterances")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in ["before", "edge", "near", "after"] { assert!(kept.contains(id), "{id} stays: {kept:?}"); }
+    for id in ["inside", "edited", "long", "kuba"] { assert!(!kept.contains(id), "{id} is forgotten: {kept:?}"); }
+    assert_eq!(chat_counts(&db)?, [epoch, (b, 1), (b + 5, 1), (b + 6, 1)], "nothing of b+2..b+4 is left, the epoch is unchanged");
+    let ranges: i64 = db.query_row(
+        "SELECT count(*) FROM forgotten_ranges WHERE start_wall_ns=?1 AND end_wall_ns=?2 AND instr(kinds,'\"all\"')>0",
+        params![from as i64, to as i64], |r| r.get(0),
+    )?;
+    assert_eq!(ranges, 1, "the range row that stamps the day stays");
+
+    // Writes after the forget count again, a same-length edit included.
+    db.execute("UPDATE utterances SET text='sdrow' WHERE id='edge'", [])?;
+    db.execute("UPDATE utterances SET text='sdrow' WHERE id='after'", [])?;
+    assert_eq!(chat_counts(&db)?, [epoch, (b, 1), (b + 2, 2), (b + 5, 1), (b + 6, 3)]);
+    // Running it again forgets nothing more and drops the range's buckets again.
+    forget::run(root, &all, true)?;
+    assert_eq!(chat_counts(&db)?, [epoch, (b, 1), (b + 5, 1), (b + 6, 3)]);
     Ok(())
 }

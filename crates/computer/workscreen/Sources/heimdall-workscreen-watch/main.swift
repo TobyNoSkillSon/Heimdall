@@ -1,10 +1,10 @@
 // heimdall-workscreen-watch: the work-screen session's watcher (dead-man's switch). Heimdall starts it beside the
-// helper; it lives only while that session does (no standing guardian; nothing at login, nothing
+// helper; it lives only while that session does (Toby, 14 Nov 11:02: no standing guardian; nothing at login, nothing
 // in the background, no phone messages). Foundation only: it never talks to the window server itself, so it cannot
 // hang on it; its one window-server check is a child (`heimdall-workscreen-displays --ping`) killed after 2 s.
 //
 // Every second: is the helper alive with a fresh heartbeat (under 10 s), is its display holder alive, does the window
-// server answer in 2 s, is the user's main display as it was. On a trip: SIGTERM the helper (it puts windows back and
+// server answer in 2 s, is Toby's main display as it was. On a trip: SIGTERM the helper (it puts windows back and
 // lets the holder remove the screens one at a time), SIGKILL it after 30 s; wait for the holder to finish however long
 // it takes (it is never killed: that would remove its screens at once); then put back whatever windows of this
 // session are left from the state files (`heimdall-workscreen <data> --repair --owner <helper pid>`, retried while the
@@ -63,7 +63,7 @@ func run(_ path: String, _ argv: [String], timeout: Double) -> String? {
     if p.isRunning { p.terminate(); usleep(200_000); if p.isRunning { kill(p.processIdentifier, SIGKILL) }; return nil }
     return String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
 }
-/// The window server's answer and the user's main display, or nil when it did not answer in 2 s.
+/// The window server's answer and Toby's main display, or nil when it did not answer in 2 s.
 func ping() -> [String: Any]? {
     guard let s = run(holderBin, ["--ping"], timeout: 2), let d = s.data(using: .utf8),
           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }

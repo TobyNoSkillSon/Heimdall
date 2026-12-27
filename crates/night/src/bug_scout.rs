@@ -30,7 +30,7 @@ pub const OUTPUT_TOKENS: u32 = 4096;
 pub const MAX_USD: &str = "0.50";
 /// Wall time one scout may take before it is stopped (three minutes a note).
 pub const TIMEOUT: Duration = Duration::from_secs(180);
-/// Tool calls a scout may make reading the repo (the user: 15 to 20); the turns cap allows one more for each reply.
+/// Tool calls a scout may make reading the repo (Toby: 15 to 20); the turns cap allows one more for each reply.
 pub const MAX_TOOL_CALLS: u32 = 20;
 /// The tools a scout may use: reading and searching the repo, nothing that writes or runs a command.
 pub const READ_TOOLS: &str = "Read,Grep,Glob";
@@ -50,10 +50,10 @@ const FILES: usize = 6;
 const LINES_PER_FILE: usize = 10;
 const CODE_BYTES: usize = 16_000;
 const SKIP_DIRS: [&str; 6] = ["target", "third-party", "node_modules", "dist", "build", "worktrees"];
-const STOP: [&str; 14] = ["heimdall", "owner", "about", "there", "which", "their", "would", "should", "expected", "really", "after", "before", "still", "being"];
+const STOP: [&str; 14] = ["heimdall", "toby", "about", "there", "which", "their", "would", "should", "expected", "really", "after", "before", "still", "being"];
 
 /// The system prompt: the classes, what each means for Heimdall, and the one JSON object to reply with.
-pub const SYSTEM: &str = "You scout one bug note for Heimdall, User's voice assistant on his Mac (a Rust and Swift app: a \
+pub const SYSTEM: &str = "You scout one bug note for Heimdall, Toby's voice assistant on his Mac (a Rust and Swift app: a \
 decider model decides from speech whether to wake the main agent; the main agent is an LLM with tools and instructions; \
 TTS, ASR and other models produce voice, transcripts and answers). Your job: name the note's cause class and say why, \
 from the evidence given. You can read the repo with Read, Grep and Glob, and nothing else: use them. Start from the
@@ -63,7 +63,7 @@ Make at most 20 tool calls, and stop earlier once you have the cause.
 Classes:
 - code: a defect in Heimdall's own code (state, timing, rendering, the echo guard's logic, a tool's behaviour).
 - decider: the decider's judgement is wrong: it woke Heimdall when it should not have, did not wake it when it should, \
-or misjudged a barge-in. Then set decider_label: send (User addressed Heimdall, so it should wake), wait (an unfinished \
+or misjudged a barge-in. Then set decider_label: send (Toby addressed Heimdall, so it should wake), wait (an unfinished \
 thought), or not_for_heimdall (talk not for Heimdall, including a line that only tells Heimdall to be quiet). Also set \
 decider_variant: plain or ack, if the log shows which question it was.
 - agent-prompt: the main agent chose a wrong action or wording that its instructions or prompt could change.
@@ -444,20 +444,34 @@ fn gated(allowed: fn() -> bool, ask: impl FnOnce() -> Result<Answer>) -> Result<
     ask()
 }
 
+/// Custom model-asking callback for `enqueue_with` (lets the app route bug scouting through T3 / allowed accounts
+/// instead of hardcoding the standalone `claude` CLI).
+pub type AskFn = std::sync::Arc<dyn Fn(&str, &str, Option<&Path>) -> Result<Answer> + Send + Sync>;
+
 struct Job {
     inbox: PathBuf,
     id: String,
     allowed: fn() -> bool,
+    ask: Option<AskFn>,
 }
 
 static SENDER: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
 /// Serialises the queue's worker: a burst of notes runs one scout at a time.
 static WORKER: Mutex<()> = Mutex::new(());
 
-/// Queues a scout for note `id` on the one background worker. False when the scout is off (`HEIMDALL_BUG_SCOUT=off`),
-/// `allowed` says no (the app's Agent switch is off), or the queue is full (the note then waits for the night pass).
-/// `allowed` is asked again before every model call, so a scout queued before Agent off never asks one after it.
+/// Queues a scout for note `id` on the one background worker using the default CLI asker.
 pub fn enqueue(inbox: &Path, id: &str, allowed: fn() -> bool) -> bool {
+    enqueue_inner(inbox, id, allowed, None)
+}
+
+/// Queues a scout for note `id` using a caller-supplied asker (e.g. Heimdall's configured T3 / background model).
+/// False when the scout is off (`HEIMDALL_BUG_SCOUT=off`), `allowed` says no (the app's Agent switch is off), or the
+/// queue is full (the note then waits for the night pass). `allowed` is asked again before every model call.
+pub fn enqueue_with(inbox: &Path, id: &str, allowed: fn() -> bool, ask: AskFn) -> bool {
+    enqueue_inner(inbox, id, allowed, Some(ask))
+}
+
+fn enqueue_inner(inbox: &Path, id: &str, allowed: fn() -> bool, ask: Option<AskFn>) -> bool {
     if std::env::var_os("HEIMDALL_BUG_SCOUT").is_some_and(|v| v == "off") || !allowed() {
         return false;
     }
@@ -467,8 +481,15 @@ pub fn enqueue(inbox: &Path, id: &str, allowed: fn() -> bool) -> bool {
             for job in rx {
                 let _one = WORKER.lock().unwrap_or_else(|e| e.into_inner());
                 let src = Sources::for_inbox(&job.inbox);
-                let bin = claude_bin();
-                let result = scout_note(&job.inbox, &job.id, &src, &mut |system, prompt| gated(job.allowed, || ask_claude(&bin, system, prompt, src.code.as_deref())));
+                let result = scout_note(&job.inbox, &job.id, &src, &mut |system, prompt| {
+                    gated(job.allowed, || match &job.ask {
+                        Some(custom) => custom(system, prompt, src.code.as_deref()),
+                        None => {
+                            let bin = claude_bin();
+                            ask_claude(&bin, system, prompt, src.code.as_deref())
+                        }
+                    })
+                });
                 if let Err(e) = result {
                     eprintln!("bug scout {}: {e:#}; the night pass classifies it", job.id);
                 }
@@ -476,7 +497,7 @@ pub fn enqueue(inbox: &Path, id: &str, allowed: fn() -> bool) -> bool {
         }).expect("bug scout thread");
         tx
     });
-    match sender.try_send(Job { inbox: inbox.to_path_buf(), id: id.to_owned(), allowed }) {
+    match sender.try_send(Job { inbox: inbox.to_path_buf(), id: id.to_owned(), allowed, ask }) {
         Ok(()) => true,
         Err(e) => {
             eprintln!("bug scout: {id} not queued ({e}); the night pass classifies it");
@@ -487,6 +508,37 @@ pub fn enqueue(inbox: &Path, id: &str, allowed: fn() -> bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enqueue_with_routes_through_custom_asker_without_claude_cli() {
+        let (_t, inbox, id) = inbox_with_note("Custom T3 scout test.");
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = called.clone();
+        let ask: AskFn = std::sync::Arc::new(move |system, prompt, _repo| {
+            assert!(!system.is_empty() && prompt.contains("Custom T3 scout test."));
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            Ok(Answer {
+                text: r#"{"class":"code","reasoning":"Routed via T3.","confidence":0.8,"evidence":[],"suspected_files":[],"suspected_functions":[],"repro_hint":"none","decider_label":null,"decider_variant":null}"#.into(),
+                cost_usd: 0.0,
+            })
+        });
+        assert!(enqueue_with(&inbox, &id, || true, ask));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !called.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(called.load(std::sync::atomic::Ordering::Acquire), "custom asker ran on background worker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if bug_notes::get(&inbox, &id).unwrap()["cause"].is_object() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let note = bug_notes::get(&inbox, &id).unwrap();
+        assert_eq!(note["cause"]["class"], "code");
+        assert_eq!(note["cause"]["reasoning"], "Routed via T3.");
+    }
+
     #[test]
     fn with_agent_off_the_scout_queues_nothing_and_asks_no_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -506,7 +558,7 @@ mod tests {
 
     fn inbox_with_note(text: &str) -> (tempfile::TempDir, PathBuf, String) {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let id = bug_notes::write(&inbox, text, Some("evidence line"), NOW).unwrap()["id"].as_str().unwrap().to_owned();
         (t, inbox, id)
     }
@@ -537,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_decider_answer_carries_its_label_and_the_transcript_window() {
-        let (_t, inbox, id) = inbox_with_note("User said 'I'm not talking to you, shut up' and Heimdall still acked.");
+        let (_t, inbox, id) = inbox_with_note("Toby said 'I'm not talking to you, shut up' and Heimdall still acked.");
         let src = Sources { log: inbox.join("none.log"), archive: inbox.join("none.sqlite"), code: None };
         let answer = r#"{"class":"decider","reasoning":"Heimdall was named only to be told to be quiet. The decider sent an ack.","confidence":0.9,"evidence":[],"suspected_files":[],"suspected_functions":[],"repro_hint":"replay the line","decider_label":"not_for_heimdall","decider_variant":"ack"}"#;
         let cause = scout_note(&inbox, &id, &src, &mut canned(answer)).unwrap().unwrap();
@@ -667,15 +719,15 @@ mod tests {
 
     #[test]
     fn terms_drop_stop_words_and_short_words() {
-        assert_eq!(terms("Heimdall, the echo guard and the owner's island!"), ["island", "guard", "echo"]);
+        assert_eq!(terms("Heimdall, the echo guard and Toby's island!"), ["island", "guard", "echo"]);
     }
 
     #[test]
     fn the_prompt_names_each_part_of_the_context() {
         let note = json!({"created_local": "2026-10-23 22:45:56", "note": {"text": "false wake"}, "evidence": "[22:45:44] line"});
-        let ctx = Reading { log: vec!["2026-10-23 22:45:44 decider: woke".into()], transcript: vec![json!({"time": "22:45:44", "speaker": "User", "text": "Hi"})], code: vec![("crates/x.rs".into(), vec!["1: fn a()".into()])] };
+        let ctx = Reading { log: vec!["2026-10-23 22:45:44 decider: woke".into()], transcript: vec![json!({"time": "22:45:44", "speaker": "Toby", "text": "Hi"})], code: vec![("crates/x.rs".into(), vec!["1: fn a()".into()])] };
         let p = prompt("n1", &note, &ctx);
-        for part in ["BUG NOTE n1", "EVIDENCE filed", "HEIMDALL LOG", "TRANSCRIPT", "[22:45:44 User] Hi", "CODE, repo lines", "crates/x.rs"] {
+        for part in ["BUG NOTE n1", "EVIDENCE filed", "HEIMDALL LOG", "TRANSCRIPT", "[22:45:44 Toby] Hi", "CODE, repo lines", "crates/x.rs"] {
             assert!(p.contains(part), "{part}");
         }
     }

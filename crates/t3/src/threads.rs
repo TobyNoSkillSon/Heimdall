@@ -21,15 +21,15 @@ const LIST_DEFAULT: usize = 10;
 const LIST_MAX: usize = 50;
 pub(crate) const ACTIVE: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
 
-/// The questions and approvals T3 counts on a thread (a list row or read shell) that can still wait on the user. A question
+/// The questions and approvals T3 counts on a thread (a list row or read shell) that can still wait on Toby. A question
 /// or an approval holds a live run; once the run has ended, `pendingRequestCount` is a leftover: an approval Heimdall's
 /// permission hook answered stays "pending" in T3 until the provider session closes, sometimes hours later (bug notes
 /// 2026-11-02T14-56-51, 16-05-08, 16-19-09). So a finished thread never reads as waiting.
 pub fn live_requests(t: &Value) -> u64 {
     if ACTIVE.contains(&t["status"].as_str().unwrap_or("")) { t["pendingRequestCount"].as_u64().unwrap_or(0) } else { 0 }
 }
-// ---- bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04, 2026-11-20T17-56-51: its own work is no wait on the user ----
-/// Whether T3's "waiting" is the thread's own business, not a wait on the user. T3 Code 0.1.11 says "waiting" in two cases
+// ---- bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04, 2026-11-20T17-56-51: its own work is no wait on Toby ----
+/// Whether T3's "waiting" is the thread's own business, not a wait on Toby. T3 Code 0.1.11 says "waiting" in two cases
 /// only (its `threadStatus` and `writeFinalRunEvents`): no run is active and background work holds completion (sub-agents,
 /// delegated tasks, an awaited command), or the active run is a finished turn still being finalised. A question or
 /// approval never sets it: that is a pending runtime request, counted in `pendingRequestCount` (live read, 22 Nov: the
@@ -514,7 +514,7 @@ fn list_line(t: &Value, now: u64) -> String {
     }
     line
 }
-/// Who wrote a message: the user, an agent through MCP (Heimdall or another), the thread's assistant, a plan.
+/// Who wrote a message: Toby, an agent through MCP (Heimdall or another), the thread's assistant, a plan.
 fn label(item: &Value) -> String {
     let who = match item["type"].as_str().unwrap_or("") {
         "user_message" if item["createdBy"] == "user" => agent::identity::user_start(),
@@ -734,9 +734,9 @@ mod tests {
         assert_eq!(followed_run(&during, &runs, Some(("r7", "running")), &mine), (Some("r8".into()), "running".into()));
     }
     /// Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04, 2026-11-20T17-56-51: the live read of 22 Nov 00:40 (the Heimdall
-    /// app thread, its turn completed, five delegated lanes pending, no request) said "waiting"; it is no wait on the user.
+    /// app thread, its turn completed, five delegated lanes pending, no request) said "waiting"; it is no wait on Toby.
     #[test]
-    fn a_thread_waiting_on_its_own_work_does_not_wait_on_owner() {
+    fn a_thread_waiting_on_its_own_work_does_not_wait_on_toby() {
         let lanes: Vec<Value> = (0..5).map(|i| json!({"taskId":format!("turn-item:delegated-task:{i}"),"kind":"subagent","description":format!("lane {i}"),"childThreadId":format!("thread:delegated-task:{i}")})).collect();
         let run = json!({"runId":"run:381","ordinal":381,"status":"completed","startedAt":"2026-11-21T23:36:40.844Z","completedAt":"2026-11-21T23:38:49.805Z"});
         let raw = json!({"thread":{"threadId":"mcp:ede7035a","title":"Prepare the public Heimdall build [heimdall:a4]","status":"waiting","latestRunId":"run:381","activeRunId":null,
@@ -833,7 +833,7 @@ mod tests {
     }
     #[test]
     fn labels_and_activity_lines() {
-        assert!(label(&json!({"type":"user_message","createdBy":"user"})).starts_with("The user"));
+        assert!(label(&json!({"type":"user_message","createdBy":"user"})).starts_with("Toby"));
         assert!(label(&json!({"type":"user_message","createdBy":"agent","creationSource":"mcp"})).starts_with("Sent by an agent"));
         assert_eq!(label(&json!({"type":"assistant_message"})), "Assistant");
         let failed = json!({"position":19,"itemId":"turn-item:x:toolu_015","type":"command_execution","status":"failed","text":"$ ps -o pid -p 38738; ls ~/.cache\nNo such process"});

@@ -154,3 +154,72 @@ kernel void tdt_commit(device const uint* s [[buffer(0)]],device const half* h [
  device half* ci [[buffer(5)]],device half* pi [[buffer(6)]],uint i [[thread_position_in_grid]]){
  if(!s[3])return;if(i<1280){hi[i]=h[i];ci[i]=c[i];}if(i<640)pi[i]=pred[i];
 }
+
+// Per-row symmetric INT8 activation quantization for W8A8 NAX GEMMs.
+// p[0] = M (rows), p[1] = K (cols). Writes xq[M, K] (int8_t) and rs[M] (float).
+kernel void quant_rows_i8(device const half* x [[buffer(0)]], device char* xq [[buffer(1)]],
+                          device float* rs [[buffer(2)]], constant int* p [[buffer(3)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int K = p[1];
+  const device half* xr = x + row * K;
+  device char* qr = xq + row * K;
+  threadgroup float red[8];
+  float amax = 0.0f;
+  for (int i = tid; i < K; i += 256) {
+    amax = max(amax, abs(float(xr[i])));
+  }
+  amax = simd_max(amax);
+  if (lane == 0) red[sg] = amax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  amax = tid < 8 ? red[tid] : 0.0f;
+  amax = simd_max(amax);
+  if (tid == 0) {
+    red[0] = amax;
+    rs[row] = amax * (1.0f / 127.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float m = red[0];
+  float inv = m > 0.0f ? (127.0f / m) : 0.0f;
+  for (int i = tid; i < K; i += 256) {
+    qr[i] = char(clamp(rint(float(xr[i]) * inv), -127.0f, 127.0f));
+  }
+}
+
+// Fused NCHW -> NHWC transpose + per-row symmetric INT8 activation quantization for 1x1 convs.
+// Input x is [B, C, S]; row = b * S + s; p[0] = B*S, p[1] = C, p[2] = S.
+kernel void nchw_to_nhwc_quant_i8(device const half* x [[buffer(0)]], device char* xq [[buffer(1)]],
+                                  device float* rs [[buffer(2)]], constant int* p [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int C = p[1];
+  const int S = p[2];
+  const int b = int(row) / S;
+  const int s = int(row) % S;
+  const device half* xb = x + b * C * S + s;
+  device char* qr = xq + row * C;
+  threadgroup float red[8];
+  float amax = 0.0f;
+  for (int c = tid; c < C; c += 256) {
+    amax = max(amax, abs(float(xb[c * S])));
+  }
+  amax = simd_max(amax);
+  if (lane == 0) red[sg] = amax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  amax = tid < 8 ? red[tid] : 0.0f;
+  amax = simd_max(amax);
+  if (tid == 0) {
+    red[0] = amax;
+    rs[row] = amax * (1.0f / 127.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float m = red[0];
+  float inv = m > 0.0f ? (127.0f / m) : 0.0f;
+  for (int c = tid; c < C; c += 256) {
+    qr[c] = char(clamp(rint(float(xb[c * S]) * inv), -127.0f, 127.0f));
+  }
+}

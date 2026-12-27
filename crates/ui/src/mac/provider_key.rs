@@ -4,7 +4,7 @@
 //! A provider without a sign-in (Anthropic) opens straight in the paste field, with its API-keys page in the browser;
 //! coming back to the panel fills an empty field from the clipboard.
 //!
-//! The look (22 Oct, the user's review of the installed menu): no window title bar text; the provider's mark beside a
+//! The look (22 Oct, Toby's review of the installed menu): no window title bar text; the provider's mark beside a
 //! bold "Connect …" heads the panel, labelled fields below it, Cancel and Connect at the bottom right. Connect is the
 //! default button (Return) and stays disabled until the required fields hold something (`connect_enabled`); Cancel
 //! is Escape. While a key is checked a small spinner and "Checking…" sit at the bottom left; a refusal shows in
@@ -46,7 +46,7 @@ const LABEL_GAP: f64 = 10.0;
 const CONSOLE: f64 = 24.0;
 
 /// Connect is pressable only with what the provider needs: a key for a key provider; the URL for a provider on
-/// the user's own URL (`custom` is `Some(key_required)`), and its key too unless it is optional; never while checking.
+/// Toby's own URL (`custom` is `Some(key_required)`), and its key too unless it is optional; never while checking.
 pub fn connect_enabled(custom: Option<bool>, url: &str, key: &str, busy: bool) -> bool {
     if busy {
         return false;
@@ -91,7 +91,7 @@ pub struct KeyPanel {
     pub url: Option<String>,
     pub code: Retained<NSTextField>,
     pub field: Retained<NSSecureTextField>,
-    /// [providers] The base URL field of a provider on the user's own URL; `custom` is `Some(key_required)` for one.
+    /// [providers] The base URL field of a provider on Toby's own URL; `custom` is `Some(key_required)` for one.
     pub url_field: Retained<NSTextField>,
     pub custom: Option<bool>,
     /// Progress (bottom left, beside the spinner, in key mode; under the code in sign-in mode) or a refusal in
@@ -232,7 +232,7 @@ fn vector_mark(provider: &str) -> Option<Retained<NSImage>> {
 
 /// The OpenAI-compatible form's two lines: what the base URL and the key are, the examples in the label colour.
 fn hint_text(provider: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    // [voices] Own Voice Engine: the user's one line of help (22:40), the example in the label colour.
+    // [voices] Own Voice Engine: Toby's one line of help (22:40), the example in the label colour.
     let own: [(&str, bool); 3] = [
         ("Run any OpenAI-compatible speech server on this Mac and add its address here, such as ", false),
         ("http://localhost:8880/v1", true),
@@ -646,7 +646,7 @@ impl KeyPanel {
 }
 
 /// Every state of the connect panels, dark and light, at real size into `dir` (`heimdall-ui-demo --forms <dir>`),
-/// with the focus where the user would type. Nothing reaches the screen, so AppKit draws them as an inactive window: no
+/// with the focus where Toby would type. Nothing reaches the screen, so AppKit draws them as an inactive window: no
 /// focus ring, and Connect grey where the live panel shows it blue. Returns what failed: a missing file, or a panel
 /// whose Connect is enabled when it should not be (or the reverse).
 #[cfg(feature = "lab")]
@@ -693,7 +693,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
             panel.panel.setAppearance(NSAppearance::appearanceNamed(look).as_deref());
             let right = setup(&mut panel);
             if panel.mode == Mode::Key {
-                // Focus where the user would type next: the empty URL, else the key, the caret at the end.
+                // Focus where Toby would type next: the empty URL, else the key, the caret at the end.
                 let first: &NSTextField = if panel.custom.is_some() && panel.url().is_empty() { &panel.url_field } else { &panel.field };
                 panel.panel.makeFirstResponder(Some(first));
                 if let Some(editor) = first.currentEditor() {

@@ -1,6 +1,6 @@
 //! Drawing over an open menu ("I would like the Heimdall menu to stay open while I'm drawing. Same
 //! goes for any other app in the Dock or in the top bar"): the overlay holds a still of the screen with the menu on
-//! it, the user draws on that still, and Send marks that still.
+//! it, Toby draws on that still, and Send marks that still.
 //!
 //! A live menu cannot stay open under drawing mode. Heimdall's own menu runs its tracking loop on Heimdall's main
 //! thread, which is the overlay's thread, and choosing Drawing Mode in it closes it. Another app's menu survives an
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn another_apps_menus_count_and_the_menu_bar_pointer_and_own_windows_do_not() {
-        // The user's screen on 24 Oct, nothing open: the pointer, the menu bar, Heimdall's island and a Floating Islands
+        // Toby's screen on 24 Oct, nothing open: the pointer, the menu bar, Heimdall's island and a Floating Islands
         // window that stays up at 25.
         let rest = [
             w(300, 2147483630, (869.0, 693.0, 32.0, 32.0)),

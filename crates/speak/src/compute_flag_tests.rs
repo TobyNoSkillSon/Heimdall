@@ -169,7 +169,7 @@ fn the_yield_lets_go_of_jarvis_and_embeddings_and_never_the_listening_models() {
     assert_eq!(file.state, "yielded");
     assert_eq!(file.released, YIELDS.to_vec());
     assert_eq!(file.keeps, KEEPS.to_vec());
-    // These four are never unloaded.
+    // Toby, 9 Nov 12:42: these four are never unloaded.
     for kept in ["listener", "smart-turn", "Parakeet", "decider"] {
         assert!(KEEPS.iter().any(|k| k.contains(kept)), "{kept}");
         assert!(!YIELDS.iter().any(|y| y.contains(kept)), "{kept} must never be yielded");

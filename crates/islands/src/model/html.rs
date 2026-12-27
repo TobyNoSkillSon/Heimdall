@@ -1,4 +1,4 @@
-//! Model-drawn island content ("kind of like HTML that can be rendered there, but really,
+//! Model-drawn island content (Toby, 3 Nov 03:45–03:47: "kind of like HTML that can be rendered there, but really,
 //! really cheap on compute … ideally HTML"). An `html` part carries a fragment of real HTML and CSS (inline SVG for
 //! charts) written by the island agent. This file is the gate in front of the renderer: it keeps a generous subset
 //! (layout, tables, text, inline SVG, local images, inline styles and one `<style>` block) and refuses or strips
@@ -445,7 +445,7 @@ pub fn sanitize(src: &str, exists: &dyn Fn(&Path) -> bool) -> Result<Clean, Stri
 
 fn is_svg_leaf(n: &str) -> bool { matches!(n, "path" | "line" | "polyline" | "polygon" | "rect" | "circle" | "ellipse" | "stop") }
 
-/// The visible text of a cleaned fragment (tags, `<style>` blocks and SVG attributes gone): what the user reads, for the
+/// The visible text of a cleaned fragment (tags, `<style>` blocks and SVG attributes gone): what Toby reads, for the
 /// agent check that every number on the island is in the signals.
 pub fn visible_text(html: &str) -> String {
     let mut out = String::new();
@@ -473,31 +473,37 @@ pub fn visible_text(html: &str) -> String {
     unentity(&out)
 }
 
-/// Heimdall's dark island style for model HTML: the system's neutrals and four accents as CSS variables (
+/// Heimdall's dark island style for model HTML: the system's neutrals and four accents as CSS variables (Toby, 3 Nov:
 /// neutrals by default, the Goals green and Heimdall's blue as accents, orange and red only for a block or a failure;
 /// the retired hues are neutral aliases), SF at 13 pt, tabular figures, and a few helper classes the prompt names:
 /// `rows` of `r` status rows (6 Nov: a row of 11-pt grey pills was the unreadable island) with a `dot` for the one
 /// in hand and `hollow` for one waiting. Animations and transitions are off (the body is a still).
-pub const BASE_CSS: &str = r#":root{color-scheme:dark;--ink:rgba(255,255,255,.92);--ink2:rgba(255,255,255,.58);--ink3:rgba(255,255,255,.34);--line:rgba(255,255,255,.12);--fill:rgba(255,255,255,.07);--blue:#0A84FF;--green:#30D158;--orange:#FF9F0A;--red:#FF453A;--grey:var(--ink2);--purple:var(--ink2);--pink:var(--ink2);--cyan:var(--ink2);--teal:var(--ink2);--indigo:var(--ink2);--yellow:var(--ink2);--mint:var(--ink2)}
+pub const BASE_CSS: &str = r#":root{color-scheme:dark;--ink:rgba(255,255,255,.94);--ink2:rgba(255,255,255,.68);--ink3:rgba(255,255,255,.48);--line:rgba(255,255,255,.14);--fill:rgba(255,255,255,.08);--blue:#0A84FF;--green:#30D158;--orange:#FF9F0A;--red:#FF453A;--grey:var(--ink2);--purple:var(--ink2);--pink:var(--ink2);--cyan:var(--ink2);--teal:var(--ink2);--indigo:var(--ink2);--yellow:var(--ink2);--mint:var(--ink2)}
 *{box-sizing:border-box;animation:none!important;transition:none!important}
 html,body{margin:0;padding:0;background:transparent;overflow:hidden}
 body{font:13px/1.35 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;-webkit-user-select:none;cursor:default}
 #i{display:flow-root;width:100%}
 #i>:first-child{margin-top:0}#i>:last-child{margin-bottom:0}
 p{margin:0 0 6px}h1,h2,h3,h4{margin:0 0 6px;font-weight:600;letter-spacing:-.01em}h1{font-size:22px}h2{font-size:17px}h3{font-size:14px}h4{font-size:13px}
-img{max-width:100%;max-height:180px;object-fit:cover;object-position:top;display:block;border-radius:8px}svg{display:block;overflow:visible}svg text{font-family:-apple-system,system-ui;fill:var(--ink2);font-size:10px}
+img{max-width:100%;max-height:180px;object-fit:cover;object-position:top;display:block;border-radius:8px}svg{display:block;max-width:100%;height:auto;overflow:visible}svg text{font-family:-apple-system,system-ui;fill:var(--ink2);font-size:10px}
 table{border-collapse:collapse;width:100%}th,td{padding:3px 0;text-align:left;vertical-align:baseline}th{color:var(--ink2);font-weight:500;font-size:11px}td+td,th+th{padding-left:10px}tr+tr td{border-top:.5px solid var(--line)}
 ul,ol{margin:0;padding-left:18px}li{margin:1px 0}hr{border:0;border-top:.5px solid var(--line);margin:8px 0}
 .row{display:flex;gap:12px;align-items:center}.col{flex:1;min-width:0}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-.big{font-size:30px;font-weight:600;letter-spacing:-.02em;line-height:1.05}.mid{font-size:19px;font-weight:600;line-height:1.1}.unit{color:var(--ink2);font-size:12px;font-weight:500}
+.hero{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}.hero-right{margin-left:auto;color:var(--ink2);font-size:12px;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums}
+.big{font-size:32px;font-weight:700;letter-spacing:-.025em;line-height:1.0}.mid{font-size:19px;font-weight:600;line-height:1.1}.unit{color:var(--ink2);font-size:13px;font-weight:500}
 .dim{color:var(--ink2)}.faint{color:var(--ink3)}.num{text-align:right;font-variant-numeric:tabular-nums}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.label{color:var(--ink2);font-size:11px;font-weight:500}
+.label{color:var(--ink2);font-size:11.5px;font-weight:500}
+.surface{padding:2px 0}
 .card{background:var(--fill);border-radius:10px;padding:8px 10px}
-.bar{height:6px;border-radius:3px;background:var(--fill);overflow:hidden}.bar>i{display:block;height:100%;border-radius:3px;background:var(--ink)}
-.pill{display:inline-block;padding:1px 7px;border-radius:9px;background:var(--fill);font-size:11px;font-weight:500}
-.ok{color:var(--green)}.bad{color:var(--red)}.warn{color:var(--orange)}
-.rows{display:flex;flex-direction:column;gap:6px}.r{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:500;color:var(--ink2);line-height:1.25;min-width:0}.r>.v{margin-left:auto;padding-left:10px;color:var(--ink3);font-size:12px;white-space:nowrap}.r.now{color:var(--ink)}.r.now>.v{color:var(--ink2)}.r.wait{color:var(--ink3)}.r>.ok,.r>.bad,.r>.warn{width:12px;text-align:center;font-weight:600}
-.dot{display:inline-block;flex:none;width:8px;height:8px;margin:0 2px;border-radius:4px;background:var(--blue);box-shadow:0 0 6px rgba(10,132,255,.8)}.hollow{display:inline-block;flex:none;width:8px;height:8px;margin:0 2px;border-radius:4px;border:1.5px solid var(--ink3)}
+.bar{height:6px;border-radius:3px;background:var(--fill);overflow:hidden}.bar>i{display:block;height:100%;border-radius:3px;background:var(--blue)}
+.pill{display:inline-block;padding:2px 7px;border-radius:9px;background:var(--fill);font-size:11px;font-weight:500}
+.blue{color:var(--blue)}.ok{color:var(--green)}.bad{color:var(--red)}.warn{color:var(--orange)}
+.rows{display:flex;flex-direction:column;gap:3.5px}.r{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:var(--ink2);line-height:1.25;min-width:0;padding:2px 6px}.r>.v{margin-left:auto;padding-left:10px;color:var(--ink2);font-size:12px;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums}.r.now{color:var(--ink);font-weight:600;background:rgba(255,255,255,.09);border-radius:7px;padding:4px 7px;margin:1px 0}.r.now>.v{color:rgba(255,255,255,.82)}.r.wait{color:rgba(255,255,255,.64)}.r>.ok:not(.dot),.r>.bad:not(.dot),.r>.warn:not(.dot){width:12px;text-align:center;font-weight:600}
+.dot{display:inline-block;flex:none;width:7px;height:7px;margin:0 2px;border-radius:4px;background:var(--blue);box-shadow:0 0 6px rgba(10,132,255,.85)}.dot.ok{background:var(--green);box-shadow:0 0 6px rgba(48,209,88,.85)}.dot.warn{background:var(--orange);box-shadow:0 0 6px rgba(255,159,10,.85)}.dot.bad{background:var(--red);box-shadow:0 0 6px rgba(255,69,58,.85)}.hollow{display:inline-block;flex:none;width:7px;height:7px;margin:0 2px;border-radius:4px;border:1.5px solid rgba(255,255,255,.46)}
+.kv{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:10px;padding-top:7px;margin-top:7px;border-top:.5px solid var(--line)}.kv>div{min-width:0}.kv .k{display:block;font-size:11px;font-weight:500;color:rgba(255,255,255,.58);line-height:1.2;margin-bottom:2px}.kv .v{display:block;font-size:13.5px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.funnel{display:grid;grid-template-columns:1fr auto 1fr auto 1fr;align-items:start;text-align:center;gap:6px;margin:6px 0 8px}.funnel .st{min-width:0}.funnel .st b{display:block;font-size:16.5px;font-weight:700;letter-spacing:-.02em;color:var(--ink);font-variant-numeric:tabular-nums;line-height:1.15}.funnel .st span{display:block;font-size:11px;color:var(--ink2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.funnel .arr{color:rgba(255,255,255,.48);font-size:13px;padding-top:2px}
+.split{display:flex;gap:2px;height:8px;border-radius:4px;overflow:hidden;margin:6px 0 8px;background:rgba(255,255,255,.10)}.split>i{display:block;height:100%;border-radius:2px}
+.callout{border-left:2.5px solid var(--red);background:rgba(255,69,58,.10);border-radius:0 7px 7px 0;padding:6px 10px;margin:6px 0}.callout.warn{border-left-color:var(--orange);background:rgba(255,159,10,.10)}.callout .ct{font-size:13px;font-weight:600;color:var(--ink);line-height:1.25}.callout .cs{font-size:12px;color:rgba(255,255,255,.74);margin-top:2px;line-height:1.25}
 "#;
 
 /// The whole document the renderer loads: the CSP, the base style, the fragment at `width` points.

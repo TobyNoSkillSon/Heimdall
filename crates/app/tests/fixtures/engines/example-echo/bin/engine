@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Deterministic offline NDJSON v1 decider demo fixture."""
+import json
+import sys
+
+
+def send(frame_id: str, frame_type: str, data: dict) -> None:
+    sys.stdout.write(json.dumps({"v": 1, "id": frame_id, "type": frame_type, "data": data}) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if msg.get("v") != 1:
+            continue
+        fid = str(msg.get("id", ""))
+        ftype = msg.get("type")
+        data = msg.get("data") or {}
+        if ftype == "hello":
+            if data.get("capability") == "decider":
+                send(fid, "ready", {"capability": "decider"})
+            else:
+                send(fid, "error", {"code": "bad_capability", "message": "expected decider"})
+        elif ftype == "request":
+            send(fid, "result", {"decision": "ignore", "confidence": 1.0, "echo": True})
+        elif ftype == "cancel":
+            continue
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

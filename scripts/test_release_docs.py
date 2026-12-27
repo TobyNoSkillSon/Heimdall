@@ -5,6 +5,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 class ReleaseDocumentation(unittest.TestCase):
+    def test_current_night_admission_matches_listening_on_scheduler(self):
+        text = (ROOT / 'docs/personal/night-pass.md').read_text()
+        self.assertIn('Listening stays On', text)
+        self.assertNotIn('only while listening is Off', text)
+        self.assertIn('two minutes without recorded speech', text)
+
     def test_extra_models_lock_ships_the_night_model(self):
         lock = (ROOT / 'scripts/extra-models.lock.json').read_text()
         self.assertIn('night/model.int8.onnx', lock)

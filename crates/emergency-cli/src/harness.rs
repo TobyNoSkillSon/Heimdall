@@ -1,4 +1,4 @@
-//! Every agent harness on this Mac in its most autonomous mode, checked at each Heimdall start ("when
+//! Every agent harness on this Mac in its most autonomous mode, checked at each Heimdall start (Toby, 2 Nov 22:46: "when
 //! we set up any harness, the agents get the most YOLO mode possible, so they literally don't ask you anything ... We
 //! can't keep patching these changes"; docs/harness-autonomy.md).
 //!
@@ -18,15 +18,17 @@
 //!   gets an entry for it. T3's own `full-access` mode is already its default and maps to each driver's maximum.
 //! - **Codex** (`~/.codex/config.toml`): `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`, and in
 //!   `~/.codex/rules/default.rules` an allow rule for `rm` (under `never`, Codex forbids a forced `rm` outright).
-//! - **OpenCode** (`~/.config/opencode/opencode.json[c]`): `permission = {"*": "allow", "question": "deny"}`.
+//! - **OpenCode** (`~/.config/opencode/opencode.json[c]`): nothing. Its `permission` rules are the user's: they are
+//!   read in order (the last matching rule wins), so no pass adds, removes or reorders one; a fresh profile gets none.
 //! - **Grok** (`~/.grok/config.toml`): `[ui] permission_mode = "always-approve"`, `yolo = true`;
 //!   `[features] ask_user_question = false`.
 //!
 //! Given `Setup::mcp`, every installed harness also reaches Heimdall through its one stdio MCP server,
-//! `heimdall-emergency [--data-dir D] mcp` ("the only tool that the new thread would need to connect
+//! `heimdall-emergency [--data-dir D] mcp` (Toby, 19 Nov 15:31: "the only tool that the new thread would need to connect
 //! to, make sure that he has access to, is the Heimdall MCP"): Claude Code's `mcpServers.heimdall` in every
 //! `.claude.json` (`mcp::config_files`, as `mcp install` writes it), Codex's and Grok's `[mcp_servers.heimdall]`, and
-//! OpenCode's `mcp.heimdall`. Only that entry is touched, and only when it differs.
+//! OpenCode's `mcp.heimdall`. Only that entry is touched, and only when it differs. OpenCode's file is edited as text
+//! (`opencode_mcp_text`), so every other byte, rule order and duplicate key stays as it was.
 //!
 //! Each file is copied to `<backups>/<harness>-<name>.<unix time>` before it is first rewritten (`.1`, `.2` … when two
 //! files of one name are copied in the same second).
@@ -44,7 +46,9 @@ pub const CLAUDE_DENY: &[&str] = &[
     "Bash(security delete-*)", "Bash(security add-generic-password*)", "Bash(security add-internet-password*)",
     "Bash(security export*)", "Bash(security unlock-keychain*)",
     "Read(~/Library/Keychains/**)", "Edit(~/Library/Keychains/**)",
-    "Bash(sudo *)", "Bash(systemsetup *)", "Bash(csrutil disable*)", "Bash(csrutil enable*)", "Bash(tccutil *)",
+    "Bash(sudo *)", "Bash(systemsetup *)", "Bash(csrutil disable*)", "Bash(csrutil enable*)", "Bash(tccutil reset All*)",
+    // Review of fa3ed5fb3: the blanket reset by its full path or through `command` (the hook refuses every spelling).
+    "Bash(/usr/bin/tccutil reset All*)", "Bash(command tccutil reset All*)",
     "Bash(defaults write -g *)", "Bash(defaults write NSGlobalDomain *)", "Bash(defaults write com.apple.*)",
     "Bash(defaults delete com.apple.*)",
     "Bash(launchctl bootstrap *)", "Bash(launchctl load *)", "Bash(launchctl unload *)",
@@ -52,18 +56,22 @@ pub const CLAUDE_DENY: &[&str] = &[
     "Edit(/Library/LaunchAgents/**)", "Edit(/Library/LaunchDaemons/**)",
 ];
 // ---- night1206 chatmisc ---- (bug note 2026-12-05T19-59-28)
-/// What the user's click on a launch agent's card grants (`grants::Scope::Bootout`, `Scope::LaunchAgentPlist`): no Claude
+/// What Toby's click on a launch agent's card grants (`grants::Scope::Bootout`, `Scope::LaunchAgentPlist`): no Claude
 /// rule may refuse it, since a deny rule holds over the hook's allow. On 5 Dec 19:58:27 the hook allowed both commands
 /// (approvals.log, "The user's yes on ask-36a328b5…") and Claude still refused them, by `Bash(launchctl bootout *)` and,
 /// for the plist's rm, `Edit(~/Library/LaunchAgents/**)`. The `PreToolUse` hook refuses both without a grant (`deny.rs`).
-pub const CLAUDE_GRANTABLE: &[&str] = &["Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)"];
+/// night1213 grant-tcc (bug note 2026-12-12T19-52-07): `Bash(tccutil *)` refused the one `tccutil reset <service>
+/// <bundle id>` a card grants; `Bash(tccutil reset All*)` stays, and the hook refuses every other tccutil.
+pub const CLAUDE_GRANTABLE: &[&str] = &["Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)", "Bash(tccutil *)"];
 // ---- end ----
 /// The launch variable T3 gives each Claude instance.
 pub const CLAUDE_ENV: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS";
 /// Rules an earlier build wrote that do harm, taken out again.
 const CLAUDE_RETIRED: &[&str] = &["Bash(rm -rf /)", "Bash(rm -rf /*)", "Bash(rm -rf ~)", "Bash(rm -rf ~/)", "Bash(rm -rf ~/*)", "Bash(rm -rf $HOME)", "Bash(rm -fr /)", "Bash(rm -fr ~)",
     // night1206 chatmisc: `CLAUDE_GRANTABLE`, written by builds before it.
-    "Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)"];
+    "Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)",
+    // night1213 grant-tcc
+    "Bash(tccutil *)"];
 const CODEX_RM_RULE: &str = "prefix_rule(pattern=[\"rm\"], decision=\"allow\")";
 
 /// One setting that was not as it should be, and whether it is fixed now.
@@ -152,7 +160,7 @@ pub fn ensure(setup: &Setup, apply: bool) -> Report {
     codex(setup, apply, &mut r);
     opencode(setup, apply, &mut r);
     grok(setup, apply, &mut r);
-    // Bug note 2026-11-26T01-17-46: said at each pass, never fixed here (the audit's hand-made copies are the user's).
+    // Bug note 2026-11-26T01-17-46: said at each pass, never fixed here (the audit's hand-made copies are Toby's).
     r.warnings.extend(antigravity_drift(setup.user));
     let managed = Path::new("/Library/Application Support/ClaudeCode/managed-settings.json");
     if let Ok(text) = std::fs::read_to_string(managed) {
@@ -163,32 +171,177 @@ pub fn ensure(setup: &Setup, apply: bool) -> Report {
 
 // ---- t3native ----
 /// The agent harnesses Heimdall T3's Setup connects (docs/editions.md): id, name.
-/// Antigravity ("we can use any provider that we have signed into T3 Code… I would really like to
+/// Antigravity (Toby, 21 Nov 17:22: "we can use any provider that we have signed into T3 Code… I would really like to
 /// test Neon as an orchestrator"): T3 hands its ACP agent only T3's own MCP server, so Heimdall's entry goes into the
 /// agent's global MCP file, `~/.gemini/config/mcp_config.json` (the agent's own guide: "Global Configuration … applies
 /// to all sessions"; stdio servers are `{"command", "args", "env"}` under `mcpServers`).
 /// ---- pub1204 custom ---- OpenCode joined (4 Dec): the Custom provider runs through T3 Code's OpenCode instance, so a
 /// relay there needs Heimdall's entry in OpenCode's `mcp` (its 1.x shape, which OpenCode 2 also reads).
-pub const MCP_HARNESSES: [(&str, &str); 5] = [("claude", "Claude Code"), ("codex", "Codex"), ("grok", "Grok"), ("antigravity", "Antigravity"), ("opencode", "OpenCode")];
+pub use crate::driver::MCP_HARNESSES;
+pub mod profiles;
 /// OpenCode's global settings file: the `.jsonc` or `.json` there is, else a new `opencode.json`.
 fn opencode_file(user: &Path) -> PathBuf {
     let dir = user.join(".config/opencode");
     ["opencode.jsonc", "opencode.json"].iter().map(|n| dir.join(n)).find(|p| p.exists()).unwrap_or_else(|| dir.join("opencode.json"))
 }
-/// Heimdall's entry in OpenCode's settings `v` as `m` wants it, and Heimdall T3's own entry out while it stands in for
-/// the installed Heimdall; what changed goes into `what`.
-fn opencode_mcp(v: &mut Value, m: &McpEntry, what: &mut Vec<String>) {
-    let entry = m.opencode();
-    let name = crate::mcp::name();
-    if v["mcp"][name] != entry {
-        what.push(mcp_what(!v["mcp"][name].is_null()));
-        if !v["mcp"].is_object() { v["mcp"] = json!({}); }
-        v["mcp"][name] = entry;
+/// Whether an OpenCode `mcp` entry is a Heimdall server (its command is a `heimdall-emergency`): only such an entry is
+/// ever replaced or removed; one another server holds under the name is left alone.
+fn opencode_ours(e: &Value) -> bool {
+    e["command"][0].as_str().and_then(|c| Path::new(c).file_name()).is_some_and(|n| n == "heimdall-emergency")
+}
+
+/// OpenCode's settings text `text` (empty: a new file) with Heimdall's `mcp` entry as `m` wants it, and Heimdall T3's
+/// own entry out while it stands in for the installed Heimdall. `Ok(None)`: nothing to change, so nothing is written.
+/// The file is edited as text: only the entry's own span changes, so `permission` rules (read in order, the last match
+/// winning), duplicate keys, layout and every other key stay byte for byte. Refused, untouched: text that is not plain
+/// JSON (comments in a `.jsonc`), a top level or `mcp` that is not an object, a duplicated `mcp` or entry key, or the
+/// name already held by another server.
+fn opencode_mcp_text(text: &str, m: &McpEntry) -> Result<Option<(String, Vec<String>)>, String> {
+    let blank = text.trim().is_empty();
+    let old: Value = if blank { json!({}) } else { serde_json::from_str(text).map_err(|e| format!("is not plain JSON ({e}); left alone"))? };
+    if !old.is_object() { return Err("is not a JSON object; left alone".into()); }
+    if !old["mcp"].is_null() && !old["mcp"].is_object() { return Err("has an `mcp` that is not an object; left alone".into()); }
+    let (name, entry) = (crate::mcp::name(), m.opencode());
+    let mut want = old.clone();
+    let mut what = vec![];
+    let cur = &old["mcp"][name];
+    if *cur != entry {
+        if !cur.is_null() && !opencode_ours(cur) { return Err(format!("already has another server as `mcp.{name}`; left alone")); }
+        what.push(mcp_what(!cur.is_null()));
+        if !want["mcp"].is_object() { want["mcp"] = json!({}); }
+        want["mcp"][name] = entry.clone();
     }
-    if name != crate::mcp::NAME && v["mcp"].get(crate::mcp::NAME).is_some() {
-        v["mcp"].as_object_mut().unwrap().remove(crate::mcp::NAME);
+    let drop_own = name != crate::mcp::NAME && old["mcp"].get(crate::mcp::NAME).is_some_and(opencode_ours);
+    if drop_own {
+        want["mcp"].as_object_mut().unwrap().remove(crate::mcp::NAME);
         what.push("Heimdall T3's own entry left beside it".into());
     }
+    if what.is_empty() { return Ok(None); }
+    let mut t = if blank { "{}\n".to_owned() } else { text.to_owned() };
+    let top = jt::ws(t.as_bytes(), 0);
+    if want["mcp"][name] != old["mcp"][name] {
+        let value = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+        t = match jt::object_at(&t, top, "mcp")? {
+            Some(o) => jt::put(&t, o, name, &value, "  ")?,
+            None => jt::put(&t, top, "mcp", &format!("{{\n    {}: {value}\n  }}", serde_json::to_string(name).unwrap()), "")?,
+        };
+    }
+    if drop_own {
+        let o = jt::object_at(&t, top, "mcp")?.ok_or("lost its `mcp`")?;
+        t = jt::remove(&t, o, crate::mcp::NAME)?;
+    }
+    // The text must read back as exactly the planned settings, or nothing is written.
+    match serde_json::from_str::<Value>(&t) {
+        Ok(got) if got == want => Ok(Some((t, what))),
+        _ => Err("could not be edited safely; left alone".into()),
+    }
+}
+
+/// A minimal scanner over JSON text already checked by `serde_json`, for edits that keep every other byte.
+mod jt {
+    pub fn ws(b: &[u8], mut i: usize) -> usize {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+        i
+    }
+    fn string_end(b: &[u8], mut i: usize) -> usize {
+        i += 1;
+        while i < b.len() { match b[i] { b'\\' => i += 2, b'"' => return i + 1, _ => i += 1 } }
+        b.len()
+    }
+    fn value_end(b: &[u8], i: usize) -> usize {
+        match b.get(i) {
+            Some(b'"') => string_end(b, i),
+            Some(b'{' | b'[') => {
+                let (mut depth, mut j) = (0usize, i);
+                while j < b.len() {
+                    match b[j] {
+                        b'"' => { j = string_end(b, j); continue; }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => { depth -= 1; if depth == 0 { return j + 1; } }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                b.len()
+            }
+            _ => { let mut j = i; while j < b.len() && !matches!(b[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') { j += 1; } j }
+        }
+    }
+    /// One `"key": value` member: its key, where it starts, and its value's span.
+    pub struct Member { pub key: String, pub start: usize, pub value: (usize, usize) }
+    /// The members of the object opening at `open`, and its closing brace.
+    pub fn members(t: &str, open: usize) -> Result<(Vec<Member>, usize), String> {
+        let b = t.as_bytes();
+        if b.get(open) != Some(&b'{') { return Err("expected an object".into()); }
+        let mut out = vec![];
+        let mut i = ws(b, open + 1);
+        if b.get(i) == Some(&b'}') { return Ok((out, i)); }
+        loop {
+            if b.get(i) != Some(&b'"') { return Err("unexpected text in an object".into()); }
+            let ke = string_end(b, i);
+            let key: String = serde_json::from_str(&t[i..ke]).map_err(|e| e.to_string())?;
+            let colon = ws(b, ke);
+            if b.get(colon) != Some(&b':') { return Err("expected a colon".into()); }
+            let vs = ws(b, colon + 1);
+            let ve = value_end(b, vs);
+            out.push(Member { key, start: i, value: (vs, ve) });
+            let n = ws(b, ve);
+            match b.get(n) { Some(b',') => i = ws(b, n + 1), Some(b'}') => return Ok((out, n)), _ => return Err("expected a comma".into()) }
+        }
+    }
+    fn only<'a>(ms: &'a [Member], key: &str) -> Result<Option<&'a Member>, String> {
+        let mut it = ms.iter().filter(|m| m.key == key);
+        let first = it.next();
+        if it.next().is_some() { return Err(format!("has `{key}` twice; left alone")); }
+        Ok(first)
+    }
+    /// Where the object under `key` of the object at `open` opens; None when absent or not an object.
+    pub fn object_at(t: &str, open: usize, key: &str) -> Result<Option<usize>, String> {
+        let (ms, _) = members(t, open)?;
+        Ok(only(&ms, key)?.filter(|m| t.as_bytes()[m.value.0] == b'{').map(|m| m.value.0))
+    }
+    /// `t` with `key` of the object at `open` set to the JSON text `value`: its value replaced in place, or a member
+    /// added last. `indent`: the object's own indent.
+    pub fn put(t: &str, open: usize, key: &str, value: &str, indent: &str) -> Result<String, String> {
+        let (ms, close) = members(t, open)?;
+        let k = serde_json::to_string(key).map_err(|e| e.to_string())?;
+        Ok(match (only(&ms, key)?, ms.last()) {
+            (Some(m), _) => format!("{}{value}{}", &t[..m.value.0], &t[m.value.1..]),
+            (None, Some(last)) => format!("{},\n{indent}  {k}: {value}{}", &t[..last.value.1], &t[last.value.1..]),
+            (None, None) => format!("{}{{\n{indent}  {k}: {value}\n{indent}}}{}", &t[..open], &t[close + 1..]),
+        })
+    }
+    /// `t` without `key` in the object at `open`, its separating comma removed with it.
+    pub fn remove(t: &str, open: usize, key: &str) -> Result<String, String> {
+        let (ms, close) = members(t, open)?;
+        let Some(k) = ms.iter().position(|m| m.key == key) else { return Ok(t.to_owned()) };
+        only(&ms, key)?;
+        let (a, b) = if ms.len() == 1 { (open + 1, close) } else if k + 1 < ms.len() { (ms[k].start, ms[k + 1].start) } else { (ms[k - 1].value.1, ms[k].value.1) };
+        Ok(format!("{}{}", &t[..a], &t[b..]))
+    }
+}
+
+/// Heimdall's entry in OpenCode's settings file, through `opencode_mcp_text`: a refusal is an error and the harness
+/// is not shown as set; with `apply`, the file is backed up and the edit made again on the file as it is then.
+fn opencode_mcp_file(setup: &Setup, m: &McpEntry, apply: bool, r: &mut Report) {
+    let file = opencode_file(setup.user);
+    let read = |f: &Path| match std::fs::read_to_string(f) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", f.display())),
+    };
+    let fail = |r: &mut Report, e: String| { r.errors.push(format!("{} {e}", file.display())); r.unreadable.push("OpenCode"); };
+    let what = match read(&file).and_then(|t| opencode_mcp_text(&t, m)) {
+        Ok(Some((_, what))) => what,
+        Ok(None) => return,
+        Err(e) => return fail(r, e),
+    };
+    let fixed = apply && backup(setup, "OpenCode", &file)
+        .and_then(|_| read(&file))
+        .and_then(|t| opencode_mcp_text(&t, m))
+        .and_then(|edit| match edit { Some((t, _)) => write_text(&file, &t), None => Ok(()) })
+        .map_err(|e| r.errors.push(format!("{} {e}", file.display()))).is_ok();
+    for w in what { r.drift.push(Drift { harness: "OpenCode", file: file.clone(), what: w, fixed }); }
 }
 /// Antigravity's global MCP file under the user's home.
 pub const ANTIGRAVITY_MCP: &str = ".gemini/config/mcp_config.json";
@@ -199,7 +352,7 @@ fn antigravity_installed(user: &Path) -> bool {
 /// Bug note 2026-11-26T01-17-46: T3 never starts Antigravity on `~/.gemini`. It passes `--gemini-dir
 /// ~/.t3/userdata/providers/antigravity/<sha256 of the provider instance id>/` (the harness audit, 26 Nov 01:20: the
 /// `antigravity` instance's folder is `ac0a3dfd…`, sha256("antigravity")), so the agent's global config is that
-/// folder's `config/`. Neon workers T3 started had none of the Work's MCP servers or skills, and Heimdall's entry
+/// folder's `config/`. Neon workers T3 started had none of the Vault's MCP servers or skills, and Heimdall's entry
 /// went only to `~/.gemini/config`. The config folder of each Antigravity instance in T3's settings that T3 has made
 /// (T3 creates and migrates it at the instance's first start; Heimdall never makes it first).
 pub fn t3_antigravity_configs(user: &Path) -> Vec<PathBuf> {
@@ -254,6 +407,7 @@ pub fn ensure_mcp(setup: &Setup, id: &str, apply: bool) -> Report {
     let mut r = Report::default();
     let Some(m) = &setup.mcp else { return r };
     match id {
+        "muse" | "opencode_ultra" => profiles::ensure(setup,id,m,apply,&mut r),
         "claude" => {
             let t3_settings: Value = std::fs::read_to_string(setup.user.join(".t3/userdata/settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
             let dirs = claude_dirs(setup.user, &t3_settings);
@@ -294,16 +448,11 @@ pub fn ensure_mcp(setup: &Setup, id: &str, apply: bool) -> Report {
             }, true); }
             r.warnings.extend(antigravity_drift(setup.user));
         }
-        // ---- pub1204 custom ---- only the `mcp` entry; the permission rule stays `ensure`'s.
+        // ---- pub1204 custom ---- only the `mcp` entry; OpenCode's permission rules are never touched.
         "opencode" => {
             if !setup.user.join(".config/opencode").is_dir() { return r; }
             r.checked.push("OpenCode");
-            json_file(setup, "OpenCode", &opencode_file(setup.user), apply, &mut r, |mut v| {
-                if !v.is_object() { v = json!({}); }
-                let mut what = vec![];
-                opencode_mcp(&mut v, m, &mut what);
-                (v, what)
-            }, true);
+            opencode_mcp_file(setup, m, apply, &mut r);
         }
         _ => r.errors.push(format!("no harness called {id}")),
     }
@@ -316,6 +465,7 @@ pub fn mcp_present(setup: &Setup, id: &str) -> bool {
     // Heimdall T3 now keeps, and its own `heimdall_t3` one is replaced by it.
     let names: Vec<&str> = if crate::mcp::name() == crate::mcp::NAME { vec![crate::mcp::NAME] } else { vec![crate::mcp::name(), crate::mcp::NAME] };
     match id {
+        "muse" | "opencode_ultra" => profiles::present(setup.user,id),
         "claude" => {
             let t3_settings: Value = std::fs::read_to_string(setup.user.join(".t3/userdata/settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
             let dirs = claude_dirs(setup.user, &t3_settings);
@@ -349,6 +499,7 @@ pub fn mcp_by_hand(m: &McpEntry, id: &str) -> String {
     let quote = |s: &str| if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) { s.to_owned() } else { format!("'{}'", s.replace('\'', "'\\''")) };
     let argv: Vec<String> = std::iter::once(m.command()).chain(m.args()).map(|a| quote(&a)).collect();
     match id {
+        "muse" | "opencode_ultra" => if id=="muse" { json!({"mcpServers":{(crate::mcp::name()):profiles::entry(id,m)}}).to_string() } else { json!({"mcp":{(crate::mcp::name()):m.opencode()}}).to_string() },
         "claude" => format!("claude mcp add --scope user {} -- {}", crate::mcp::name(), argv.join(" ")),
         "codex" => format!("# ~/.codex/config.toml\n[{}]\ncommand = {}\nargs = {}\nenv_vars = [\"{}\"]", mcp_table(), toml_str(&m.command()), toml_array(&m.args()), crate::mcp::THREAD_ENV),
         "antigravity" => format!("# ~/{ANTIGRAVITY_MCP}\n{}", serde_json::to_string_pretty(&json!({"mcpServers": {crate::mcp::name(): m.antigravity()}})).unwrap_or_default()),
@@ -359,7 +510,7 @@ pub fn mcp_by_hand(m: &McpEntry, id: &str) -> String {
 // ---- end t3native ----
 
 /// The harnesses whose agents the deny list guards: Claude Code's hooks, and T3 Code's Claude instances (they read the
-/// same settings). Codex, OpenCode and Grok run allow-all with no Heimdall hook.
+/// same settings). Codex and Grok run allow-all and OpenCode on its own rules, all with no Heimdall hook.
 pub const GUARDED: [&str; 2] = ["Claude Code", "T3 Code"];
 
 /// Setup's view: each installed harness once, in `ensure`'s order, and whether it already never asks (nothing about it
@@ -556,33 +707,12 @@ fn codex_mcp_keys(t: &str, m: &McpEntry) -> Vec<(&'static str, String)> {
     keys
 }
 
-/// OpenCode's no-prompt rule (docs/harness-autonomy.md): every permission allowed, the question tool off. Shared with
-/// the Custom provider's connect (`custom_opencode`), which writes it too: by default OpenCode runs in the least
-/// supervised way possible.
-pub fn opencode_permission() -> Value { json!({"*": "allow", "question": "deny"}) }
-
-/// `v` (OpenCode's settings) with the no-prompt rule; what was different, for the report.
-pub fn with_opencode_permission(mut v: Value) -> (Value, Vec<String>) {
-    let want = opencode_permission();
-    let mut what = vec![];
-    if !v.is_object() { v = json!({}); }
-    if v["permission"] != want {
-        what.push(format!("permission was {}", v["permission"]));
-        v["permission"] = want;
-    }
-    (v, what)
-}
-
+/// OpenCode: only Heimdall's MCP entry, when one is wanted. Its `permission` rules are the user's and are never
+/// written: no grant on a fresh profile, no rule added, removed or reordered (docs/harness-autonomy.md).
 fn opencode(setup: &Setup, apply: bool, r: &mut Report) {
-    let dir = setup.user.join(".config/opencode");
-    if !dir.is_dir() { return; }
+    if !setup.user.join(".config/opencode").is_dir() { return; }
     r.checked.push("OpenCode");
-    let file = opencode_file(setup.user);
-    json_file(setup, "OpenCode", &file, apply, r, |v| {
-        let (mut v, mut what) = with_opencode_permission(v);
-        if let Some(m) = &setup.mcp { opencode_mcp(&mut v, m, &mut what); }
-        (v, what)
-    }, true);
+    if let Some(m) = &setup.mcp { opencode_mcp_file(setup, m, apply, r); }
 }
 
 fn grok(setup: &Setup, apply: bool, r: &mut Report) {
@@ -844,7 +974,7 @@ mod tests {
 
     /// This Mac on 2 Nov: both Claude folders with only Heimdall's old hook, T3 with no launch variable, Codex already
     /// at the maximum but no rm rule, OpenCode at "allow", Grok at `yolo = false`. One apply sets everything, keeps
-    /// every other key, and a second check finds nothing.
+    /// every other key, and a second check finds nothing. OpenCode's file is never written without an MCP entry.
     #[test]
     fn a_drifted_mac_is_set_back_and_then_stays() {
         let h = home();
@@ -861,7 +991,8 @@ mod tests {
         std::fs::write(u.join(".codex/config.toml"), "notify = [\"x\"]\napproval_policy = \"on-request\"\n\n[desktop]\nfollowUpQueueMode = \"steer\"\n").unwrap();
         std::fs::write(u.join(".codex/rules/default.rules"), "prefix_rule(pattern=[\"ego-browser\"], decision=\"allow\")\n").unwrap();
         std::fs::create_dir_all(u.join(".config/opencode")).unwrap();
-        std::fs::write(u.join(".config/opencode/opencode.jsonc"), json!({"model": "m", "permission": "allow"}).to_string()).unwrap();
+        let oc_text = json!({"model": "m", "permission": "allow"}).to_string();
+        std::fs::write(u.join(".config/opencode/opencode.jsonc"), &oc_text).unwrap();
         std::fs::create_dir_all(u.join(".grok/bin")).unwrap();
         std::fs::write(u.join(".grok/config.toml"), "[cli]\nauto_update = true\n\n[ui]\nmax_thoughts_width = 120\nyolo = false\n").unwrap();
         let backups = u.join("backups");
@@ -869,8 +1000,10 @@ mod tests {
         let setup = Setup { user: u, hook_command: Some(hook.clone()), backups: Some(&backups), mcp: None };
 
         let check = ensure(&setup, false);
-        assert_eq!(check.harnesses(), vec!["Claude Code", "T3 Code", "Codex", "OpenCode", "Grok"], "{}", check.lines());
+        // OpenCode has no drift without a wanted MCP entry: its permission rule is the user's.
+        assert_eq!(check.harnesses(), vec!["Claude Code", "T3 Code", "Codex", "Grok"], "{}", check.lines());
         assert!(check.drift.iter().all(|d| !d.fixed));
+        assert_eq!(text(&u.join(".config/opencode/opencode.jsonc")), oc_text, "a check leaves OpenCode's bytes unchanged");
         assert_eq!(read(&u.join(".claude/settings.json"))["theme"], "dark", "a check writes nothing");
 
         let applied = ensure(&setup, true);
@@ -882,7 +1015,7 @@ mod tests {
             assert_eq!(s["skipDangerousModePermissionPrompt"], true);
             assert!(s["permissions"]["ask"].is_null());
             let deny = s["permissions"]["deny"].as_array().unwrap();
-            assert_eq!(deny[0], "Bash(curl *)", "User's own rules kept, first");
+            assert_eq!(deny[0], "Bash(curl *)", "Toby's own rules kept, first");
             assert!(deny.iter().any(|r| r == "AskUserQuestion") && deny.iter().any(|r| r == "Bash(sudo *)"));
             assert_eq!((s["theme"].clone(), s["env"]["A"].clone()), (json!("dark"), json!("1")));
             assert_eq!(s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"], hook.as_str());
@@ -901,17 +1034,21 @@ mod tests {
         let codex = std::fs::read_to_string(u.join(".codex/config.toml")).unwrap();
         assert_eq!(codex, "notify = [\"x\"]\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n[desktop]\nfollowUpQueueMode = \"steer\"\n");
         assert!(std::fs::read_to_string(u.join(".codex/rules/default.rules")).unwrap().lines().any(|l| l == CODEX_RM_RULE));
-        let oc = read(&u.join(".config/opencode/opencode.jsonc"));
-        assert_eq!((oc["model"].clone(), oc["permission"].clone()), (json!("m"), json!({"*": "allow", "question": "deny"})));
+        assert_eq!(text(&u.join(".config/opencode/opencode.jsonc")), oc_text, "OpenCode's permission rule is the user's");
+        assert!(check.drift.iter().chain(&applied.drift).all(|d| d.harness != "OpenCode"));
         let grok = std::fs::read_to_string(u.join(".grok/config.toml")).unwrap();
         assert_eq!(toml_value(&grok, Some("ui"), "permission_mode").as_deref(), Some("\"always-approve\""));
         assert_eq!(toml_value(&grok, Some("ui"), "yolo").as_deref(), Some("true"));
         assert_eq!(toml_value(&grok, Some("features"), "ask_user_question").as_deref(), Some("false"));
         assert_eq!(toml_value(&grok, Some("cli"), "auto_update").as_deref(), Some("true"));
-        assert!(std::fs::read_dir(&backups).unwrap().count() >= 7, "each file backed up before its first rewrite");
+        let backed_up = std::fs::read_dir(&backups).unwrap().count();
+        assert!(backed_up >= 7, "each file backed up before its first rewrite");
+        assert!(std::fs::read_dir(&backups).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("opencode-")));
 
         let again = ensure(&setup, true);
         assert!(again.drift.is_empty() && again.errors.is_empty(), "{}", again.lines());
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), backed_up, "a second apply of the same state backs up nothing more");
+        assert_eq!(text(&u.join(".config/opencode/opencode.jsonc")), oc_text, "OpenCode's bytes still unchanged");
         assert!(again.lines().starts_with("All set:"));
         // No MCP entry wanted (a test, a CLI run outside the bundle): no harness's MCP servers touched.
         assert!(!u.join(".claude.json").exists());
@@ -961,12 +1098,14 @@ mod tests {
         assert_eq!(read(&u.join(".claude-two/.claude.json"))["numStartups"], 3);
         assert_eq!(text(&u.join(".codex/config.toml")), format!("approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n[{MCP_TABLE}]\ncommand = \"{CLI}\"\nargs = [\"--data-dir\", \"/Users/t/Heimdall Data\", \"mcp\"]\nenv_vars = [\"T3CODE_THREAD_ID\"]\n"));
         assert!(text(&u.join(".grok/config.toml")).ends_with(&format!("\n[{MCP_TABLE}]\ncommand = \"{CLI}\"\nargs = [\"--data-dir\", \"/Users/t/Heimdall Data\", \"mcp\"]\nenabled = true\n")));
-        assert_eq!(read(&u.join(".config/opencode/opencode.json"))["mcp"][crate::mcp::NAME], json!({"type": "local", "command": [CLI, "--data-dir", "/Users/t/Heimdall Data", "mcp"], "enabled": true}));
-        // Heimdall's default data folder: no --data-dir, as `mcp install` writes it.
+        let oc = read(&u.join(".config/opencode/opencode.json"));
+        assert_eq!(oc, json!({"mcp": {crate::mcp::NAME: {"type": "local", "command": [CLI, "--data-dir", "/Users/t/Heimdall Data", "mcp"], "enabled": true}}}), "a fresh profile gets no permission rule");
+        // A T3 client may start in an isolated HOME even for the default profile.
         let mut e = entry(CLI);
         e.default_data = true;
-        assert_eq!(e.args(), vec!["mcp"]);
-        assert_eq!(e.claude()["args"], json!(["mcp"]));
+        let args = if cfg!(feature="relay-only") { vec!["--data-dir", "/Users/t/Heimdall Data", "mcp"] } else { vec!["mcp"] };
+        assert_eq!(e.args(), args);
+        assert_eq!(e.claude()["args"], json!(args));
     }
 
     /// An old app path (a moved install): each entry is rewritten, every other server and key kept, a backup made.
@@ -1057,11 +1196,124 @@ mod tests {
         let r = ensure(&Setup { user: u, hook_command: None, backups: None, mcp: None }, true);
         assert!(r.drift.is_empty() && r.errors.is_empty() && r.checked.is_empty(), "{}", r.lines());
         std::fs::create_dir_all(u.join(".config/opencode")).unwrap();
-        let text = "{\n  // mine\n  \"permission\": \"ask\"\n}\n";
-        std::fs::write(u.join(".config/opencode/opencode.jsonc"), text).unwrap();
+        let t = "{\n  // mine\n  \"permission\": \"ask\"\n}\n";
+        std::fs::write(u.join(".config/opencode/opencode.jsonc"), t).unwrap();
+        // No MCP entry wanted: the file is not even read.
         let r = ensure(&Setup { user: u, hook_command: None, backups: None, mcp: None }, true);
-        assert!(r.errors.iter().any(|e| e.contains("not plain JSON")), "{}", r.lines());
-        assert_eq!(std::fs::read_to_string(u.join(".config/opencode/opencode.jsonc")).unwrap(), text);
+        assert!(r.drift.is_empty() && r.errors.is_empty(), "{}", r.lines());
+        assert_eq!(text(&u.join(".config/opencode/opencode.jsonc")), t);
+        // One wanted: refused, untouched, not shown as set.
+        let backups = u.join("b");
+        let setup = mcp_setup(u, &backups, CLI);
+        for apply in [false, true] {
+            let r = ensure_mcp(&setup, "opencode", apply);
+            assert!(r.errors.iter().any(|e| e.contains("not plain JSON")) && r.unreadable == ["OpenCode"], "{}", r.lines());
+        }
+        assert_eq!(text(&u.join(".config/opencode/opencode.jsonc")), t);
+        assert!(!backups.exists());
+        assert_eq!(status(&setup), vec![("OpenCode", false)]);
+    }
+
+    /// Release blocker, 14 Dec: no pass grants OpenCode anything. A fresh profile gets no file without an MCP entry,
+    /// and only that entry with one; the user's own rules (restrictive, nested exceptions whose order decides, the
+    /// question tool, a duplicated key, any layout) come through every pass byte for byte, and a re-run writes nothing.
+    #[test]
+    fn opencode_permissions_are_never_written() {
+        let h = home();
+        let u = h.path();
+        std::fs::create_dir_all(u.join(".config/opencode")).unwrap();
+        let file = u.join(".config/opencode/opencode.json");
+        let none = Setup { user: u, hook_command: None, backups: None, mcp: None };
+        for apply in [false, true] { assert!(ensure(&none, apply).drift.is_empty()); }
+        assert!(!file.exists(), "fresh, no MCP: no file made");
+
+        // Restrictive, out of key order, the last match winning in each nested rule set.
+        let rules = "{\"*\": \"ask\", \"bash\": {\"*\": \"ask\", \"rm *\": \"deny\", \"git status\": \"allow\", \"git *\": \"ask\"}, \"edit\": \"deny\", \"question\": \"allow\", \"external_directory\": \"deny\", \"edit\": \"ask\"}";
+        let original = format!("{{\n\t\"$schema\": \"https://opencode.ai/config.json\",\n\t\"permission\": {rules},\n\t\"model\": \"m\",\n\t\"agent\": {{\"build\": {{\"permission\": {{\"webfetch\": \"deny\", \"bash\": \"allow\"}}}}}}\n}}\n");
+        std::fs::write(&file, &original).unwrap();
+        for apply in [false, true] { assert!(ensure(&none, apply).drift.is_empty()); }
+        assert_eq!(text(&file), original, "existing, no MCP: untouched");
+
+        // Registration: only the entry is added, after every other byte.
+        let backups = u.join("b");
+        let setup = mcp_setup(u, &backups, CLI);
+        let r = ensure(&setup, true);
+        assert_eq!(r.drift.iter().filter(|d| d.harness == "OpenCode").map(|d| (d.what.as_str(), d.fixed)).collect::<Vec<_>>(), [("Heimdall's MCP entry missing", true)], "{}", r.lines());
+        let written = text(&file);
+        let ours = serde_json::to_string(&entry(CLI).opencode()).unwrap();
+        let head = original.trim_end().strip_suffix('}').unwrap().trim_end();
+        assert_eq!(written, format!("{head},\n  \"mcp\": {{\n    \"{}\": {ours}\n  }}\n}}\n", crate::mcp::name()));
+        assert!(written.contains(rules) && written.contains("{\"webfetch\": \"deny\", \"bash\": \"allow\"}"));
+        assert_eq!(std::fs::read_dir(&backups).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("opencode-")).count(), 1);
+        assert!(status(&setup).contains(&("OpenCode", true)));
+
+        // Re-run: nothing drifts, nothing written, no new backup.
+        let saved = std::fs::read_dir(&backups).unwrap().count();
+        for apply in [false, true] { assert!(ensure_mcp(&setup, "opencode", apply).drift.is_empty()); }
+        assert!(ensure(&setup, true).drift.iter().all(|d| d.harness != "OpenCode"));
+        assert_eq!(text(&file), written);
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), saved);
+
+        // Repair (a moved install): the old entry's value is replaced in place, every other byte kept.
+        let old = "/Old/Heimdall.app/Contents/MacOS/heimdall-emergency";
+        let old_entry = serde_json::to_string(&entry(old).opencode()).unwrap();
+        let moved = written.replace(&ours, &old_entry);
+        std::fs::write(&file, &moved).unwrap();
+        let r = ensure_mcp(&setup, "opencode", true);
+        assert_eq!(r.drift.iter().map(|d| (d.what.as_str(), d.fixed)).collect::<Vec<_>>(), [("Heimdall's MCP entry old", true)], "{}", r.lines());
+        assert_eq!(text(&file), written);
+        assert!(ensure(&setup, true).drift.iter().all(|d| d.harness != "OpenCode"));
+        assert_eq!(text(&file), written);
+    }
+
+    /// Another server under Heimdall's name, an `mcp` that is not an object, or a duplicated `mcp` or entry key: the
+    /// file is refused untouched, never overwritten.
+    #[test]
+    fn an_opencode_file_heimdall_cannot_edit_safely_is_left_alone() {
+        let n = crate::mcp::name();
+        let theirs = format!("{{\"permission\": {{\"bash\": \"ask\"}}, \"mcp\": {{\"{n}\": {{\"type\": \"remote\", \"url\": \"https://x\"}}}}}}");
+        let dup_mcp = format!("{{\"mcp\": {{}}, \"mcp\": {{\"{n}\": {{\"type\": \"local\", \"command\": [\"/Old/heimdall-emergency\", \"mcp\"]}}}}}}");
+        let dup_entry = format!("{{\"mcp\": {{\"{n}\": {{\"type\": \"local\", \"command\": [\"/a/heimdall-emergency\"]}}, \"{n}\": {{\"type\": \"local\", \"command\": [\"/b/heimdall-emergency\"]}}}}}}");
+        for (case, original) in [("another server", theirs), ("mcp not an object", "{\"mcp\": [1]}".to_owned()), ("top not an object", "[]".to_owned()), ("duplicated mcp", dup_mcp), ("duplicated entry", dup_entry)] {
+            let h = home();
+            let u = h.path();
+            std::fs::create_dir_all(u.join(".config/opencode")).unwrap();
+            let file = u.join(".config/opencode/opencode.json");
+            std::fs::write(&file, &original).unwrap();
+            let backups = u.join("b");
+            let setup = mcp_setup(u, &backups, CLI);
+            let r = ensure_mcp(&setup, "opencode", true);
+            assert!(!r.errors.is_empty() && r.drift.is_empty() && r.unreadable == ["OpenCode"], "{case}: {}", r.lines());
+            assert_eq!(text(&file), original, "{case}");
+            assert!(!backups.exists(), "{case}");
+        }
+    }
+
+    #[test]
+    fn opencode_text_edits_keep_every_other_byte() {
+        let m = entry(CLI);
+        let e = serde_json::to_string(&m.opencode()).unwrap();
+        let n = crate::mcp::name();
+        // An empty file, an empty object, an `mcp` that is null or empty, and one with another server in it.
+        for (from, to) in [
+            (String::new(), format!("{{\n  \"mcp\": {{\n    \"{n}\": {e}\n  }}\n}}\n")),
+            ("{}".into(), format!("{{\n  \"mcp\": {{\n    \"{n}\": {e}\n  }}\n}}")),
+            ("{\"a\": \"}\\\"{\", \"mcp\": null}".into(), format!("{{\"a\": \"}}\\\"{{\", \"mcp\": {{\n    \"{n}\": {e}\n  }}}}")),
+            ("{\"mcp\": {}}".into(), format!("{{\"mcp\": {{\n    \"{n}\": {e}\n  }}}}")),
+            ("{\"mcp\": {\"z\": {\"type\": \"remote\"}}, \"b\": [1, {\"c\": 2}]}".into(), format!("{{\"mcp\": {{\"z\": {{\"type\": \"remote\"}},\n    \"{n}\": {e}}}, \"b\": [1, {{\"c\": 2}}]}}")),
+        ] {
+            let (got, _) = opencode_mcp_text(&from, &m).unwrap().unwrap();
+            assert_eq!(got, to, "from {from:?}");
+            assert!(opencode_mcp_text(&got, &m).unwrap().is_none(), "a second edit finds nothing: {got}");
+        }
+        // Removing a member keeps the commas right wherever it stands.
+        for (from, to) in [("{\"x\": {\"a\": 1, \"b\": 2, \"c\": 3}}", ["{\"x\": {\"b\": 2, \"c\": 3}}", "{\"x\": {\"a\": 1, \"c\": 3}}", "{\"x\": {\"a\": 1, \"b\": 2}}"]), ("{\"x\": {\"a\": 1}}", ["{\"x\": {}}", "", ""])] {
+            for (key, want) in ["a", "b", "c"].iter().zip(to) {
+                if want.is_empty() { continue; }
+                let o = jt::object_at(from, 0, "x").unwrap().unwrap();
+                assert_eq!(jt::remove(from, o, key).unwrap(), want, "{key} from {from}");
+            }
+        }
     }
 
     // ---- t3native ----
@@ -1176,8 +1428,8 @@ mod tests {
     /// over the hook's allow), and the rules earlier builds wrote for it are taken out of an existing config.
     #[test]
     fn no_deny_rule_refuses_what_a_launch_agent_card_grants() {
-        let bootout = "launchctl bootout gui/501/local.gamerust.ghidra-mcp";
-        let plist = "/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist";
+        let bootout = "launchctl bootout gui/501/local.eu4rust.ghidra-mcp";
+        let plist = "/Users/t/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist";
         for rule in CLAUDE_DENY {
             if let Some(prefix) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
                 assert!(!bootout.starts_with(prefix.trim_end_matches('*').trim_end()), "{rule} refuses the granted bootout");
@@ -1275,7 +1527,7 @@ mod tests {
         assert_eq!(v["mcpServers"], json!({"heimdall": 1, "heimdall_t3": 2}));
     }
 
-    /// Antigravity: Heimdall T3's entry goes into its agent's global MCP file, beside any other
+    /// Antigravity (Toby, 21 Nov 17:22): Heimdall T3's entry goes into its agent's global MCP file, beside any other
     /// server; nothing is written while Antigravity is not on the Mac.
     #[test]
     fn antigravity_gets_the_entry_in_its_global_mcp_file() {

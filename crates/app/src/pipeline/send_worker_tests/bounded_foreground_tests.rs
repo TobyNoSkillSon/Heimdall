@@ -16,7 +16,7 @@
         input.context = (0..20)
             .map(|i| decide::Turn {
                 id: i.to_string(),
-                role: decide::Role::Owner,
+                role: decide::Role::Toby,
                 transcript:
                     "Please inspect the previous result and preserve the relevant context. "
                         .repeat(30),

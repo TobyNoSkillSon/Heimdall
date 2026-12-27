@@ -19,7 +19,7 @@
   {"id": "not_yet", "text": "Not yet."},
   {"id": "hey_whats_up", "text": "Hey, what's up?"},
   {"id": "hi", "text": "Hi."},
-  {"id": "hey_owner", "text": "Hey, User."},
+  {"id": "hey_there", "text": "Hey there."},
   {"id": "good_morning", "text": "Good morning."},
   {"id": "good_night", "text": "Good night."},
   {"id": "welcome_back", "text": "Welcome back."},

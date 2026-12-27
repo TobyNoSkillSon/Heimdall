@@ -26,7 +26,7 @@ fn utterance(db: &Connection, id: &str, wall_end: u64, start_ns: u64, text: &str
     let words: Vec<Value> = text.split(' ').enumerate().map(|(i, w)| json!({"text": w, "start_ns": start_ns + i as u64 * 300_000_000, "end_ns": start_ns + i as u64 * 300_000_000 + 250_000_000})).collect();
     let end = start_ns + words.len() as u64 * 300_000_000;
     db.execute(
-        "INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,?1,?2,'mic','mic','User',?3,?4,?5,?6)",
+        "INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,?1,?2,'mic','mic','Toby',?3,?4,?5,?6)",
         params![id, (wall_end / 1_000_000) as i64, start_ns as i64, end as i64, text, serde_json::to_string(&words)?],
     )?;
     timeline::transaction(db, || timeline::utterance(db, 1, id))

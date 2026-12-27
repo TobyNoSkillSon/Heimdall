@@ -3,7 +3,7 @@
 //! 27 Nov 19:35: a browser interview playing through the MacBook speakers reached the Shure faintly (RMS 0.0075),
 //! the recogniser garbled it ("and we read the creating process that we have equivalent or end gamers don't like"
 //! for "and we agree at the beginning of the process that if either of us … don't like"), so the word match of
-//! `pipeline/playback.rs` found too few shared runs, and the line woke the agent as the user's. The words can fail; the
+//! `pipeline/playback.rs` found too few shared runs, and the line woke the agent as Toby's. The words can fail; the
 //! sound does not: capture already taps every recorded app and Heimdall's own output on the microphone's host clock.
 //!
 //! `judge` compares the microphone with what was played, in the spectral domain (24 bands, 10 ms frames), so the
@@ -15,7 +15,7 @@
 //!    the frames where the output sounds, so frames where someone talks over it do not inflate the path. The played
 //!    level is held with a decay (`TAIL`) so the room's reverberation is counted as echo.
 //! 3. **Talk the output cannot explain.** A frame is near-end speech when its energy above `MARGIN` times the
-//!    predicted echo (and the noise floor) is at least half of it. The user close to his microphone is 10-20 dB over the
+//!    predicted echo (and the noise floor) is at least half of it. Toby close to his microphone is 10-20 dB over the
 //!    echo of the speakers; a mismatch of the model gives single frames, which runs (`MIN_RUN`) filter out.
 //!
 //! The verdict errs on his side: an underestimated echo path leaves echo as near-end (a line stays his), and any
@@ -427,9 +427,9 @@ mod tests {
         let mut mic = room(&played, delay_ms, 250, wet, echo_gain, 11);
         if let Some((gain, from_ms, to_ms)) = talker_over {
             // His words start at `from_ms` (the generator starts on a syllable).
-            let owner = voice(secs, 115., 23);
+            let toby = voice(secs, 115., 23);
             for i in from_ms * 16..(to_ms * 16).min(mic.len()) {
-                mic[i] += gain * owner[i - from_ms * 16];
+                mic[i] += gain * toby[i - from_ms * 16];
             }
         }
         add_noise(&mut mic, 0.0015, 5);
@@ -448,7 +448,7 @@ mod tests {
             assert_eq!(j.source, Some(0));
         }
     }
-    /// The user talking over the playback is kept: a sentence, and one short word.
+    /// Toby talking over the playback is kept: a sentence, and one short word.
     #[test]
     fn his_voice_over_the_playback_is_his() {
         for (over, gain) in [((1500, 4500), 0.25), ((5000, 5300), 0.25), ((2000, 6000), 0.08)] {
@@ -514,8 +514,8 @@ mod tests {
     fn headphones_leave_him_alone() {
         let played = voice(8., 210., 7);
         let mut mic = vec![0f32; played.len()];
-        let owner = voice(8., 115., 23);
-        mic.iter_mut().zip(&owner).for_each(|(m, t)| *m = 0.3 * t);
+        let toby = voice(8., 115., 23);
+        mic.iter_mut().zip(&toby).for_each(|(m, t)| *m = 0.3 * t);
         add_noise(&mut mic, 0.0015, 5);
         let (m, p) = window(&mic, &played, RATE);
         assert_eq!(judge(m, &[p]).verdict, Verdict::Near);

@@ -101,11 +101,11 @@ fn the_legacy_answer_is_delivered_byte_for_byte_as_before() {
     let p = gate.permit().unwrap();
     let q = a.ask("legacy", &[AskItem::one("Install the new build?", &["Yes", "No"])], &p).unwrap();
     assert_eq!(a.answer(&q, "No", &p).unwrap(), Clicked::Delivered);
-    assert_eq!(*sink.delivered.lock().unwrap(), vec![format!("Question {q}: The user clicked No. Question: Install the new build?")]);
+    assert_eq!(*sink.delivered.lock().unwrap(), vec![format!("Question {q}: Toby clicked No. Question: Install the new build?")]);
     // The same answer through the card's own call is the same line.
     let again = a.ask("legacy-2", &[AskItem::one("Ship it?", &["Yes", "No"])], &p).unwrap();
     assert_eq!(a.answer_card(&again, &[answer("q1", &["Yes"], None)], &p).unwrap(), Clicked::Delivered);
-    assert_eq!(sink.delivered.lock().unwrap()[1], format!("Question {again}: The user clicked Yes. Question: Ship it?"));
+    assert_eq!(sink.delivered.lock().unwrap()[1], format!("Question {again}: Toby clicked Yes. Question: Ship it?"));
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn a_receipt_written_before_the_card_still_answers_in_its_old_form() {
         .execute("UPDATE receipts SET body=? WHERE id=?", rusqlite::params![r#"{"options":["Yes","No"],"question":"Ship?"}"#, q])
         .unwrap();
     assert_eq!(a.answer(&q, "No", &p).unwrap(), Clicked::Delivered);
-    assert_eq!(*sink.delivered.lock().unwrap(), vec![format!("Question {q}: The user clicked No. Question: Ship?")]);
+    assert_eq!(*sink.delivered.lock().unwrap(), vec![format!("Question {q}: Toby clicked No. Question: Ship?")]);
 }
 
 #[test]
@@ -168,8 +168,8 @@ fn a_multi_select_answer_comes_back_keyed_and_in_card_order() {
     assert_eq!(
         *sink.delivered.lock().unwrap(),
         vec![format!(
-            "Question {q}: The user answered q1 \"Which stale branches should the worker delete?\": resampler-old, meter-fix\n\
-             Question {q}: The user answered q2 \"Push the fix to main?\": No"
+            "Question {q}: Toby answered q1 \"Which stale branches should the worker delete?\": resampler-old, meter-fix\n\
+             Question {q}: Toby answered q2 \"Push the fix to main?\": No"
         )]
     );
     assert_eq!(a.ask_answer(&q).unwrap().unwrap().1, "q1: resampler-old, meter-fix\nq2: No");
@@ -221,7 +221,7 @@ fn an_answer_with_nothing_answered_or_naming_an_option_off_the_card_is_refused()
     assert_eq!(a.answer_card(&q, &[answer("q1", &["meter-fix"], None), answer("q2", &["Yes"], None)], &p).unwrap(), Clicked::Delivered);
 }
 
-/// Bug note 2026-11-02T16-27-21: the user ticked one question of two and could not send. Send now goes with what he
+/// Bug note 2026-11-02T16-27-21: Toby ticked one question of two and could not send. Send now goes with what he
 /// answered; the agent hears which question he left unanswered, by id, whether its answer is empty or absent.
 #[test]
 fn a_card_sent_with_some_questions_answered_tells_the_agent_which_were_left() {
@@ -231,14 +231,14 @@ fn a_card_sent_with_some_questions_answered_tells_the_agent_which_were_left() {
     assert_eq!(a.answer_card(&q, &[answer("q1", &["meter-fix"], None), answer("q2", &[], None)], &p).unwrap(), Clicked::Delivered);
     let delivered = sink.delivered.lock().unwrap()[0].clone();
     assert!(delivered.contains(r#"q1 "Which stale branches should the worker delete?": meter-fix"#), "{delivered}");
-    assert!(delivered.contains(&format!("Question {q}: The user left q2 ")) && delivered.ends_with("unanswered"), "{delivered}");
+    assert!(delivered.contains(&format!("Question {q}: Toby left q2 ")) && delivered.ends_with("unanswered"), "{delivered}");
     assert_eq!(a.ask_answer(&q).unwrap().unwrap().1, "q1: meter-fix\nq2: (unanswered)");
     assert_eq!(a.state(&q).unwrap(), "answered");
 
     let absent = a.ask("partial-absent", &parse_ask(&two_questions()).unwrap(), &p).unwrap();
     assert_eq!(a.answer_card(&absent, &[answer("q2", &["Yes"], None)], &p).unwrap(), Clicked::Delivered);
     let delivered = sink.delivered.lock().unwrap()[1].clone();
-    assert!(delivered.contains(&format!("Question {absent}: The user left q1 ")) && delivered.contains(r#"q2 ""#), "{delivered}");
+    assert!(delivered.contains(&format!("Question {absent}: Toby left q1 ")) && delivered.contains(r#"q2 ""#), "{delivered}");
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn the_ask_tool_describes_the_one_adaptive_card() {
     let list = tools();
     let ask = list.as_array().unwrap().iter().find(|t| t["name"] == "ask").unwrap();
     let description = ask["description"].as_str().unwrap();
-    for part in ["questions", "multiSelect", "allowOther", "numbered", "Option and a digit", "keyed by its id", "question with options still works"] {
+    for part in ["questions", "multiSelect", "allowOther", "Option+digit", "q1, q2", "legacy question+options"] {
         assert!(description.contains(part), "{part} missing from {description}");
     }
     assert_eq!(ask["inputSchema"]["additionalProperties"], false);
@@ -318,7 +318,7 @@ fn an_option_grants_only_what_the_card_names() {
     }
     // Bug note 2026-11-10T16-13-07: a launch agent's plist is refused before the card is shown, in plain words, rather
     // than offering a click the deny list cannot honour.
-    let e = parse_ask(&card(json!({"delete": ["~/.friend-gateway", "~/Library/LaunchAgents/com.owner.friend-gateway.caddy.plist"]}), "x")).unwrap_err().to_string();
+    let e = parse_ask(&card(json!({"delete": ["~/.friend-gateway", "~/Library/LaunchAgents/com.toby.friend-gateway.caddy.plist"]}), "x")).unwrap_err().to_string();
     assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("is a launch agent") && e.contains("cannot be granted"), "{e}");
     let login = parse_ask(&card(json!({"loginItems": ["swiftpm-testing-helper"]}), "removes swiftpm-testing-helper")).unwrap();
     assert_eq!(login[0].options[0].grant.as_ref().unwrap().login_items, vec!["swiftpm-testing-helper".to_string()]);
@@ -356,7 +356,7 @@ fn the_grant_field_says_how_to_use_it_and_the_short_form_points_to_it() {
     let grant = &ask["inputSchema"]["properties"]["questions"]["items"]["properties"]["options"]["items"]["oneOf"][1]["properties"]["grant"];
     if heimdall_emergency::grants::ENABLED {
         let d = grant["description"].as_str().expect("grant describes its use");
-        for part in [&format!("only {}'s own click", agent::identity::user()) as &str, "questions form", "plain rm of absolute paths", "30 minutes", "up to 64 as a batch", "grants nothing", "delete login item"] {
+        for part in ["Click-only deny-list grant", "questions form only", "30m window", "up to 64", "loginItems", "launchAgent"] {
             assert!(d.contains(part), "{part} missing from {d}");
         }
     } else {
@@ -391,7 +391,7 @@ fn an_option_grants_one_new_keychain_file_only() {
     let both = parse_ask(&card(json!({"keychain": fresh, "delete": ["~/Backups/old-signing"]}))).unwrap();
     assert_eq!(both[0].options[0].grant.as_ref().unwrap().delete, vec!["~/Backups/old-signing".to_string()]);
 
-    // A file that exists, inside a project of Heimdall's home when the test's scratch folder is one (the worktree's target).
+    // A file that exists, inside a Vault project when the test's scratch folder is one (the worktree's target).
     let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ask-keychain-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let scratch = std::fs::canonicalize(&scratch).unwrap();
@@ -446,7 +446,7 @@ fn a_length_error_names_the_limit() {
     assert_eq!(e, "arguments.question: 121 characters; the limit is 1 to 120");
 }
 
-/// Bug note 2026-11-17T12-10-53 (the user, clearing the model cache: "There should be more than four."): a reviewed batch
+/// Bug note 2026-11-17T12-10-53 (Toby, clearing the model cache: "There should be more than four."): a reviewed batch
 /// of one folder's children is one card. Up to 64 paths, each exact and right inside one narrow folder; never a home,
 /// top-level or protected folder, a path outside it or a wildcard; the grant covers exactly those paths.
 #[test]
@@ -511,12 +511,12 @@ fn a_reviewed_batch_of_forty_cache_folders_is_one_card() {
 }
 
 // ---- night1126 mic-neon-cards ----
-/// Bug note 2026-11-23T21-16-48 ("I had no idea that you even asked me that"): both call forms take
+/// Bug note 2026-11-23T21-16-48 (Toby, 23 Nov 21:16: "I had no idea that you even asked me that"): both call forms take
 /// one line of context for the card, under the question; its spaces and breaks fold to one line, blank is none, and
 /// more than a line's worth is refused with the limit named.
 #[test]
 fn a_question_takes_one_line_of_context_in_both_forms() {
-    let legacy = json!({"question": "Send your ACME GYM application answers?", "context": "Your three answers go to\n their recruiter  by email.", "options": ["Send them", "Don't send"]});
+    let legacy = json!({"question": "Send your GAMA GYM application answers?", "context": "Your three answers go to\n their recruiter  by email.", "options": ["Send them", "Don't send"]});
     validate_tool("ask", &legacy).unwrap();
     let items = parse_ask(&legacy).unwrap();
     assert_eq!(items[0].context.as_deref(), Some("Your three answers go to their recruiter by email."));
@@ -538,21 +538,76 @@ fn a_question_takes_one_line_of_context_in_both_forms() {
 /// and plist, so his one click removes it fully; a plist under `delete` still points to it, and a launch daemon or a
 /// system-wide agent is refused before the card is shown. Bug note 2026-11-30T13-19-30: the transcript prune is one
 /// option, "once" or "daily".
+/// night1213 grant-tcc (bug note 2026-12-12T19-52-07): Toby's "Yes, clear it" on a card resetting Vella's
+/// Accessibility entry reaches the grant writer as one service and one app; All or no bundle id is refused at the card.
+#[test]
+fn an_option_names_one_apps_privacy_reset() {
+    let card = |grant: Value| json!({"questions": [{"question": "Clear Vella's broken Accessibility entry?", "options": [
+        {"label": "Yes, clear it", "grant": grant}, "Leave it"]}]});
+    let ok = card(json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation"}}));
+    assert_eq!(validate_tool("ask", &ok).is_ok(), heimdall_emergency::grants::ENABLED, "the schema offers it with the grant");
+    let items = parse_ask(&ok).unwrap();
+    let t = items[0].options[0].grant.as_ref().unwrap().tcc_reset.clone().unwrap();
+    assert_eq!((t.service.as_str(), t.bundle.as_str()), ("Accessibility", "dev.vella.dictation"));
+    let picked = [answer("q1", &["Yes, clear it"], None)];
+    assert!(card_grants(&items, &picked, &picked)[0].2.tcc_reset.is_some(), "the writer gets it");
+    assert!(card_grants(&items, &picked, &[]).is_empty(), "never without his own click");
+    for (bad, why) in [
+        (json!({"tccReset": {"service": "All", "bundle": "dev.vella.dictation"}}), "every service"),
+        (json!({"tccReset": {"service": "Accessibility"}}), "no bundle id: every app"),
+        (json!({"tccReset": {"service": "Accessibility", "bundle": ""}}), "an empty bundle id"),
+        (json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.*"}}), "a wildcard"),
+        (json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation", "all": true}}), "an unknown key"),
+        (json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation", "thread": "a\nb"}}), "a thread id with a new line"),
+        (json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation", "thread": "thread-a"},
+            "launchAgent": {"label": "local.x", "plist": "~/Library/LaunchAgents/local.x.plist", "thread": "thread-b"}}), "two sessions on one option"),
+        // Second review of ba387d292: an omitted thread is the relay's, so these are two sessions too.
+        (json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation", "thread": "thread-a"},
+            "launchAgent": {"label": "local.x", "plist": "~/Library/LaunchAgents/local.x.plist"}}), "a launch agent for the relay beside a reset for thread-a"),
+        (json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation"},
+            "launchAgent": {"label": "local.x", "plist": "~/Library/LaunchAgents/local.x.plist", "thread": "thread-b"}}), "a reset for the relay beside a launch agent for thread-b"),
+    ] {
+        let e = parse_ask(&card(bad.clone())).unwrap_err().to_string();
+        assert!(e.starts_with("ASK_BAD_GRANT"), "{why}: {bad} -> {e}");
+    }
+    // Review of fa3ed5fb3: it holds only for one session, as a launch agent's: the thread that will run it (a worker's),
+    // or the relay's own when omitted (filled in at the click).
+    assert_eq!(t.thread, None);
+    let worker = card(json!({"tccReset": {"service": "Accessibility", "bundle": "dev.vella.dictation", "thread": "thread-vella"}}));
+    assert_eq!(validate_tool("ask", &worker).is_ok(), heimdall_emergency::grants::ENABLED, "the schema offers its thread");
+    let items = parse_ask(&worker).unwrap();
+    assert_eq!(items[0].options[0].grant.as_ref().unwrap().tcc_reset.as_ref().unwrap().thread.as_deref(), Some("thread-vella"));
+    // Second review of ba387d292: the grant writer binds each part to its own session, an omitted one to the relay's
+    // (a launch agent naming none beside a reset naming thread X was bound to X).
+    let relay = Some("thread-relay".to_owned());
+    let agent = |thread: Option<&str>| agent::actions::AskLaunchAgent { label: "local.x".into(), plist: "/Users/t/Library/LaunchAgents/local.x.plist".into(), thread: thread.map(str::to_owned) };
+    let reset = |thread: Option<&str>| agent::actions::AskTccReset { service: "Accessibility".into(), bundle: "dev.vella.dictation".into(), thread: thread.map(str::to_owned) };
+    let grant = |a: Option<agent::actions::AskLaunchAgent>, t: Option<agent::actions::AskTccReset>| agent::actions::AskGrant { launch_agent: a, tcc_reset: t, ..Default::default() };
+    assert!(grant(Some(agent(None)), Some(reset(Some("thread-x")))).session(relay.clone()).is_err());
+    assert!(grant(Some(agent(Some("thread-x"))), Some(reset(None))).session(relay.clone()).is_err());
+    assert_eq!(grant(Some(agent(None)), Some(reset(None))).session(relay.clone()), Ok(relay.clone()));
+    assert_eq!(grant(Some(agent(Some("thread-x"))), Some(reset(Some("thread-x")))).session(relay.clone()), Ok(Some("thread-x".into())));
+    assert_eq!(grant(Some(agent(None)), None).session(relay.clone()), Ok(relay.clone()));
+    assert_eq!(grant(None, Some(reset(Some("thread-x")))).session(relay.clone()), Ok(Some("thread-x".into())));
+    // A card naming the relay's thread outright beside an omitted one is one session.
+    assert_eq!(grant(Some(agent(None)), Some(reset(Some("thread-relay")))).session(relay.clone()), Ok(relay));
+}
+
 #[test]
 fn an_option_names_a_launch_agent_or_the_transcript_prune() {
     let card = |grant: Value| json!({"questions": [{"question": "Remove Agon's idle Ghidra launch agent?", "options": [
         {"label": "Remove it", "grant": grant}, "Keep it"]}]});
     let home = std::env::var("HOME").unwrap();
-    let ok = card(json!({"launchAgent": {"label": "local.gamerust.ghidra-mcp", "plist": "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist", "thread": "thread-agon"}}));
+    let ok = card(json!({"launchAgent": {"label": "local.eu4rust.ghidra-mcp", "plist": "~/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist", "thread": "thread-agon"}}));
     assert_eq!(validate_tool("ask", &ok).is_ok(), heimdall_emergency::grants::ENABLED, "the schema offers it with the grant");
     let items = parse_ask(&ok).unwrap();
     let a = items[0].options[0].grant.as_ref().unwrap().launch_agent.clone().unwrap();
-    assert_eq!((a.label.as_str(), a.plist.clone(), a.thread.as_deref()), ("local.gamerust.ghidra-mcp", format!("{home}/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"), Some("thread-agon")));
+    assert_eq!((a.label.as_str(), a.plist.clone(), a.thread.as_deref()), ("local.eu4rust.ghidra-mcp", format!("{home}/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist"), Some("thread-agon")));
     let picked = [answer("q1", &["Remove it"], None)];
     assert!(card_grants(&items, &picked, &picked)[0].2.launch_agent.is_some(), "the writer gets it");
     assert!(card_grants(&items, &picked, &[]).is_empty(), "never without his own click");
     // Under delete it is still refused, and the refusal names the launch-agent grant.
-    let e = parse_ask(&card(json!({"delete": ["~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"]}))).unwrap_err().to_string();
+    let e = parse_ask(&card(json!({"delete": ["~/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist"]}))).unwrap_err().to_string();
     assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("grant.launchAgent"), "{e}");
     for (bad, why) in [
         (json!({"launchAgent": {"label": "com.x", "plist": "/Library/LaunchDaemons/com.x.plist"}}), "a launch daemon"),

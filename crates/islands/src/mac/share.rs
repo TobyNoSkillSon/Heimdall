@@ -1,4 +1,4 @@
-//! The viewer's drag handle: the open file's own document icon in the title row, left of the close button (
+//! The viewer's drag handle: the open file's own document icon in the title row, left of the close button (Toby 2 Nov:
 //! "something at the top that I can drag into a chat, which copies the entire file"). Dragged, it hands any app a real
 //! file (a file URL on the drag pasteboard: chats, Mail and Finder attach or copy it); clicked, it puts the document as it
 //! is drawn on the clipboard, rich text and plain text (bug note 2026-12-07T15-36-29), and the file only when that could
@@ -111,8 +111,8 @@ fn made(path: &Path) -> Option<Made> {
 
 fn make(path: &Path) -> std::io::Result<Made> {
     // Stamped before it is read: a change while it is made shows as stale next time.
-    // What the viewer lets the page read is what the copy may carry (a Work report's `../` sidecars too): the copy
-    // holds what the user saw (bug note 2026-11-21T17-14-13).
+    // What the viewer lets the page read is what the copy may carry (a Vault report's `../` sidecars too): the copy
+    // holds what Toby saw (bug note 2026-11-21T17-14-13).
     let scope = super::viewer::viewer_read_scope(path);
     let (s, deps) = share::shareable_with_deps_in(path, &Paths::shares(), Some(&scope))?;
     if let Shared::Bundled { inlined, left_out, .. } = &s {
@@ -590,7 +590,7 @@ fn ns_rect_of(r: Rect) -> CGRect {
     CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.w, r.h))
 }
 
-/// The general clipboard; a lab run (FLOATING_ISLANDS_DIR) gets a pasteboard of its own, never the user's.
+/// The general clipboard; a lab run (FLOATING_ISLANDS_DIR) gets a pasteboard of its own, never Toby's.
 pub fn pasteboard() -> Retained<NSPasteboard> {
     match std::env::var("FLOATING_ISLANDS_DIR") {
         Ok(d) if !d.is_empty() => NSPasteboard::pasteboardWithName(&NSString::from_str("FloatingIslands.lab")),

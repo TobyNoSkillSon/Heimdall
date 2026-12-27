@@ -1,17 +1,17 @@
-//! Proof for Settled ("the best institution is the one we don't have to trust"; `docs/one-system.md`).
+//! Proof for Settled (Toby, 2 Nov: "the best institution is the one we don't have to trust"; `docs/one-system.md`).
 //! A finished piece settles with its proof, read by code from the line it came from, never from a model's word: a
-//! commit, a test run, an install, an output file that exists, or, for a decision, the user's own quote. A piece with none
+//! commit, a test run, an install, an output file that exists, or, for a decision, Toby's own quote. A piece with none
 //! of these is claimed: drawn dashed and never counted.
 
 use serde_json::{json, Value};
 
-/// The proof in `text`, strongest first: commit, test, install, file (no existence or freshness checks: `near`
+/// The proof in `text`, strongest first: commit, file, test, install (no existence or freshness checks: `near`
 /// checks them for the Goals job, `plan_edit` checks what it accepts).
 pub fn find(text: &str) -> Option<Value> {
     commit(text).map(|c| json!({"kind": "commit", "value": c, "label": format!("commit {}", &c[..c.len().min(8)])}))
+        .or_else(|| file(text, None).map(|f| json!({"kind": "file", "value": f, "label": f.rsplit('/').next().unwrap_or(&f).to_owned()})))
         .or_else(|| test(text).map(|t| json!({"kind": "test", "value": t, "label": t})))
         .or_else(|| install(text).map(|t| json!({"kind": "install", "value": t, "label": t})))
-        .or_else(|| file(text, None).map(|f| json!({"kind": "file", "value": f, "label": f.rsplit('/').next().unwrap_or(&f).to_owned()})))
 }
 
 /// The proof for one finished piece: only in the sentence its quote came from and the one after it (review 2 Nov: one
@@ -20,9 +20,9 @@ pub fn find(text: &str) -> Option<Value> {
 pub fn near(entry: &str, quote: &str, at: i64) -> Option<Value> {
     let w = window(entry, quote);
     commit(&w).filter(|c| commit_exists(c)).map(|c| json!({"kind": "commit", "value": c, "label": format!("commit {}", &c[..c.len().min(8)])}))
+        .or_else(|| file(&w, Some(at)).map(|f| json!({"kind": "file", "value": f, "label": f.rsplit('/').next().unwrap_or(&f).to_owned()})))
         .or_else(|| test(&w).map(|t| json!({"kind": "test", "value": t, "label": t})))
         .or_else(|| install(&w).map(|t| json!({"kind": "install", "value": t, "label": t})))
-        .or_else(|| file(&w, Some(at)).map(|f| json!({"kind": "file", "value": f, "label": f.rsplit('/').next().unwrap_or(&f).to_owned()})))
 }
 
 /// Sentences: split at ". ", "; ", "! ", "? " and line breaks (never at a dot inside a path or a version).
@@ -66,7 +66,7 @@ pub fn commit_exists(sha: &str) -> bool {
     })
 }
 
-/// The user's own words as the proof of a decision, with the time he said them.
+/// Toby's own words as the proof of a decision, with the time he said them.
 pub fn quote(q: &str, at: i64) -> Value {
     let when = chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %H:%M").to_string()).unwrap_or_default();
     json!({"kind": "quote", "value": crate::goals::ops::cap(q, 200), "label": format!("{}, {when}", crate::islands::files::user_cap()), "at": at})
@@ -159,7 +159,7 @@ mod tests {
         let label = |name: &str| crate::islands::files::with_user(name, || quote("ship it", 0)["label"].as_str().unwrap().to_owned());
         assert!(label("Ada").starts_with("Ada, "), "{}", label("Ada"));
         assert!(label("").starts_with("The user, "), "{}", label(""));
-        assert!(label("User").starts_with("The user, "), "the unchosen label reads as the user");
+        assert!(label("Toby").starts_with("Toby, "));
     }
 
     #[test]
@@ -168,6 +168,20 @@ mod tests {
         assert_eq!(find("commit: e009b1e1a2").unwrap()["value"], "e009b1e1a2");
         assert!(find("the colour deadbeef1 is nice").is_none(), "no commit word");
         assert!(find("commit 12345678").is_none(), "digits only is a number");
+    }
+
+    #[test]
+    fn settled_keeps_the_report_when_the_same_line_also_claims_tests_passed() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("run.html");
+        std::fs::write(&f, "fixture").unwrap();
+        let line = format!("Tracker fix 42 tests passed, report {}", f.display());
+        for proof in [find(&line), near(&line, "Tracker fix", 0)] {
+            let proof = proof.unwrap();
+            assert_eq!(proof["kind"], "file");
+            assert_eq!(proof["value"], f.to_str().unwrap());
+        }
+        assert_eq!(near("Tracker fix 42 tests passed", "Tracker fix", 0).unwrap()["kind"], "test");
     }
 
     #[test]

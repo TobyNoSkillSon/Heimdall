@@ -1,20 +1,23 @@
-//! Memory-search reranking with Qwen3-Reranker-0.6B ("we can probably just use the Qwen re-ranker";
+//! Memory-search reranking with Qwen3-Reranker-0.6B (Toby, 13 Nov: "we can probably just use the Qwen re-ranker";
 //! "It needs to be tiny and fast ... we are running on the Mac so it's running on the battery").
 //!
-//! The model runs in the native helper's `--rerank` mode (`embedding/native`, Rerank.swift): its own BF16 weights as
-//! published, the MLX buffer cache capped at 256 MB. The process starts on the first search that needs it and is
+//! The model runs in the native helper's `--rerank` mode (`embedding/native`, Rerank.swift) under a two-tier
+//! startup self-test gate (`RerankGate`): Metal 4 NAX W8A16 on M5+ (`nax-w8a16`, ~579 MB active RAM), stock MLX
+//! affine 8-bit group-64 (`int8-g64`, ~604 MB) on M1-M4, and plain BF16 MLX (`bf16`) in safe mode or on self-test
+//! failure; the MLX buffer cache is capped at 256 MB. The process starts on the first search that needs it and is
 //! stopped after `IDLE_UNLOAD` without one, so at rest it holds nothing. Only hits with words are scored (`plan`);
 //! screen and sound hits keep their places (`apply`). Any failure (missing model, memory refusal, crash, timeout)
 //! leaves the embedding order and says why; a failed start waits `RETRY_AFTER` before trying again.
 use crate::timeline::Chunk;
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Mutex, OnceLock, Weak},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 pub const MODEL_DIR: &str = "qwen3-reranker-0.6b";
@@ -35,6 +38,22 @@ pub const IDLE_UNLOAD: Duration = Duration::from_secs(60);
 const RETRY_AFTER: Duration = Duration::from_secs(300);
 const STARTUP: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(30);
+const CRASH_FILE: &str = "rerank-crashes.json";
+const SAFE_AFTER_CRASHES: u32 = 2;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Crashes {
+    binary: String,
+    crashes: u32,
+    safe: bool,
+}
+
+fn binary_identity(path: &Path) -> String {
+    std::fs::metadata(path).map(|m| {
+        let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        format!("{}:{mtime}", m.len())
+    }).unwrap_or_default()
+}
 
 /// Indices of the rows the model scores: the first `n` whose text has words, in rank order.
 pub fn plan(rows: &[Chunk], n: usize) -> Vec<usize> {
@@ -62,7 +81,13 @@ pub fn apply(mut rows: Vec<Chunk>, scored: &[usize], scores: &[f32]) -> Vec<Chun
 
 /// One scoring call's result and cost, for the search log.
 #[derive(Debug, Clone)]
-pub struct Scored { pub scores: Vec<f32>, pub seconds: f64, pub load_seconds: Option<f64>, pub peak_bytes: u64 }
+pub struct Scored {
+    pub scores: Vec<f32>,
+    pub seconds: f64,
+    pub load_seconds: Option<f64>,
+    pub peak_bytes: u64,
+    pub path: Option<String>,
+}
 
 /// Requests go through a writer thread that owns the helper's stdin: a helper that stops reading blocks that thread,
 /// never the search, which times out and kills the helper (ending the write).
@@ -71,6 +96,8 @@ impl Drop for Process { fn drop(&mut self) { let _ = self.child.kill(); let _ = 
 
 pub struct Reranker {
     models: PathBuf,
+    state: Option<PathBuf>,
+    crashes: Crashes,
     process: Option<Process>,
     sequence: u64,
     last_used: Instant,
@@ -81,14 +108,54 @@ pub struct Reranker {
     /// Reply allowances: `TIMEOUT`, plus `STARTUP` for a request that started the helper (shorter in tests).
     timeout: Duration,
     startup: Duration,
+    /// Backoff after a failure (`RETRY_AFTER`; shorter in crash-latch tests).
+    retry_after: Duration,
 }
 impl Reranker {
-    fn new(models: &Path) -> Self {
-        Self { models: models.to_owned(), process: None, sequence: 0, last_used: Instant::now(), blocked: None, watching: false, timeout: TIMEOUT, startup: STARTUP }
+    #[cfg(test)]
+    fn new(models: &Path) -> Self { Self::with_state(models, None) }
+    fn with_state(models: &Path, state: Option<PathBuf>) -> Self {
+        Self {
+            models: models.to_owned(), state, crashes: Crashes::default(), process: None, sequence: 0,
+            last_used: Instant::now(), blocked: None, watching: false, timeout: TIMEOUT, startup: STARTUP,
+            retry_after: RETRY_AFTER,
+        }
     }
     pub fn running(&self) -> bool { self.process.is_some() }
+    pub fn safe_mode(&self) -> bool { self.crashes.safe }
     fn helper(&self) -> PathBuf { self.models.join("embeddinggemma2/native/heimdall-embedding-worker") }
     fn weights(&self) -> PathBuf { self.models.join(MODEL_DIR) }
+    fn load_crashes(&mut self, binary: String) {
+        if self.crashes.binary == binary { return; }
+        let saved = self.state.as_ref().and_then(|s| std::fs::read(s.join(CRASH_FILE)).ok())
+            .and_then(|b| serde_json::from_slice::<Crashes>(&b).ok()).filter(|c| c.binary == binary);
+        self.crashes = saved.unwrap_or(Crashes { binary, ..Default::default() });
+    }
+    fn save_crashes(&self) {
+        let Some(state) = &self.state else { return; };
+        let result = (|| -> Result<()> {
+            crate::private_dir(state)?;
+            let temp = state.join(format!("{CRASH_FILE}.tmp"));
+            std::fs::write(&temp, serde_json::to_vec(&self.crashes)?)?;
+            std::fs::rename(temp, state.join(CRASH_FILE))?;
+            Ok(())
+        })();
+        if let Err(e) = result { eprintln!("reranker crash record not saved: {e:#}"); }
+    }
+    fn record_crash(&mut self) {
+        self.crashes.crashes += 1;
+        if self.crashes.crashes >= SAFE_AFTER_CRASHES && !self.crashes.safe {
+            self.crashes.safe = true;
+            eprintln!("Qwen3-Reranker worker crashed {} times in a row; it now runs in safe mode (plain BF16 MLX) until rebuilt", self.crashes.crashes);
+        }
+        self.save_crashes();
+    }
+    fn record_success(&mut self) {
+        if self.crashes.crashes > 0 {
+            self.crashes.crashes = 0;
+            self.save_crashes();
+        }
+    }
     fn start(&mut self) -> Result<()> {
         if self.process.is_some() { return Ok(()); }
         if let Some((until, why)) = &self.blocked {
@@ -100,10 +167,21 @@ impl Reranker {
         for f in ["model.safetensors", "config.json", "tokenizer.json"] {
             ensure!(weights.join(f).is_file(), "reranker model file {f} missing in {}", weights.display());
         }
+        self.load_crashes(binary_identity(&helper));
         let started = Instant::now();
-        let mut child = Command::new(&helper).arg("--rerank").arg(&weights)
+        let mut command = Command::new(&helper);
+        command.arg("--rerank").arg(&weights)
             .env_remove("HEIMDALL_EMBED_LAB").env_remove("HEIMDALL_EMBED_QUANT")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().context("start the reranker")?;
+            .env_remove("HEIMDALL_RERANK_STATE").env_remove("HEIMDALL_RERANK_SAFE")
+            .env_remove("HEIMDALL_RERANK_MODE").env_remove("HEIMDALL_RERANK_TEST_FAIL");
+        if let Some(state) = &self.state {
+            match crate::private_dir(state) {
+                Ok(()) => { command.env("HEIMDALL_RERANK_STATE", state); }
+                Err(e) => eprintln!("reranker state directory unavailable: {e:#}"),
+            }
+        }
+        if self.crashes.safe { command.env("HEIMDALL_RERANK_SAFE", "1"); }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().context("start the reranker")?;
         let stdin = child.stdin.take().context("reranker stdin")?;
         let stdout = child.stdout.take().context("reranker stdout")?;
         let (requests, pending) = mpsc::channel::<Vec<u8>>();
@@ -125,9 +203,17 @@ impl Reranker {
         self.process = Some(Process { child, requests, replies, load_seconds: started.elapsed().as_secs_f64() });
         Ok(())
     }
-    fn fail(&mut self, why: String) -> anyhow::Error {
+    fn fail(&mut self, why: String, count_crash: bool) -> anyhow::Error {
+        let mut was_temp_refusal = false;
+        if let Some(p) = self.process.as_mut() {
+            if let Ok(Some(status)) = p.child.try_wait() {
+                // Exit code 75 (EX_TEMPFAIL) is a clean low-memory refusal, never a crash.
+                if status.code() == Some(75) { was_temp_refusal = true; }
+            }
+        }
         self.process = None;
-        self.blocked = Some((Instant::now() + RETRY_AFTER, why.clone()));
+        if count_crash && !was_temp_refusal { self.record_crash(); }
+        self.blocked = Some((Instant::now() + self.retry_after, why.clone()));
         anyhow::anyhow!(why)
     }
     /// Score `documents` against `query` (probability that each answers it), in input order.
@@ -145,36 +231,39 @@ impl Reranker {
         let mut request = serde_json::to_vec(&json!({"id": id, "query": query, "documents": documents}))?;
         request.push(b'\n');
         let p = self.process.as_mut().unwrap();
-        if p.requests.send(request).is_err() { return Err(self.fail("reranker disconnected".into())); }
+        if p.requests.send(request).is_err() { return Err(self.fail("reranker disconnected".into(), true)); }
         let started = Instant::now();
         let limit = self.timeout + if fresh { self.startup } else { Duration::ZERO };
         let reply = loop {
             if !more() { self.process = None; anyhow::bail!("rerank cancelled"); }
-            if started.elapsed() >= limit { return Err(self.fail("reranker timed out".into())); }
+            if started.elapsed() >= limit { return Err(self.fail("reranker timed out".into(), true)); }
             match p.replies.recv_timeout(Duration::from_millis(10)) {
                 Ok(Ok(r)) if r["id"].as_u64() == Some(id) => break r,
                 Ok(Ok(_)) => continue,
-                Ok(Err(e)) => return Err(self.fail(e)),
+                Ok(Err(e)) => return Err(self.fail(e, true)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.fail("reranker exited".into())),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.fail("reranker exited".into(), true)),
             }
         };
         self.last_used = Instant::now();
         if let Some(error) = reply["error"].as_str() {
             // A memory refusal: the process stays up (weights resident) but searches skip it for a while.
             let why = format!("reranker: {error}");
-            self.blocked = Some((Instant::now() + RETRY_AFTER, why.clone()));
+            self.blocked = Some((Instant::now() + self.retry_after, why.clone()));
             anyhow::bail!(why);
         }
-        if reply["model_id"] != MODEL_ID { return Err(self.fail("reranker model identity mismatch".into())); }
+        if reply["model_id"] != MODEL_ID { return Err(self.fail("reranker model identity mismatch".into(), false)); }
         let scores: Vec<f32> = match serde_json::from_value::<Vec<f32>>(reply["scores"].clone()) {
             Ok(s) if s.len() == documents.len() && s.iter().all(|x| x.is_finite()) => s,
-            _ => return Err(self.fail("reranker reply has wrong or non-finite scores".into())),
+            _ => return Err(self.fail("reranker reply has wrong or non-finite scores".into(), true)),
         };
+        let fallback_load = p.load_seconds;
         self.blocked = None;
-        let load = if fresh { reply["stats"]["load_seconds"].as_f64().or(Some(p.load_seconds)) } else { None };
+        self.record_success();
+        let load = if fresh { reply["stats"]["load_seconds"].as_f64().or(Some(fallback_load)) } else { None };
         Ok(Scored { scores, seconds: started.elapsed().as_secs_f64(), load_seconds: load,
-            peak_bytes: reply["stats"]["peak_bytes"].as_u64().unwrap_or(0) })
+            peak_bytes: reply["stats"]["peak_bytes"].as_u64().unwrap_or(0),
+            path: reply["path"].as_str().map(str::to_owned) })
     }
     pub fn unload(&mut self) { self.process = None; }
 }
@@ -191,16 +280,18 @@ fn services() -> &'static Mutex<Vec<(PathBuf, Arc<Service>)>> {
     static S: OnceLock<Mutex<Vec<(PathBuf, Arc<Service>)>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(vec![]))
 }
-pub fn service(models: &Path) -> Arc<Service> {
+pub fn service(models: &Path) -> Arc<Service> { service_with_state(models, None) }
+pub fn service_with_state(models: &Path, state: Option<PathBuf>) -> Arc<Service> {
     let mut all = services().lock().unwrap();
     if let Some((_, s)) = all.iter().find(|(p, _)| p == models) { return s.clone(); }
-    let s = Arc::new(Service(Arc::new(Mutex::new(Reranker::new(models)))));
+    let s = Arc::new(Service(Arc::new(Mutex::new(Reranker::with_state(models, state)))));
     all.push((models.to_owned(), s.clone()));
     s
 }
 /// The app's reranker (`install` at start with its models folder); none in tests and tools that never install one.
 static INSTALLED: OnceLock<Arc<Service>> = OnceLock::new();
 pub fn install(models: &Path) { let _ = INSTALLED.set(service(models)); }
+pub fn install_with_state(models: &Path, state: Option<PathBuf>) { let _ = INSTALLED.set(service_with_state(models, state)); }
 pub fn installed() -> Option<Arc<Service>> { INSTALLED.get().cloned() }
 /// Stop every reranker process now (Arsenal asked for room, docs/personal/arsenal-yield.md).
 pub fn unload_all() {
@@ -220,6 +311,7 @@ impl Service {
         result
     }
     pub fn running(&self) -> bool { self.0.lock().unwrap_or_else(|e| e.into_inner()).running() }
+    pub fn safe_mode(&self) -> bool { self.0.lock().unwrap_or_else(|e| e.into_inner()).safe_mode() }
 }
 fn idle_watch(weak: Weak<Mutex<Reranker>>, idle: Duration) {
     loop {
@@ -315,6 +407,71 @@ mod tests {
         assert_eq!(fetch_for(100, 100), 125);
         assert_eq!(fetch_for(0, 100), 100);
         assert_eq!(fetch_for(400, 100), crate::timeline::VECTOR_LIMIT);
+    }
+    #[test]
+    fn state_dir_and_safe_mode_latch_after_two_crashes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let helper = dir.path().join("embeddinggemma2/native/heimdall-embedding-worker");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        // Records env on each start; crashes unless HEIMDALL_RERANK_SAFE=1, then succeeds with path="bf16".
+        let script = r#"#!/bin/sh
+echo "safe=${HEIMDALL_RERANK_SAFE:-0} state=${HEIMDALL_RERANK_STATE:-none} mode=${HEIMDALL_RERANK_MODE:-none} fail=${HEIMDALL_RERANK_TEST_FAIL:-none}" >> "$0.env"
+if [ "${HEIMDALL_RERANK_SAFE:-0}" != "1" ]; then exit 2; fi
+while read line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  echo "{\"id\":${id:-1},\"model_id\":\"Qwen/Qwen3-Reranker-0.6B\",\"path\":\"bf16\",\"scores\":[0.8],\"stats\":{\"seconds\":0.01,\"load_seconds\":0.05,\"tokens\":5,\"peak_bytes\":1,\"active_bytes\":1,\"batch\":1}}"
+done
+"#;
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(dir.path().join(MODEL_DIR)).unwrap();
+        for f in ["model.safetensors", "config.json", "tokenizer.json"] { std::fs::write(dir.path().join(MODEL_DIR).join(f), "x").unwrap(); }
+        let mut r = Reranker::with_state(dir.path(), Some(state.clone()));
+        r.timeout = Duration::from_millis(500);
+        r.startup = Duration::ZERO;
+        r.retry_after = Duration::ZERO;
+        let s = Service(Arc::new(Mutex::new(r)));
+        assert!(!s.safe_mode());
+        // Crash 1
+        assert!(s.score("q", &["d".into()], &mut || true).is_err());
+        assert!(!s.safe_mode());
+        // Crash 2 -> latches safe mode
+        assert!(s.score("q", &["d".into()], &mut || true).is_err());
+        assert!(s.safe_mode());
+        assert!(state.join(CRASH_FILE).is_file(), "crash state persisted");
+        // 3rd start receives HEIMDALL_RERANK_SAFE=1 and succeeds
+        let scored = s.score("q", &["d".into()], &mut || true).unwrap();
+        assert_eq!(scored.scores, vec![0.8]);
+        assert_eq!(scored.path.as_deref(), Some("bf16"));
+        let log = std::fs::read_to_string(dir.path().join("embeddinggemma2/native/heimdall-embedding-worker.env")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("safe=0") && lines[0].contains(&format!("state={}", state.display())));
+        assert!(lines[0].contains("mode=none") && lines[0].contains("fail=none"));
+        assert!(lines[2].contains("safe=1"));
+        s.0.lock().unwrap().unload();
+    }
+    #[test]
+    fn tempfail_exit_75_does_not_latch_safe_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("embeddinggemma2/native/heimdall-embedding-worker");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "#!/bin/sh\nexit 75\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(dir.path().join(MODEL_DIR)).unwrap();
+        for f in ["model.safetensors", "config.json", "tokenizer.json"] { std::fs::write(dir.path().join(MODEL_DIR).join(f), "x").unwrap(); }
+        let mut r = Reranker::with_state(dir.path(), Some(dir.path().join("state")));
+        r.timeout = Duration::from_millis(500);
+        r.startup = Duration::ZERO;
+        r.retry_after = Duration::ZERO;
+        let s = Service(Arc::new(Mutex::new(r)));
+        for _ in 0..3 {
+            assert!(s.score("q", &["d".into()], &mut || true).is_err());
+        }
+        assert!(!s.safe_mode(), "low-memory exit 75 must never latch safe mode");
     }
 }
 

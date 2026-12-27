@@ -1,4 +1,4 @@
-//! `heimdall-ui-demo --decider-section <dir>`: the Decider section, driven through the real State
+//! `heimdall-ui-demo --decider-section <dir>`: the Decider section (Toby, 30 Oct 02:59), driven through the real State
 //! and menu builder and rendered offscreen at 2× (nothing on screen), with the checks behind it:
 //! - at rest the header names the precision that runs (grey), the version is the caption, the running row rests lit;
 //! - a click on another precision marks it and shows Confirm, sending nothing; the current one, or the menu closing,

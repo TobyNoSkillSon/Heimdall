@@ -1,7 +1,7 @@
 //! Emergency mode (docs/emergency.md; bug note 2026-10-26T23-59-23, ~00:05): when Heimdall's own agent
 //! cannot answer (a spent plan quota, a failed sign-in, a provider failing again and again, or no answer at all), a T3
 //! thread covers for him. Everything that would have woken the agent still goes into Pi's session, as context without
-//! a turn, and is relayed to that cover thread, which answers the user through the `heimdall-emergency` CLI.
+//! a turn, and is relayed to that cover thread, which answers Toby through the `heimdall-emergency` CLI.
 //!
 //! This module is the part without I/O: what counts as the agent failing, when to probe it again, which T3 harness
 //! covers, the cover agent's first message, and its scoped token's file. The app owns the controller
@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, path::Path};
 
-/// Why the agent is down. `line` is what the user and the cover agent are told.
+/// Why the agent is down. `line` is what Toby and the cover agent are told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// The plan's usage limit or the account's credit is spent. `reset_ms`: when it comes back, when the provider
@@ -20,14 +20,14 @@ pub enum Cause {
     Auth(String),
     /// Requests failed `PROVIDER_FAILURES` times in a row within `PROVIDER_WINDOW_MS`.
     Provider(String),
-    /// The user's words or a running turn got no answer and no progress for `NO_ANSWER_MS`.
+    /// Toby's words or a running turn got no answer and no progress for `NO_ANSWER_MS`.
     NoAnswer,
 }
 impl Cause {
     pub fn kind(&self) -> &'static str {
         match self { Self::Quota { .. } => "quota", Self::Auth(_) => "auth", Self::Provider(_) => "provider", Self::NoAnswer => "no_answer" }
     }
-    /// The island's one line: the agent is down, why, a backup agent is on it, nothing for the user to do.
+    /// The island's one line: the agent is down, why, a backup agent is on it, nothing for Toby to do.
     pub fn island(&self) -> String {
         let why = match self {
             Self::Quota { reset_ms: Some(at), .. } => format!("Agent out of quota till {}", clock(*at)),
@@ -103,15 +103,15 @@ pub enum Failure {
     /// Anything else the provider or transport returned (a 5xx, an overload, a request that never started).
     Other,
 }
-/// The abort reason of the user's Stop, naming them as Personalise does ("Stopped by the user" for the user's profile).
+/// The abort reason of the user's Stop, naming them as Personalise does ("Stopped by Toby" for Toby's profile).
 pub fn stopped_by() -> String {
     format!("Stopped by {}", crate::identity::user())
 }
-/// The kind of a failed turn's error, `None` when it is not the agent failing (the user's Stop, an abort, a reload).
+/// The kind of a failed turn's error, `None` when it is not the agent failing (Toby's Stop, an abort, a reload).
 pub fn classify(error: &str) -> Option<Failure> {
     let lower = error.to_ascii_lowercase();
-    // Not the provider failing: the user's Stop, aborts, the loop guard, a reply cut by its own length (review 27 Oct).
-    if lower.trim().is_empty() || lower.contains(&stopped_by().to_lowercase()) || ["stopped by owner", "stopped by the user", "aborted", "cancelled", "canceled", "interrupted", "repeating loop", "settled without a successful reply"].iter().any(|p| lower.contains(p)) {
+    // Not the provider failing: Toby's Stop, aborts, the loop guard, a reply cut by its own length (review 27 Oct).
+    if lower.trim().is_empty() || lower.contains(&stopped_by().to_lowercase()) || ["stopped by toby", "stopped by the user", "aborted", "cancelled", "canceled", "interrupted", "repeating loop", "settled without a successful reply"].iter().any(|p| lower.contains(p)) {
         return None;
     }
     // The quota task's own test (notice::quota_exhausted), plus a spent prepaid balance (26 Oct 22:02: "credit balance is
@@ -138,7 +138,7 @@ pub const AUTH_FAILURES: u32 = 2;
 /// errors (provider-retry.mjs), so each one here is a request that stayed failed.
 pub const PROVIDER_FAILURES: usize = 3;
 pub const PROVIDER_WINDOW_MS: u64 = 10 * 60_000;
-/// Work waiting for an answer (a running turn, the user's queued words) with no event from Pi for this long. A tool call
+/// Work waiting for an answer (a running turn, Toby's queued words) with no event from Pi for this long. A tool call
 /// that is running or a compaction never counts: those are progress the agent cannot report.
 pub const NO_ANSWER_MS: u64 = 5 * 60_000;
 
@@ -269,7 +269,7 @@ impl Detector {
         }
         if self.waiting_since.is_some() { self.waiting_since = Some(now_ms); }
     }
-    /// The supervisor's tick: `waiting` is true while a turn runs or the user's words wait for one.
+    /// The supervisor's tick: `waiting` is true while a turn runs or Toby's words wait for one.
     pub fn tick(&mut self, waiting: bool, now_ms: u64) -> Option<Cause> {
         if self.last_tick.replace(now_ms).is_some_and(|t| now_ms.saturating_sub(t) > TICK_GAP_MS) { self.waiting_since = None; }
         let compacting = self.compacting_since.is_some_and(|t| now_ms.saturating_sub(t) < crate::delivery::COMPACTION_WAIT.as_millis() as u64);
@@ -331,12 +331,10 @@ pub fn relay_accounts(catalog: &Value) -> Vec<(String, String)> {
 /// (id, name)).
 pub fn relay_routes(catalog: &Value) -> Vec<(String, String, Vec<(String, String)>)> {
     catalog["providers"].as_array().into_iter().flatten()
-        .filter(|p| p["canRunChildTask"].as_bool() != Some(false))
-        .filter(|p| !p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|c| c.to_ascii_lowercase().contains("disabled"))))
-        .filter(|p| p["runtimeModes"].as_array().is_none_or(|m| m.iter().any(|x| x == "full-access")))
+        .filter(|p| heimdall_emergency::driver::can_relay(p))
         .filter_map(|p| {
             let id = p["providerInstanceId"].as_str()?;
-            let models: Vec<(String, String)> = p["models"].as_array().into_iter().flatten()
+            let models: Vec<(String, String)> = heimdall_emergency::driver::models(p)
                 .filter_map(|m| { let mid = m["id"].as_str()?; Some((mid.to_owned(), m["label"].as_str().or(m["name"].as_str()).unwrap_or(mid).to_owned())) })
                 .collect();
             (!models.is_empty()).then(|| (id.to_owned(), p["displayName"].as_str().unwrap_or(id).to_owned(), models))
@@ -345,7 +343,7 @@ pub fn relay_routes(catalog: &Value) -> Vec<(String, String, Vec<(String, String
 }
 // ---- end t3native ----
 /// The default order, both editions: Claude, then Codex, then the rest. The relay is Heimdall's main assistant, not a
-/// delegate:, allows Claude → Codex (and back) for it when no account of the failed provider works
+/// delegate: Toby, 30 Oct 06:30, allows Claude → Codex (and back) for it when no account of the failed provider works
 /// (Assistant/Plans/relay-account-routing-2026-10-30.md). Delegates stay Claude only (27 Oct 03:25: "do not spawn
 /// Codex subagents like ever"; `delegate_task` is untouched by this order).
 pub fn default_order() -> Vec<String> {
@@ -413,11 +411,22 @@ pub const CONNECTION: &str = "connection.json";
 /// The CLI's connection: the scoped MCP server, its token and the cover thread it was issued for. The folder is 0700
 /// and the file 0600, written atomically; it exists only while emergency mode is on.
 pub fn write_connection(data: &Path, url: &str, token: &str, thread: &str) -> Result<()> {
+    write_hop_connection(data, url, token, thread, None)
+}
+
+/// During a switch the current named caller can still discover its own endpoint.
+/// Both grants have the same private, atomic lifetime on disk.
+pub fn write_hop_connection(data: &Path, url: &str, token: &str, thread: &str,
+    incumbent: Option<(&str, &str, &str)>) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = data.join(DIR);
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let body = json!({"url":url,"token":token,"thread":thread,"issued_ms":crate::now_ms()}).to_string();
+    let mut body = json!({"url":url,"token":token,"thread":thread,"issued_ms":crate::now_ms()});
+    if let Some((id, address, bearer)) = incumbent {
+        body["incumbent"] = json!({"thread":id,"url":address,"token":bearer});
+    }
+    let body = body.to_string();
     let tmp = dir.join(format!(".{CONNECTION}.{}", uuid::Uuid::new_v4().simple()));
     {
         use std::io::Write;
@@ -446,7 +455,7 @@ pub fn remove_connection(data: &Path) -> Result<()> {
     }
 }
 
-/// Why the relay acts for Heimdall: the user chose it (relay mode), or the agent failed (emergency mode).
+/// Why the relay acts for Heimdall: Toby chose it (relay mode), or the agent failed (emergency mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason { #[default] Emergency, Chosen }
@@ -460,7 +469,7 @@ pub struct Brief<'a> {
     /// Emergency mode's cause.
     pub cause: Option<&'a Cause>,
     pub since_ms: u64,
-    /// The CLI as the relay runs it, with `--data-dir` when Heimdall is not on its default folder.
+    /// The CLI as the relay runs it, with `--data-dir` even for the default profile.
     pub cli: &'a str,
     /// docs/emergency.md as this build ships it (docs/claude-relay.md beside it).
     pub docs: &'a str,
@@ -473,9 +482,9 @@ pub struct Brief<'a> {
     pub tail: &'a str,
     /// The plan lists, already bounded.
     pub plan: &'a str,
-    /// Relay mode only: a switch the user asked for (relay on, or another relay model or account) that this thread
+    /// Relay mode only: a switch Toby asked for (relay on, or another relay model or account) that this thread
     /// completes, named as the model or account it now runs on. The thread confirms it once instead of NO_REPLY
-    /// (bug note 2026-11-10T06-19-44). With whether the user asked for it: a change the agent (or a settings.json edit)
+    /// (bug note 2026-11-10T06-19-44). With whether Toby asked for it: a change the agent (or a settings.json edit)
     /// made itself is confirmed without saying he asked (review 1111).
     pub switched: Option<(&'a str, bool)>,
 }
@@ -499,7 +508,7 @@ pub const FIRST_MESSAGE_CHARS: usize = 120_000;
 /// The conversation's last part in the first message itself, and the plan.
 pub const TAIL_BYTES: usize = 12 * 1024;
 pub const PLAN_BYTES: usize = 16 * 1024;
-/// The context file's conversation: the last 100,000 tokens of it at about 4 bytes a token (the user, 19:50: "the last
+/// The context file's conversation: the last 100,000 tokens of it at about 4 bytes a token (Toby, 19:50: "the last
 /// ~100k tokens of what Heimdall had").
 pub const CONTEXT_BYTES: usize = 400 * 1024;
 pub const CONTEXT: &str = "context.md";
@@ -544,16 +553,17 @@ Heimdall, so where it names a tool, use his MCP tools. Then read your context, i
 conversation, oldest first, the last 100,000 tokens of it; the open plan; the T3 tasks he follows).
 
 How to act: Heimdall's own tools, {every}, as mcp__heimdall__<tool> (speak, island_notice, \
-plan_edit, delegate_task ...); emergency_status says who you are, since when, and the next check.{end} Without \
-mcp__heimdall__ tools in your list, run the same tools from bash: `{cli} tools` lists them, `{cli} call <tool> '<json>'` \
-runs one by its name (images come back as file paths).
+plan_edit, delegate_task ...); emergency_status says who you are, since when, and the next check.{end} Without MCP tools, only a shell already carrying this relay's T3CODE_THREAD_ID may run \
+`{cli} tools` or `{cli} call <tool> '<json>'`. Otherwise wait for the recovery notice and bind through MCP. \
+Never set the ID or share the token.
 
 Everything that would wake Heimdall arrives here: what {user_s} said as bare transcript lines, the rest as a message headed [For Heimdall, …]: typed or clicked, a
 task finished, a T3 thread asks, a scheduled wake, {user} pressed Stop. Answer it as Heimdall would. Your final reply to
 each message is spoken to {user} in Heimdall's voice and shown on the island, exactly like his own replies: short spoken
-words, no markdown, never what you already said with `speak`. Reply NO_REPLY when nothing should be said. Never tell
-{user} again what he already heard: the context's task lines and its \"Already told\" list say what reached him and when,
-and a task notice says so too (bug note 2026-11-14T09-16-42). Everything you
+words, no markdown, never what you already said with `speak`. Reply NO_REPLY when nothing should be said. Do not repeat
+as news what he already heard, but the context's task lines and its \"Already told\" list are history only: they never
+show that a task result arriving after them reached him. Tell him each new result once, what finished and its result,
+even if issues remain open (bug notes 2026-11-14T09-16-42, 2026-12-15T02-53-07). Everything you
 do with his tools is written into Heimdall's conversation, so he knows it when he is back. Protocol: {docs}
 
 {now}
@@ -567,13 +577,15 @@ Plan:
             every = if T3 { "every one Heimdall has" } else { "every one his built-in agent has" },
             user_s = crate::identity::user_start(),
             context = self.context, docs = self.docs,
-            tail = if self.tail.trim().is_empty() { "(nothing recent)" } else { self.tail },
+            tail = if self.tail.trim().is_empty() { "(nothing recent)".into() } else { dedup_consecutive_lines(self.tail) },
             plan = if self.plan.trim().is_empty() { "(empty)" } else { self.plan });
         // Personalise (26 Oct): the configured names, as in the agent's own prompt.
         // The prompt has its names already (`harness::fill_prompt`).
         let text = crate::identity::names_only(&text, &crate::identity::current());
         let text = if emergency { text + &format!("\n\nDown since {}.", clock(self.since_ms)) } else { text };
-        let message = format!("{PROMPT_START}\n{}\n{PROMPT_END}\n\n{text}", self.prompt.trim_end());
+        // Scope the generated prompt's bash fallback before the relay sees it.
+        let prompt = self.prompt.trim_end().replacen("run the same tools from bash through", "only if bash inherited this relay's T3CODE_THREAD_ID, use", 1);
+        let message = format!("{PROMPT_START}\n{prompt}\n{PROMPT_END}\n\n{text}");
         // ---- t3native ---- Heimdall T3's server is `heimdall_t3`: its tools are `mcp__heimdall_t3__*`, in the prompt and
         // the brief alike; after a switchover it keeps the installed Heimdall's `mcp__heimdall__*` (`mcp::worded`).
         if cfg!(feature = "t3-identity") { heimdall_emergency::mcp::worded(&message) } else { message }
@@ -595,6 +607,25 @@ pub fn write_context(data: &Path, body: &str) -> Result<std::path::PathBuf> {
     std::fs::rename(&tmp, &path)?;
     Ok(path)
 }
+/// Collapse exact consecutive duplicate non-empty lines from mirrored context tails.
+pub fn dedup_consecutive_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        if !line.trim().is_empty() && prev == Some(line) {
+            continue;
+        }
+        if i > 0 && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        prev = Some(line);
+    }
+    if text.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
 /// The last `max` bytes of `text` on a line boundary.
 pub fn tail_bytes(text: &str, max: usize) -> String {
     if text.len() <= max { return text.into(); }
@@ -608,7 +639,7 @@ pub fn tail_bytes(text: &str, max: usize) -> String {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Relayed {
     pub id: String,
-    /// `wake` (the user's voice), `typed`, or a notice kind (`answer`, `question`, `event`, `result`, `scheduled`).
+    /// `wake` (Toby's voice), `typed`, or a notice kind (`answer`, `question`, `event`, `result`, `scheduled`).
     pub kind: String,
     pub text: String,
     pub images: Vec<crate::protocol::Attachment>,
@@ -663,12 +694,12 @@ mod tests {
         assert_eq!(d.failed("503", 0), None);
         assert_eq!(d.failed("503", PROVIDER_WINDOW_MS + 1), None);
         assert_eq!(d.failed("503", 2 * PROVIDER_WINDOW_MS + 2), None);
-        // A rejected sign-in needs two in a row; the user's Stop and aborts are not failures.
+        // A rejected sign-in needs two in a row; Toby's Stop and aborts are not failures.
         let mut d = Detector::default();
         assert_eq!(d.failed("401 Unauthorized", 0), None);
         assert!(matches!(d.failed("ChatGPT: sign in again", 1), Some(Cause::Auth(_))));
         let mut d = Detector::default();
-        for _ in 0..5 { assert_eq!(d.failed("Stopped by the user", 0), None); assert_eq!(d.failed("Request was aborted", 0), None); }
+        for _ in 0..5 { assert_eq!(d.failed("Stopped by Toby", 0), None); assert_eq!(d.failed("Request was aborted", 0), None); }
     }
 
     /// Ticks every 10 s, as the supervisor's.
@@ -760,7 +791,7 @@ mod tests {
         assert_eq!(classify("connect to 127.0.0.1:14010 refused"), Some(Failure::Other));
         assert_eq!(classify("Pi settled without a successful reply"), None);
         assert_eq!(cause_of("503 Service Unavailable"), Some(Cause::Provider("503 Service Unavailable".into())));
-        assert_eq!(cause_of("Stopped by the user"), None);
+        assert_eq!(cause_of("Stopped by Toby"), None);
         assert_eq!(cause_of(&stopped_by()), None, "the configured user's Stop is not the provider failing");
     }
 
@@ -812,9 +843,9 @@ mod tests {
     fn relay_accounts_are_the_claude_instances_that_can_run() {
         let mut c = catalog();
         let providers = c["providers"].as_array_mut().unwrap();
-        providers.push(json!({"providerInstanceId":"claudeAgent_2","driverKind":"claudeAgent","displayName":"Claude (work)","models":[{"id":"claude-model-a"}],"constraints":[]}));
+        providers.push(json!({"providerInstanceId":"claudeAgent_claude_code_2","driverKind":"claudeAgent","displayName":"Claude (work)","models":[{"id":"claude-model-a"}],"constraints":[]}));
         providers.push(json!({"providerInstanceId":"claudeAgent_old","driverKind":"claudeAgent","displayName":"Claude (old)","models":[],"constraints":["Provider instance is disabled."]}));
-        assert_eq!(relay_accounts(&c), [("claudeAgent".to_string(), "Claude".to_string()), ("claudeAgent_2".to_string(), "Claude (work)".to_string())]);
+        assert_eq!(relay_accounts(&c), [("claudeAgent".to_string(), "Claude".to_string()), ("claudeAgent_claude_code_2".to_string(), "Claude (work)".to_string())]);
         assert!(relay_accounts(&json!({})).is_empty());
     }
 
@@ -883,37 +914,42 @@ mod tests {
         let cause = Cause::Quota { reset_ms: None, line: Some("ChatGPT's five-hour limit is used up; it resets at 03:04.".into()) };
         let brief = |reason, prompt: &str, tail: &str, plan: &str| Brief { reason, cause: Some(&cause), since_ms: 0, cli: "/A/heimdall-emergency", docs: "/V/docs/emergency.md", prompt, context: "/D/emergency/context.md", tail, plan, switched: None }.text();
         let after = |text: &str| text.split_once(PROMPT_END).unwrap().1.trim_start().to_string();
-        let text = brief(Reason::Emergency, "# Heimdall's relay\nPROMPT BODY", "User: are you there?", "To do: ship it");
+        let text = brief(Reason::Emergency, "# Heimdall's relay\nPROMPT BODY", "Toby: are you there?", "To do: ship it");
         assert!(text.starts_with(&format!("{PROMPT_START}\n# Heimdall's relay\nPROMPT BODY\n{PROMPT_END}\n\n{OPENING}")), "{text}");
         assert!(after(&text).starts_with(OPENING));
-        // The takeover continues the work in flight and tells the user once, in one short message.
-        assert!(text.contains("left unfinished, pick it up, and tell the user in one\nshort message") || text.contains("left unfinished, pick it up, and tell the user in one short message"), "{text}");
-        for part in ["ChatGPT's five-hour limit is used up", format!("{}<tool>", heimdall_emergency::mcp::PREFIX).as_str(), "emergency_status", "emergency_end", "/A/heimdall-emergency tools", "/A/heimdall-emergency call", "/V/docs/emergency.md", "/D/emergency/context.md", "NO_REPLY", "User: are you there?", "To do: ship it"] {
+        // Toby, 19:50: the takeover continues the work in flight and tells Toby once, in one short message.
+        assert!(text.contains("left unfinished, pick it up, and tell Toby in one\nshort message") || text.contains("left unfinished, pick it up, and tell Toby in one short message"), "{text}");
+        for part in ["ChatGPT's five-hour limit is used up", format!("{}<tool>", heimdall_emergency::mcp::PREFIX).as_str(), "emergency_status", "emergency_end", "/A/heimdall-emergency tools", "/A/heimdall-emergency call", "/V/docs/emergency.md", "/D/emergency/context.md", "NO_REPLY", "Toby: are you there?", "To do: ship it"] {
             assert!(text.contains(part), "{part}");
         }
         let relay = after(&brief(Reason::Chosen, "P", "", ""));
         assert!(relay.starts_with(OPENING_RELAY) && !relay.contains("What failed") && !relay.contains("emergency_end") && !relay.contains("Down since"), "{relay}");
-        // Bug note 2026-11-10T06-19-44: a relay started or moved by a switch the user asked for confirms it once, naming
+        // Bug note 2026-11-10T06-19-44: a relay started or moved by a switch Toby asked for confirms it once, naming
         // what it runs on; a plain relay start keeps the quiet rule.
-        assert!(relay.contains("Reply NO_REPLY to this message unless something in the context needs the user now") && !relay.contains("confirming it"), "{relay}");
+        assert!(relay.contains("Reply NO_REPLY to this message unless something in the context needs Toby now") && !relay.contains("confirming it"), "{relay}");
         let switched = after(&Brief { reason: Reason::Chosen, cause: None, since_ms: 0, cli: "c", docs: "d", prompt: "P", context: "f", tail: "", plan: "", switched: Some(("claude-opus-5-5 on the claudeAgent account", true)) }.text());
-        assert!(switched.contains("The user asked for this switch and it just completed: reply to this message with\none short line confirming it") || switched.contains("The user asked for this switch and it just completed: reply to this message with one short line confirming it"), "{switched}");
+        assert!(switched.contains("Toby asked for this switch and it just completed: reply to this message with\none short line confirming it") || switched.contains("Toby asked for this switch and it just completed: reply to this message with one short line confirming it"), "{switched}");
         assert!(switched.contains("(claude-opus-5-5 on the claudeAgent account)") && !switched.contains("Reply NO_REPLY to this message"), "{switched}");
-        // Review 1111: a switch the agent made itself is confirmed without saying the user asked.
+        // Review 1111: a switch the agent made itself is confirmed without saying Toby asked.
         let own = after(&Brief { reason: Reason::Chosen, cause: None, since_ms: 0, cli: "c", docs: "d", prompt: "P", context: "f", tail: "", plan: "", switched: Some(("claude-opus-5-5", false)) }.text());
-        assert!(own.contains("confirming it") && own.contains("not by the user's click") && !own.contains("The user asked for this switch"), "{own}");
+        assert!(own.contains("confirming it") && own.contains("not by Toby's click") && !own.contains("Toby asked for this switch"), "{own}");
         let emergency = after(&Brief { reason: Reason::Emergency, cause: Some(&cause), since_ms: 0, cli: "c", docs: "d", prompt: "P", context: "f", tail: "", plan: "", switched: Some(("x", true)) }.text());
-        assert!(!emergency.contains("confirming it"), "an emergency takeover is not a switch User asked for");
+        assert!(!emergency.contains("confirming it"), "an emergency takeover is not a switch Toby asked for");
         // The real prompt with the longest tail and plan still fits T3's first message.
         let d = tempfile::tempdir().unwrap();
-        let prompt = crate::relay_prompt::text(std::path::Path::new("/nowhere/heimdall"), d.path(), "/Applications/Heimdall.app/Contents/MacOS/heimdall-emergency --data-dir /Users/someone/Library/Application Support/Heimdall");
-        let tail = "[23:59] To Heimdall: a long line of words that User said\n".repeat(TAIL_BYTES / 56 + 1);
+        let cli = "'/Applications/Heimdall T3.app/Contents/MacOS/heimdall-emergency' --data-dir '/Users/someone/Library/Application Support/Heimdall Data'";
+        let prompt = crate::relay_prompt::text(std::path::Path::new("/nowhere/heimdall"), d.path(), cli);
+        let tail = "[23:59] To Heimdall: a long line of words that Toby said\n".repeat(TAIL_BYTES / 56 + 1);
         let tail = tail_bytes(&tail, TAIL_BYTES);
         let plan = "To do: a plan item with a few words in it\n".repeat(PLAN_BYTES / 42 + 1);
         let plan = tail_bytes(&plan, PLAN_BYTES);
-        let full = brief(Reason::Emergency, &prompt, &tail, &plan);
+        let full = Brief { reason: Reason::Emergency, cause: Some(&cause), since_ms: 0, cli, docs: "/V/docs/emergency.md",
+            prompt: &prompt, context: "/D/emergency/context.md", tail: &tail, plan: &plan, switched: None }.text();
         // Heimdall T3's first message names its own server (`heimdall_t3`) in the prompt too.
-        assert!(full.contains(prompt.trim_end().replace("mcp__heimdall__", heimdall_emergency::mcp::PREFIX).as_str()));
+        let expected = prompt.trim_end().replace("mcp__heimdall__", heimdall_emergency::mcp::PREFIX);
+        assert!(full.contains(&expected));
+        assert!(full.contains(&format!("{cli} tools")));
+        assert!(full.contains("wait for the recovery notice and bind through MCP"));
         eprintln!("relay prompt {} chars; first message with max tail and plan {} chars", prompt.chars().count(), full.chars().count());
         assert!(full.chars().count() < FIRST_MESSAGE_CHARS, "{} chars: over T3's first-message cap", full.chars().count());
         let dir = tempfile::tempdir().unwrap();
@@ -924,6 +960,15 @@ mod tests {
         let cut = tail_bytes(&long, TAIL_BYTES);
         assert!(cut.len() <= TAIL_BYTES && cut.starts_with("line\n"));
         assert_eq!(tail_bytes("short", 10), "short");
+        assert_eq!(dedup_consecutive_lines("a\na\nb\n\n\nb\nc"), "a\nb\n\n\nb\nc");
+        assert_eq!(dedup_consecutive_lines("x\nx\n"), "x\n");
+        // Prefix byte-stability: repeated Brief builds with the same prompt produce identical <system_prompt>
+        // prefixes and deduplicate consecutive mirrored tail lines.
+        let b1 = Brief { reason: Reason::Chosen, cause: None, since_ms: 0, cli: "c", docs: "d", prompt: "STATIC_PROMPT", context: "f", tail: "[10:00] hi\n[10:00] hi\n[10:01] ok", plan: "p", switched: None }.text();
+        let b2 = Brief { reason: Reason::Chosen, cause: None, since_ms: 0, cli: "c", docs: "d", prompt: "STATIC_PROMPT", context: "f", tail: "[10:00] hi\n[10:00] hi\n[10:01] ok", plan: "p", switched: None }.text();
+        assert_eq!(b1, b2);
+        assert_eq!(b1.matches("[10:00] hi").count(), 1);
+        assert_eq!(crate::mcp_contract::tools(), crate::mcp_contract::tools(), "MCP tool catalog stays byte-identical across turns");
         assert_eq!(Cause::from_json(&cause.to_json()), Some(cause));
         assert_eq!(Cause::from_json(&Cause::Auth("401".into()).to_json()), Some(Cause::Auth("401".into())));
     }

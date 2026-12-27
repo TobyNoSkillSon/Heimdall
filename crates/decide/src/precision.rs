@@ -1,8 +1,5 @@
-//! The decider the app runs: which trained version (`DeciderModel`: V8 4-bit by default since 4 Dec 2026, V7, V6 and
-//! V5 kept as rollbacks) in which precision ("We definitely want to run the 4-bit… choose which
-//! quantization to run the decider in… so we can hot-swap"). V7, V6 and V5 ship in all three precisions side by side in
-//! the bundle (`scripts/models.lock.json`), V8 in 4-bit only, so a swap never downloads. A `Pick` is a version's folder
-//! in a precision; V8's 8-bit and 16-bit picks have no folder and resolve to its 4-bit (`resolve`).
+//! Personal models retain their precision fallback order. Public V11 is
+//! reserved until the approved runtime and checkpoint can ship together.
 //!
 //! The app holds one decider instance (the send worker's d1 owner, `app::pipeline::send_worker`): the memory shown per
 //! precision is one instance's. A swap destroys the old instance before the new one loads, so the two never overlap.
@@ -18,7 +15,7 @@ pub enum Precision {
     Bf16,
     #[serde(rename = "8bit")]
     Int8,
-    /// The default.
+    /// The default (Toby, 30 Oct 02:59).
     #[default]
     #[serde(rename = "4bit")]
     Int4,
@@ -26,7 +23,7 @@ pub enum Precision {
 
 /// Measured bytes on disk of each folder (the sum of its files in `scripts/models.lock.json`): V6 (4 Nov), V5 (30 Oct).
 /// V6's calibration.json is 110 bytes longer; the weights are the same size (same architecture).
-const DISK: [[u64; 3]; 5] = [[3_854_334_716, 2_100_954_734, 1_367_819_592], [3_854_334_606, 2_100_954_734, 1_367_819_482], [DISK_V7[0], DISK_V7[1], DISK_V7[2]], DISK_V8, [DISK_V9; 3]];
+const DISK: [[u64; 3]; 6] = [[3_854_334_716, 2_100_954_844, 1_367_819_592], [3_854_334_606, 2_100_954_734, 1_367_819_482], [DISK_V7[0], DISK_V7[1], DISK_V7[2]], DISK_V8, [DISK_V9; 3], [335224718; 3]];
 // Measured in the Rust engine (30 Oct, crates/decide/engine-v5/README.md) on V5: the MLX peak of one instance during a
 // ~1,850-token decision (resident after load: 3.46 / 2.08 / 1.35 GB). V6 has V5's architecture and tensor sizes (its night pass measured
 // the same peaks for both in Python, runs/v6/report.json), so the same figures hold.
@@ -78,33 +75,38 @@ impl Precision {
     }
 }
 
-/// Which trained decider runs. V8 is the default (4 Dec 2026), at `Precision::DEFAULT`, 4-bit: V8 4-bit is what the
-/// app runs out of the box (downloaded from huggingface.co/Toby-NoSkillSon/heimdall-d1-v8). V7 (the rollback), V6 and
-/// V5 are each one `decider_model` setting away. Its name in settings files is `decider_model` ("v6", "v5", "v7", "v8").
+/// Personal versions retain their stable indices. Only personal T3 can select the native V11 runtime.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DeciderModel {
     #[serde(rename = "v6")]
     V6,
     #[serde(rename = "v5")]
     V5,
-    /// Decider V7, the rollback: V6 fine-tuned on the developer's real-use moments (lab/decider-v7). Same architecture,
-    /// questions and prompt.
+    /// Decider V7, the rollback: V6 fine-tuned on Toby's real-use moments (lab/decider-v7). Same architecture, questions
+    /// and prompt.
     #[serde(rename = "v7")]
     V7,
     /// Decider V8, the rollback since 7 Dec 2026: V7 fine-tuned further (lab/decider-v8), shipped in 4-bit only.
     #[serde(rename = "v8")]
     V8,
-    /// Decider V9 mmBERT, the default since 7 Dec 2026 : an mmBERT-base encoder (307M) with one head per question, trained on labels only
+    /// Decider V9 mmBERT, the default since 7 Dec 2026 (Toby, 13:52: "let's swap in the mmBERT, let's run it as the
+    /// Decider"): an mmBERT-base encoder (307M) with one head per question, trained on labels only
     /// (lab/decider-v9-small, step 1,600). One 16-bit folder answers every precision; it reads about 3,500 tokens of
     /// conversation (`send::WINDOW_V9`) where the d1-2B deciders read 2,000. V8 stays a `decider_model` setting away.
     #[default]
     #[serde(rename = "v9")]
     V9,
+    #[serde(rename = "v10")]
+    V10,
+    #[serde(rename = "v11")]
+    V11,
+    #[serde(rename = "v13")]
+    V13,
 }
 
 impl DeciderModel {
-    /// Every version, in index order (each variant's index never changes; the default does).
-    pub const ALL: [DeciderModel; 5] = [DeciderModel::V6, DeciderModel::V5, DeciderModel::V7, DeciderModel::V8, DeciderModel::V9];
+    /// Personal versions, in index order (each variant's index never changes; the default does).
+    pub const ALL: [DeciderModel; 6] = [DeciderModel::V6, DeciderModel::V5, DeciderModel::V7, DeciderModel::V8, DeciderModel::V9, DeciderModel::V10];
     pub const DEFAULT: DeciderModel = DeciderModel::V9;
     /// The order a missing one falls back in (after the chosen one): V7, V6, V5, then V8. A missing V8 falls back to its
     /// rollback V7, a missing V7 to V6 and a missing V6 to V5, as before V8.
@@ -113,6 +115,9 @@ impl DeciderModel {
 
     /// The versions tried after this one when its folder is missing: V9 falls back to its rollback V8, then the rest.
     fn fallbacks(self) -> Vec<DeciderModel> {
+        if self == Self::V13 { return if cfg!(feature = "t3native") { vec![Self::V11, Self::V10, Self::V9] } else { vec![] }; }
+        if self == Self::V11 { return if cfg!(feature = "t3native") { vec![Self::V10] } else { vec![] }; }
+        if self == Self::V10 { return vec![Self::V9, Self::V8, Self::V7, Self::V6, Self::V5]; }
         let lead = (self == DeciderModel::V9).then_some(DeciderModel::V8);
         lead.into_iter().chain(Self::FALLBACK).filter(|m| *m != self).fold(vec![], |mut v, m| { if !v.contains(&m) { v.push(m); } v })
     }
@@ -122,28 +127,31 @@ impl DeciderModel {
     }
     /// Its name in settings files: "v6", "v5".
     pub fn key(self) -> &'static str {
-        ["v6", "v5", "v7", "v8", "v9"][self.index()]
+        ["v6", "v5", "v7", "v8", "v9", "v10", "v11", "v13"][self.index()]
     }
     pub fn from_key(key: &str) -> Option<DeciderModel> {
+        if key == "v13" { return Some(Self::V13); }
+        if cfg!(feature = "t3native") && key == "v11" { return Some(Self::V11); }
         DeciderModel::ALL.into_iter().find(|m| m.key() == key)
     }
     /// "Decider V6", "Decider V5".
     pub fn label(self) -> &'static str {
-        ["Decider V6", "Decider V5", "Decider V7", "Decider V8", "Decider V9 mmBERT"][self.index()]
+        if cfg!(feature = "t3native") && self == Self::V11 { return "Decider V11 mmBERT"; }
+        ["Decider V6", "Decider V5", "Decider V7", "Decider V8", "Decider V9 mmBERT", "Decider V10 mmBERT INT8", "Decider V11", "Decider V13 mmBERT"][self.index()]
     }
-    /// Decider V9 mmBERT (an encoder with heads) rather than a d1-2B decider: the window and the fit differ
+    /// Decider V9/V10/V11/V13 mmBERT (an encoder with heads) rather than a d1-2B decider: the window and the fit differ
     /// (`send::Window`).
     pub fn is_encoder(self) -> bool {
-        self == DeciderModel::V9
+        matches!(self, Self::V9 | Self::V10 | Self::V11 | Self::V13)
     }
     /// Whether the app asks this decider the `tab_switch` question over Ego Lite's open tabs (`crate::tabs`, bug note
     /// 2026-11-07T04-49-37). False for every shipped decider, so nothing changes for them: no tab is read and the wake
     /// request stays byte-identical. V7 and V8 did learn the question from synthetic rows (V8 4-bit 98.7% on its 233
-    /// test rows), but turning it on for one of them is the owner's call; the next decider round
-    /// trained for it declares it here.
+    /// test rows, runs/v8-test/report.json), but turning it on for one of them is Toby's call; the next decider round
+    /// trained on `lab/decider-tabs` declares it here.
     pub fn reads_tabs(self) -> bool {
         match self {
-            DeciderModel::V5 | DeciderModel::V6 | DeciderModel::V7 | DeciderModel::V8 | DeciderModel::V9 => false,
+            DeciderModel::V5 | DeciderModel::V6 | DeciderModel::V7 | DeciderModel::V8 | DeciderModel::V9 | DeciderModel::V10 | DeciderModel::V11 | DeciderModel::V13 => false,
         }
     }
 }
@@ -164,7 +172,9 @@ impl Pick {
     }
     /// The checkpoint folder, relative to the decide models folder.
     pub fn folder(self) -> &'static str {
-        const FOLDERS: [[&str; 3]; 5] = [
+        if self.model == DeciderModel::V13 { return "d1/mmbert-heimdall-v13"; }
+        if self.model == DeciderModel::V11 { return "d1/mmbert-heimdall-v11"; }
+        const FOLDERS: [[&str; 3]; 6] = [
             ["d1/d1-2B-heimdall-v6", "d1/d1-2B-heimdall-v6-8bit", "d1/d1-2B-heimdall-v6-4bit"],
             ["d1/d1-2B-heimdall-v5", "d1/d1-2B-heimdall-v5-8bit", "d1/d1-2B-heimdall-v5-4bit"],
             ["d1/d1-2B-heimdall-v7", "d1/d1-2B-heimdall-v7-8bit", "d1/d1-2B-heimdall-v7-4bit"],
@@ -172,6 +182,7 @@ impl Pick {
             ["d1/d1-2B-heimdall-v8", "d1/d1-2B-heimdall-v8-8bit", "d1/d1-2B-heimdall-v8-4bit"],
             // One 16-bit folder for every precision (it is as fast as 4-bit and scores the same, 7 Dec 2026).
             ["d1/mmbert-heimdall-v9", "d1/mmbert-heimdall-v9", "d1/mmbert-heimdall-v9"],
+            ["d1/mmbert-heimdall-v10"; 3],
         ];
         FOLDERS[self.model.index()][self.precision.index()]
     }
@@ -188,27 +199,38 @@ impl Pick {
     }
     /// The decider as the log names it once it loads: "d1-2B-heimdall-v6-4bit (Decider V6, 4-bit)".
     pub fn describe(self) -> String {
+        if self.model == DeciderModel::V13 { return format!("{} (W8A8-hybrid3)", self.name()); }
+        if self.model == DeciderModel::V11 { return format!("{} ({})", self.name(), self.model.label()); }
+        if self.model == DeciderModel::V10 { return format!("{} (W8A8-hybrid3)", self.name()); }
         let precision = if self.model.is_encoder() { Precision::Bf16 } else { self.precision };
         format!("{} ({}, {})", self.name(), self.model.label(), precision.label())
     }
     /// [night1208-ui] One instance's peak memory while it decides: V9's one figure (`PEAK_V9`, whatever the precision
     /// setting), the d1-2B deciders' per precision (`Precision::memory_bytes`).
     pub fn memory_bytes(self) -> u64 {
+        if self.model == DeciderModel::V13 { return 182_000_000; }
+        if self.model == DeciderModel::V11 { return 0; }
+        if self.model == DeciderModel::V10 { return 182_000_000; }
         if self.model.is_encoder() { PEAK_V9 } else { self.precision.memory_bytes() }
     }
     /// Measured bytes on disk.
     pub fn disk_bytes(self) -> u64 {
+        if self.model == DeciderModel::V13 { return 335_188_729; }
+        if self.model == DeciderModel::V11 { return 0; }
         DISK[self.model.index()][self.precision.index()]
     }
-    /// Whether the personal bundle ships this folder: every precision of V7, V6 and V5; V8 in 4-bit only (the user, 4 Dec
-    /// 2026: "for use we will only use 4 bit versions").
+    /// Whether the personal bundle ships this folder: every precision of V7; V8 in 4-bit only (Toby, 4 Dec 2026: "for
+    /// use we will only use 4 bit versions"); V6 at 16 and 8 bits, the public edition's 16- and 8-bit downloads. V5
+    /// and V6 4-bit no longer ship (their weights were deleted on Toby's yes, 5 Dec 2026: "All 39"): a setting that
+    /// names them runs the nearest present folder (`resolve`), and the menu greys their precision out.
     pub fn ships(self) -> bool {
         match self.model {
-            DeciderModel::V9 => true,
+            DeciderModel::V9 | DeciderModel::V10 | DeciderModel::V13 => true,
             DeciderModel::V8 => self.precision == Precision::Int4,
             DeciderModel::V7 => true,
             DeciderModel::V6 => self.precision != Precision::Int4,
             DeciderModel::V5 => false,
+            DeciderModel::V11 => cfg!(feature = "t3native"),
         }
     }
 }
@@ -216,6 +238,22 @@ impl Pick {
 /// Whether a decider's checkpoint is complete in `models` (the decide models folder).
 pub fn present(models: &Path, p: Pick) -> bool {
     let dir = models.join(p.folder());
+    if p.model == DeciderModel::V13 {
+        return ["emb.bin", "trunk.bin", "layout.json", "manifest.json", "tokenizer.json", "calibration.json", "config.json"]
+            .iter()
+            .all(|f| dir.join(f).is_file())
+            && models.join("runtime-v13/libd1v13_engine.dylib").is_file();
+    }
+    if p.model == DeciderModel::V11 {
+        return cfg!(feature = "t3native")
+            && ["emb.bin", "trunk.bin", "layout.json", "manifest.json", "tokenizer.json"].iter().all(|f| dir.join(f).is_file())
+            && models.join("runtime-v11/libd1v11_engine.dylib").is_file()
+            && ["libmmbert_nax.dylib", "mmbert_nax.metallib"].iter().all(|f| models.join("runtime-v10").join(f).is_file());
+    }
+    if p.model == DeciderModel::V10 {
+        return ["config.json","tokenizer.json","mmbert_v10_nax_i8.json","mmbert_v10_emb_i8.bin","mmbert_v10_trunk_i8.bin"].iter().all(|f|dir.join(f).is_file())
+            && ["libd1v10_engine.dylib","libmmbert_nax.dylib","mmbert_nax.metallib"].iter().all(|f|models.join("runtime-v10").join(f).is_file());
+    }
     ["config.json", "tokenizer.json", "model.safetensors"].iter().all(|f| dir.join(f).is_file())
 }
 
@@ -247,6 +285,7 @@ impl Resolved {
 }
 
 pub fn resolve(chosen: Pick, present: impl Fn(Pick) -> bool) -> Resolved {
+    if !cfg!(feature = "t3native") && matches!(chosen.model, DeciderModel::V11 | DeciderModel::V13) { return Resolved { chosen, used: chosen }; }
     let models = std::iter::once(chosen.model).chain(chosen.model.fallbacks());
     let used = models
         .flat_map(|m| std::iter::once(chosen.precision).chain(chosen.precision.nearest()).map(move |p| Pick::new(m, p)))
@@ -270,6 +309,44 @@ pub fn version_label(p: Pick) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "t3native")]
+    #[test]
+    fn v11_requires_complete_native_bundle_and_is_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pick = Pick::new(DeciderModel::V11, Precision::Int4);
+        let mut files = ["emb.bin", "trunk.bin", "layout.json", "manifest.json", "tokenizer.json"]
+            .map(|name| root.join("d1/mmbert-heimdall-v11").join(name)).to_vec();
+        files.extend(["runtime-v11/libd1v11_engine.dylib", "runtime-v10/libmmbert_nax.dylib", "runtime-v10/mmbert_nax.metallib"].map(|name| root.join(name)));
+        for f in &files {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, []).unwrap();
+        }
+        assert!(pick.ships() && present(root, pick));
+        for f in files {
+            std::fs::remove_file(&f).unwrap();
+            assert!(!present(root, pick), "missing {}", f.display());
+            std::fs::write(f, []).unwrap();
+        }
+        let old = Pick::new(DeciderModel::V10, Precision::Int8);
+        assert_eq!(resolve(old, |p| p.model == pick.model).used, old);
+        let fallback = resolve(pick, |p| p.model == old.model);
+        assert_eq!(fallback.used.model, old.model);
+        assert!(fallback.reason().unwrap().contains("mmbert-heimdall-v10"));
+        assert_eq!(version_label(pick), "Decider V11 mmBERT");
+    }
+
+    #[cfg(not(feature = "t3native"))]
+    #[test]
+    fn public_v11_never_falls_back_to_personal_checkpoints() {
+        for p in Precision::ALL {
+            let pick = Pick::new(DeciderModel::V11, p);
+            assert_eq!(resolve(pick, |_| panic!("no legacy search")).used, pick);
+            assert!(!pick.ships() && !present(Path::new("."), pick));
+            assert_eq!(pick.model.key(), "v11");
+        }
+    }
+
     #[test]
     fn three_precisions_default_4_bit() {
         assert_eq!(Precision::default(), Precision::Int4);
@@ -282,8 +359,8 @@ mod tests {
         assert!(Precision::Int4.memory_bytes() < Precision::Int8.memory_bytes() && Precision::Int8.memory_bytes() < Precision::Bf16.memory_bytes());
     }
 
-    /// 2026 10:53 ("we will start using V8"): V8 4-bit by default; V7 (the rollback), V6 and V5 a setting
-    /// away, each in its three folders, V8 in its 4-bit folder only.
+    /// Toby, 7 Dec 2026 13:52 ("let's swap in the mmBERT, let's run it as the Decider"): V9 mmBERT by default, one
+    /// folder for every precision; V8 (the rollback), V7, V6 and V5 a setting away, each in its folders.
     #[test]
     fn v9_mmbert_is_the_default_and_v8_v7_v6_and_v5_are_a_setting_away_with_their_folders() {
         assert_eq!(DeciderModel::default(), DeciderModel::V9);
@@ -300,10 +377,10 @@ mod tests {
             assert_eq!(version_label(v9), "Decider V9 mmBERT");
         }
         assert!(DeciderModel::V9.is_encoder() && !DeciderModel::V8.is_encoder());
-        for key in ["v5", "v6", "v7", "v8", "v9"] {
+        for key in ["v5", "v6", "v7", "v8", "v9", "v10"] {
             assert_eq!(DeciderModel::from_key(key).map(DeciderModel::key), Some(key));
         }
-        assert_eq!(DeciderModel::from_key("v10"), None);
+        assert_eq!(DeciderModel::from_key("v11"), cfg!(feature = "t3native").then_some(DeciderModel::V11));
         assert_eq!(serde_json::to_string(&DeciderModel::V9).unwrap(), "\"v9\"");
         assert_eq!(serde_json::to_string(&DeciderModel::V8).unwrap(), "\"v8\"");
         assert!(Pick::new(DeciderModel::V8, Precision::Int4).ships() && Pick::new(DeciderModel::V7, Precision::Bf16).ships());
@@ -340,7 +417,9 @@ mod tests {
     #[test]
     fn disk_sizes_are_the_locks() {
         let lock: serde_json::Value = serde_json::from_str(include_str!("../scripts/models.lock.json")).unwrap();
+        let v10: serde_json::Value = serde_json::from_str(include_str!("../scripts/runtime-v10.lock.json")).unwrap();
         for m in DeciderModel::ALL {
+            let lock = if m==DeciderModel::V10 { &v10 } else { &lock };
             for p in Precision::ALL {
                 let pick = Pick::new(m, p);
                 let prefix = format!("{}/", pick.folder());
@@ -351,7 +430,7 @@ mod tests {
                     assert!(rows.iter().all(|r| r["bundle"] == false), "{prefix} does not ship");
                     continue;
                 }
-                assert_eq!(rows.len(), 5, "{prefix}: config, tokenizer, tokenizer_config, calibration, weights");
+                assert_eq!(rows.len(), if m==DeciderModel::V10 {6} else {5}, "{prefix}: config, tokenizer, tokenizer_config, calibration, weights");
                 assert!(rows.iter().all(|r| r["bundle"] == true), "{prefix} ships");
                 assert_eq!(rows.iter().map(|r| r["bytes"].as_u64().unwrap()).sum::<u64>(), pick.disk_bytes(), "{prefix}");
             }
@@ -461,4 +540,12 @@ mod tests {
         assert!(present(dir.path(), Pick::DEFAULT));
         assert!(!present(dir.path(), Pick::new(DeciderModel::V5, Precision::Int4)));
     }
+}
+
+#[test]
+fn v10_legacy_fallbacks() {
+    use DeciderModel::*;
+    let p=Pick::new(V10,Precision::Int8);
+    assert_eq!(resolve(p,|q|q.model!=V10 && q.ships()).used.model,V9);
+    assert_eq!(resolve(p,|q|!q.model.is_encoder() && q.ships()).used,Pick::new(V8,Precision::Int4));
 }

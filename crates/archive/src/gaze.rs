@@ -1,4 +1,4 @@
-//! The gaze track of Seeing's camera: where on the screen the user looked, sample by sample, kept in full for good (17 Nov:
+//! The gaze track of Seeing's camera: where on the screen Toby looked, sample by sample, kept in full for good (17 Nov:
 //! "We want to keep the full data"). Each sample carries the screen point (when calibrated), the circle that holds his
 //! gaze about 9 times in 10, a confidence, and the measurements under the point (head rotation and position, both eyes'
 //! pupil offsets, eye openness, the gaze model's raw output, the eye landmarks), so the mapping to the screen can be
@@ -12,7 +12,8 @@
 //! flight dropped at insert:
 //! - `gaze_samples`: one row per computed frame;
 //! - `gaze_gaps`: why no sample was written from a time on (Seeing off, camera off, dark, no face, asleep…);
-//! - `gaze_anchors`: the clicks the calibration learned from (time, display, point; held out or fitted);
+//! - `gaze_anchors`: the clicks the calibration learned from (time, display, point; held out or fitted); a click's
+//!   anchor goes when its pre-click look meets the range ([`anchor_evidence`]), its instant in it or not;
 //! - `face_counts`: how many faces the camera saw, written when the count changes (other people in frame);
 //! - `gaze_runs`: which estimator and calibration wrote the samples; a recompute over old footage writes a new run that
 //!   supersedes the old one, and readers skip superseded runs. Nothing is overwritten.
@@ -29,7 +30,7 @@
 //! calibration's point cap. A `screen` forget removes the runs and looked-at clicks taken in its range
 //! ([`forget_training`]), the same rule as the archive.
 use crate::store;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -50,6 +51,26 @@ CREATE INDEX IF NOT EXISTS face_counts_wall ON face_counts(wall_ns);
 
 /// The gaze tables a `screen` forget empties in its range, as its report names them.
 pub const TABLES: &[&str] = &["gaze_samples", "gaze_gaps", "gaze_anchors", "face_counts"];
+/// How far before its instant a click anchor's camera evidence can reach (bug note 2026-12-13T20-27-27): the recorder
+/// judges a click looked-at from the gaze `gaze::calibrate::FIX_FROM_NS` (0.5 s) before it and fits it on the
+/// measurement nearest 0.1 s before it within 0.3 s, so nothing older than 0.5 s. The gaze crate asserts its constants
+/// stay within these (`recorder.rs`).
+pub const CLICK_LOOK_BEFORE_NS: u64 = 500_000_000;
+/// How far after its instant a looked-at click (`kind` "click") can rest on a measurement: 0.3 s - 0.1 s. A
+/// "click-unlooked" anchor rests only on the look before it.
+pub const CLICK_LOOK_AFTER_NS: u64 = 200_000_000;
+/// The wall-clock span of camera evidence a gaze anchor of `kind` at `wall_ns` may rest on, inclusive: a click's
+/// pre-click look (and, for a looked-at click, the measurement it was fitted on) as well as its instant; any other
+/// anchor (a guided dot) its instant only.
+pub fn anchor_evidence(kind: &str, wall_ns: u64) -> [u64; 2] {
+    match kind {
+        "click" => [wall_ns.saturating_sub(CLICK_LOOK_BEFORE_NS), wall_ns.saturating_add(CLICK_LOOK_AFTER_NS)],
+        "click-unlooked" => [wall_ns.saturating_sub(CLICK_LOOK_BEFORE_NS), wall_ns],
+        _ => [wall_ns, wall_ns],
+    }
+}
+/// SQL for `anchor_evidence` meeting `[?1, ?2)` on a `gaze_anchors` row.
+const ANCHOR_MEETS: &str = "wall_ns-CASE WHEN kind IN ('click','click-unlooked') THEN 500000000 ELSE 0 END<?2 AND wall_ns+CASE WHEN kind='click' THEN 200000000 ELSE 0 END>=?1";
 
 /// What one frame measured, before any mapping to the screen. Angles in radians, positions in the camera frame
 /// normalised 0..1 (top-left origin), the face origin in centimetres from the camera (x right, y up, z away).
@@ -169,7 +190,7 @@ pub enum GapReason {
     DiskFloor,
     /// The gaze computation went over its processor budget and paused; footage goes on.
     OverBudget,
-    /// The camera runs but Camera ▸ Eye Tracking is off: footage only, no gaze is computed.
+    /// The camera runs but Camera ▸ Eye Tracking is off: footage only, no gaze is computed (Toby, 22 Nov 19:41).
     EyeTrackingOff,
     /// The camera came back after a gap.
     Resumed,
@@ -258,8 +279,15 @@ pub fn begin_run(db: &Connection, model: &str, model_version: &str, calibration:
 /// (rows queued while the forget ran: the recorder batches and its writer queues, as the input journal's do).
 pub fn insert(db: &Connection, session: Option<i64>, run: i64, rows: &[Row]) -> Result<()> {
     let (Some(lo), Some(hi)) = (rows.iter().map(Row::wall_ns).min(), rows.iter().map(Row::wall_ns).max()) else { return Ok(()) };
-    let forgotten = crate::input::forgotten_screen_ranges_between(db, lo, hi)?;
-    let kept = rows.iter().filter(|r| !forgotten.iter().any(|(from, to)| (*from..*to).contains(&r.wall_ns())));
+    // A click anchor's pre-click look can reach into a range that ended before its instant (bug note
+    // 2026-12-13T20-27-27), so ranges are read over its whole evidence.
+    let forgotten = crate::input::forgotten_screen_ranges_between(db, lo.saturating_sub(CLICK_LOOK_BEFORE_NS), hi.saturating_add(CLICK_LOOK_AFTER_NS))?;
+    let kept = rows.iter().filter(|r| {
+        !forgotten.iter().any(|&(from, to)| match r {
+            Row::Anchor(a) => calibration_overlaps(anchor_evidence(&a.kind, a.wall_ns), from, to),
+            _ => (from..to).contains(&r.wall_ns()),
+        })
+    });
     for row in kept {
         match row {
             Row::Sample(s) => {
@@ -381,45 +409,35 @@ pub const CALIBRATION_SPAN_NS: u64 = 60_000_000_000;
 pub fn calibration_overlaps([a, b]: [u64; 2], from: u64, to: u64) -> bool {
     a < to && b >= from
 }
-/// When a stored calibration's frames were taken: its `taken_wall_ns`, else the span before its readout's time.
-fn calibration_taken(entry: &serde_json::Value) -> Option<[u64; 2]> {
-    if let Some([a, b]) = entry.get("taken_wall_ns").and_then(|t| t.as_array()).map(|t| t.iter().filter_map(|v| v.as_u64()).collect::<Vec<_>>()).and_then(|t| <[u64; 2]>::try_from(t).ok()) {
-        return Some([a, b]);
-    }
-    let at = entry.get("readout")?.get("wall_ns")?.as_u64()?;
-    Some([at.saturating_sub(CALIBRATION_SPAN_NS), at])
-}
-/// A `screen` forget of `[from, to)`: every guided calibration whose frames were taken in the range leaves
-/// [`CALIBRATION_FILE`] (rewritten through a temporary file). A file that cannot be read cannot say when it was taken,
-/// so it goes whole, as does a set-aside unreadable copy. `apply` false counts only. Returns the calibrations removed.
-pub(crate) fn forget_calibrations(root: &Path, from: u64, to: u64, apply: bool) -> Result<u64> {
-    let mut removed = 0;
-    let unreadable = root.join(CALIBRATION_UNREADABLE);
-    if unreadable.exists() {
-        removed += 1;
-        if apply {
-            std::fs::remove_file(&unreadable)?;
-        }
-    }
+/// Untimed or unreadable legacy copies cannot be assigned to any range.
+pub(crate) fn forget_calibrations(root: &Path, from: u64, to: u64, apply: bool) -> Result<(u64, u64)> {
+    let mut undated = u64::from(root.join(CALIBRATION_UNREADABLE).try_exists()?);
     let path = root.join(CALIBRATION_FILE);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, undated)),
         Err(e) => return Err(e.into()),
     };
-    let parsed: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
-    let Some(mut file) = parsed.filter(|v| v.get("displays").is_some_and(|d| d.is_object())) else {
-        if apply {
-            std::fs::remove_file(&path)?;
-        }
-        return Ok(removed + 1);
-    };
+    let mut file:serde_json::Value=serde_json::from_slice(&bytes)?;
+    ensure!(file["displays"].is_object(),"Unreadable gaze calibration store");
     // Both sections: `displays`, and `by_model` (each gaze model's own since 22 Nov; until 2 Dec a forget with the
     // camera off left those in the file until the gaze worker's next turn).
     let mut gone = 0u64;
+
     for section in ["displays", "by_model"] {
-        let Some(entries) = file.get_mut(section).and_then(|d| d.as_object_mut()) else { continue };
-        let keys: Vec<String> = entries.iter().filter(|(_, e)| calibration_taken(e).is_none_or(|t| calibration_overlaps(t, from, to))).map(|(k, _)| k.clone()).collect();
+        let Some(section) = file.get_mut(section) else { continue };
+        let entries = section.as_object_mut().context("Unreadable gaze calibration section")?;
+        let mut keys=vec![];
+        for (key,value) in entries.iter() {
+            // A readout may be from a later session. Preserve legacy entries and disclose
+            // them rather than use that unrelated time to decide erasure.
+            let Some(span) = serde_json::from_value::<[u64; 2]>(value["taken_wall_ns"].clone())
+                .ok().filter(|[a, b]| *a > 0 && a <= b) else {
+                undated += 1;
+                continue;
+            };
+            if calibration_overlaps(span,from,to) {keys.push(key.clone())}
+        }
         gone += keys.len() as u64;
         if apply {
             for k in &keys {
@@ -428,12 +446,12 @@ pub(crate) fn forget_calibrations(root: &Path, from: u64, to: u64, apply: bool) 
         }
     }
     if gone == 0 || !apply {
-        return Ok(removed + gone);
+        return Ok((gone, undated));
     }
     let tmp = path.with_extension("json.forget");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&file)?)?;
     std::fs::rename(&tmp, &path)?;
-    Ok(removed + gone)
+    Ok((gone, undated))
 }
 
 /// The guided runs kept whole for training (module doc): one folder per run, its `dots.json` saying when it was
@@ -441,53 +459,321 @@ pub(crate) fn forget_calibrations(root: &Path, from: u64, to: u64, apply: bool) 
 pub const TRAINING_DIR: &str = "gaze/training";
 pub const TRAINING_MANIFEST: &str = "gaze/training/manifest.jsonl";
 pub const TRAINING_CLICKS: &str = "gaze/training/clicks.jsonl";
-/// A `screen` forget of `[from, to)` in the training store: every run folder whose span meets it (or whose `dots.json`
-/// cannot say when it was taken) goes, with its manifest line; every click line in the range (or unreadable) goes.
+/// Serialize complete copies and click appends against Forget, including other lab processes.
+/// The directory itself is the lock, so dry runs do not create or alter any file.
+pub fn training_lock(root: &Path) -> Result<std::fs::File> {
+    let dir = std::fs::File::open(root.join(TRAINING_DIR))?;
+    dir.lock()?;
+    Ok(dir)
+}
+/// A broad deletion cannot infer that an unreadable run belongs to the
+/// requested period. The training store stays intact until timing is known.
+#[cfg(test)]
+pub(crate) fn validate_training_times(root:&Path)->Result<()> {
+    let dir=root.join(TRAINING_DIR);
+    if !dir.try_exists()? {return Ok(())}
+    let _guard=training_lock(root)?;
+    validate_locked(root,&dir)
+}
+fn validate_locked(root:&Path,dir:&Path)->Result<()> {
+    for item in std::fs::read_dir(dir)? {
+        let item=item?;
+        ensure!(!item.file_type()?.is_symlink(), "Unexpected link in gaze training");
+        if item.file_type()?.is_dir() {
+            if std::fs::read_dir(item.path())?.next().is_none() { continue; }
+            ensure!(training_run_span(&item.path()).is_some(),"Cannot safely date a gaze training run");
+        }
+    }
+    for file in [TRAINING_CLICKS,TRAINING_MANIFEST] {
+        let path=root.join(file);
+        if !path.try_exists()? {continue}
+        for line in std::fs::read_to_string(path)?.lines().filter(|l|!l.trim().is_empty()) {
+            if file == TRAINING_CLICKS {
+                ensure!(visit_clicks(line.as_bytes(), |_, _| {}).is_some(), "Cannot safely date gaze records");
+            } else {
+                let v: serde_json::Value = serde_json::from_str(line)?;
+                ensure!(v["run"].is_string(), "Cannot safely date gaze records");
+            }
+        }
+    }
+    Ok(())
+}
+/// A `screen` forget of `[from, to)` in the training store: every run folder whose span meets it goes with its manifest line.
+/// Unreadable records block the cut before any run is removed.
 /// `apply` false counts only. Returns (runs and clicks removed, bytes freed).
 pub(crate) fn forget_training(root: &Path, from: u64, to: u64, apply: bool) -> Result<(u64, u64)> {
+    let (n, bytes, _) = clean_training(root, from, to, apply, true)?;
+    Ok((n, bytes))
+}
+
+/// Recorder callers require a fully validated snapshot. A catalogue Forget
+/// can instead report partial cleanup and retry unknown records on reopen.
+/// In either mode a record without provenance is never erased by inference.
+pub(crate) fn clean_training(root: &Path, from: u64, to: u64, apply: bool, strict: bool) -> Result<(u64, u64, u64)> {
     let dir = root.join(TRAINING_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok((0, 0)) };
+    if !dir.try_exists()? { return Ok((0, 0, 0)) }
+    ensure!(dir.symlink_metadata()?.is_dir(), "Invalid gaze training directory");
+    let _guard = training_lock(root)?;
+    if strict { validate_locked(root,&dir)?; }
+    let mut unknown = 0u64;
+    let mut present = std::collections::HashMap::new();
+    let entries = std::fs::read_dir(&dir)?;
     let (mut removed, mut bytes) = (0u64, 0u64);
     let mut gone: Vec<String> = vec![];
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() { unknown += 1; continue; }
+        if !kind.is_dir() { continue; }
+        let Ok(name) = entry.file_name().into_string() else { unknown += 1; continue };
+        // Review 13 Dec, item 1: the run's real extent, not its planned window (the copy starts at an earlier keyframe).
+        // An unreadable folder is an unknown record, never a reason to keep a known run (strict refused it above).
+        match std::fs::read_dir(entry.path()).map(|mut d| d.next().is_none()) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => { unknown += 1; continue; }
         }
-        let span = std::fs::read(entry.path().join("dots.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| Some([v.get("wall_from")?.as_u64()?, v.get("wall_to")?.as_u64()?]));
-        if span.is_some_and(|t| !calibration_overlaps(t, from, to)) {
+        let timing = training_run_span(&entry.path());
+        present.insert(name.clone(), timing);
+        let Some(span) = timing else {
+            unknown += 1;
+            continue;
+        };
+        if !calibration_overlaps(span, from, to) {
             continue;
         }
         let size: u64 = std::fs::read_dir(entry.path()).map(|d| d.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
         removed += 1;
         bytes += size;
-        gone.push(entry.file_name().to_string_lossy().into_owned());
-        if apply {
-            std::fs::remove_dir_all(entry.path())?;
-        }
+        gone.push(name);
     }
-    // The manifest drops the runs that went; the clicks file the clicks in the range.
-    let keep_line = |path: &Path, keep: &dyn Fn(&serde_json::Value) -> bool| -> Result<(u64, u64)> {
-        let Ok(text) = std::fs::read_to_string(path) else { return Ok((0, 0)) };
-        let (mut kept, mut dropped, mut freed) = (String::new(), 0u64, 0u64);
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            if serde_json::from_str::<serde_json::Value>(line).ok().is_some_and(|v| keep(&v)) {
-                kept.push_str(line);
-                kept.push('\n');
-            } else {
-                dropped += 1;
-                freed += line.len() as u64 + 1;
+    // Plan both rewrites under the lock before changing either file.
+    let mut stale = Vec::new();
+    let mut rewrites = Vec::new();
+    let mut blocked: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let staging = root.join(TRAINING_MANIFEST).with_extension("jsonl.writing");
+    if is_regular(&staging)? == Some(true) { stale.push(staging); }
+    // A torn line must survive byte for byte, including invalid UTF-8.
+    // Never use manifest text as a filesystem path. A row for a lost
+    // directory has its own wall interval and can be removed independently.
+    let mut clean_lines = |path: &Path, manifest: bool| -> Result<(u64, u64)> {
+        let tmp = path.with_extension("jsonl.forget");
+        let canonical = is_regular(path)? == Some(true);
+        // Never follow the staging path: a link (even a dangling one) or a
+        // folder there is not ours to remove or write through. It blocks
+        // only this file's rewrite; known runs and the other file go on.
+        // Review 14 Dec: the file is still read, so dated rows it holds in
+        // range are reported as a blocked rewrite, never as untimed records.
+        let staged = is_regular(&tmp)?;
+        match staged {
+            None => {}
+            // A failed rewrite cannot be authoritative until the rename.
+            Some(true) if canonical => stale.push(tmp),
+            Some(true) | Some(false) => unknown += 1,
+        }
+        if !canonical { return Ok((0, 0)); }
+        let bytes = std::fs::read(path)?;
+        let mut keep = Vec::new();
+        let mut dropped = 0;
+        for raw in bytes.split_inclusive(|&b| b == b'\n') {
+            if raw.iter().all(u8::is_ascii_whitespace) { keep.extend_from_slice(raw); continue; }
+            // Old appenders could lose just the newline before the next click.
+            // Accept only a complete stream of dated objects. Never search a
+            // damaged JSON fragment for a plausible nested measurement.
+            if !manifest {
+                let before = keep.len();
+                let mut count = 0;
+                let tail = visit_clicks(raw, |span, bytes| {
+                    if calibration_overlaps(span, from, to) { count += 1; }
+                    else { keep.extend_from_slice(bytes); }
+                });
+                if let Some(tail) = tail {
+                    dropped += count;
+                    if keep.len() > before { keep.extend_from_slice(tail); }
+                } else {
+                    unknown += 1;
+                    keep.truncate(before);
+                    keep.extend_from_slice(raw);
+                }
+                continue;
+            }
+            let remove = serde_json::from_slice::<serde_json::Value>(raw).ok().and_then(|v| {
+                let run = v.get("run")?.as_str()?;
+                let folder = present.get(run);
+                let dates = v["wall_from"].as_u64().zip(v["wall_to"].as_u64());
+                if let Some((a, b)) = dates.filter(|&(a, b)| a > 0 && a <= b) {
+                    // A dated index entry is evidence about itself even if its
+                    // folder is broken. A reused name alone cannot link a row
+                    // outside the actual run to that run's earlier keyframe.
+                    if calibration_overlaps([a, b], from, to) { return Some(true); }
+                    if !matches!(folder, Some(Some([lo, hi])) if *lo <= a && b <= *hi) {
+                        return Some(false);
+                    }
+                }
+                folder.map(|_| gone.iter().any(|g| g == run))
+            });
+            match remove {
+                Some(true) => dropped += 1,
+                other => {
+                    if other.is_none() { unknown += 1; }
+                    keep.extend_from_slice(raw);
+                }
             }
         }
-        if apply && dropped > 0 {
-            let tmp = path.with_extension("jsonl.forget");
-            std::fs::write(&tmp, kept)?;
-            std::fs::rename(&tmp, path)?;
+        if staged == Some(false) {
+            if dropped > 0 { blocked.push((path.to_owned(), dropped)); }
+            return Ok((0, 0));
         }
+        let freed = (bytes.len() - keep.len()) as u64;
+        if apply && dropped > 0 { rewrites.push((path.to_owned(), keep)); }
         Ok((dropped, freed))
     };
-    keep_line(&root.join(TRAINING_MANIFEST), &|v| v.get("run").and_then(|r| r.as_str()).is_some_and(|r| !gone.iter().any(|g| g == r)))?;
-    let (clicks, freed) = keep_line(&root.join(TRAINING_CLICKS), &|v| v.get("wall_ns").and_then(|w| w.as_u64()).is_some_and(|w| w < from || w >= to))?;
-    Ok((removed + clicks, bytes + freed))
+    let (_, manifest_bytes) = clean_lines(&root.join(TRAINING_MANIFEST), true)?;
+    let (clicks, freed) = clean_lines(&root.join(TRAINING_CLICKS), false)?;
+    ensure!(!strict || unknown == 0, "Unverified gaze records remain");
+    // Remove the index first. On interruption the remaining directories
+    // are still discoverable by the next scan even without manifest rows.
+    if apply {
+        use std::io::Write;
+        for path in stale { std::fs::remove_file(path)?; }
+        for (path, keep) in rewrites {
+            let tmp = path.with_extension("jsonl.forget");
+            let mut file = std::fs::File::create_new(&tmp)?;
+            file.write_all(&keep)?;
+            file.sync_all()?;
+            std::fs::rename(tmp, path)?;
+        }
+        for name in gone {std::fs::remove_dir_all(dir.join(name))?;}
+    }
+    // Every independent known copy is gone by now; dated rows behind a blocked
+    // staging path stay a hard failure so the range is retried, not settled.
+    if !blocked.is_empty() {
+        let records = blocked.iter().map(|(_, n)| n).sum();
+        return Err(BlockedRewrite { paths: blocked.into_iter().map(|(p, _)| p).collect(), records }.into());
+    }
+    Ok((removed + clicks, bytes + freed + manifest_bytes, unknown))
+}
+
+/// A tolerant cleanup that removed every other known copy but could not rewrite `paths`, because each one's
+/// `.jsonl.forget` staging path is a link or not a regular file (review 14 Dec). `records` dated rows inside the range
+/// stay in those files until the staging path is restored; the link is never followed or removed.
+#[derive(Debug)]
+pub struct BlockedRewrite {
+    pub paths: Vec<std::path::PathBuf>,
+    pub records: u64,
+}
+impl std::fmt::Display for BlockedRewrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<String> = self.paths.iter().map(|p| p.display().to_string()).collect();
+        write!(f, "{} dated gaze training records kept: rewrite blocked by a non-regular staging path beside {}", self.records, names.join(", "))
+    }
+}
+impl std::error::Error for BlockedRewrite {}
+
+/// A `screen` forget of `[from, to)` applied to the training store alone: what the gaze recorder calls when a run it
+/// just wrote turns out to reach into a range forgotten while it waited (review 13 Dec 2026, item 1).
+pub fn forget_training_range(root: &Path, from: u64, to: u64) -> Result<(u64, u64)> {
+    forget_training(root, from, to, true)
+}
+
+/// The recorder's cleanup of a `screen` forget of `[from, to)` (review 14 Dec): removes only runs, manifest rows and
+/// clicks whose time it verified to meet the range, and keeps every record it cannot date, so an unrelated torn click,
+/// orphan folder or blocked staging path never keeps a known forgotten run on disk. Returns (runs and clicks
+/// removed, bytes freed, records kept unverified). Dated rows behind a blocked staging path fail with
+/// [`BlockedRewrite`] after everything else is removed, so the caller retries. Strict callers keep `forget_training_range`.
+pub fn forget_known_training_range(root: &Path, from: u64, to: u64) -> Result<(u64, u64, u64)> {
+    clean_training(root, from, to, true, false)
+}
+
+/// `Some(true)` for a regular file, `Some(false)` for anything else (links are not followed), `None` when absent.
+fn is_regular(path: &Path) -> Result<Option<bool>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta.is_file())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The wall-time span a kept training run really holds (review 13 Dec 2026, item 1): its planned window
+/// (`dots.json` `wall_from`..`wall_to`), widened to every copied camera frame (`host_ns.json`: the copy starts at the
+/// last keyframe at or before the window, so its first frames can be seconds older) and every copied gaze sample
+/// (`samples.jsonl` `wall_ns`). New copies record inclusive camera coverage from the source epochs.
+/// Older copies only have frame starts relative to the run clock. If timing cannot be established,
+/// return `None` to stop the cut.
+pub fn training_run_span(dir: &Path) -> Option<[u64; 2]> {
+    for name in ["writing-span.json", "dots.json", "host_ns.json", "samples.jsonl"] {
+        match dir.join(name).symlink_metadata() {
+            Ok(meta) if !meta.is_file() => return None,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+    }
+    let pending = dir.join("writing-span.json");
+    if pending.try_exists().ok()? {
+        let [lo, hi]: [u64; 2] = serde_json::from_slice(&std::fs::read(pending).ok()?).ok()?;
+        return (lo > 0 && lo <= hi).then_some([lo, hi]);
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("dots.json")).ok()?).ok()?;
+    let (wall_from, wall_to) = (v.get("wall_from")?.as_u64()?, v.get("wall_to")?.as_u64()?);
+    let host_from = v.get("host_from").and_then(serde_json::Value::as_u64);
+    let host_to = v.get("host_to").and_then(serde_json::Value::as_u64);
+    let (mut lo, mut hi) = (wall_from, wall_to);
+    if lo == 0 || lo > hi { return None; }
+    let frames = dir.join("host_ns.json");
+    if let Some(span) = v.get("camera_wall_span") {
+        let [first, last]: [u64; 2] = serde_json::from_value(span.clone()).ok()?;
+        if first == 0 || last < first { return None; }
+        lo = lo.min(first);
+        hi = hi.max(last);
+    } else if frames.try_exists().ok()? {
+        let b = std::fs::read(frames).ok()?;
+        let hosts: Vec<u64> = serde_json::from_slice(&b).ok()?;
+        if let (Some(first), Some(last)) = (hosts.iter().min(), hosts.iter().max()) {
+            let hf = host_from?;
+            let ht = host_to?;
+            if ht < hf { return None; }
+            lo = wall_from.checked_sub(hf.saturating_sub(*first))?;
+            hi = wall_to.checked_add(last.saturating_sub(ht))?;
+        }
+    }
+    let samples = dir.join("samples.jsonl");
+    if samples.try_exists().ok()? {
+        let text = std::fs::read_to_string(samples).ok()?;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let w = serde_json::from_str::<serde_json::Value>(line).ok()?.get("wall_ns")?.as_u64()?;
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+    }
+    (lo > 0).then_some([lo, hi])
+}
+
+/// Return the untouched trailing whitespace only after validating the whole
+/// line. Callers must discard any provisional edits on a damaged tail.
+fn visit_clicks(raw: &[u8], mut visit: impl FnMut([u64; 2], &[u8])) -> Option<&[u8]> {
+    let mut stream = serde_json::Deserializer::from_slice(raw).into_iter::<serde_json::Value>();
+    let mut offset = 0;
+    while let Some(value) = stream.next() {
+        let span = click_span(&value.ok()?)?;
+        let end = stream.byte_offset();
+        visit(span, &raw[offset..end]);
+        offset = end;
+    }
+    (offset > 0).then_some(&raw[offset..])
+}
+
+/// A kept click's wall-time span: from its oldest stored measurement (each frame's host time, moved onto the click's
+/// wall clock) to the click. `None` when unreadable.
+pub fn click_span(v: &serde_json::Value) -> Option<[u64; 2]> {
+    let wall = v.get("wall_ns")?.as_u64()?;
+    let mut lo = wall;
+    if let Some(frames) = v.get("frames") {
+        for frame in frames.as_array()? {
+            let age = v.get("host_ns")?.as_u64()?.checked_sub(frame.get("host_ns")?.as_u64()?)?;
+            lo = lo.min(wall.checked_sub(age)?);
+        }
+    }
+    (lo > 0).then_some([lo, wall])
 }
 
 /// Removes every gaze row whose wall time is in `[from, to)` in the caller's transaction (a forget's catalogue step).
@@ -504,7 +790,10 @@ pub(crate) fn forget(db: &Connection, from_wall_ns: u64, to_wall_ns: u64) -> Res
         } else {
             0
         };
-        let rows = db.execute(&format!("DELETE FROM {table} WHERE wall_ns>=?1 AND wall_ns<?2"), params![from_wall_ns as i64, to_wall_ns as i64])?;
+        // A click anchor goes when its pre-click look meets the range, its instant in it or not (bug note
+        // 2026-12-13T20-27-27, `anchor_evidence`); every other row by its own wall time.
+        let meets = if *table == "gaze_anchors" { ANCHOR_MEETS } else { "wall_ns>=?1 AND wall_ns<?2" };
+        let rows = db.execute(&format!("DELETE FROM {table} WHERE {meets}"), params![from_wall_ns as i64, to_wall_ns as i64])?;
         if rows > 0 {
             out.push((*table, rows as u64, bytes as u64));
         }
@@ -579,53 +868,108 @@ pub struct Dwell {
 /// The longest a single sample counts toward dwell.
 const DWELL_SLOT_NS: u64 = 250_000_000;
 
+#[cfg(test)]
+thread_local! {
+    static LOOKED_AT_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Dwell per window over `[from, to)`. `display_frame_pt` gives a display's frame in global points (x, y, w, h).
 /// `matching`: only windows whose app or title contains it (case-insensitive); empty: every window.
 pub fn dwell(db: &Connection, from_wall_ns: u64, to_wall_ns: u64, matching: &str, display_frame_pt: impl Fn(u32) -> Option<[f64; 4]>) -> Result<Vec<Dwell>> {
-    let samples = samples(db, from_wall_ns, to_wall_ns)?;
     // The window active at `from` (the last change before it) and every change in the range.
-    let mut windows: Vec<(u64, crate::input::Window)> = vec![];
+    let needle = matching.trim().to_lowercase();
+    let window_matches = |win: &crate::input::Window| -> bool {
+        needle.is_empty()
+            || win.title.to_lowercase().contains(&needle)
+            || win.app.as_deref().unwrap_or("").to_lowercase().contains(&needle)
+    };
+    let mut windows: Vec<(u64, crate::input::Window, bool, Option<usize>)> = vec![];
     let before: Option<String> = db
         .prepare_cached("SELECT data FROM input_events WHERE kind='window' AND wall_ns<?1 ORDER BY wall_ns DESC,id DESC LIMIT 1")?
         .query_row([from_wall_ns as i64], |r| r.get(0))
         .optional()?;
     if let Some(Ok(crate::input::Event::Window { window })) = before.map(|d| serde_json::from_str::<crate::input::Event>(&d)) {
-        windows.push((from_wall_ns, window));
+        let matched = window_matches(&window);
+        windows.push((from_wall_ns, window, matched, None));
     }
     for r in crate::input::range(db, from_wall_ns, to_wall_ns, &["window"])? {
         if let crate::input::Event::Window { window } = r.event {
-            windows.push((r.wall_ns, window));
+            let matched = window_matches(&window);
+            windows.push((r.wall_ns, window, matched, None));
         }
     }
-    let needle = matching.trim().to_lowercase();
+    if windows.is_empty() {
+        return Ok(vec![]);
+    }
     let mut out: Vec<Dwell> = vec![];
+    let mut out_by_key: std::collections::HashMap<(Option<String>, String), usize> = std::collections::HashMap::new();
+    let mut display_frames: Vec<(u32, Option<[f64; 4]>)> = Vec::new();
     let mut w = 0usize;
-    for (i, s) in samples.iter().enumerate() {
-        while w + 1 < windows.len() && windows[w + 1].0 <= s.wall_ns {
+    let mut process = |wall_ns: u64, display: Option<u32>, point: Option<[f64; 2]>, next_wall_ns: u64| {
+        while w + 1 < windows.len() && windows[w + 1].0 <= wall_ns {
             w += 1;
         }
-        let Some((since, win)) = windows.get(w) else { continue };
-        if *since > s.wall_ns {
-            continue;
+        let (since, win, matched, cached_idx) = &mut windows[w];
+        if *since > wall_ns || !*matched {
+            return;
         }
-        let (Some(d), Some([x, y]), Some(frame)) = (s.display, s.point, win.frame) else { continue };
-        let Some([dx, dy, dw, dh]) = display_frame_pt(d) else { continue };
+        let (Some(d), Some([x, y]), Some(frame)) = (display, point, win.frame) else { return };
+        let dframe = match display_frames.iter().find(|(id, _)| *id == d) {
+            Some((_, f)) => *f,
+            None => {
+                let f = display_frame_pt(d);
+                display_frames.push((d, f));
+                f
+            }
+        };
+        let Some([dx, dy, dw, dh]) = dframe else { return };
         let (gx, gy) = (dx + x * dw, dy + y * dh);
         if !(gx >= frame[0] && gx < frame[0] + frame[2] && gy >= frame[1] && gy < frame[1] + frame[3]) {
-            continue;
+            return;
         }
-        if !needle.is_empty() && !win.title.to_lowercase().contains(&needle) && !win.app.as_deref().unwrap_or("").to_lowercase().contains(&needle) {
-            continue;
-        }
-        let next = samples.get(i + 1).map_or(s.wall_ns + DWELL_SLOT_NS, |n| n.wall_ns);
-        let secs = (next.saturating_sub(s.wall_ns)).min(DWELL_SLOT_NS) as f64 / 1e9;
-        match out.iter_mut().find(|e| e.app == win.app && e.title == win.title) {
-            Some(e) => {
-                e.seconds += secs;
-                e.last_wall_ns = s.wall_ns;
+        let secs = (next_wall_ns.saturating_sub(wall_ns)).min(DWELL_SLOT_NS) as f64 / 1e9;
+        let idx = match *cached_idx {
+            Some(i) => i,
+            None => {
+                let key = (win.app.clone(), win.title.clone());
+                let i = *out_by_key.entry(key).or_insert_with(|| {
+                    let i = out.len();
+                    out.push(Dwell {
+                        app: win.app.clone(),
+                        title: win.title.clone(),
+                        seconds: 0.0,
+                        first_wall_ns: wall_ns,
+                        last_wall_ns: wall_ns,
+                    });
+                    i
+                });
+                *cached_idx = Some(i);
+                i
             }
-            None => out.push(Dwell { app: win.app.clone(), title: win.title.clone(), seconds: secs, first_wall_ns: s.wall_ns, last_wall_ns: s.wall_ns }),
+        };
+        let e = &mut out[idx];
+        e.seconds += secs;
+        e.last_wall_ns = wall_ns;
+    };
+    // Stream only (wall_ns, display, x, y) with 1-row lookahead, skipping the 220-byte measurement BLOB and Vec<Sample>.
+    let mut stmt = db.prepare_cached(
+        "SELECT wall_ns,display,x,y FROM gaze_samples WHERE wall_ns>=?1 AND wall_ns<?2 AND run NOT IN (SELECT supersedes FROM gaze_runs WHERE supersedes IS NOT NULL) ORDER BY wall_ns,id",
+    )?;
+    let mut rows = stmt.query(params![from_wall_ns as i64, to_wall_ns.min(i64::MAX as u64) as i64])?;
+    let mut prev: Option<(u64, Option<u32>, Option<[f64; 2]>)> = None;
+    while let Some(r) = rows.next()? {
+        let wall_ns = r.get::<_, i64>(0)? as u64;
+        let display: Option<u32> = r.get(1)?;
+        let point = match (r.get::<_, Option<f64>>(2)?, r.get::<_, Option<f64>>(3)?) {
+            (Some(x), Some(y)) => Some([x, y]),
+            _ => None,
+        };
+        if let Some((pw, pd, pp)) = prev.replace((wall_ns, display, point)) {
+            process(pw, pd, pp, wall_ns);
         }
+    }
+    if let Some((pw, pd, pp)) = prev {
+        process(pw, pd, pp, pw + DWELL_SLOT_NS);
     }
     out.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
     Ok(out)
@@ -635,15 +979,26 @@ pub fn dwell(db: &Connection, from_wall_ns: u64, to_wall_ns: u64, matching: &str
 /// frame (x, y, w, h). Samples less than `join_ns` apart join one span. For "when did I look at the top left".
 pub fn looked_at(db: &Connection, from_wall_ns: u64, to_wall_ns: u64, display: u32, region: [f64; 4], join_ns: u64) -> Result<Vec<(u64, u64)>> {
     ensure!(region[2] > 0. && region[3] > 0., "a region has a size");
+    let mut stmt = db.prepare_cached(
+        "SELECT wall_ns FROM gaze_samples WHERE wall_ns>=?1 AND wall_ns<?2 AND display=?3 AND x>=?4 AND x<?5 AND y>=?6 AND y<?7 AND run NOT IN (SELECT supersedes FROM gaze_runs WHERE supersedes IS NOT NULL) ORDER BY wall_ns,id",
+    )?;
+    let mut rows = stmt.query(params![
+        from_wall_ns as i64,
+        to_wall_ns.min(i64::MAX as u64) as i64,
+        display,
+        region[0],
+        region[0] + region[2],
+        region[1],
+        region[1] + region[3],
+    ])?;
     let mut spans: Vec<(u64, u64)> = vec![];
-    for s in samples(db, from_wall_ns, to_wall_ns)? {
-        let (Some(d), Some([x, y])) = (s.display, s.point) else { continue };
-        if d != display || x < region[0] || x >= region[0] + region[2] || y < region[1] || y >= region[1] + region[3] {
-            continue;
-        }
+    while let Some(r) = rows.next()? {
+        #[cfg(test)]
+        LOOKED_AT_ROWS_READ.with(|c| c.set(c.get() + 1));
+        let wall_ns = r.get::<_, i64>(0)? as u64;
         match spans.last_mut() {
-            Some(last) if s.wall_ns.saturating_sub(last.1) <= join_ns => last.1 = s.wall_ns,
-            _ => spans.push((s.wall_ns, s.wall_ns)),
+            Some(last) if wall_ns.saturating_sub(last.1) <= join_ns => last.1 = wall_ns,
+            _ => spans.push((wall_ns, wall_ns)),
         }
     }
     Ok(spans)
@@ -733,6 +1088,11 @@ mod tests {
         db.execute_batch(crate::input::schema()).unwrap();
         db
     }
+    fn db_with_forgets() -> Connection {
+        let db = db();
+        db.execute_batch(crate::forget::schema()).unwrap();
+        db
+    }
     pub(crate) fn sample(wall_ns: u64, x: f64, y: f64) -> Sample {
         Sample {
             host_ns: wall_ns / 2,
@@ -763,6 +1123,51 @@ mod tests {
         assert_eq!(Measurement::decode(&bare.encode()).unwrap(), bare);
         assert!(Measurement::decode(&bytes[..bytes.len() - 1]).is_err());
         assert!(Measurement::decode(&[9]).is_err());
+    }
+
+    /// Bug note 2026-12-13T20-27-27: a click anchor rests on the gaze up to 0.5 s before it (and a looked-at click on a
+    /// measurement up to 0.2 s after), so a forget takes the anchors whose pre-click look meets its range even when the
+    /// click itself fell outside, now and when such a row is written late; anchors whose evidence lies wholly outside
+    /// stay, as do guided dots beside the range and every other row past its exclusive end.
+    #[test]
+    fn a_forget_takes_click_anchors_whose_pre_click_look_meets_it() {
+        const MS: u64 = 1_000_000;
+        let (from, to) = (10_000 * MS, 20_000 * MS);
+        let anchor = |wall_ns: u64, kind: &str| Row::Anchor(Anchor { host_ns: wall_ns, wall_ns, display: Some(1), x: 1., y: 2., kind: kind.into(), held_out: false });
+        let rows = || vec![
+            anchor(to + 400 * MS, "click"),          // its look began at to - 100 ms: inside
+            anchor(to + 450 * MS, "click-unlooked"), // its look began at to - 50 ms: inside
+            anchor(to + 500 * MS, "click"),          // its look begins at the exclusive end: outside
+            anchor(to + 100 * MS, "dot"),            // a guided dot: its instant only, outside
+            anchor(from - 150 * MS, "click"),        // fitted on a measurement up to from + 50 ms: inside
+            anchor(from - 150 * MS, "click-unlooked"), // rests only on its look before: outside
+            anchor(from - 300 * MS, "click"),        // its evidence ends at from - 100 ms: outside
+            Row::Sample(sample(to, 0.5, 0.5)),         // the exclusive end itself: outside
+            Row::Sample(sample(to - 1, 0.5, 0.5)),     // inside
+        ];
+        let kinds = |db: &Connection| -> Vec<(u64, String)> { anchors(db, 0, u64::MAX >> 1).unwrap().into_iter().map(|a| (a.wall_ns, a.kind)).collect() };
+        let kept = vec![
+            (from - 300 * MS, "click".to_string()),
+            (from - 150 * MS, "click-unlooked".to_string()),
+            (to + 100 * MS, "dot".to_string()),
+            (to + 500 * MS, "click".to_string()),
+        ];
+        // A forget of rows already written.
+        let db = db();
+        let run = begin_run(&db, "vision", "1", "clicks", false, None).unwrap();
+        insert(&db, Some(1), run, &rows()).unwrap();
+        let removed = forget(&db, from, to).unwrap();
+        let rows_of = |t: &str| removed.iter().find(|r| r.0 == t).map_or(0, |r| r.1);
+        assert_eq!((rows_of("gaze_anchors"), rows_of("gaze_samples")), (3, 1));
+        assert_eq!(kinds(&db), kept);
+        assert_eq!(samples(&db, 0, u64::MAX >> 1).unwrap().len(), 1, "the sample at the exclusive end stays");
+        // The same rows written after the forget committed (the recorder batches them): dropped by the same rule.
+        let late = db_with_forgets();
+        late.execute("INSERT INTO forgotten_ranges(start_wall_ns,end_wall_ns,kinds,asked_by,asked_wall_ns,counts) VALUES(?1,?2,'[\"screen\"]','test',0,'{}')", params![from as i64, to as i64]).unwrap();
+        let run = begin_run(&late, "vision", "1", "clicks", false, None).unwrap();
+        insert(&late, Some(1), run, &rows()).unwrap();
+        assert_eq!(kinds(&late), kept);
+        assert_eq!(samples(&late, 0, u64::MAX >> 1).unwrap().len(), 1);
     }
 
     #[test]
@@ -858,6 +1263,18 @@ mod tests {
     /// Bug note 2026-12-01T10-26-07: a `screen` forget removes the training runs and looked-at clicks taken in its range
     /// (a run whose dots.json cannot say when goes too), a dry run only counts, and the rest stays.
     #[test]
+    fn training_copy_and_forget_take_the_same_exclusive_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(TRAINING_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = training_lock(root.path()).unwrap();
+        let second = std::fs::File::open(dir).unwrap();
+        assert!(second.try_lock().is_err());
+        drop(guard);
+        second.try_lock().unwrap();
+    }
+
+    #[test]
     fn a_forget_removes_the_training_runs_and_clicks_in_its_range() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(TRAINING_DIR);
@@ -875,6 +1292,10 @@ mod tests {
         let manifest = run("early", Some([100, 200])) + &run("late", Some([1000, 1100])) + &run("broken", None);
         std::fs::write(root.path().join(TRAINING_MANIFEST), manifest).unwrap();
         std::fs::write(root.path().join(TRAINING_CLICKS), "{\"wall_ns\":150}\n{\"wall_ns\":1050}\n").unwrap();
+        assert!(forget_training(root.path(),120,500,false).is_err());
+        assert!(forget_training(root.path(),120,500,true).is_err());
+        assert!(dir.join("early").exists() && dir.join("broken").exists());
+        run("broken",Some([150,190]));
         let (n, bytes) = forget_training(root.path(), 120, 500, false).unwrap();
         assert_eq!(n, 3, "early, broken and one click");
         assert!(bytes >= 2000);
@@ -887,7 +1308,286 @@ mod tests {
         assert_eq!(forget_training(root.path(), 120, 500, true).unwrap(), (0, 0), "nothing left in the range");
     }
 
+    /// Review 13 Dec 2026, item 1: a run's copy starts at the keyframe before its window and a click keeps the half
+    /// second of measurements before it, so a forget judges each by what it really holds. Synthetic files only.
+    #[test]
+    fn a_forget_takes_copies_whose_real_frames_or_measurements_reach_into_its_range() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(TRAINING_DIR);
+        let run = |name: &str, wall: [u64; 2], host: [u64; 2], frames: &[u64], samples: &[u64]| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("camera.hevc"), b"MARKER-FRAME").unwrap();
+            std::fs::write(d.join("dots.json"), serde_json::json!({"run": name, "wall_from": wall[0], "wall_to": wall[1], "host_from": host[0], "host_to": host[1]}).to_string()).unwrap();
+            std::fs::write(d.join("host_ns.json"), serde_json::to_vec(frames).unwrap()).unwrap();
+            let lines: String = samples.iter().map(|w| format!("{{\"host_ns\":0,\"wall_ns\":{w},\"measurement\":\"00\"}}\n")).collect();
+            std::fs::write(d.join("samples.jsonl"), lines).unwrap();
+            format!("{{\"run\":\"{name}\"}}\n")
+        };
+        // Window 600..700; its keyframe copy starts 150 ns of host time earlier, at wall 450.
+        let keyframe = run("keyframe", [600, 700], [10_600, 10_700], &[10_450, 10_600, 10_690], &[650]);
+        // Window 600..700; a stored measurement at wall 480 (inside the copy, before the planned window).
+        let sample = run("sample", [600, 700], [20_600, 20_700], &[20_600], &[480, 650]);
+        // Clear of the range on every count.
+        let clear = run("clear", [600, 700], [30_600, 30_700], &[30_550], &[620]);
+        // Unreadable timing must stop the cut until repaired.
+        let garbled = run("garbled", [600, 700], [40_600, 40_700], &[], &[]);
+        std::fs::write(dir.join("garbled").join("host_ns.json"), "not json").unwrap();
+        std::fs::write(root.path().join(TRAINING_MANIFEST), keyframe + &sample + &clear + &garbled).unwrap();
+        // A click at wall 520 keeps measurements from host 5400, 120 before its host 5520: wall 400..520.
+        let clicks = [
+            serde_json::json!({"host_ns": 5520, "wall_ns": 520, "frames": [{"host_ns": 5400, "measurement": "00"}, {"host_ns": 5510, "measurement": "00"}]}),
+            serde_json::json!({"host_ns": 9900, "wall_ns": 900, "frames": [{"host_ns": 9600, "measurement": "00"}]}),
+        ];
+        std::fs::write(root.path().join(TRAINING_CLICKS), clicks.iter().map(|c| c.to_string() + "\n").collect::<String>()).unwrap();
+        assert_eq!(training_run_span(&dir.join("keyframe")), Some([450, 700]));
+        assert_eq!(training_run_span(&dir.join("sample")), Some([480, 700]));
+        assert_eq!(training_run_span(&dir.join("garbled")), None);
+        assert!(validate_training_times(root.path()).is_err());
+        assert_eq!(click_span(&clicks[0]), Some([400, 520]));
+        assert!(forget_training(root.path(), 400, 500, true).is_err());
+        assert!(dir.join("keyframe").exists() && dir.join("garbled").exists());
+        std::fs::write(dir.join("garbled").join("host_ns.json"), "[40430]").unwrap();
+        forget_training(root.path(), 400, 500, true).unwrap();
+        for gone in ["keyframe", "sample", "garbled"] {
+            assert!(!dir.join(gone).exists(), "{gone} holds frames or measurements from the forgotten time");
+        }
+        assert!(dir.join("clear").join("camera.hevc").exists(), "a copy outside the range stays");
+        let manifest = std::fs::read_to_string(root.path().join(TRAINING_MANIFEST)).unwrap();
+        assert_eq!(manifest, "{\"run\":\"clear\"}\n");
+        let left = std::fs::read_to_string(root.path().join(TRAINING_CLICKS)).unwrap();
+        assert!(!left.contains("\"wall_ns\":520") && left.contains("\"wall_ns\":900"), "{left}");
+        // Nothing of the forgotten time is left in any file of the training store.
+        for e in walkdir(&dir) {
+            let text = String::from_utf8_lossy(&std::fs::read(&e).unwrap()).into_owned();
+            assert!(!text.contains("\"wall_ns\":480") && !text.contains("\"wall_ns\":520"), "{}", e.display());
+        }
+    }
+
+    fn walkdir(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() { out.extend(walkdir(&e.path())) } else { out.push(e.path()) }
+        }
+        out
+    }
+
     /// A forget with the camera off reaches each gaze model's own calibrations (`by_model`) in the file too.
+    #[test]
+    fn interrupted_camera_copy_is_scoped_before_dots_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(TRAINING_DIR);
+        for (run, span) in [("near", "[130,200]"), ("far", "[301,400]")] {
+            let path = dir.join(run);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("writing-span.json"), span).unwrap();
+            std::fs::write(path.join("camera.hevc"), "SYNTHETIC").unwrap();
+        }
+        std::fs::create_dir(dir.join("empty")).unwrap();
+        let staging = root.path().join(TRAINING_MANIFEST).with_extension("jsonl.writing");
+        std::fs::write(&staging, "SYNTHETIC").unwrap();
+        assert_eq!(forget_training(root.path(),100,300,false).unwrap().0, 1);
+        assert!(staging.exists());
+        assert_eq!(forget_training(root.path(),100,300,true).unwrap().0, 1);
+        assert!(!staging.exists());
+        assert!(!dir.join("near").exists());
+        assert_eq!(std::fs::read(dir.join("far/camera.hevc")).unwrap(), b"SYNTHETIC");
+        assert!(dir.join("empty").is_dir());
+    }
+
+    #[test]
+    fn legacy_joined_clicks_require_complete_dated_records() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path();
+        std::fs::create_dir_all(data.join(TRAINING_DIR))?;
+        let path = data.join(TRAINING_CLICKS);
+        let hit = r#"{"wall_ns":210,"host_ns":310,"frames":[{"host_ns":299}]}"#;
+        let keep = r#"{"wall_ns":200, "x":1.00}"#;
+        let torn = format!("{keep}{hit}{{");
+        let original = format!("{hit}{keep}\r\n{keep}{hit}\n{torn}");
+        std::fs::write(&path, &original)?;
+        let dry = clean_training(data, 100, 200, false, false)?;
+        assert_eq!(dry, (2, 2 * hit.len() as u64, 1));
+        assert!(forget_training_range(data, 100, 200).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        assert_eq!(clean_training(data, 100, 200, true, false)?, dry);
+        assert_eq!(std::fs::read_to_string(&path)?, format!("{keep}\r\n{keep}\n{torn}"));
+        assert_eq!(clean_training(data, 100, 200, true, false)?, (0, 0, 1));
+        std::fs::write(&path, format!("{keep}{hit}"))?;
+        assert_eq!(forget_training_range(data, 100, 200)?.0, 1);
+        assert_eq!(std::fs::read_to_string(path)?, keep);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_manifest_dates_survive_name_reuse_and_damaged_folders() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path();
+        let dir = data.join(TRAINING_DIR);
+        for (name, dots) in [
+            ("broken", "{"),
+            ("copy", r#"{"wall_from":300,"wall_to":350,"camera_wall_span":[150,350]}"#),
+        ] {
+            std::fs::create_dir_all(dir.join(name))?;
+            std::fs::write(dir.join(name).join("dots.json"), dots)?;
+        }
+        let path = data.join(TRAINING_MANIFEST);
+        let left = r#"{"run":"copy","wall_from":500,"wall_to":600}"#;
+        let hit = r#"{"run":"broken","wall_from":120,"wall_to":150}
+{"run":"copy","wall_from":300,"wall_to":350}
+"#;
+        let original = format!("{hit}{left}");
+        std::fs::write(&path, &original)?;
+        let dry = clean_training(data, 100, 200, false, false)?;
+        assert_eq!((dry.0, dry.2), (1, 1));
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        assert_eq!(clean_training(data, 100, 200, true, false)?, dry);
+        assert_eq!(std::fs::read_to_string(path)?, left);
+        assert_eq!(std::fs::read_to_string(dir.join("broken/dots.json"))?, "{");
+        assert!(!dir.join("copy").exists());
+        assert_eq!(clean_training(data, 100, 200, true, false)?, (0, 0, 1));
+        Ok(())
+    }
+
+    /// Review 14 Dec: a run forgotten while it waited is removed by the recorder's tolerant cleanup even beside a torn
+    /// click, an orphan folder, an orphan manifest row and a linked staging path; nothing unknown is touched, the link
+    /// is never followed, the dated manifest row it blocks fails the pass as a blocked rewrite (not an untimed record)
+    /// until the path is restored, the next pass then removes it, and the strict path still refuses before any change.
+    #[cfg(unix)]
+    #[test]
+    fn tolerant_cleanup_removes_a_delayed_run_beside_unknown_records() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path();
+        let dir = data.join(TRAINING_DIR);
+        let delayed = dir.join("delayed");
+        std::fs::create_dir_all(&delayed)?;
+        std::fs::write(delayed.join("dots.json"), r#"{"wall_from":140,"wall_to":160}"#)?;
+        std::fs::create_dir_all(dir.join("orphan"))?;
+        std::fs::write(dir.join("orphan/frames.mp4"), b"x")?;
+        let later = dir.join("later");
+        std::fs::create_dir_all(&later)?;
+        std::fs::write(later.join("dots.json"), r#"{"wall_from":500,"wall_to":600}"#)?;
+        let manifest = data.join(TRAINING_MANIFEST);
+        let orphan_row = "{\"run\":\"gone\"}\n";
+        let later_row = "{\"run\":\"later\",\"wall_from\":500,\"wall_to\":600}\n";
+        std::fs::write(&manifest, format!("{{\"run\":\"delayed\",\"wall_from\":140,\"wall_to\":160}}\n{orphan_row}{later_row}"))?;
+        let clicks = data.join(TRAINING_CLICKS);
+        let torn = "{\"wall_ns\":150,\"fra\n";
+        let kept = "{\"wall_ns\":700}\n";
+        std::fs::write(&clicks, format!("{torn}{{\"wall_ns\":150}}\n{kept}"))?;
+        let outside = data.join("unrelated");
+        std::fs::write(&outside, b"not gaze")?;
+        let staging = manifest.with_extension("jsonl.forget");
+        std::os::unix::fs::symlink(&outside, &staging)?;
+        let before = std::fs::read(&manifest)?;
+        assert!(forget_training_range(data, 100, 200).is_err(), "strict clients still refuse");
+        assert!(delayed.is_dir());
+        assert_eq!(std::fs::read(&manifest)?, before);
+
+        let err = forget_known_training_range(data, 100, 200).unwrap_err();
+        let blocked = err.downcast_ref::<BlockedRewrite>().expect("a blocked rewrite is its own failure");
+        assert_eq!((blocked.paths.as_slice(), blocked.records), (std::slice::from_ref(&manifest), 1), "the dated row is not called untimed");
+        assert!(!delayed.exists(), "independent known copies go first");
+        assert!(later.is_dir() && dir.join("orphan/frames.mp4").is_file());
+        assert_eq!(std::fs::read_to_string(&clicks)?, format!("{torn}{kept}"));
+        assert_eq!(std::fs::read(&manifest)?, before, "a blocked staging path holds back only its own file");
+        assert_eq!(std::fs::read(&outside)?, b"not gaze");
+        assert!(staging.is_symlink());
+
+        let repeat = forget_known_training_range(data, 100, 200).unwrap_err();
+        assert!(repeat.downcast_ref::<BlockedRewrite>().is_some(), "a retry stays blocked until the path is restored");
+        assert_eq!(std::fs::read(&manifest)?, before);
+        assert_eq!(std::fs::read_to_string(&clicks)?, format!("{torn}{kept}"));
+        std::fs::remove_file(&staging)?;
+        let (rows, _, unknown) = forget_known_training_range(data, 100, 200)?;
+        assert_eq!(rows, 0, "manifest rows are not counted as runs");
+        assert!(unknown >= 2, "torn click and orphans are still reported: {unknown}");
+        assert_eq!(std::fs::read_to_string(&manifest)?, format!("{orphan_row}{later_row}"));
+        let settled = forget_known_training_range(data, 100, 200)?;
+        assert_eq!((settled.0, settled.1), (0, 0));
+        assert_eq!(std::fs::read_to_string(&clicks)?, format!("{torn}{kept}"));
+        Ok(())
+    }
+
+    /// Review 14 Dec: a folder at the click file's staging path blocks only that rewrite. The dated click stays and
+    /// the pass fails as a blocked rewrite each time; once the path is restored the next pass removes it.
+    #[test]
+    fn a_folder_at_the_staging_path_blocks_until_restored() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path();
+        std::fs::create_dir_all(data.join(TRAINING_DIR))?;
+        let clicks = data.join(TRAINING_CLICKS);
+        let kept = "{\"wall_ns\":700}\n";
+        std::fs::write(&clicks, format!("{{\"wall_ns\":150}}\n{kept}"))?;
+        let staging = clicks.with_extension("jsonl.forget");
+        std::fs::create_dir(&staging)?;
+        std::fs::write(staging.join("inside"), b"x")?;
+        assert!(forget_training_range(data, 100, 200).is_err(), "strict clients still refuse");
+        for _ in 0..2 {
+            let err = clean_training(data, 100, 200, true, false).unwrap_err();
+            let blocked = err.downcast_ref::<BlockedRewrite>().expect("blocked rewrite");
+            assert_eq!(blocked.records, 1);
+            assert_eq!(std::fs::read_to_string(&clicks)?, format!("{{\"wall_ns\":150}}\n{kept}"));
+            assert!(staging.join("inside").is_file());
+        }
+        std::fs::remove_file(staging.join("inside"))?;
+        std::fs::remove_dir(&staging)?;
+        assert_eq!(forget_known_training_range(data, 100, 200)?.0, 1);
+        assert_eq!(std::fs::read_to_string(&clicks)?, kept);
+        assert_eq!(forget_known_training_range(data, 100, 200)?, (0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn strict_orphan_refusal_precedes_every_training_mutation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path();
+        let run = data.join(TRAINING_DIR).join("known");
+        std::fs::create_dir_all(&run)?;
+        std::fs::write(run.join("dots.json"), r#"{"wall_from":125,"wall_to":160}"#)?;
+        let manifest = data.join(TRAINING_MANIFEST);
+        let clicks = data.join(TRAINING_CLICKS);
+        let stale = clicks.with_extension("jsonl.forget");
+        let records = b"{\"run\":\"known\"}\n{\"run\":\"missing\"}\n";
+        std::fs::write(&manifest, records)?;
+        std::fs::write(&clicks, b"{\"wall_ns\":150}\n")?;
+        std::fs::write(&stale, b"staged")?;
+        assert!(forget_training_range(data, 100, 200).is_err());
+        assert_eq!(std::fs::read(manifest)?, records);
+        assert_eq!(std::fs::read(clicks)?, b"{\"wall_ns\":150}\n");
+        assert_eq!(std::fs::read(stale)?, b"staged");
+        assert!(run.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_click_file_is_never_followed_or_declared_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        std::fs::create_dir_all(data.join(TRAINING_DIR)).unwrap();
+        let other = data.join("unrelated");
+        let marker = b"{\"wall_ns\":150}\n";
+        std::fs::write(&other, marker).unwrap();
+        std::os::unix::fs::symlink(&other, data.join(TRAINING_CLICKS)).unwrap();
+        assert!(forget_training(data, 100, 200, true).is_err());
+        assert_eq!(clean_training(data, 100, 200, true, false).unwrap(), (0, 0, 1));
+        assert_eq!(std::fs::read(other).unwrap(), marker);
+        assert!(data.join(TRAINING_CLICKS).is_symlink());
+    }
+
+    #[test]
+    fn untimed_calibration_never_causes_an_unrelated_delete() {
+        let root=tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("gaze")).unwrap();
+        let file=root.path().join(CALIBRATION_FILE);
+        for bytes in [r#"{"displays":{"old":{"readout":{"wall_ns":500}}}}"#,"garbled"] {
+            std::fs::write(&file,bytes).unwrap();
+            let result = forget_calibrations(root.path(),100,200,true);
+            if bytes == "garbled" { assert!(result.is_err()); } else { assert_eq!(result.unwrap(), (0, 1)); }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(),bytes);
+        }
+    }
     #[test]
     fn a_forget_removes_the_per_model_calibrations_in_its_range() {
         let root = tempfile::tempdir().unwrap();
@@ -897,9 +1597,107 @@ mod tests {
             "by_model": { "m\u{1f}a": { "taken_wall_ns": [150, 250] }, "m\u{1f}b": { "taken_wall_ns": [1000, 1100] } }
         });
         std::fs::write(root.path().join(CALIBRATION_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
-        assert_eq!(forget_calibrations(root.path(), 120, 500, true).unwrap(), 2);
+        assert_eq!(forget_calibrations(root.path(), 120, 500, true).unwrap(), (2, 0));
         let left: serde_json::Value = serde_json::from_slice(&std::fs::read(root.path().join(CALIBRATION_FILE)).unwrap()).unwrap();
         assert!(left["displays"].as_object().unwrap().is_empty());
         assert_eq!(left["by_model"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["m\u{1f}b"]);
+    }
+
+    #[test]
+    fn dwell_and_looked_at_stream_without_decoding_measurements_and_cache_display_frames() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(schema())?;
+        db.execute_batch(crate::input::schema())?;
+        let superseded = begin_run(&db, "old", "1", "c", false, None)?;
+        let active = begin_run(&db, "new", "2", "c", true, Some(superseded))?;
+        let w1 = crate::input::Window {
+            app: Some("com.apple.Safari".into()),
+            window_id: Some(1),
+            title: "Docs".into(),
+            frame: Some([0., 0., 1000., 800.]),
+        };
+        let w2 = crate::input::Window {
+            app: Some("com.apple.Terminal".into()),
+            window_id: Some(2),
+            title: "Shell".into(),
+            frame: Some([1000., 0., 1000., 800.]),
+        };
+        crate::input::insert(
+            &db,
+            Some(1),
+            &[
+                crate::input::Record { host_ns: 10, wall_ns: 100_000_000, event: crate::input::Event::Window { window: w1.clone() } },
+                crate::input::Record { host_ns: 500, wall_ns: 100_000_000 + 1000 * 100_000_000, event: crate::input::Event::Window { window: w2.clone() } },
+            ],
+        )?;
+        let mut rows = Vec::with_capacity(2005);
+        // Superseded rows must be excluded identically by both baseline and optimized queries.
+        for i in 0..5u64 {
+            let mut s = sample(100_000_000 + i * 50_000_000, 0.1, 0.1);
+            s.display = Some(1);
+            rows.push(Row::Sample(s));
+        }
+        insert(&db, Some(1), superseded, &rows)?;
+        rows.clear();
+        for i in 0..2000u64 {
+            let wall = 100_000_000 + i * 100_000_000;
+            let mut s = if i < 20 {
+                sample(wall, 0.15, 0.15)
+            } else if i % 50 == 0 {
+                // Include NULL-point samples to verify 1-row lookahead matches samples[i+1] duration exactly.
+                let mut blank = sample(wall, 0.5, 0.5);
+                blank.point = None;
+                blank
+            } else {
+                sample(wall, 0.7, 0.7)
+            };
+            s.display = Some(if i < 1000 { 1 } else { 2 });
+            rows.push(Row::Sample(s));
+        }
+        insert(&db, Some(1), active, &rows)?;
+
+        let from = 100_000_000;
+        let to = 100_000_000 + 2000 * 100_000_000;
+        let frame_for = |d: u32| match d {
+            1 => Some([0., 0., 1000., 800.]),
+            2 => Some([1000., 0., 1000., 800.]),
+            _ => None,
+        };
+        // Baseline reference over materialized `samples()`.
+        let all = samples(&db, from, to)?;
+        assert_eq!(all.len(), 2000, "superseded run excluded");
+        let base_looked: Vec<(u64, u64)> = {
+            let mut spans: Vec<(u64, u64)> = vec![];
+            for s in &all {
+                let (Some(d), Some([x, y])) = (s.display, s.point) else { continue };
+                if d != 1 || !(0.1..0.2).contains(&x) || !(0.1..0.2).contains(&y) {
+                    continue;
+                }
+                match spans.last_mut() {
+                    Some(last) if s.wall_ns.saturating_sub(last.1) <= 200_000_000 => last.1 = s.wall_ns,
+                    _ => spans.push((s.wall_ns, s.wall_ns)),
+                }
+            }
+            spans
+        };
+        LOOKED_AT_ROWS_READ.with(|c| c.set(0));
+        let opt_looked = looked_at(&db, from, to, 1, [0.1, 0.1, 0.1, 0.1], 200_000_000)?;
+        let opt_rows = LOOKED_AT_ROWS_READ.with(|c| c.replace(0));
+        assert_eq!(opt_looked, base_looked, "looked_at exact parity");
+        assert_eq!(opt_rows, 20, "100x fewer rows read (20 vs 2000) and zero measurement BLOB decodes");
+
+        // Dwell: display_frame_pt is cached per display (2 calls vs ~1,960 calls baseline) with exact parity.
+        let frame_calls = std::cell::Cell::new(0usize);
+        let opt_dwell = dwell(&db, from, to, "", |d| {
+            frame_calls.set(frame_calls.get() + 1);
+            frame_for(d)
+        })?;
+        assert_eq!(frame_calls.get(), 2, "display_frame_pt invoked once per distinct display (~980x fewer calls)");
+        assert_eq!(opt_dwell.len(), 2);
+        let filtered_dwell = dwell(&db, from, to, "safari", frame_for)?;
+        assert_eq!(filtered_dwell.len(), 1);
+        assert_eq!(filtered_dwell[0].title, "Docs");
+        assert!((filtered_dwell[0].seconds - opt_dwell.iter().find(|d| d.title == "Docs").unwrap().seconds).abs() < 1e-12);
+        Ok(())
     }
 }

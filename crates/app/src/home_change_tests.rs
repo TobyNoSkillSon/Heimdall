@@ -112,7 +112,7 @@ fn keeping_a_fresh_heimdall_t3_home_keeps_its_files_where_they_are() {
 }
 
 /// Bug 24 Nov 11:43: a Heimdall restarted from a Claude Code agent's shell inherited `CLAUDE_CONFIG_DIR` (the second
-/// account) and the session's markers; they are dropped at start, and the user's own variables stay.
+/// account) and the session's markers; they are dropped at start, and Toby's own variables stay.
 #[test]
 fn an_agent_sessions_account_and_markers_are_dropped_at_start() {
     let keys = |ks: &[&str]| { let mut v = super::agent_session_keys(ks.iter().map(|s| s.to_string())); v.sort(); v };

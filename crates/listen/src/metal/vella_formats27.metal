@@ -82,7 +82,7 @@ kernel void tile(device uchar* x [[buffer(0)]], device uchar* w [[buffer(1)]],
                  uint tid [[thread_index_in_threadgroup]]) {
   const int M = dims[0], K = dims[1], N = dims[2], fl = dims[3];
   // Heimdall: independent batch planes, same Vella tile arithmetic.
-  x += tgp.z * M * K * 2; w += (tgp.z % uint(dims[5])) * N * K * 2; out += tgp.z * M * N;
+  x += tgp.z * M * K * sizeof(typename Store<LT>::type); w += (tgp.z % uint(dims[5])) * N * K * sizeof(typename Store<RT>::type); out += tgp.z * M * N;
   const int tm = tgp.x, tn = tgp.y, sg = sgi;
   auto A = Operand<LT, LS>::make(x, K, M, xs);
   auto B = Operand<RT, RS>::make(w, K, N, ws);
@@ -127,7 +127,7 @@ kernel void big(device uchar* x [[buffer(0)]], device uchar* w [[buffer(1)]],
                 uint tid [[thread_index_in_threadgroup]]) {
   const int M = dims[0], K = dims[1], N = dims[2], fl = dims[3];
   // Heimdall: independent batch planes, same Vella tile arithmetic.
-  x += tgp.z * M * K * 2; w += (tgp.z % uint(dims[5])) * N * K * 2; out += tgp.z * M * N;
+  x += tgp.z * M * K * sizeof(typename Store<LT>::type); w += (tgp.z % uint(dims[5])) * N * K * sizeof(typename Store<RT>::type); out += tgp.z * M * N;
   const int m0 = tgp.y * (SM * WM) + (sgi / WN) * SM;
   const int n0 = tgp.x * (SN * WN) + (sgi % WN) * SN;
   auto A = Operand<LT, LS>::make(x, K, M, xs);
@@ -194,11 +194,12 @@ kernel void nop(device float* o [[buffer(0)]], uint t [[thread_position_in_grid]
 #define TILE(name, LT, RT, AT, LS, RS) \
   template [[host_name("tile8_" #name)]] kernel void tile<LT, RT, AT, LS, RS, 8>(ARGS); \
   template [[host_name("tile4_" #name)]] kernel void tile<LT, RT, AT, LS, RS, 4>(ARGS);
-// big configs: a = 32x32 per SG, KT 32, 2x4 SG (64x128 tile); b = same with KT 64; c = 64x32 per SG, KT 32, 2x4 SG (128x128)
+// big configs: a = 32x32 per SG, KT 32, 2x4 SG (64x128 tile); b = same with KT 64; c = 64x32 per SG, KT 32, 2x4 SG (128x128); d = 32x32 per SG, KT 64, 2x2 SG (64x64 tile, fills 40-core M5 Max at N<=1024)
 #define BIG(name, LT, RT, AT, LS, RS) \
   template [[host_name("biga_" #name)]] kernel void big<LT, RT, AT, LS, RS, 32, 32, 32, 2, 4>(ARGS); \
   template [[host_name("bigb_" #name)]] kernel void big<LT, RT, AT, LS, RS, 32, 32, 64, 2, 4>(ARGS); \
-  template [[host_name("bigc_" #name)]] kernel void big<LT, RT, AT, LS, RS, 64, 32, 32, 2, 4>(ARGS);
+  template [[host_name("bigc_" #name)]] kernel void big<LT, RT, AT, LS, RS, 64, 32, 32, 2, 4>(ARGS); \
+  template [[host_name("bigd_" #name)]] kernel void big<LT, RT, AT, LS, RS, 32, 32, 64, 2, 2>(ARGS);
 #define ALUARGS device uchar*, device uchar*, device float*, constant int&, uint3, uint, uint, uint, uint3
 #define ALU(name, LT, RT, AT, KT) \
   template [[host_name("alu_" #name)]] kernel void alu<LT, RT, AT, 32, 32, KT>(ALUARGS); \

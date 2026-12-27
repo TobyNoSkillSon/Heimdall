@@ -194,7 +194,7 @@ fn record_prompted(p: Permission) {
 // ---- end n1122/misc ----
 
 /// Opens the permission's Privacy pane for any unresolved grant. Screen Recording and Accessibility ask macOS first:
-/// that lists the app in the pane, so the user clicks its switch instead of '+' (bug note 2026-11-21T19-24-49). Only his
+/// that lists the app in the pane, so Toby clicks its switch instead of '+' (bug note 2026-11-21T19-24-49). Only his
 /// click on an Open Settings control comes here, so no prompt is raised unasked.
 pub fn open_system_settings(permission: Permission) {
     match permission {
@@ -225,7 +225,7 @@ pub fn camera() -> PermissionState {
         _ => PermissionState::NotDetermined,
     }
 }
-/// Asks macOS for the camera (Setup's Camera step, with the user there to answer); `done` runs on the main thread. A
+/// Asks macOS for the camera (Setup's Camera step, with Toby there to answer); `done` runs on the main thread. A
 /// refused grant opens its Privacy pane instead, since macOS asks only once.
 #[cfg(not(feature = "public"))]
 pub fn request_camera(done: impl Fn(bool) + 'static) {

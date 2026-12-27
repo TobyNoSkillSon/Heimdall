@@ -13,6 +13,7 @@ hand-bar = []
 
 [dependencies]
 anyhow = "1"
+heimdall-engines = { path = "../engines" }
 serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

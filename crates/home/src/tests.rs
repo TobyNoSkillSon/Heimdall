@@ -185,6 +185,8 @@ fn a_second_move_repoints_the_legacy_link() {
     let e = env(&user, PERSONAL_ID);
     fs::create_dir_all(e.legacy_data()).unwrap();
     fs::write(e.legacy_data().join("a"), b"1").unwrap();
+    let sentinel = e.legacy_data().with_file_name(".Heimdall-link");
+    fs::write(&sentinel, b"safe").unwrap();
     for name in ["Vault", "Notes"] {
         fs::create_dir(user.path().join(name)).unwrap();
         let old = resolve_in(&e);
@@ -194,6 +196,7 @@ fn a_second_move_repoints_the_legacy_link() {
     }
     assert_eq!(fs::read(e.legacy_data().join("a")).unwrap(), b"1");
     assert!(fs::read_link(e.legacy_data()).unwrap().ends_with("Notes/.heimdall"));
+    assert_eq!(fs::read(sentinel).unwrap(), b"safe");
 }
 
 /// Review, 27 Oct: when the pointer could not be rewritten after the files moved, resolving finds them at the new place.
@@ -298,4 +301,230 @@ fn heimdall_t3s_interrupted_move_and_a_set_home_resolve_to_its_own_folder() {
     let e2 = env(&other, T3_ID);
     set_home(&e2, &home).unwrap();
     assert_eq!(resolve_in(&e2).data, home.join(T3_DIR));
+}
+
+fn queued(user: &TempDir) -> (Env, MovePlan) {
+    let e = env(user, PUBLIC_ID);
+    let old = resolve_in(&e);
+    fs::create_dir(&old.data).unwrap();
+    fs::write(old.data.join("x"), b"mine").unwrap();
+    let dest = user.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let plan = plan_move(&e, &old, &dest).unwrap();
+    request_move(&e, &old, &plan).unwrap();
+    (e, plan)
+}
+
+fn across(e: &Env, plan: &MovePlan, fail_commit: bool) -> Result<Option<Applied>, String> {
+    apply_with(e, |p| fs::symlink_metadata(p), |p| Some(if p == plan.from { 1 } else { 2 }), |env, ptr| {
+        if fail_commit { Err("interrupted commit".into()) } else { write_pointer(env, ptr) }
+    })
+}
+
+#[test]
+fn equal_size_collision_is_not_a_copy_receipt() {
+    let user = TempDir::new().unwrap();
+    let (e, p) = queued(&user);
+    let before = read_pointer(&e);
+    fs::create_dir(&p.to).unwrap();
+    fs::write(p.to.join("x"), b"oops").unwrap();
+    assert!(across(&e, &p, false).is_err());
+    assert_eq!(before, read_pointer(&e));
+    assert_eq!(fs::read(p.from.join("x")).unwrap(), b"mine");
+    assert_eq!(fs::read(p.to.join("x")).unwrap(), b"oops");
+}
+
+#[test]
+fn interrupted_copy_checks_identity_and_bytes_before_finishing() {
+    let user = TempDir::new().unwrap();
+    let (e, p) = queued(&user);
+    assert_eq!(across(&e, &p, true).unwrap_err(), "interrupted commit");
+    let saved = p.to_home.join("saved");
+    fs::rename(&p.to, &saved).unwrap();
+    fs::create_dir(&p.to).unwrap();
+    assert!(across(&e, &p, false).is_err());
+    fs::remove_dir(&p.to).unwrap();
+    fs::rename(&saved, &p.to).unwrap();
+    for root in [&p.from, &p.to] {
+        fs::write(root.join("x"), b"oops").unwrap();
+        assert!(across(&e, &p, false).is_err());
+        assert_eq!(resolve_in(&e).data, p.from);
+        fs::write(root.join("x"), b"mine").unwrap();
+    }
+    assert_eq!(across(&e, &p, false).unwrap(), Some(Applied::Finished { to: p.to.clone() }));
+    assert_eq!(fs::read(p.from.join("x")).unwrap(), b"mine");
+    assert_eq!(fs::read(p.to.join("x")).unwrap(), b"mine");
+    assert_eq!(apply_pending(&e).unwrap(), None);
+}
+
+#[test]
+fn failed_copy_preserves_unowned_staging_and_retries() {
+    let user = TempDir::new().unwrap();
+    let (e, p) = queued(&user);
+    let partial = p.to_home.join(".heimdall.partial");
+    fs::create_dir(&partial).unwrap();
+    fs::write(partial.join("keep"), b"safe").unwrap();
+    let socket = p.from.join("sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert!(across(&e, &p, false).is_err());
+    assert_eq!(fs::read(partial.join("keep")).unwrap(), b"safe");
+    drop(listener);
+    fs::remove_file(socket).unwrap();
+    assert!(matches!(across(&e, &p, false), Ok(Some(Applied::Copied { .. }))));
+    assert_eq!(fs::read(partial.join("keep")).unwrap(), b"safe");
+}
+
+#[test]
+fn unavailable_source_never_becomes_an_empty_move_or_unrelated_profile() {
+    let user = TempDir::new().unwrap();
+    let (e, p) = queued(&user);
+    let before = read_pointer(&e);
+    assert!(apply_with(&e, |_| Err(std::io::ErrorKind::PermissionDenied.into()), device, write_pointer).is_err());
+    assert_eq!(read_pointer(&e), before);
+    let offline = user.path().join("offline");
+    fs::rename(&p.from, &offline).unwrap();
+    assert!(source_present(&p).is_err());
+    assert!(apply_pending(&e).is_err());
+    assert!(set_home(&e, &p.to_home).is_err());
+    fs::create_dir(&p.to).unwrap();
+    assert!(apply_pending(&e).is_err());
+    assert_eq!(read_pointer(&e), before);
+    assert_eq!(resolve_in(&e).data, p.from);
+    fs::rename(offline, &p.from).unwrap();
+    assert!(matches!(apply_pending(&e), Ok(Some(Applied::Renamed { .. }))));
+}
+
+#[test]
+fn planning_never_truncates_existing_probes_or_their_targets() {
+    for link in [false, true] {
+        let user = TempDir::new().unwrap();
+        let e = env(&user, PUBLIC_ID);
+        let home = user.path().join("dest");
+        fs::create_dir(&home).unwrap();
+        let probe = home.join(format!(".heimdall-probe-{}", std::process::id()));
+        let target = user.path().join("keep");
+        fs::write(&target, b"safe").unwrap();
+        if link { std::os::unix::fs::symlink(&target, &probe).unwrap(); }
+        else { fs::write(&probe, b"safe").unwrap(); }
+        assert!(plan_move(&e, &resolve_in(&e), &home).is_err());
+        assert_eq!(probe.is_symlink(), link);
+        assert_eq!(fs::read(probe).unwrap(), b"safe");
+        assert_eq!(fs::read(target).unwrap(), b"safe");
+    }
+}
+
+#[test]
+fn cross_volume_commit_never_cleans_up_a_mutable_source() {
+    for retry in [false, true] {
+        for replace in [false, true] {
+            for id in [PUBLIC_ID, PERSONAL_ID] {
+                let user = TempDir::new().unwrap();
+                let e = env(&user, id);
+                if id == PERSONAL_ID { fs::create_dir_all(e.legacy_data()).unwrap(); }
+                let old = resolve_in(&e);
+                fs::create_dir_all(&old.data).unwrap();
+                fs::write(old.data.join("original"), b"mine").unwrap();
+                let dest = user.path().join("dest");
+                fs::create_dir(&dest).unwrap();
+                let p = plan_move(&e, &old, &dest).unwrap();
+                assert_eq!(p.leave_link, id == PERSONAL_ID);
+                request_move(&e, &old, &p).unwrap();
+                if retry { assert_eq!(across(&e, &p, true).unwrap_err(), "interrupted commit"); }
+                let saved = user.path().join("saved");
+                let applied = apply_with(&e, |path| fs::symlink_metadata(path), |path| Some(if path == p.from { 1 } else { 2 }), |env, ptr| {
+                    write_pointer(env, ptr)?;
+                    if replace {
+                        fs::rename(&p.from, &saved).unwrap();
+                        fs::create_dir(&p.from).unwrap();
+                    }
+                    fs::write(p.from.join("late"), b"new").unwrap();
+                    Ok(())
+                }).unwrap().unwrap();
+                assert_eq!(matches!(applied, Applied::Finished { .. }), retry);
+                assert!(!p.from.is_symlink());
+                assert_eq!(fs::read(p.from.join("late")).unwrap(), b"new");
+                let original = if replace { &saved } else { &p.from };
+                assert_eq!(fs::read(original.join("original")).unwrap(), b"mine");
+                assert_eq!(resolve_in(&e).data, p.to);
+                assert_eq!(fs::read(p.to.join("original")).unwrap(), b"mine");
+            }
+        }
+    }
+}
+
+#[test]
+fn pointer_write_retries_occupied_names_without_following_links() {
+    for link in [false, true] {
+        let user = TempDir::new().unwrap();
+        let e = env(&user, PUBLIC_ID);
+        fs::create_dir_all(e.pointer_dir()).unwrap();
+        let target = user.path().join("keep");
+        fs::write(&target, b"safe").unwrap();
+        let pid = std::process::id();
+        let names = [format!(".{POINTER}.{pid}"), format!(".heimdall-temp-{pid}-0")];
+        for name in &names {
+            let path = e.pointer_dir().join(name);
+            if link { std::os::unix::fs::symlink(&target, path).unwrap(); }
+            else { fs::write(path, b"safe").unwrap(); }
+        }
+        set_home(&e, user.path()).unwrap();
+        assert_eq!(read_pointer(&e).unwrap().home, user.path());
+        for name in names {
+            let path = e.pointer_dir().join(name);
+            assert_eq!(path.is_symlink(), link);
+            assert_eq!(fs::read(path).unwrap(), b"safe");
+        }
+        assert_eq!(fs::read(target).unwrap(), b"safe");
+    }
+}
+
+#[test]
+fn startup_requires_the_recorded_source_until_a_move_finishes() {
+    let user = TempDir::new().unwrap();
+    let (e, p) = queued(&user);
+    ensure_available(&e).unwrap();
+    let original = read_pointer(&e).unwrap();
+    let mut unknown = original.clone();
+    unknown.pending.as_mut().unwrap().source_id = None;
+    write_pointer(&e, &unknown).unwrap();
+    assert!(ensure_available(&e).is_err());
+    write_pointer(&e, &original).unwrap();
+    let offline = user.path().join("offline");
+    fs::rename(&p.from, &offline).unwrap();
+    assert!(ensure_available(&e).is_err());
+    fs::create_dir(&p.from).unwrap();
+    assert!(ensure_available(&e).is_err());
+    fs::rename(&p.from, user.path().join("replacement")).unwrap();
+    let saved_parent = user.path().join("loop-parent");
+    std::os::unix::fs::symlink(&saved_parent, &saved_parent).unwrap();
+    let mut inaccessible = original.clone();
+    let blocked = saved_parent.join("profile");
+    inaccessible.data = Some(blocked.clone());
+    inaccessible.pending.as_mut().unwrap().from = blocked;
+    write_pointer(&e, &inaccessible).unwrap();
+    assert!(ensure_available(&e).is_err());
+    write_pointer(&e, &original).unwrap();
+    fs::rename(offline, &p.from).unwrap();
+    ensure_available(&e).unwrap();
+    assert!(matches!(apply_pending(&e), Ok(Some(Applied::Renamed { .. }))));
+    ensure_available(&e).unwrap();
+}
+
+#[test]
+fn startup_distinguishes_absent_pointer_from_invalid_or_inaccessible_pointer() {
+    let user = TempDir::new().unwrap();
+    let e = env(&user, PUBLIC_ID);
+    ensure_available(&e).unwrap();
+    fs::create_dir_all(e.pointer_dir()).unwrap();
+    for bytes in ["{", r#"{"home":"relative"}"#] {
+        fs::write(e.pointer_path(), bytes).unwrap();
+        assert!(ensure_available(&e).is_err());
+        assert!(apply_pending(&e).is_err());
+    }
+    fs::rename(e.pointer_path(), user.path().join("bad")).unwrap();
+    std::os::unix::fs::symlink(e.pointer_path(), e.pointer_path()).unwrap();
+    assert!(ensure_available(&e).is_err());
+    fs::rename(e.pointer_path(), user.path().join("loop")).unwrap();
+    set_home(&e, user.path()).unwrap();
+    ensure_available(&e).unwrap();
 }

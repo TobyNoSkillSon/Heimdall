@@ -22,7 +22,7 @@ pub use commands::*;
 pub use fullres::*;
 pub use hold::*;
 #[cfg(target_os = "macos")]
-pub use macos::{capture_blocker, displays_dark, gaze_window_excluded, grab_still, screen_permission_granted, session_is_usable, ScreenCapture, ScreenEvent};
+pub use macos::{pairing_visible, capture_blocker, displays_dark, gaze_window_excluded, grab_still, screen_permission_granted, session_is_usable, ScreenCapture, ScreenEvent};
 
 /// A still of one display (drawing mode holds it under its overlay while a menu is open): packed BGRA8, opaque, in
 /// Display P3, without the pointer.
@@ -35,7 +35,7 @@ pub struct Still {
 /// This process's windows with this title never appear in a capture: Heimdall's command island (`ui` sets the
 /// title; crates/app tests that both literals match). Recorded frames and full-resolution grabs both exclude it.
 pub const EXCLUDED_WINDOW_TITLE: &str = "Heimdall Command Island";
-/// Every window of this process a capture leaves out: the island, drawing mode's overlay (its light; the user's strokes are
+/// Every window of this process a capture leaves out: the island, drawing mode's overlay (its light; Toby's strokes are
 /// composited into the image instead), Heimdall's pointing, the drop target and the personal edition's gaze marker
 /// (Camera ▸ Show Gaze, 20 Nov), gaze calibration overlay (Camera ▸ Calibrate Gaze…) and hand target ring. Each exists from UI launch (ordered out), so filters built when recording starts
 /// already find it; so a window that draws is never made afresh later. The one that is, the drop target's catcher (a

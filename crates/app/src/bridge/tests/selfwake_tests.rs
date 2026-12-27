@@ -57,7 +57,7 @@ fn a_scheduled_wake_starts_one_turn_right_after_a_start_and_never_again_after_a_
     assert!(rt.block_on(tools.mcp_actions.action(&tools, "list_wakes", json!({}), "op-list", &p))?.contains("much later"));
     let id = line.split(' ').nth(1).unwrap().to_owned();
     assert!(rt.block_on(tools.mcp_actions.action(&tools, "cancel_wake", json!({"id": id}), "op-cancel", &p))?.ends_with("cancelled."));
-    // Due in 300 ms, before the user has said anything since the start: a turn of its own (a worker result would be context).
+    // Due in 300 ms, before Toby has said anything since the start: a turn of its own (a worker result would be context).
     wakes.schedule("op-soon", &When::In { ms: 300 }, "check the integration build", Source::Agent)?;
     wait_for(&session, "the scheduled wake's turn", |r| r.iter().any(|e| e.kind == "agent_send" && e.payload.to_string().contains("check the integration build")))?;
     // A local agent's command-line wake while the app runs: picked up within one heartbeat (shortened here) and queued

@@ -203,43 +203,27 @@ A pass, in order (`compact::compact_pass`):
 - Quit calls `compact::preempt_all`: the preparation's running statement is interrupted (SQLite code 9), and a writer
   job in flight finishes or rolls back. That logs `archive compaction stopped for Quit…` and sets no status.
 
-## Cold audio
+## Original audio
 
-Hot audio is eligible once its block ended more than 24 hours ago (`DAY_NS`). A group holds at most `GROUP_NS` (10 s)
-of one source, split where VAD coverage changes between speech and non-speech; a row that changed while its group
-was encoded fails the group.
+The capture archive receives interleaved Float32 samples at the source rate and channel count.
+It stores each bit, including negative zero and quiet values. A run containing only positive zero
+can use a frame count. Only the recognition and playback paths may make separate derivatives.
+Keep encoded originals intact. Never use a derivative as the archive source.
 
-Codec policy (`compact::encode_cold`). Non-speech is a run fully covered by VAD probability below 0.1, shrunk by a
-250 ms guard at both ends (`records::non_speech_ranges_in`). Speech and missing coverage count as speech.
+Hot objects use planar byte shuffling and Zstandard level 1. After 24 hours, the compactor groups
+up to ten seconds of contiguous audio from one source in one format. It uses the same lossless
+format at level 3 for all sources regardless of voice detection. The compactor reads back each
+new object, verifies the bytes, decodes it and compares the sample bits and geometry before
+changing references. A concurrent change to a hot row aborts publication.
 
-| Source | Speech | Non-speech |
-|---|---|---|
-| Voice: microphones, calls, Heimdall's own voice | FLAC 16-bit (`flac16`) at the capture rate; mono when every frame's channels are equal, else up to two channels | Opus AUDIO mode, mono, 32 kb/s (`VOICE_NON_SPEECH_BITRATE`), 20 ms packets, at the capture rate or 48 kHz when Opus does not take it (`opus-har2`) |
-| Other (apps, media) | FLAC 16-bit, mono 16 kHz | Opus AUDIO mode, mono 16 kHz, 12 kb/s (`opus-har1`) |
+Identical native data can share an object. Similar recordings and scaled copies stay separate.
+New references have unit gain. Existing archives can contain 16-bit FLAC, Opus or older float
+objects with different rates, channels and gains. The reader honours those formats. No migration
+or later decoding can restore precision already lost.
 
-- Opus runs at complexity 10 without DTX. Nothing is removed.
-- Values outside [−1, 1] are never clipped: such a group stays float, zstd 19 (`f32-zstd`), in the geometry the policy
-  chose.
-- Why the capture rate for voice: 16 kHz keeps what recognition needs but drops everything above 8 kHz.
-  Recognition, the decider and speaker models get their own 16 kHz feed from capture, not from the archive.
-- Why FLAC for speech: every lossy setting tried changed recognized words or moved speaker-embedding similarity
-  beyond repeat noise; FLAC 16-bit did not.
-- Each object's rate and channels are in `audio_objects`, so one source can hold 16 kHz objects from before the
-  policy and capture-rate objects after it. A voice source never takes over a lower-rate or fewer-channel copy, and
-  speech never takes over another source's non-speech Opus copy.
-- Publication: the new object commits to its month pack, is read back and decoded independently, then one writer job
-  re-checks the blob, moves every block to `cold-ref` with offset and gain, and queues objects nothing references any
-  more. An original goes only when no block, packed reference or voice clip references it.
-
-## Deduplication
-
-- Hot objects are keyed by rate, channels and float bits (`audio::native_id`), so simultaneous paths with the same
-  samples share one blob.
-- Cold groups are fingerprinted after mono 16 kHz normalization. Two groups share one signal only when their host
-  intervals match within 62.5 µs, the fingerprints match, correlation is at least 0.99999 over at least 8,000 samples,
-  the gain is within 0.05–20 and the residual is within 1/16384 (`compact::same_signal`). Each reference keeps its own
-  gain. The kept copy prefers direct process capture, then the higher native rate.
-- Distinct words, timing, phase, echoes or room colour are never merged. This is not echo cancellation.
+Dataset export writes Float32 WAV with timing and offsets. The default clip uses separate
+Float32 MOV tracks for different input formats. Explicit MP4 and M4V files are AAC playback
+copies. A timed clip can include silence at gaps and trimming at boundaries.
 
 ## Packed rows (HAC3 chunks)
 
@@ -294,7 +278,15 @@ The owner can have a window of the archive forgotten for good, without anyone lo
 five minutes of seeing footage without looking at it"). It is the one removal of content by request. Code:
 `crates/archive/src/forget.rs` (`dry_run`, `run`, `collect`), `crates/app/src/forget.rs`.
 
-What `screen` (the default, and the only kind today) removes, for a wall-clock range `[start, end)` of at most two
+In the T3 edition, Forget also updates the Mac's phone history ledger after processing the archive and journal.
+It rereads affected days, including the next day for speech crossing midnight, and compacts the ledger to remove
+old row times and content hashes. A salted row identifier remains in the change log so an offline phone can remove
+the row when it reconnects. If the Mac cannot reconcile the ledger reliably, it resets the history epoch and the
+phone reloads. A pending Forget is retried at startup. A dry run leaves the ledger alone. This is logical removal
+from the current files and does not guarantee physical erasure from storage or deletion on a disconnected device.
+
+The `all` option includes speech and clears the affected quarter-hour chat counters. It also includes `screen`.
+What `screen` (the default) removes, for a wall-clock range `[start, end)` of at most two
 hours (`forget::MAX_RANGE_NS`), an end after now read as now:
 
 | What | How |

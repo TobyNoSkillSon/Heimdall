@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(limit_from(Some("0")).unwrap(), Some(0));
         assert_eq!(limit_from(Some("off")).unwrap(), None);
         assert!(limit_from(Some("lots")).is_err());
-        assert!(DEFAULT_LIMIT <= 256 << 20, "the cap stays small");
+        assert!(DEFAULT_LIMIT <= 256 << 20, "the cap stays small (Toby, 30 Oct)");
     }
 
     /// The cap reaches MLX: set_cache_limit returns the previous limit, so a second call reads back the first.

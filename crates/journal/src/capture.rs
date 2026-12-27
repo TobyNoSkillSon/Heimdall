@@ -14,7 +14,7 @@
 //! - Every record is keyed `t3:<thread>:<itemId>` (`:call` / `:result` when one item gives two), so a pass repeated
 //!   after a crash between the append and the cursor save writes nothing twice.
 //! - When to read is [`Schedule`]'s job: when a run ends, when Heimdall sends into the thread, every 5 s while a run is
-//!   active, and once a minute otherwise (a run the user starts by typing in T3 is found by that minute's read).
+//!   active, and once a minute otherwise (a run Toby starts by typing in T3 is found by that minute's read).
 
 use crate::images::{self, ImageSink};
 use crate::{JournalWrite, Kind, Record};
@@ -113,7 +113,7 @@ pub fn thread_active(thread: &Value) -> bool {
 }
 
 /// T3's provider instance id names the harness and the account: `claudeAgent` is Claude Code on the first account,
-/// `claudeAgent_2` the second. Returns (harness driver, instance id as the account).
+/// `claudeAgent_claude_code_2` the second. Returns (harness driver, instance id as the account).
 pub fn harness_of(instance: Option<String>) -> (Option<String>, Option<String>) {
     let driver = instance.as_deref().map(|i| i.split('_').next().unwrap_or(i).to_owned());
     (driver, instance)
@@ -232,9 +232,9 @@ pub fn records_of(item: &T3Item, src: &Source, sink: &dyn ImageSink) -> Result<V
     let mut out = Vec::new();
     match item.kind.as_str() {
         "user_message" => {
-            // The user typing in T3, or a message Heimdall or another thread put into this one.
+            // Toby typing in T3, or a message Heimdall or another thread put into this one.
             let sender = match item.created_by.as_deref() {
-                Some("user") | None => "owner",
+                Some("user") | None => "toby",
                 _ if item.sender_thread.is_some() => "agent",
                 _ => "heimdall",
             };

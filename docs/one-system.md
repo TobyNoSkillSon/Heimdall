@@ -5,7 +5,7 @@ running work. This page owns the rules, the list files, proposals, responses, th
 
 Read this when: you want to change what a plan list holds or draws, add a writer to a list, change how proposals queue,
 expire or are refused, read the record, or change when a job island is updated.
-Code: `crates/app/src/islands/` (`proposals.rs`, `guarantee.rs`, `slate.rs`, `plan.rs`, `responses.rs`, `binding.rs`,
+Code: `crates/app/src/islands/` (`proposals.rs`, `guarantee.rs`, `live.rs`, `plan.rs`, `responses.rs`, `binding.rs`,
 `stages.rs`), `crates/app/src/island_agent.rs`, `crates/app/src/plan_refresher.rs`, `crates/app/src/goals/proof.rs`;
 drawing in `crates/islands/src/model/onesys.rs` and `crates/islands/src/mac/` (`goals.rs`, `scheduled.rs`, `settled.rs`).
 
@@ -13,9 +13,11 @@ drawing in `crates/islands/src/model/onesys.rs` and `crates/islands/src/mac/` (`
 
 - A goal enters Goals only when the user points at one in their own words: `plan_edit add` (list goals) with their
   quote adds it at once. Goals take no proposals and no steps; nothing else adds to them (15 Nov).
-- Nothing enters Scheduled without the user's yes: by voice (`plan_edit accept`, or `plan_edit add` quoting the user's
-  own words) or one click (Yes on a proposal). A promise with a time that Heimdall or the plan refresher wants there is
-  a proposal.
+- Nothing enters Scheduled without the user's own words: `plan_edit add` (list scheduled, due, quote) or
+  `schedule_wake` with `user_asked`. Heimdall can suggest a time aloud. A click never
+  records one. `proposals::propose` refuses every draft (`NO_SCHEDULED`, `NO_GOALS`), `plan_edit` propose, accept and
+  decline are refused with the way in, the plan refresher writes nothing there, and a click on an old card changes
+  nothing (`islands::responses`).
 - Nothing settles without proof: a commit, a test run, an output file, an install, or the user's own quote
   (`goals/proof.rs`). A finished piece with none is claimed: drawn dashed, never counted.
 - Running comes from open T3 turns: thread-bound job islands (`islands::binding`), their stage from tool calls
@@ -24,8 +26,8 @@ drawing in `crates/islands/src/model/onesys.rs` and `crates/islands/src/mac/` (`
   `onesys::SILENT`); the guarantee line reads "Not sure" when `checked` is over 30 min old (`onesys::SWEEP_STALE`).
 - Only real blocks wait on the user: an open ask in Goals, a job island waiting or failed, a promise 30 min past its
   `due` and unticked (`guarantee::MISSED_S`). Proposals never wait on the user.
-- One proposal per list shows (the front); the rest count as "+N". Unanswered, it is archived 48 h after the user first
-  saw it (`proposals::EXPIRE_S`): into the record, no badge, no count, never back.
+- A proposal queue left in a list's file from before 14 Dec is retired by the sweep, once, into the record (outcome
+  "retired"); the list's promises, goals and items stay exactly as they are.
 - Nothing animates at rest.
 
 ## List files
@@ -57,13 +59,18 @@ refreshes the kept copy. Closing a list or `islands_remove` on one hides it (`hi
 
 What each list draws (`crates/islands/src/mac/`): Goals, per active goal, its symbol on a dark disc (a loop when
 ongoing, a thin blue ring while a job island of it runs), its name (two lines at most), its `about` on one line and its
-`now` on one line after a small dot (green when it moved in the last day); no bar, steps or proposals. Scheduled: the guarantee line, a 7-day strip (`onesys::WEEK_H`), the rows by time, the front proposal
-as a ghost row. Settled: the proved count since the slate while it is under 7 days old, else this week's, "N claimed",
+`now` on one line after a small dot (green when it moved in the last day); no bar, steps or proposals. Scheduled: closed, the calendar icon and "Scheduled" only, never a row's date,
+title, count or state; open, the guarantee line and the rows by time from `schedule::items` (the
+user's items and Heimdall's `assistant_work`), each with its time, its owner ("You", or "Heimdall" for `owner:
+"heimdall"`; a missing owner is the user's) and its repeat (`repeat_label`, else `repeat_ms`); Heimdall's rows are
+read-only, without tick, detail or anything that opens. No proposal or Yes is drawn, whatever a file's `proposals` still
+holds, so none is reported `seen`. Settled: the proved count since the slate while it is under 7 days old, else this week's, "N claimed",
 7 day columns, today's newest 3 rows (`OPEN_CAP`) with proof chips, "› N earlier today".
 
-## Proposals
+## Proposals (retired 14 Dec)
 
-A proposal is `{id, title, why, by, proposed, front?, shown?}` in Scheduled's `proposals` queue, oldest first
+What follows is the queue as it was from 2 Nov to 14 Dec, kept so the record and an old file still read. A
+proposal was `{id, title, why, by, proposed, front?, shown?}` in Scheduled's `proposals` queue, oldest first
 (`islands::proposals`), with `due` (required, in the future), optional `goal`, `icon`. Goals take none: a draft for
 Goals is refused (`proposals::NO_GOALS`), whoever drafts it.
 `title` at most 64 characters (`TITLE_CHARS`), `why` (the words behind it, shown when its title is clicked) at most 300
@@ -118,11 +125,9 @@ When the island agent has no usable account, its line is the first unsure entry 
 
 ## The clean slate and the record
 
-Once, when `goals.json` has no `slate` (`islands::slate::ensure`, before anything else writes the lists): the three
-lists, their kept and closed copies, `todo.json` and `.todo-migrated.json` are copied into
-`<islands root>/record/clean-slate-<YYYYMMDD-HHMMSS>/`; Scheduled, Settled and Goals are written empty with `slate`,
-each keeping its `removed`. Old active goals stay by name, `about` and icon (their steps only in the record); old
-Scheduled and Settled items stay in the record only. A first run with no lists at all starts empty in every edition.
+Startup hides Goals, Settled and Crew in place and preserves their contents. A first run starts empty.
+Older files can still carry a `slate` timestamp and earlier resets may have left copies under
+`<islands root>/record/clean-slate-<YYYYMMDD-HHMMSS>/`. A missing timestamp no longer triggers a reset.
 
 `<islands root>/record/proposals.jsonl`: one line per proposal that left without a yes, `{list, proposal, outcome:
 "archived" | "declined" | "stale" | "retired", at}`. Titles there are never proposed again on that list.
@@ -144,8 +149,8 @@ Scheduled and Settled items stay in the record only. A first run with no lists a
   `LOSS_EVERY`), or a 10 min heartbeat while the job works (`HEARTBEAT`; none while it rests). Per island: at least 120 s between calls (`MIN_GAP`) and 90 s after the
   first reason (`COALESCE`); one call in flight across islands. Without a credential, or with Background Tasks ▸ Island
   Agent off, a due island is looked at again after 10 min (`DEFER`).
-- The plan refresher (`crates/app/src/plan_refresher.rs`) proposes Scheduled items that have a real future time and
-  rebuilds the job islands that follow no thread. Passes are at least 5 min apart (`PERIOD`, so at most 12 an hour).
+- The plan refresher (`crates/app/src/plan_refresher.rs`) rebuilds the job islands that follow no thread; since
+  14 Dec it proposes and adds nothing in Scheduled. Passes are at least 5 min apart (`PERIOD`, so at most 12 an hour).
   The user's own words or a `refresh_plan` request run a pass 5 min after the last one; other changes wait 15 min
   (`SLOW_LANES`), 30 min once the user has been quiet for an hour (`QUIET_LANES`, `QUIET_AFTER`). It reads no thread:
   each bound island is one read-only line in its prompt. It never reads or writes Goals or Settled. Items it leaves
@@ -155,7 +160,7 @@ Fields a job island carries (`sent`, `goal`, parts) and when it leaves: [islands
 
 ## Check it
 
-- `cargo test -p app islands::` (proposals, the sweep, the guarantee, the slate, responses, binding, stages).
+- `cargo test -p app islands::` (proposals, the sweep, the guarantee, legacy list preservation, responses, binding, stages).
 - `cargo test -p app island_agent` and `cargo test -p app plan_refresher`.
 - `cargo test -p islands onesys` (what the lists draw from their files).
 - `cargo test -p app islands::helpers` and `cargo test -p app islands::journal` (helper states, the islands journal).

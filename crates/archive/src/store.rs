@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS cold_sources(chunk_id INTEGER NOT NULL, source TEXT N
 CREATE INDEX IF NOT EXISTS cold_source_end ON cold_sources(source, end_ns, start_ns);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, name TEXT NOT NULL, raw_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, pack TEXT NOT NULL, wall_ns INTEGER NOT NULL, UNIQUE(session, name));
 CREATE INDEX IF NOT EXISTS log_hash ON logs(sha256);
+CREATE TABLE IF NOT EXISTS observation_logs(log_id INTEGER PRIMARY KEY REFERENCES logs(id) ON DELETE CASCADE, capture_ns INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS observation_log_time ON observation_logs(capture_ns);
 CREATE TABLE IF NOT EXISTS clips(id INTEGER PRIMARY KEY, object_id TEXT NOT NULL, origin TEXT NOT NULL, line_id TEXT, text TEXT NOT NULL, language TEXT NOT NULL, voice TEXT NOT NULL, generator TEXT NOT NULL, settings TEXT NOT NULL, sample_rate INTEGER NOT NULL, samples INTEGER NOT NULL, created_wall_ns INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS clip_identity ON clips(object_id, origin, ifnull(line_id,''), voice, generator);
 CREATE INDEX IF NOT EXISTS clip_bank ON clips(voice, generator, line_id) WHERE origin='bank';
@@ -189,6 +191,8 @@ pub fn open(root: &Path) -> Result<Connection> {
         db.execute_batch(crate::image_text::SCHEMA)?;
         db.execute_batch(crate::vad::SCHEMA)?;
         db.execute_batch(crate::embed_v2::SCHEMA)?;
+        crate::forget::guard_inputs(&db)?;
+        chat_changes(&db)?;
         crate::timeline::recording::schema(&db)?;
         #[cfg(unix)]
         {
@@ -199,6 +203,156 @@ pub fn open(root: &Path) -> Result<Connection> {
     }
     Ok(db)
 }
+/// The table that counts, per `CHAT_BUCKET_MS` of wall time (`wall_ms / CHAT_BUCKET_MS`), every write that can change
+/// a chat row: an utterance of Toby's own mic or phone (`CHAT_ROW`, the rows the phone's history reads) inserted,
+/// deleted, or changed in what that history reads of it (time, key, speaker, source, words, outcome), counted in the
+/// bucket of the old row and of the new one when either is his. Other voices, renames that leave him alone and
+/// updates of other columns (word timings, notes, reindexes) move nothing. Counted in the writing transaction itself
+/// (triggers). Bucket `CHAT_EPOCH` holds the time its triggers were last installed: a count read under another epoch
+/// says nothing. Only times and counts: no words, ids or keys.
+pub const CHAT_CHANGES: &str = "chat_day_changes";
+/// A quarter of an hour: every zone's offset is whole quarters, so a local day is whole buckets.
+pub const CHAT_BUCKET_MS: i64 = 900_000;
+pub const CHAT_EPOCH: i64 = -1;
+/// The triggers that keep `CHAT_CHANGES`; a reader trusts its counts only while all three exist. The suffix is their
+/// version: triggers counting another way carry another name, so an index holding them is installed again.
+pub const CHAT_TRIGGERS: [&str; 3] = ["chat_changes_insert_v4", "chat_changes_update_v4", "chat_changes_delete_v4"];
+const OLD_CHAT_TRIGGERS: [&str; 9] = [
+    "chat_changes_insert", "chat_changes_update", "chat_changes_delete",
+    "chat_changes_insert_v2", "chat_changes_update_v2", "chat_changes_delete_v2",
+    "chat_changes_insert_v3", "chat_changes_update_v3", "chat_changes_delete_v3",
+];
+
+/// The pipeline stores a role, independent of the configured display name. Only pre-upgrade
+/// sessions used the old label. A guest with that name in a new session is not the owner.
+pub const CHAT_OWNER: &str = "User";
+
+/// Only the v2 trigger identifies the old role. Never execute its SQL or interpolate
+/// the recovered label. An unrecognised definition gives no authority to a guest.
+fn legacy_owner(db: &Connection) -> rusqlite::Result<Option<String>> {
+    let mut q = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='utterances'
+                            AND name IN ('chat_changes_insert_v2','chat_changes_update_v2','chat_changes_delete_v2')")?;
+    let mut owner: Option<String> = None;
+    for sql in q.query_map([], |r| r.get::<_, String>(0))? {
+        let sql = sql?;
+        for row in ["NEW", "OLD"] {
+            let prefix = format!("{row}.wall_ms IS NOT NULL AND {row}.speaker = '");
+            let suffix = format!("' AND ({row}.source_id LIKE 'mic:%' OR {row}.source_id LIKE 'phone:%')");
+            let Some((_, rest)) = sql.split_once(prefix.as_str()) else { continue };
+            let Some((name, _)) = rest.split_once(suffix.as_str()) else { continue };
+            if name.is_empty() || name.contains('\'') || owner.as_deref().is_some_and(|s| s != name) { return Ok(None); }
+            owner = Some(name.to_owned());
+        }
+    }
+    Ok(owner)
+}
+
+fn chat_row(r: &str, migrated: bool, reader: bool) -> String {
+    // Exactly one owner label per session. In old sessions the neutral role can be a guest name.
+    let session_owner = if migrated {
+        format!("(SELECT speaker FROM chat_legacy_sessions WHERE session = {r}.session), ")
+    } else {
+        String::new()
+    };
+    let fallback = if reader { "?, " } else { "" };
+    format!("({r}.wall_ms IS NOT NULL AND {r}.speaker = coalesce({session_owner}{fallback}'{CHAT_OWNER}') \
+             AND ({r}.source_id LIKE 'mic:%' OR {r}.source_id LIKE 'phone:%'))")
+}
+
+/// Read-only callers can encounter v2 before the first writable open. Bind the returned
+/// optional label after the time bounds. Migrated indexes scope it by session instead.
+pub fn chat_predicate(db: &Connection) -> rusqlite::Result<(String, Option<String>)> {
+    let migrated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_legacy_sessions')", [], |r| r.get(0))?;
+    let label = if migrated { None } else { legacy_owner(db)? };
+    Ok((chat_row("utterances", migrated, true), label))
+}
+/// The outcome the history reads from a decision (`voice_rows`' CASE), of row `{r}`.
+fn chat_outcome(r: &str) -> String {
+    format!(
+        "CASE WHEN json_valid({r}.decision) THEN (CASE WHEN json_extract({r}.decision,'$.outcome')='send' AND json_extract({r}.decision,'$.choice')='not_for_heimdall' \
+         THEN 'forced' WHEN json_extract({r}.decision,'$.carried') IS NOT NULL AND coalesce(json_extract({r}.decision,'$.outcome'),'')<>'send' \
+         THEN 'carried' ELSE coalesce(json_extract({r}.decision,'$.outcome'),'') END) ELSE {r}.decision END"
+    )
+}
+
+/// Installs `CHAT_CHANGES` and its triggers. A trigger found missing (a new index, an index from before them, one
+/// dropped) gets a new epoch with it, since writes made without it were never counted.
+pub(crate) fn chat_changes(db: &Connection) -> Result<()> {
+    let present: i64 = db.query_row(
+        &format!("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='utterances' AND name IN ('{}')", CHAT_TRIGGERS.join("','")),
+        [], |r| r.get(0),
+    )?;
+    if present == CHAT_TRIGGERS.len() as i64 { return Ok(()); }
+    let bump = |row: &str, when: &str| format!(
+        "INSERT INTO {CHAT_CHANGES}(bucket,n) SELECT CAST(max({row}.wall_ms,0) AS INTEGER)/{CHAT_BUCKET_MS},1 WHERE {} AND ({when}) \
+         ON CONFLICT(bucket) DO UPDATE SET n=n+1;",
+        chat_row(row, true, false),
+    );
+    // What the history reads of a row moved: a same-length edit of the words counts, a new word timing does not.
+    let read = format!(
+        "OLD.wall_ms IS NOT NEW.wall_ms OR OLD.session IS NOT NEW.session OR OLD.id IS NOT NEW.id OR OLD.speaker IS NOT NEW.speaker \
+         OR OLD.source_id IS NOT NEW.source_id OR OLD.text IS NOT NEW.text OR ({}) IS NOT ({})",
+        chat_outcome("OLD"), chat_outcome("NEW"),
+    );
+    let tx = db.unchecked_transaction()?;
+    // Snapshot once. Repairing a missing trigger must never reclassify later sessions.
+    let label = legacy_owner(&tx)?;
+    tx.execute("CREATE TABLE IF NOT EXISTS chat_legacy_sessions AS SELECT DISTINCT session, ?1 AS speaker FROM utterances WHERE ?1 IS NOT NULL", [label])?;
+    tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS chat_legacy_session_owner ON chat_legacy_sessions(session);")?;
+    for old in OLD_CHAT_TRIGGERS { tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {old};"))?; }
+    for current in CHAT_TRIGGERS { tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {current};"))?; }
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {CHAT_CHANGES}(bucket INTEGER PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+         CREATE TRIGGER {} AFTER INSERT ON utterances BEGIN {} END;
+         CREATE TRIGGER {} AFTER UPDATE ON utterances BEGIN {} {} END;
+         CREATE TRIGGER {} AFTER DELETE ON utterances BEGIN {} END;",
+        CHAT_TRIGGERS[0], bump("NEW", "1"), CHAT_TRIGGERS[1], bump("OLD", &read), bump("NEW", &read), CHAT_TRIGGERS[2], bump("OLD", "1"),
+    ))?;
+    let prev: i64 = tx.query_row(&format!("SELECT coalesce((SELECT n FROM {CHAT_CHANGES} WHERE bucket={CHAT_EPOCH}),0)"), [], |r| r.get(0))?;
+    tx.execute(
+        &format!("INSERT INTO {CHAT_CHANGES}(bucket,n) VALUES ({CHAT_EPOCH},?1) ON CONFLICT(bucket) DO UPDATE SET n=excluded.n"),
+        [(wall_ns() as i64).max(prev + 1)],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Runs `cut` (a Forget's removal of voice lines over wall `[from_ns, to_ns)`) and then drops every `CHAT_CHANGES`
+/// counter that could still say Toby spoke in that time: the quarter hours the range touches, and the quarter hour of
+/// every one of his chat rows `cut` deleted (a line ending after the range is counted where it ends), its own delete
+/// included. A bucket is dropped whole: its count cannot be split by row. Other buckets, and the epoch, stay. The
+/// reader still sees the change: the range's `forgotten_ranges` row is part of every stamp it overlaps, and counts
+/// written after it only grow again. Same transaction as `cut`; a dry run rolls both back.
+pub(crate) fn forget_chat_changes<T>(db: &Connection, from_ns: u64, to_ns: u64, cut: impl FnOnce() -> Result<T>) -> Result<T> {
+    let counted: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='{CHAT_CHANGES}')"), [], |r| r.get(0),
+    )?;
+    if !counted { return cut(); }
+    // SQLite forbids a schema prefix on INSERT inside a trigger; a TEMP trigger resolves the bare name to temp first.
+    db.execute_batch(&format!(
+        "CREATE TEMP TABLE IF NOT EXISTS chat_forgotten_buckets(bucket INTEGER PRIMARY KEY) WITHOUT ROWID; DELETE FROM temp.chat_forgotten_buckets;
+         DROP TRIGGER IF EXISTS temp.chat_forget_capture;
+         CREATE TEMP TRIGGER chat_forget_capture AFTER DELETE ON main.utterances WHEN {} BEGIN
+           INSERT OR IGNORE INTO chat_forgotten_buckets(bucket) VALUES (CAST(max(OLD.wall_ms,0) AS INTEGER)/{CHAT_BUCKET_MS});
+         END;",
+        chat_row("OLD", true, false),
+    ))?;
+    let out = cut();
+    // Never left behind on the writer's long-lived connection, whatever `cut` did.
+    let dropped = db.execute_batch("DROP TRIGGER IF EXISTS temp.chat_forget_capture;");
+    let out = out?;
+    dropped?;
+    let (first, last) = ((from_ns / 1_000_000) as i64 / CHAT_BUCKET_MS, (to_ns.div_ceil(1_000_000) as i64 + CHAT_BUCKET_MS - 1) / CHAT_BUCKET_MS);
+    db.execute(
+        &format!(
+            "DELETE FROM main.{CHAT_CHANGES} WHERE bucket<>{CHAT_EPOCH} AND ((bucket>=?1 AND bucket<?2) OR bucket IN (SELECT bucket FROM temp.chat_forgotten_buckets))"
+        ),
+        params![first, last],
+    )?;
+    db.execute_batch("DELETE FROM temp.chat_forgotten_buckets;")?;
+    Ok(out)
+}
+
 /// Index-only reader. Caller holds a lifetime lock while resolving pack blobs.
 /// No WAL mode/full-sync/schema writes on a screenshot lookup.
 #[track_caller]
@@ -374,6 +528,10 @@ struct Pooled {
 }
 pub const PACK_CONNECTIONS: usize = 4;
 pub const PACK_POOLS: usize = 4;
+/// Pack WAL auto-checkpoint threshold, matching the index's 32 MB threshold (`live::CHECKPOINT_PAGES`, half of
+/// `journal_size_limit`). SQLite's default 1,000 pages (4 MB) forced synchronous inline checkpoints with F_FULLFSYNC
+/// inside `store::put` every ~15-30 s during live audio capture, rewriting hot B-tree interior/root/ptrmap pages.
+pub const PACK_CHECKPOINT_PAGES: i32 = crate::live::CHECKPOINT_PAGES;
 fn pack_pool() -> &'static (Mutex<PackPool>, std::sync::Condvar) {
     static POOL: OnceLock<(Mutex<PackPool>, std::sync::Condvar)> = OnceLock::new();
     POOL.get_or_init(Default::default)
@@ -383,6 +541,8 @@ fn open_pack(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(BUSY)?;
     tune(&db)?;
+    // Connection-local in-memory setting: writes nothing on open (`open_no_write.rs`) while keeping `synchronous=FULL`.
+    db.execute_batch(&format!("PRAGMA wal_autocheckpoint={PACK_CHECKPOINT_PAGES};"))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS blobs(key TEXT PRIMARY KEY, added_ns INTEGER NOT NULL, data BLOB NOT NULL);")?;
     #[cfg(unix)]
     {
@@ -794,17 +954,63 @@ pub fn reclaim_pack(root: &Path, pack: &str, pages: u32) -> Result<()> {
 /// verified. Re-archiving identical bytes under the same name is a no-op. Returns once the row is committed (its
 /// caller deletes or rewrites the source next).
 pub fn archive_log(session: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    archive_log_at(session,name,bytes,None)
+}
+
+/// Only the internal observation retirement path supplies source timestamps.
+/// An imported file with the same shape is never classified by its contents.
+pub fn archive_observation(session: &Path, name: &str, bytes: &[u8], capture_ms: u64) -> Result<()> {
+    let capture = capture_ms.checked_mul(1_000_000).filter(|n| *n < i64::MAX as u64).context("invalid capture time")?;
+    archive_log_at(session,name,bytes,Some(capture))
+}
+
+fn archive_log_at(session: &Path, name: &str, bytes: &[u8], capture: Option<u64>) -> Result<()> {
     let (root, session_name) = locate(session)?;
-    let packed = crate::compress_log(bytes)?;
+    let started = std::time::Instant::now();
+    let packed = std::sync::Arc::new(crate::compress_log(bytes)?);
     let sha = hash(bytes);
     let pack = month(wall_ns());
-    put(&root, &pack, &[(log_key(&sha), &packed)])?;
     let (name, raw) = (name.to_owned(), bytes.len() as i64);
     // The agent's loop retires payloads through here: it waits at most `live::COMMIT_WAIT`, then hears "the archive
     // is busy" and keeps its source; the row still lands later (archiving the same bytes again is a no-op).
     let queue = crate::live::Queue::shared(&root)?;
-    queue.call_within(crate::live::COMMIT_WAIT, move |db| {
-        ensure_blob(&root, &pack, &log_key(&sha), &packed)?;
+    let wait = crate::live::COMMIT_WAIT.saturating_sub(started.elapsed());
+    let path = pack_path(&root, &pack)?;
+    let key = log_key(&sha);
+    let data = packed.clone();
+    let prewrite_key = key.clone();
+    queue.retire_log(wait, move || {
+        // Never wait on a lent connection or a competing pack writer inside
+        // the index transaction. Don't carry a pack write lock into it either.
+        let blob = open_pack(&path)?;
+        if capture.is_none() {
+            blob.execute("INSERT OR IGNORE INTO blobs(key,added_ns,data) VALUES(?,?,?)",
+                         params![prewrite_key, wall_ns() as i64, data.as_slice()])?;
+        } else {
+            // Wait out existing contention without writing observation bytes.
+            blob.execute_batch("BEGIN IMMEDIATE; ROLLBACK")?;
+        }
+        blob.busy_timeout(Duration::ZERO)?;
+        Ok(blob)
+    }, move |db, blob| {
+        if let Some(t) = capture {
+            if crate::forget::input_overlap(db,t,t+1)? { return Ok(true) }
+        }
+        // A collection or competing pack write can race preparation.
+        // Retry on the pack worker before making any catalogue changes.
+        let ensure = || -> rusqlite::Result<()> {
+            if !blob.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE key=?)", [&key], |r| r.get::<_,bool>(0))? {
+                blob.execute("INSERT OR IGNORE INTO blobs(key,added_ns,data) VALUES(?,?,?)",
+                             params![key, wall_ns() as i64, packed.as_slice()])?;
+            }
+            Ok(())
+        };
+        if let Err(e) = ensure() {
+            if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DiskFull)) {
+                return Ok(false);
+            }
+            return Err(e.into());
+        }
         let id = ensure_session(db, &session_name)?;
         let existing: Option<String> = db
             .query_row("SELECT sha256 FROM logs WHERE session=?1 AND name=?2", params![id, name], |r| r.get(0))
@@ -817,9 +1023,12 @@ pub fn archive_log(session: &Path, name: &str, bytes: &[u8]) -> Result<()> {
                     "INSERT INTO logs(session,name,raw_bytes,sha256,pack,wall_ns) VALUES(?1,?2,?3,?4,?5,?6)",
                     params![id, name, raw, sha, pack, wall_ns() as i64],
                 )?;
+                if let Some(t) = capture {
+                    db.execute("INSERT INTO observation_logs(log_id,capture_ns) VALUES(?,?)",params![db.last_insert_rowid(),t as i64])?;
+                }
             }
         }
-        Ok(())
+        Ok(true)
     })
 }
 /// A SQLite file's consistent bytes, committed WAL included (online backup to a private temp file).
@@ -921,6 +1130,166 @@ mod tests {
         assert_eq!(sweep_in(&db, wall_ns())?, 0, "young orphans wait");
         assert_eq!(sweep_in(&db, wall_ns() + 2 * ORPHAN_GRACE_NS)?, 1);
         assert!(has(t.path(), HOT, &audio_key("x"))?);
+        Ok(())
+    }
+    #[test]
+    fn legacy_owner_is_scoped_to_pre_upgrade_sessions_even_after_trigger_repair() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch("INSERT INTO utterances(session,id,wall_ms,source_id,speaker) VALUES (1,'old',1,'mic:x','Morgan'),(1,'old-guest',1,'phone:x','User');
+                          CREATE TRIGGER chat_changes_insert_v2 AFTER INSERT ON utterances BEGIN
+                          SELECT 1 WHERE (NEW.wall_ms IS NOT NULL AND NEW.speaker = 'Morgan' AND (NEW.source_id LIKE 'mic:%' OR NEW.source_id LIKE 'phone:%')); END;")?;
+        let visible = || -> Result<String> {
+            let (predicate, label) = chat_predicate(&db)?;
+            let sql = format!("SELECT group_concat(id) FROM (SELECT id FROM utterances WHERE {predicate} ORDER BY session)");
+            Ok(db.query_row(&sql, [label], |r| r.get(0))?)
+        };
+        assert_eq!(visible()?, "old");
+        chat_changes(&db)?;
+        let ddl: String = db.query_row("SELECT group_concat(sql) FROM sqlite_master WHERE type='trigger'", [], |r| r.get(0))?;
+        assert!(!ddl.contains("Morgan"), "the installed triggers use role data");
+        db.execute_batch("INSERT INTO utterances(session,id,wall_ms,source_id,speaker) VALUES
+                            (2,'new',2,'phone:x','User'),(2,'guest',3,'mic:x','Morgan'),(2,'app',4,'app:x','User');
+                          UPDATE utterances SET text='edited' WHERE id IN ('old','old-guest');")?;
+        assert_eq!(visible()?, "old,new");
+        let n: i64 = db.query_row("SELECT n FROM chat_day_changes WHERE bucket=0", [], |r| r.get(0))?;
+        assert_eq!(n, 3, "new owner insert and both sides of the legacy edit");
+        db.execute_batch(&format!("DROP TRIGGER {}", CHAT_TRIGGERS[0]))?;
+        chat_changes(&db)?;
+        assert_eq!(visible()?, "old,new");
+        Ok(())
+    }
+
+    #[test]
+    fn every_chat_row_write_counts_in_its_bucket_and_a_reinstall_moves_the_epoch() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let db = open(t.path())?;
+        let counts = |db: &Connection| -> Result<Vec<(i64, i64)>> {
+            let mut q = db.prepare(&format!("SELECT bucket, n FROM {CHAT_CHANGES} ORDER BY bucket"))?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        let epoch = counts(&db)?[0];
+        assert_eq!(epoch.0, CHAT_EPOCH);
+        let (a, b) = (10 * CHAT_BUCKET_MS + 5, 20 * CHAT_BUCKET_MS);
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text,decision) VALUES (1,'a',?1,'mic:shure','User','one','{\"outcome\":\"send\"}')", [a])?;
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'n',NULL,'mic:shure','User','no time')", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 1)]);
+        // A same-length edit counts; a changed outcome counts; a move counts in both buckets.
+        db.execute("UPDATE utterances SET text='two' WHERE id='a'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 3)], "old and new row both his: counted twice in one bucket");
+        db.execute("UPDATE utterances SET decision='{\"outcome\":\"held\"}' WHERE id='a'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 5)]);
+        db.execute("UPDATE utterances SET wall_ms=?1 WHERE id='a'", [b])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 6), (20, 1)]);
+        // What the history does not read moves nothing: word timings, notes, a decision with the same outcome.
+        db.execute("UPDATE utterances SET words='[1,2]', notes='n' WHERE id='a'", [])?;
+        db.execute("UPDATE utterances SET decision='{\"outcome\":\"held\",\"why\":\"x\"}' WHERE id='a'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 6), (20, 1)]);
+        // Other voices move nothing, however they are written.
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'k',?1,'app:discord','Kuba','hi')", [a])?;
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'s',?1,'mic:shure','Morgan','hey')", [a])?;
+        db.execute("UPDATE utterances SET speaker='Ola', text='hello', decision='{\"outcome\":\"send\"}' WHERE id IN ('k','s')", [])?;
+        db.execute("DELETE FROM utterances WHERE id IN ('k','s')", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 6), (20, 1)]);
+        // A rename into or out of Toby's lines counts: the row joins or leaves his history.
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'r',?1,'mic:shure','Speaker 2','mine')", [a])?;
+        db.execute("UPDATE utterances SET speaker='User' WHERE id='r'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 7), (20, 1)]);
+        db.execute("UPDATE utterances SET speaker='Speaker 2' WHERE id='r'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 8), (20, 1)]);
+        // A delete (Forget) counts.
+        db.execute("DELETE FROM utterances WHERE id='a'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 8), (20, 2)]);
+        // A decision that is no JSON never fails the write.
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text,decision) VALUES (1,'j',?1,'phone:mic','User','x','not json')", [a])?;
+        db.execute("UPDATE utterances SET decision='still not' WHERE id='j'", [])?;
+        assert_eq!(counts(&db)?, vec![epoch, (10, 11), (20, 2)]);
+        // Nothing of the words is kept.
+        let schema: String = db.query_row(&format!("SELECT group_concat(sql) FROM sqlite_master WHERE tbl_name='{CHAT_CHANGES}'"), [], |r| r.get(0))?;
+        assert!(!schema.contains("text") && !schema.contains("id TEXT"), "{schema}");
+        // Replacing an older trigger starts a later epoch.
+        db.execute_batch(&format!("DROP TRIGGER {}; CREATE TRIGGER {} AFTER UPDATE ON utterances BEGIN SELECT 1; END;", CHAT_TRIGGERS[1], OLD_CHAT_TRIGGERS[4]))?;
+        db.execute("UPDATE utterances SET text='unseen' WHERE id='n'", [])?;
+        chat_changes(&db)?;
+        let again = counts(&db)?;
+        assert!(again[0].1 > epoch.1, "{again:?}");
+        let old: i64 = db.query_row(&format!("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('{}')", OLD_CHAT_TRIGGERS.join("','")), [], |r| r.get(0))?;
+        assert_eq!(old, 0, "the earlier triggers are gone");
+        chat_changes(&db)?;
+        assert_eq!(counts(&db)?, again, "installed triggers leave the epoch alone");
+        Ok(())
+    }
+    #[test]
+    fn a_failed_forget_cut_leaves_the_counters_and_no_capture_behind() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let db = open(t.path())?;
+        let counts = |db: &Connection| -> Result<Vec<(i64, i64)>> {
+            let mut q = db.prepare(&format!("SELECT bucket, n FROM {CHAT_CHANGES} ORDER BY bucket"))?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        let capture = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND name='chat_forget_capture'", [], |r| r.get(0))?)
+        };
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'a',?1,'mic:shure','User','one')", [10 * CHAT_BUCKET_MS])?;
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'k',?1,'mic:shure','Kuba','two')", [30 * CHAT_BUCKET_MS])?;
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,text) VALUES (1,'t',?1,'mic:shure','User','six')", [30 * CHAT_BUCKET_MS])?;
+        let before = counts(&db)?;
+        let range = |b: i64| ((b * CHAT_BUCKET_MS) as u64 * 1_000_000, ((b + 1) * CHAT_BUCKET_MS) as u64 * 1_000_000);
+        // A cut that fails: the transaction it ran in is rolled back by its caller; the capture is gone either way.
+        db.execute_batch("SAVEPOINT cut")?;
+        let (from, to) = range(10);
+        let failed = forget_chat_changes(&db, from, to, || -> Result<()> {
+            db.execute("DELETE FROM utterances WHERE id='a'", [])?;
+            anyhow::bail!("the cut failed")
+        });
+        assert!(failed.is_err());
+        assert_eq!(capture(&db)?, 0, "the temporary capture never outlives the cut");
+        db.execute_batch("ROLLBACK TO cut; RELEASE cut")?;
+        assert_eq!(counts(&db)?, before);
+        // Another voice's delete outside the range moves no bucket; Toby's own does, his delete included.
+        let (from, to) = range(20);
+        forget_chat_changes(&db, from, to, || Ok(db.execute("DELETE FROM utterances WHERE id='k'", [])?))?;
+        assert_eq!(counts(&db)?, before);
+        forget_chat_changes(&db, from, to, || Ok(db.execute("DELETE FROM utterances WHERE id='t'", [])?))?;
+        assert_eq!(counts(&db)?, vec![before[0], (10, 1)]);
+        assert_eq!(capture(&db)?, 0);
+        Ok(())
+    }
+    #[test]
+    fn pack_connections_align_wal_autocheckpoint_without_weakening_durability() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let payload = vec![0x5au8; 65_536];
+        // Write the same 80 × 64 KiB (>5 MiB, >1,280 WAL pages) across 5 multi-blob commits rather than 80 serial
+        // F_FULLFSYNC barriers so parallel test execution does not starve concurrent WAL-restart tests on NVMe sync.
+        for batch in 0..5u32 {
+            let keys: Vec<String> = (0..16u32)
+                .map(|j| audio_key(&format!("pack-ckpt-{:04}", batch * 16 + j)))
+                .collect();
+            let items: Vec<(String, &[u8])> = keys.into_iter().map(|k| (k, payload.as_slice())).collect();
+            put(t.path(), HOT, &items)?;
+        }
+        let path = pack_path(t.path(), HOT)?;
+        let wal_bytes = std::fs::metadata(format!("{}-wal", path.display()))?.len();
+        assert!(wal_bytes > (5 << 20), "pack WAL stayed past 1,000 pages without premature 4 MB auto-checkpoint: {wal_bytes} B");
+        let (autockpt, sync, fullfsync, ckpt_fullfsync, limit, busy, log, copied) = with_pack(t.path(), HOT, |p| {
+            let autockpt: i64 = p.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+            let sync: i64 = p.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+            let fullfsync: i64 = p.query_row("PRAGMA fullfsync", [], |r| r.get(0))?;
+            let ckpt_fullfsync: i64 = p.query_row("PRAGMA checkpoint_fullfsync", [], |r| r.get(0))?;
+            let limit: i64 = p.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?;
+            let (busy, log, copied): (i64, i64, i64) =
+                p.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok((autockpt, sync, fullfsync, ckpt_fullfsync, limit, busy, log, copied))
+        })?;
+        assert_eq!(autockpt, i64::from(PACK_CHECKPOINT_PAGES));
+        assert_eq!((sync, fullfsync, ckpt_fullfsync, limit), (2, 1, 1, 64 << 20));
+        assert_eq!(busy, 0);
+        assert!(log > 1000, "WAL held all commits past SQLite's 1,000-page default: {log} frames");
+        assert_eq!(copied, log);
+        assert_eq!(get(t.path(), HOT, &audio_key("pack-ckpt-0000"))?, Some(payload.clone()));
+        assert_eq!(get(t.path(), HOT, &audio_key("pack-ckpt-0079"))?, Some(payload));
         Ok(())
     }
 }

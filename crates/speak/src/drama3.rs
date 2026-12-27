@@ -18,8 +18,54 @@ use std::{
 /// The host supplies its independent verifier. No ASR model lives here.
 pub type SentenceVerifier = dyn Fn(&str, &Audio, &dyn Fn() -> bool) -> Result<Value> + Send + Sync;
 
+/// Only the verifier moves to a scoped thread. Playback and the caller's
+/// cancellation callback stay on their original thread. The candidate is
+/// never in this queue, even when a check takes longer than playback slack.
+fn verify_draining(
+    verify: &SentenceVerifier,
+    text: &str,
+    candidate: &Audio,
+    cancel: &dyn Fn() -> bool,
+    outbox: &mut VecDeque<crate::SpeechPacket>,
+    emit: &mut dyn FnMut(crate::SpeechPacket) -> Result<()>,
+    output_error: &mut Option<anyhow::Error>,
+) -> Result<Value> {
+    if outbox.is_empty() {
+        return verify(text, candidate, cancel);
+    }
+    let stopped = AtomicBool::new(cancel());
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let flag = &stopped;
+        std::thread::Builder::new().name("speech-check".into()).spawn_scoped(scope, move || {
+            let _ = tx.send(verify(text, candidate, &|| flag.load(Ordering::Acquire)));
+        })?;
+        loop {
+            if output_error.is_some() || cancel() {
+                stopped.store(true, Ordering::Release);
+            }
+            if !stopped.load(Ordering::Acquire) && !outbox.is_empty() {
+                match rx.try_recv() {
+                    Ok(result) => return result,
+                    Err(mpsc::TryRecvError::Disconnected) => bail!("speech verifier disconnected"),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                if let Some(packet) = outbox.pop_front() {
+                    if let Err(error) = emit(packet) { *output_error = Some(error); }
+                }
+                continue;
+            }
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("speech verifier disconnected"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    })
+}
+
 /// The Jarvis voice's identity in the clip store, not the weights: it stayed when the weights moved to RL
-/// iteration-100 (29 Oct) so the user's picked bank and ack takes keep playing. `settings()` records the weights.
+/// iteration-100 (29 Oct) so Toby's picked bank and ack takes keep playing. `settings()` records the weights.
 pub const GENERATOR: &str = "drama3-cc639e27-exact-jarvis-v1";
 pub const VOICE: &str = "jarvis";
 /// Removes `[tags]` and `<tags>` only, keeping the punctuation a reader sees.
@@ -82,11 +128,11 @@ pub fn display_sentences(text: &str) -> Vec<String> {
     let written = sentences(&strip_tags(text));
     if written.len() == spoken.len() { written } else { spoken }
 }
-/// Drama 3's delivery tags that reach Jarvis (library entry drama3-expressive-tags-2026-11, from
+/// Drama 3's delivery tags that reach Jarvis (Toby, 21 Nov 20:05; library entry drama3-expressive-tags-2026-11, from
 /// the Drama 3 technical report). A point tag puts a sound or a pause where it stands ("Fine. [sighs] Go on."); a
 /// scoped tag sets the words it wraps ("<whisper>between us</whisper>"). Only these pass, written exactly so (any
 /// case, spaces trimmed); every other bracket is dropped before any voice as before (`normalize`). The workers check
-/// the same lists (`text.py` and drama-engine `text.rs`, `POINT_TAGS` and `SCOPED_TAGS`). 26 Nov (the user, 02:20: only
+/// the same lists (`text.py` and drama-engine `text.rs`, `POINT_TAGS` and `SCOPED_TAGS`). 26 Nov (Toby, 02:20: only
 /// tags Drama 3 was trained on, from its official list): the scoped tags are the docs page's "Supported tags" list
 /// (docs.fish.audio, Drama 3), and the point tags add the docs' own sound examples (`[shaky breath]`, `[small laugh]`,
 /// "a breath") to the report's seven. Nothing else is official.
@@ -740,9 +786,113 @@ fn english_number(n: u32) -> String {
         _ => format!("{} hundred and {}", ONES[(n / 100) as usize], below_hundred(n % 100)),
     }
 }
+/// Only Mini's synthesis input. Keep the written transcript, versions, dates,
+/// identifiers and other languages intact. Read fractional zeroes individually.
+pub(crate) fn mini_quantities(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.bytes().any(|b| b.is_ascii_digit()) || polish(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    static RULE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rule = RULE.get_or_init(|| regex::Regex::new(
+        r"\b(0|[1-9][0-9]{0,5})(?:\.([0-9]{1,6}))? +(GB|MB|TB|KB|ms|gigabytes?|megabytes?|terabytes?|kilobytes?|milliseconds?|seconds?|percent|threshold|samples?|sampled|probabilities)\b"
+    ).unwrap());
+    rule.replace_all(text, |c: &regex::Captures<'_>| {
+        let m = c.get(0).unwrap();
+        let prefix = &text[..m.start()];
+        if prefix.ends_with(['.', ',', '/', '-', '#', ':', '+', '−'])
+            || prefix.split_whitespace().next_back().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "id" | "version" | "model" | "build" | "serial" | "ticket" | "issue")) {
+            return m.as_str().to_owned();
+        }
+        let n = c[1].parse::<u32>().unwrap();
+        let mut words = if n < 1000 { english_number(n) } else {
+            let mut s = format!("{} thousand", english_number(n / 1000));
+            if n % 1000 != 0 { s.push(' '); s.push_str(&english_number(n % 1000)); }
+            s
+        };
+        if let Some(frac) = c.get(2) {
+            words.push_str(" point");
+            for digit in frac.as_str().bytes() {
+                words.push(' ');
+                words.push_str(&english_number((digit - b'0') as u32));
+            }
+        }
+        let unit = match &c[3] {
+            "GB" => "gigabyte", "MB" => "megabyte", "TB" => "terabyte",
+            "KB" => "kilobyte", "ms" => "millisecond",
+            other => return format!("{words} {other}"),
+        };
+        format!("{words} {unit}{}", if n == 1 && c.get(2).is_none() { "" } else { "s" })
+    })
+}
+
+#[test]
+fn mini_reads_measured_quantities_only_on_the_speech_path() {
+    for (input, expected) in [
+        ("6.5 gigabytes", "six point five gigabytes"),
+        ("421.5 GB", "four hundred and twenty one point five gigabytes"),
+        ("1,151 gigabytes", "one thousand one hundred and fifty one gigabytes"),
+        ("0.20 threshold", "zero point two zero threshold"),
+        ("501 sampled probabilities", "five hundred and one sampled probabilities"),
+        ("0.03 seconds", "zero point zero three seconds"),
+        ("48 GB", "forty eight gigabytes"), ("1 ms", "one millisecond"),
+    ] {
+        let raw = normalize_mini(input);
+        assert_eq!(mini_quantities(&raw), expected);
+        assert_eq!(display_sentences(input), vec![input.to_owned()]);
+    }
+    for label in ["ID-48 GB", "version-48 GB", "ticket-48 GB", "Build 48 GB"] {
+        let normalized = normalize_mini(label);
+        assert_eq!(mini_quantities(&normalized), normalized);
+    }
+    for raw in ["v2.3.4 GB", "3/4 seconds", "x48 GB", "01 GB", "To jest 4 GB", "Opus 5.5", "2026-12-20"] {
+        assert_eq!(mini_quantities(raw), raw);
+    }
+}
+
+/// Several live takes lost the leading ten thousand in five-digit amounts.
+/// Expand plain English cardinal hundreds for the synthesizer only. Leave
+/// decimals, identifiers, delivery tags, the display and the verifier intact.
+fn spoken_hundreds(text:&str)->String {
+    if polish(text) || !text.contains("00") {return text.to_owned()}
+    static AMOUNT:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let amounts=AMOUNT.get_or_init(||regex::Regex::new(r"\b[1-9][0-9]{2}00\b").unwrap());
+    amounts.replace_all(text,|c:&regex::Captures<'_>| {
+        let m=c.get(0).unwrap();
+        let before=&text[..m.start()];
+        let after=&text[m.end()..];
+        if before.ends_with(['.',',','/','-','#']) || after.starts_with(['/','-']) ||
+            after.strip_prefix(['.',',']).is_some_and(|s|s.starts_with(|x:char|x.is_ascii_digit())) ||
+            before.rsplit_once('[').is_some_and(|(_,s)|!s.contains(']')) {return m.as_str().to_owned()}
+        let n=m.as_str().parse::<u32>().unwrap();
+        let mut words=format!("{} thousand",english_number(n/1000));
+        if n%1000!=0 {words.push(' ');words.push_str(&english_number(n%1000));}
+        words
+    }).into_owned()
+}
+
+#[test]
+fn sweep_amounts_keep_every_digit_in_the_word_check() {
+    for number in ["10500","10700","12500","37400","90000"] {
+        let sentence=format!("That costs {number} dollars.");
+        let spoken=spoken_hundreds(&sentence);
+        assert!(spoken.contains("thousand"));
+        assert_eq!(crate::coverage::words(&spoken),crate::coverage::words(&sentence));
+    }
+    for s in ["1.10500","12500.75","AB10500","[tag 10500]","12/10500","W Polsce jest 10500 osób."] {
+        assert_eq!(spoken_hundreds(s),s);
+    }
+}
+
 /// Applied to both voices before synthesis. The Python worker repeats this at
 /// its boundary so direct/offline callers obey the same text contract.
 pub fn normalize(text: &str) -> String {
+    normalized(text, false)
+}
+/// Keep pauses in natural prose for Mini without changing the legacy voices.
+pub fn normalize_mini(text: &str) -> String {
+    normalized(text, true)
+}
+fn normalized(text: &str, mini: bool) -> String {
     static TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let tags = TAGS.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]|<[^>]*>").unwrap());
     let text = without_addresses(&text.replace('’', "'"));
@@ -751,7 +901,7 @@ pub fn normalize(text: &str) -> String {
     let mapped: String = stripped
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c.is_whitespace() || ".?!'".contains(c) {
+            if c.is_alphanumeric() || c.is_whitespace() || ".?!'".contains(c) || (mini && ",:;…—–".contains(c)) {
                 c
             } else {
                 ' '
@@ -899,7 +1049,7 @@ fn memory_reason(reason: &str) -> bool {
 }
 
 /// The two voices of a line. Jarvis streams written sentences through the caller's playback (the app stretches his
-/// PCM to the user's speed on the way); the lighter voice says one plain sentence.
+/// PCM to Toby's speed on the way); the lighter voice says one plain sentence.
 pub trait Voices {
     /// Jarvis says `written` (`Service::stream`, or `stream_resumed` when `resumed` after other sentences of the
     /// line), packets through `emit`; also whether playback refused a packet. `written` keeps the line's delivery tags
@@ -1000,6 +1150,14 @@ pub fn speak_line(
 }
 pub fn settings() -> Value {
     json!({"snapshot":"rl100-78e5ab79e49aa9a25abe8799eff2c4d73a1c3216","voice":VOICE,"runtime":"exact-final","retry":ATTEMPTS-1})
+}
+/// Effective Drama 3 metadata reflecting the active first-party `drama3` builtin profile when selected
+/// (never exposing private local file paths).
+pub fn effective_settings() -> Value {
+    let profile = crate::engine::drama3_builtin_config();
+    let voice = profile.as_ref().and_then(|p| p.voice.as_deref()).unwrap_or(VOICE);
+    let generator = profile.as_ref().and_then(|p| p.generator.as_deref()).unwrap_or(GENERATOR);
+    json!({"snapshot":"rl100-78e5ab79e49aa9a25abe8799eff2c4d73a1c3216","voice":voice,"generator":generator,"runtime":"exact-final","retry":ATTEMPTS-1})
 }
 
 /// The fatal or refusal line an exited worker wrote before leaving, if it reached the pipe. The reader thread may
@@ -1127,7 +1285,7 @@ pub struct Service {
     /// Persona mode ended: the Rust worker is to drop every quoted voice's state (`forget_voices`), sent as soon as no
     /// request holds the worker (memory note 23 Nov 23:26).
     forget_voices: AtomicBool,
-    /// The user's voice speed in percent (the app's `voice_speed`), sent as each request's `rate`: the Rust scheduler
+    /// Toby's voice speed in percent (the app's `voice_speed`), sent as each request's `rate`: the Rust scheduler
     /// counts its lead in listening time.
     pace: Mutex<Option<Arc<std::sync::atomic::AtomicU16>>>,
     /// The memory line (`memory_line`, bug note 2026-11-03T22-38-44): None in tests and tooling.
@@ -1138,7 +1296,7 @@ pub struct Service {
     returning: AtomicBool,
     /// The memory line said he may return; the next load that starts is that return.
     return_pending: AtomicBool,
-    /// The memory notice was shown for this hold (the user hears of the switch once).
+    /// The memory notice was shown for this hold (Toby hears of the switch once).
     memory_announced: AtomicBool,
     /// Lines being spoken now (`speak_line`), and when the last one ended: he reloads only between replies.
     speaking: AtomicUsize,
@@ -1149,6 +1307,8 @@ pub struct Service {
     voice_store: Mutex<Option<VoiceStore>>,
     #[cfg_attr(not(quoted_voices), allow(dead_code))]
     voice_logged: Mutex<std::collections::HashSet<String>>,
+    /// Optional explicit Drama 3 builtin profile override (tests; production reads `crate::engine::drama3_builtin_config`).
+    profile_override: Mutex<Option<crate::engine::Drama3BuiltinConfig>>,
 }
 #[cfg(quoted_voices)]
 type VoiceStore = Arc<crate::quoted_voices::Store>;
@@ -1197,11 +1357,23 @@ impl Service {
             last_spoke: Mutex::new(None),
             voice_store: Mutex::new(None),
             voice_logged: Mutex::new(Default::default()),
+            profile_override: Mutex::new(None),
         })
     }
     /// The playback speed (percent) each request carries as `rate`.
     pub fn set_pace(&self, percent: Arc<std::sync::atomic::AtomicU16>) {
         *self.pace.lock().unwrap() = Some(percent);
+    }
+    /// Explicit builtin profile override (for deterministic tests without global engine state).
+    pub fn set_profile_config(&self, config: Option<crate::engine::Drama3BuiltinConfig>) {
+        *self.profile_override.lock().unwrap() = config;
+    }
+    /// Effective first-party `drama3` builtin profile config (test override, else active catalog builtin).
+    pub fn active_profile_config(&self) -> Option<crate::engine::Drama3BuiltinConfig> {
+        if let Some(cfg) = self.profile_override.lock().unwrap().clone() {
+            return Some(cfg);
+        }
+        crate::engine::drama3_builtin_config()
     }
     pub fn set_verifier(&self, verifier: Option<Arc<SentenceVerifier>>) {
         *self.verifier.lock().unwrap() = verifier;
@@ -1321,7 +1493,7 @@ impl Service {
                 self.memory_wait.lock().unwrap().take();
                 self.memory_note.lock().unwrap().take();
                 // The memory notice is shown again only after he is actually back (`start_with`): a return the
-                // sidecar refuses, or one that gives way again, is the same hold to the user.
+                // sidecar refuses, or one that gives way again, is the same hold to Toby.
                 self.return_pending.store(true, Ordering::Release);
                 let (used, available) = sample.as_ref().map_or((0, None), |s| (s.used, s.available));
                 let (jarvis, hold_s, out) = self.memory_gate.lock().unwrap().as_ref()
@@ -1339,8 +1511,8 @@ impl Service {
             (crate::memory_line::Action::Stay, _) => {}
         }
     }
-    // ---- night1208 voice: the user's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
-    /// The user chose Jarvis (the menu, the agent's settings tool, the phone), whether or not the setting changed. Held out
+    // ---- night1208 voice: Toby's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
+    /// Toby chose Jarvis (the menu, the agent's settings tool, the phone), whether or not the setting changed. Held out
     /// for memory with room for him now, the hold ends at once and he loads (if wanted); without room the log says why
     /// Phonon S still speaks (`memory_pick`), so a second click is never silent. Not held: nothing (he loads as usual).
     pub fn pick(self: &Arc<Self>) {
@@ -1498,7 +1670,7 @@ impl Service {
         }
     }
 
-    /// The worker was killed because it did not leave a cancelled line in time (the user interrupted Heimdall): not a
+    /// The worker was killed because it did not leave a cancelled line in time (Toby interrupted Heimdall): not a
     /// fault of Jarvis's voice, so no failure is counted and no 30 s back-off starts; he reloads at once and the next
     /// line waits for him (`resume`). 21 Oct 16:42 and 22 Oct 14:22: each such kill sent the next half minute of
     /// replies to the lighter voice.
@@ -1575,6 +1747,7 @@ impl Service {
     /// so an unload by a switch is never mistaken for the memory line's give-way, nor the memory line's for a switch
     /// (bug note 2026-11-08T02-03-45: 01:38:01 and 01:46:20 showed only "settings: Speaking off").
     pub fn configure_for(self: &Arc<Self>, wanted: bool, why: &str) {
+        let wanted = wanted && !cfg!(feature = "public");
         let was = self.wanted.load(Ordering::Acquire);
         if !wanted {
             if was {
@@ -1704,7 +1877,7 @@ impl Service {
     }
     /// The Rust engine when bundled and not switched off. When it fails to load by itself (a fatal line, its own
     /// exit), or for the second time this run (a deadline, a spawn error, a crash while serving), the Python worker
-    /// loads at once and serves until the app restarts. Memory refusals, cancels and Speaking off are
+    /// loads at once and serves until the app restarts (Toby, 1 Nov). Memory refusals, cancels and Speaking off are
     /// never the engine's fault (review 1 Nov).
     fn start(&self) -> Result<()> {
         let rust = if self.rust_failed.load(Ordering::Acquire) { None } else { rust_engine(&self.assets) };
@@ -1737,6 +1910,11 @@ impl Service {
         }
         true
     }
+    #[cfg(feature = "public")]
+    fn start_with(&self, _: Option<&std::path::Path>) -> Result<()> {
+        bail!("personal speech runtime unavailable")
+    }
+    #[cfg(not(feature = "public"))]
     fn start_with(&self, rust: Option<&std::path::Path>) -> Result<()> {
         let mut state = self.process.lock().unwrap();
         state.take();
@@ -1781,6 +1959,20 @@ impl Service {
                 c
             }
         };
+        if rust.is_some() {
+            if let Some(profile) = self.active_profile_config() {
+                match profile.resolve_codes_file(&self.assets) {
+                    Ok(Some(codes)) => {
+                        command.arg("--voice-codes").arg(codes);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        crate::engine::invalidate_global(crate::engine::INVALID_PROFILE);
+                        return Err(err);
+                    }
+                }
+            }
+        }
         if let Some(settings) = &self.offline_agent_settings {
             command.args(["--splash-reserve", "current", "--offline-agent-settings"]).arg(settings);
         }
@@ -1882,7 +2074,7 @@ impl Service {
         }
         self.memory_wait.lock().unwrap().take();
         self.last_failure.lock().unwrap().take();
-        // He is actually back: the next hold is news to the user again.
+        // He is actually back: the next hold is news to Toby again.
         self.memory_announced.store(false, Ordering::Release);
         self.note(None);
         Ok(())
@@ -2043,18 +2235,38 @@ impl Service {
         // take rather than switch voices mid-reply; a stored take must pass.
         let live = voices_ok;
         let text = &if jarvis_only { without_voice_tags(text) } else { text.to_owned() };
-        // Drama 3's delivery tags: each sentence as Jarvis is given it, and the line's style
+        // Drama 3's delivery tags (Toby, 21 Nov 20:05): each sentence as Jarvis is given it, and the line's style
         // prefix as the worker's cue. Every other field, the word check and the island keep the plain words.
         let mut voiced = voiced_sentences(text);
         // Each sentence's quoted voice, resolved against the store; the voice tags leave what Jarvis is given.
         let voices = voiced.as_mut().and_then(|(_, tagged)| self.quoted_voices(tagged));
+        let profile = self.active_profile_config();
+        let profile_direction = profile
+            .as_ref()
+            .and_then(|p| p.direction.as_deref())
+            .filter(|d| valid_direction(d))
+            .map(str::to_owned);
+        let profile_voice = if voices.is_none() {
+            match profile.as_ref().and_then(|p| p.reference.as_ref()) {
+                Some(ref_cfg) if ref_cfg.has_custom_override() => match ref_cfg.resolve_worker_voice(&self.assets) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        crate::engine::invalidate_global(crate::engine::INVALID_PROFILE);
+                        return Err(err);
+                    }
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
         writeln!(
             p.input,
             "{}",
             {
                 // Symbols already spelled (`spell_symbols`): the worker's normalizer is a port that may lag this one
                 // (ranges and times), and the word check below expects these words. Its own pass changes them no more.
-                let mut request = json!({"op":"speak","id":id,"text":english_house_numbers(&spell_symbols(text)),"buffered":buffered});
+                let mut request = json!({"op":"speak","id":id,"text":spoken_hundreds(&english_house_numbers(&spell_symbols(text))),"buffered":buffered});
                 if let Some(pace) = self.pace.lock().unwrap().as_ref() {
                     request["rate"] = json!(pace.load(Ordering::Acquire) as f64 / 100.);
                 }
@@ -2064,10 +2276,15 @@ impl Service {
                 if let Some((style, tagged)) = &voiced {
                     // A worker without tag support ignores both and says the plain words.
                     if tagged.iter().zip(sentences(&normalize(text))).any(|(t, p)| *t != p) {
-                        request["voiced"] = json!(tagged);
+                        request["voiced"] = json!(tagged.iter().map(|t|spoken_hundreds(t)).collect::<Vec<_>>());
                     }
                     if let (None, Some(style)) = (direction, style) {
                         request["direction"] = json!(style);
+                    }
+                }
+                if request.get("direction").is_none() {
+                    if let Some(d) = &profile_direction {
+                        request["direction"] = json!(d);
                     }
                 }
                 // Per sentence: null (Jarvis) or the reference to say it with. A worker without voice support (the
@@ -2077,11 +2294,14 @@ impl Service {
                     // A request said wholly in one quoted voice (a persona's answer, stretch by stretch): the worker
                     // keeps that voice after it (`hold`), so the next stretch starts with no swap, and prepares the
                     // voice's other moods while this one plays (`prepare`), so a mood change mid-answer never stalls
-                    //. The next request in another voice, Jarvis included, swaps back first.
+                    // (Toby, 23 Nov 19:54). The next request in another voice, Jarvis included, swaps back first.
                     if let Some(prepare) = self.held_voice(voices) {
                         request["hold"] = json!(true);
                         request["prepare"] = json!(prepare);
                     }
+                } else if let Some(voice_ref) = &profile_voice {
+                    let count = sentences(&normalize(text)).len().max(1);
+                    request["voices"] = json!(vec![voice_ref.clone(); count]);
                 }
                 request
             }
@@ -2118,13 +2338,11 @@ impl Service {
         let mut playback_started = None;
         let mut requested_fallback = None;
         let mut output_error = None;
-        // The user chose another voice and Jarvis unloaded mid-line: the cut is that switch, not a crash (voice-drop sweep
+        // Toby chose another voice and Jarvis unloaded mid-line: the cut is that switch, not a crash (voice-drop sweep
         // 14 Nov, 09:23:03: a menu switch to Phonon was logged `cause=sidecar_crash` with "Jarvis stopped").
         let mut switched_away = false;
-        // Committed audio waits here and reaches playback one chunk at a time, only while the worker has nothing
-        // to say. Playback's bounded channel blocks for up to a chunk; the worker's verdict wait must never sit
-        // behind several seconds of already-accepted speech (18 Oct: the short last sentence timed out its check
-        // that way and was spoken by the lighter voice).
+        // Committed audio normally leaves between worker messages. Give verdicts priority:
+        // even with the unbounded playback channel, emitting also runs the time stretcher.
         let mut outbox = VecDeque::<crate::SpeechPacket>::new();
         let mut last_message = Instant::now();
         let result = (|| -> Result<()> {
@@ -2296,8 +2514,11 @@ impl Service {
                         let verifier = self.verifier.lock().unwrap().clone();
                         let checked = verifier
                             .context("live recognizer unavailable")
-                            .and_then(|verify| verify(&parts[sentence], &candidate, cancel));
-                        if cancel() {
+                            .and_then(|verify| verify_draining(
+                                verify.as_ref(), &parts[sentence], &candidate, cancel,
+                                &mut outbox, emit, &mut output_error,
+                            ));
+                        if cancel() || output_error.is_some() {
                             writeln!(p.input, "{}", json!({"op":"cancel","id":id}))?;
                             p.input.flush()?;
                             cancelled = Some(Instant::now());
@@ -2350,6 +2571,20 @@ impl Service {
                             json!({"op":"verified","id":id,"sentence":sentence,"attempt":attempt,"accepted":accepted})
                         )?;
                         p.input.flush()?;
+                        // The worker can now retry. Even in a burst of worker messages,
+                        // let one already committed chunk reach playback before another
+                        // slow check. Never spend the verdict deadline draining the queue.
+                        if !accepted && output_error.is_none() {
+                            while !cancel() {
+                                let Some(packet) = outbox.pop_front() else { break };
+                                let audio = matches!(&packet, crate::SpeechPacket::Audio(_));
+                                if let Err(error) = emit(packet) {
+                                    output_error = Some(error);
+                                    break;
+                                }
+                                if audio { break; }
+                            }
+                        }
                     }
                     "sentence_check" => {}
                     "sentence_done" if cancelled.is_none() => {
@@ -2453,7 +2688,7 @@ impl Service {
             let memory = self.record_exit(p, "speech");
             self.pid.store(0, Ordering::Release);
             state.take();
-            // The user interrupted (not a playback error) and the worker left too slowly.
+            // Toby interrupted (not a playback error) and the worker left too slowly.
             let slow_cancel = cancelled.is_some() && output_error.is_none() && cancel()
                 && result.as_ref().unwrap_err().to_string().starts_with("Drama 3 cancellation");
             if self.wanted.load(Ordering::Acquire) && slow_cancel && !memory {
@@ -2545,7 +2780,7 @@ impl Drop for Service {
 
 /// The interpreter the sidecar runs on. The bundle carries it a second time as "Heimdall Drama 3" (same binary, same
 /// folder, so Python finds its runtime): Activity Monitor names a process after its executable, and Drama 3's 24 GB
-/// listed as "python3" is where the user couldn't find Heimdall's memory (25 Oct). Older bundles and tests: python3.
+/// listed as "python3" is where Toby couldn't find Heimdall's memory (25 Oct). Older bundles and tests: python3.
 pub(crate) fn sidecar_executable(assets: &std::path::Path) -> std::path::PathBuf {
     let named = assets.join("runtime/bin").join(SIDECAR_PROCESS);
     if named.is_file() { named } else { assets.join("runtime/bin/python3") }

@@ -31,21 +31,21 @@ fn store(codes: &[&str]) -> EnrollmentStore {
     }
     s
 }
-const DAVE: &str = "Speaker Wed 21 Oct 20h #2";
+const KUBA: &str = "Speaker Wed 21 Oct 20h #2";
 const ONE_OFF: &str = "Speaker Fri 23 Oct 19h #5";
 
-/// A regular: two earlier evenings of an hour each with the user, then talking now.
+/// A regular: two earlier evenings of an hour each with Toby, then talking now.
 fn regular(c: &Connection) {
     for (session, start) in [(1, NOW - 2 * DAY), (2, NOW - DAY)] {
         for m in 0..14 {
             let t = start + m * 5 * MIN;
             if m % 5 == 0 {
-                say(c, session, t - 2_000, "User", "Dave, what do you think?");
+                say(c, session, t - 2_000, "Toby", "Kuba, what do you think?");
             }
-            say(c, session, t, DAVE, "yeah I think we should push it tonight");
+            say(c, session, t, KUBA, "yeah I think we should push it tonight");
         }
     }
-    say(c, 3, NOW - MIN, DAVE, "okay I'm back");
+    say(c, 3, NOW - MIN, KUBA, "okay I'm back");
 }
 fn counting(answer: serde_json::Value) -> (std::rc::Rc<std::cell::Cell<usize>>, impl FnMut(&str) -> anyhow::Result<String>) {
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -78,19 +78,19 @@ fn a_one_off_voice_costs_nothing_and_never_gets_a_card() {
 fn a_regular_is_looked_at_while_talking_and_then_not_again_for_a_while() {
     let c = db();
     regular(&c);
-    let s = stats(&c, DAVE).unwrap();
+    let s = stats(&c, KUBA).unwrap();
     assert!(s.eligible(), "{s:?}");
     assert!(s.days.len() >= 2 && s.minutes >= MIN_MINUTES);
     let (calls, mut ask) = counting(json!({"name": "", "confidence": "low", "hints": [], "quote_line": 0, "reason": "no name"}));
     let mut state = State::default();
-    assert!(matches!(pass(&c, &store(&[DAVE]), &mut state, NOW as u64, &mut ask).unwrap(), Outcome::Unsure(_)));
+    assert!(matches!(pass(&c, &store(&[KUBA]), &mut state, NOW as u64, &mut ask).unwrap(), Outcome::Unsure(_)));
     assert_eq!(calls.get(), 1);
     // A minute later: checked recently, no call.
-    assert!(matches!(pass(&c, &store(&[DAVE]), &mut state, (NOW + MIN) as u64, &mut ask).unwrap(), Outcome::Waiting(_)));
+    assert!(matches!(pass(&c, &store(&[KUBA]), &mut state, (NOW + MIN) as u64, &mut ask).unwrap(), Outcome::Waiting(_)));
     assert_eq!(calls.get(), 1);
     // Twenty minutes later but nothing new said: still no call.
-    say(&c, 3, NOW + 20 * MIN, DAVE, "one more");
-    assert!(matches!(pass(&c, &store(&[DAVE]), &mut state, (NOW + 21 * MIN) as u64, &mut ask).unwrap(), Outcome::Waiting(_)));
+    say(&c, 3, NOW + 20 * MIN, KUBA, "one more");
+    assert!(matches!(pass(&c, &store(&[KUBA]), &mut state, (NOW + 21 * MIN) as u64, &mut ask).unwrap(), Outcome::Waiting(_)));
     assert_eq!(calls.get(), 1);
 }
 
@@ -118,26 +118,26 @@ fn chrono_offset_ms() -> i64 {
 
 #[test]
 fn close_spellings_of_a_longer_name_count_as_the_name() {
-    assert!(same_name("morgen", "morgan") && same_name("dave", "dave"));
+    assert!(same_name("fosta", "foster") && same_name("kuba", "kuba"));
     assert!(!same_name("ola", "ala"), "short names must match exactly");
-    assert!(!same_name("morgan", "gorgan") && !same_name("angel", "angela-marie"));
-    assert!(says("Yeah, by the way, Morgen, some new model", "Morgan"));
+    assert!(!same_name("foster", "poster") && !same_name("angel", "angela-marie"));
+    assert!(says("Yeah, by the way, Fosta, some new model", "Foster"));
 }
 
 #[test]
 fn a_name_another_voice_answers_is_not_a_hint() {
     let c = db();
-    // The user says "Erin, ..." three evenings, but someone else answers each time; the voice only speaks later.
+    // Toby says "Ola, ..." three evenings, but someone else answers each time; the voice only speaks later.
     for (session, t) in [(1, NOW - 3 * DAY), (2, NOW - 2 * DAY), (3, NOW - DAY)] {
-        say(&c, session, t, "User", "Erin, can you hear me?");
+        say(&c, session, t, "Toby", "Ola, can you hear me?");
         say(&c, session, t + 2_000, "Angel", "she's not here");
-        say(&c, session, t + 30_000, DAVE, "hi all");
+        say(&c, session, t + 30_000, KUBA, "hi all");
     }
-    let lines = context(&c, DAVE).unwrap();
-    let hints: Vec<usize> = lines.iter().filter(|l| l.text.contains("Erin")).map(|l| l.n).collect();
+    let lines = context(&c, KUBA).unwrap();
+    let hints: Vec<usize> = lines.iter().filter(|l| l.text.contains("Ola")).map(|l| l.n).collect();
     assert_eq!(hints.len(), 3);
-    let answer = json!({"name": "Erin", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}).to_string();
-    assert!(verify(DAVE, &answer, &lines, &[], &[]).unwrap().is_none());
+    let answer = json!({"name": "Ola", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}).to_string();
+    assert!(verify(KUBA, &answer, &lines, &[], &[]).unwrap().is_none());
 }
 
 #[test]
@@ -146,10 +146,10 @@ fn a_regular_who_is_not_talking_now_is_left_alone() {
     regular(&c);
     let (calls, mut ask) = counting(json!({}));
     let later = NOW + 30 * MIN;
-    assert_eq!(pass(&c, &store(&[DAVE]), &mut State::default(), later as u64, &mut ask).unwrap(), Outcome::Idle);
+    assert_eq!(pass(&c, &store(&[KUBA]), &mut State::default(), later as u64, &mut ask).unwrap(), Outcome::Idle);
     // A forgotten voice is never looked at.
-    let mut s = store(&[DAVE]);
-    s.set_irrelevant(DAVE, true);
+    let mut s = store(&[KUBA]);
+    s.set_irrelevant(KUBA, true);
     assert_eq!(pass(&c, &s, &mut State::default(), NOW as u64, &mut ask).unwrap(), Outcome::Idle);
     assert_eq!(calls.get(), 0);
 }
@@ -158,16 +158,16 @@ fn a_regular_who_is_not_talking_now_is_left_alone() {
 fn the_context_carries_the_address_before_the_voice_answers() {
     let c = db();
     regular(&c);
-    let lines = context(&c, DAVE).unwrap();
-    let address = lines.iter().position(|l| l.speaker == "User" && l.text.contains("Dave")).unwrap();
+    let lines = context(&c, KUBA).unwrap();
+    let address = lines.iter().position(|l| l.speaker == "Toby" && l.text.contains("Kuba")).unwrap();
     assert!(lines[address + 1].own, "the voice answers next");
-    let p = prompt(DAVE, &lines, &["Angel".into()], &[]);
-    assert!(p.contains("User: Dave, what do you think?") && p.contains("VOICE: yeah") && p.contains("Angel"));
+    let p = prompt(KUBA, &lines, &["Angel".into()], &[]);
+    assert!(p.contains("Toby: Kuba, what do you think?") && p.contains("VOICE: yeah") && p.contains("Angel"));
 }
 
 fn hint_lines(c: &Connection) -> (Vec<Line>, Vec<usize>) {
-    let lines = context(c, DAVE).unwrap();
-    let hints = lines.iter().filter(|l| l.text.contains("Dave")).map(|l| l.n).collect();
+    let lines = context(c, KUBA).unwrap();
+    let hints = lines.iter().filter(|l| l.text.contains("Kuba")).map(|l| l.n).collect();
     (lines, hints)
 }
 
@@ -177,25 +177,25 @@ fn a_name_needs_several_independent_hints_checked_against_the_transcript() {
     regular(&c);
     let (lines, hints) = hint_lines(&c);
     assert!(hints.len() >= 3);
-    let ok = |answer: serde_json::Value, declined: &[String]| verify(DAVE, &answer.to_string(), &lines, &[], declined).unwrap();
-    let good = json!({"name": "Dave", "confidence": "high", "hints": hints, "quote_line": hints[1], "reason": "addressed, answers"});
+    let ok = |answer: serde_json::Value, declined: &[String]| verify(KUBA, &answer.to_string(), &lines, &[], declined).unwrap();
+    let good = json!({"name": "Kuba", "confidence": "high", "hints": hints, "quote_line": hints[1], "reason": "addressed, answers"});
     let p = ok(good.clone(), &[]).expect("three addresses over two evenings");
-    assert_eq!(p.name, "Dave");
-    assert!(p.quote.starts_with("User: Dave,"), "{}", p.quote);
-    assert_eq!(card_text(&p), "Is this Dave? \u{201c}User: Dave, what do you think?\u{201d}");
+    assert_eq!(p.name, "Kuba");
+    assert!(p.quote.starts_with("Toby: Kuba,"), "{}", p.quote);
+    assert_eq!(card_text(&p), "Is this Kuba? \u{201c}Toby: Kuba, what do you think?\u{201d}");
     // A name Heimdall already knows is another voice, also spelled as the recogniser drifts.
-    assert!(verify(DAVE, &good.to_string(), &lines, &["dave".into()], &[]).unwrap().is_none());
-    assert!(same_names("Morgen", "Morgan") && !same_names("Morgen", "Morgan Smith"));
-    // Not sure enough, turned down before, the user himself, or a made-up line number.
+    assert!(verify(KUBA, &good.to_string(), &lines, &["kuba".into()], &[]).unwrap().is_none());
+    assert!(same_names("Fosta", "Foster") && !same_names("Fosta", "Foster Smith"));
+    // Not sure enough, turned down before, Toby himself, or a made-up line number.
     let mut medium = good.clone();
     medium["confidence"] = json!("medium");
     assert!(ok(medium, &[]).is_none());
-    assert!(ok(good.clone(), &["dave".into()]).is_none());
-    assert!(ok(json!({"name": "User", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}), &[]).is_none());
-    assert!(ok(json!({"name": "Dave", "confidence": "high", "hints": [hints[0], 9999, 9998], "quote_line": hints[0], "reason": ""}), &[]).is_none());
+    assert!(ok(good.clone(), &["kuba".into()]).is_none());
+    assert!(ok(json!({"name": "Toby", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}), &[]).is_none());
+    assert!(ok(json!({"name": "Kuba", "confidence": "high", "hints": [hints[0], 9999, 9998], "quote_line": hints[0], "reason": ""}), &[]).is_none());
     // Lines that do not say the name are not hints.
     let others: Vec<usize> = lines.iter().filter(|l| l.own).take(3).map(|l| l.n).collect();
-    assert!(ok(json!({"name": "Dave", "confidence": "high", "hints": others, "quote_line": others[0], "reason": ""}), &[]).is_none());
+    assert!(ok(json!({"name": "Kuba", "confidence": "high", "hints": others, "quote_line": others[0], "reason": ""}), &[]).is_none());
 }
 
 #[test]
@@ -203,35 +203,35 @@ fn one_moment_repeated_or_the_voice_saying_the_name_is_not_enough() {
     // Three addresses within one minute of one call: one moment.
     let c = db();
     for i in 0..3 {
-        say(&c, 1, NOW - 10 * MIN + i * 10_000, "User", "Erin, can you hear me?");
-        say(&c, 1, NOW - 10 * MIN + i * 10_000 + 2_000, DAVE, "yes");
+        say(&c, 1, NOW - 10 * MIN + i * 10_000, "Toby", "Ola, can you hear me?");
+        say(&c, 1, NOW - 10 * MIN + i * 10_000 + 2_000, KUBA, "yes");
     }
-    let lines = context(&c, DAVE).unwrap();
-    let hints: Vec<usize> = lines.iter().filter(|l| l.text.contains("Erin")).map(|l| l.n).collect();
-    let answer = json!({"name": "Erin", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}).to_string();
-    assert!(verify(DAVE, &answer, &lines, &[], &[]).unwrap().is_none());
+    let lines = context(&c, KUBA).unwrap();
+    let hints: Vec<usize> = lines.iter().filter(|l| l.text.contains("Ola")).map(|l| l.n).collect();
+    let answer = json!({"name": "Ola", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}).to_string();
+    assert!(verify(KUBA, &answer, &lines, &[], &[]).unwrap().is_none());
     // The voice itself says "John, ..." to someone: John is someone else.
     let c = db();
     for (session, t) in [(1, NOW - DAY), (2, NOW - 2 * DAY), (3, NOW - 3 * DAY)] {
-        say(&c, session, t, "User", "John, are you there?");
-        say(&c, session, t + 2_000, DAVE, "yep");
+        say(&c, session, t, "Toby", "John, are you there?");
+        say(&c, session, t + 2_000, KUBA, "yep");
     }
-    say(&c, 3, NOW - 3 * DAY + 60_000, DAVE, "John, give me the link");
-    let lines = context(&c, DAVE).unwrap();
+    say(&c, 3, NOW - 3 * DAY + 60_000, KUBA, "John, give me the link");
+    let lines = context(&c, KUBA).unwrap();
     let hints: Vec<usize> = lines.iter().filter(|l| !l.own && l.text.contains("John")).map(|l| l.n).collect();
     let answer = json!({"name": "John", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}).to_string();
-    assert!(verify(DAVE, &answer, &lines, &[], &[]).unwrap().is_none());
+    assert!(verify(KUBA, &answer, &lines, &[], &[]).unwrap().is_none());
     // Its own introduction is fine.
     let c = db();
     for (session, t) in [(1, NOW - DAY), (2, NOW - 2 * DAY)] {
-        say(&c, session, t, DAVE, "hey it's John here");
-        say(&c, session, t + 60_000, "User", "John, you good?");
-        say(&c, session, t + 62_000, DAVE, "yeah");
+        say(&c, session, t, KUBA, "hey it's John here");
+        say(&c, session, t + 60_000, "Toby", "John, you good?");
+        say(&c, session, t + 62_000, KUBA, "yeah");
     }
-    let lines = context(&c, DAVE).unwrap();
+    let lines = context(&c, KUBA).unwrap();
     let hints: Vec<usize> = lines.iter().filter(|l| l.text.contains("John")).map(|l| l.n).collect();
     let answer = json!({"name": "John", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}).to_string();
-    assert_eq!(verify(DAVE, &answer, &lines, &[], &[]).unwrap().unwrap().quote, "They said: hey it's John here");
+    assert_eq!(verify(KUBA, &answer, &lines, &[], &[]).unwrap().unwrap().quote, "They said: hey it's John here");
 }
 
 #[test]
@@ -240,15 +240,15 @@ fn a_proposal_is_remembered_so_the_card_is_not_shown_again_soon() {
     regular(&c);
     let (lines, hints) = hint_lines(&c);
     drop(lines);
-    let (calls, mut ask) = counting(json!({"name": "Dave", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}));
+    let (calls, mut ask) = counting(json!({"name": "Kuba", "confidence": "high", "hints": hints, "quote_line": hints[0], "reason": ""}));
     let mut state = State::default();
-    let out = pass(&c, &store(&[DAVE]), &mut state, NOW as u64, &mut ask).unwrap();
-    assert!(matches!(&out, Outcome::Propose(p) if p.name == "Dave" && p.code == DAVE));
-    assert_eq!(state.voices[DAVE].asked.as_ref().unwrap().0, "Dave");
+    let out = pass(&c, &store(&[KUBA]), &mut state, NOW as u64, &mut ask).unwrap();
+    assert!(matches!(&out, Outcome::Propose(p) if p.name == "Kuba" && p.code == KUBA));
+    assert_eq!(state.voices[KUBA].asked.as_ref().unwrap().0, "Kuba");
     for _ in 0..40 {
-        say(&c, 3, NOW + 25 * MIN, DAVE, "still here");
+        say(&c, 3, NOW + 25 * MIN, KUBA, "still here");
     }
-    assert!(matches!(pass(&c, &store(&[DAVE]), &mut state, (NOW + 26 * MIN) as u64, &mut ask).unwrap(), Outcome::Waiting(_)));
+    assert!(matches!(pass(&c, &store(&[KUBA]), &mut state, (NOW + 26 * MIN) as u64, &mut ask).unwrap(), Outcome::Waiting(_)));
     assert_eq!(calls.get(), 1);
 }
 
@@ -273,7 +273,7 @@ fn real_archive_eligibility() {
     let path = std::env::var("HEIMDALL_NAMER_DB").expect("HEIMDALL_NAMER_DB");
     let c = open(std::path::Path::new(&path)).unwrap();
     let labels: Vec<String> = c
-        .prepare("SELECT DISTINCT speaker FROM utterances WHERE source='Discord' AND speaker NOT IN ('User','Heimdall','audio') AND speaker NOT LIKE 'Speaker %'")
+        .prepare("SELECT DISTINCT speaker FROM utterances WHERE source='Discord' AND speaker NOT IN ('Toby','Heimdall','audio') AND speaker NOT LIKE 'Speaker %'")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -305,20 +305,41 @@ fn real_archive_eligibility() {
     }
 }
 
-/// Review 14 Nov should-fix 3: for the user and Heimdall both naming prompts are the text main sent, byte for byte (no
-/// backticks around the user). Since the names became `{user}` / `{user_label}` (14 Nov), a renamed user gets their name in
+/// Review 14 Nov should-fix 3: for Toby and Heimdall both naming prompts are the text main sent, byte for byte (no
+/// backticks around Toby). Since the names became `{user}` / `{user_label}` (14 Nov), a renamed user gets their name in
 /// the prose and as the label, the label the background call's wording gives the transcript lines (`for_agent`).
 #[test]
-fn naming_prompts_are_unchanged_for_owner_and_keep_the_label_for_a_renamed_user() {
-    let owner = agent::identity::Names { assistant: "Heimdall".into(), user: "User".into() };
+fn naming_prompts_are_unchanged_for_toby_and_keep_the_label_for_a_renamed_user() {
+    let toby = agent::identity::Names { assistant: "Heimdall".into(), user: "Toby".into() };
     let ada = agent::identity::Names { assistant: "Heimdall".into(), user: "Ada".into() };
     for system in [SYSTEM, crate::voice_suggest::SYSTEM] {
         assert!(system.contains("Other lines carry their speaker: {user_label}, a known person's name") && !system.contains('`'), "{system}");
-        let filled = personal_for(system, &owner);
-        assert_eq!(filled, system.replace("{user_label}", "User").replace(": {user}", ": The user").replace("{user}", "the user"));
-        assert!(filled.contains("Other lines carry their speaker: User, a known person's name"), "{filled}");
+        let filled = personal_for(system, &toby);
+        assert_eq!(filled, system.replace("{user_label}", "Toby").replace("{user}", "Toby"));
+        assert!(filled.contains("Other lines carry their speaker: Toby, a known person's name"), "{filled}");
         let renamed = personal_for(system, &ada);
         assert!(renamed.contains("Other lines carry their speaker: Ada, a known person's name"), "{renamed}");
-        assert!(!renamed.contains("User") && !renamed.contains("{user"), "{renamed}");
+        assert!(!renamed.contains("Toby") && !renamed.contains("{user"), "{renamed}");
     }
+}
+
+#[test]
+fn state_prune_clears_named_irrelevant_and_expired_snoozes() {
+    let mut s = store(&["Speaker Active Expired", "Speaker Active Future", "Speaker Irrelevant"]);
+    s.set_irrelevant("Speaker Irrelevant", true);
+    let now_ms = 2_000_000_000_000u64;
+    let mut st = State::default();
+    st.voices.insert("Speaker Already Named".into(), VoiceState { suggested_ms: now_ms - 5_000, snoozed_until: now_ms + 5_000, ..Default::default() });
+    st.voices.insert("Speaker Irrelevant".into(), VoiceState { suggested_ms: now_ms - 5_000, snoozed_until: now_ms + 5_000, ..Default::default() });
+    st.voices.insert("Speaker Active Expired".into(), VoiceState { suggested_ms: now_ms - 15_000_000, snoozed_until: now_ms - 1_000, ..Default::default() });
+    st.voices.insert("Speaker Active Future".into(), VoiceState { suggested_ms: now_ms - 1_000, snoozed_until: now_ms + 3_600_000, ..Default::default() });
+    st.shown = vec![now_ms - 48 * 3600_000, now_ms - 60_000];
+
+    assert!(st.prune(&s, now_ms));
+    assert!(!st.voices.contains_key("Speaker Already Named"), "named voice removed");
+    assert!(!st.voices.contains_key("Speaker Irrelevant"), "irrelevant voice removed");
+    assert_eq!(st.voices["Speaker Active Expired"].snoozed_until, 0, "expired snooze cleared");
+    assert_eq!(st.voices["Speaker Active Future"].snoozed_until, now_ms + 3_600_000, "active snooze preserved");
+    assert_eq!(st.shown, vec![now_ms - 60_000], "old shown timestamps pruned");
+    assert!(!st.prune(&s, now_ms), "second prune is a no-op");
 }

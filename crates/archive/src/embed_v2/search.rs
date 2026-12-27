@@ -10,7 +10,7 @@
 //! 4. Floors: worded, today's (`worded_floor`, `worded_floor_gap` below the best) but never cutting the first
 //!    `rerank_keep` rows; screens and sounds an absolute floor each. The best screen and the best sound are always
 //!    returned, marked `weak` under their floor; the rest of each list stops at the floor. (Night check 8 Dec, day
-//!    re-run: raw cosine does not separate a picture or sound question from a spoken one. The user's own screen search
+//!    re-run: raw cosine does not separate a picture or sound question from a spoken one. Toby's own screen search
 //!    "dark chapel with green light in a cemetery at night" found its right answer at 0.740, under a floor of 0.766
 //!    set at the 90th percentile of spoken questions; a floor relative to the worded best fails the same way. So a
 //!    floor marks, never hides, the best of each list.)
@@ -158,18 +158,61 @@ pub fn lists(db: &Connection, q: &Query, p: &Params, now_wall: u64) -> Result<Li
     ensure!(q.start_wall_ns.zip(q.end_wall_ns).is_none_or(|(a, b)| a <= b), "reversed search interval");
     let (want_worded, want_screen, want_sound) = lists_for(&q.kinds)?;
     let s = Scorer::new(db, q, now_wall);
+    let line_kinds = [Kind::LineText.name(), Kind::CommandText.name()];
+    let audio_kinds = [Kind::AudioChunk.name()];
+    let screen_kinds = [Kind::ScreenSpan.name()];
+    let need_lines = if want_worded { p.worded_candidates_lines } else { 0 };
+    let need_chunks = if want_worded { p.worded_candidates_chunks } else { 0 };
+    let need_screens = if want_screen { p.screen_candidates } else { 0 };
+    let need_sounds = if want_sound { p.sound_candidates } else { 0 };
+    // Compute each range id-set at most once (worded audio chunks and sound-only chunks share `audio_chunk`).
+    let line_ids = if need_lines > 0 { s.range(&line_kinds)? } else { None };
+    let audio_ids = if need_chunks > 0 || need_sounds > 0 { s.range(&audio_kinds)? } else { None };
+    let screen_ids = if need_screens > 0 { s.range(&screen_kinds)? } else { None };
+    let any_work = (need_lines > 0 && !line_ids.as_ref().is_some_and(HashSet::is_empty))
+        || (need_chunks > 0 && !audio_ids.as_ref().is_some_and(HashSet::is_empty))
+        || (need_screens > 0 && !screen_ids.as_ref().is_some_and(HashSet::is_empty))
+        || (need_sounds > 0 && !audio_ids.as_ref().is_some_and(HashSet::is_empty));
+    let (lines, chunks, screens, sounds) = if !any_work {
+        (vec![], vec![], vec![], vec![])
+    } else {
+        let key = vi::Key::v2(&s.model);
+        let run_copy = vi::with(db, &key, |index, _| {
+            let lines = s.best_from_copy(index, &line_kinds, None, need_lines, line_ids.clone())?;
+            let chunks = s.best_from_copy(index, &audio_kinds, Some(true), need_chunks, audio_ids.clone())?;
+            let screens = s.best_from_copy(index, &screen_kinds, None, need_screens, screen_ids.clone())?;
+            let sounds = s.best_from_copy(index, &audio_kinds, Some(false), need_sounds, audio_ids.clone())?;
+            Ok((lines, chunks, screens, sounds))
+        });
+        match run_copy {
+            Ok(Some(res)) => res,
+            Ok(None) => (
+                s.best_scan(&line_kinds, None, need_lines, line_ids.as_ref())?,
+                s.best_scan(&audio_kinds, Some(true), need_chunks, audio_ids.as_ref())?,
+                s.best_scan(&screen_kinds, None, need_screens, screen_ids.as_ref())?,
+                s.best_scan(&audio_kinds, Some(false), need_sounds, audio_ids.as_ref())?,
+            ),
+            Err(e) if interrupted(&e) => return Err(e),
+            Err(e) => {
+                eprintln!("v2 search copy unavailable ({e:#}); scanning");
+                vi::reset_one(db);
+                (
+                    s.best_scan(&line_kinds, None, need_lines, line_ids.as_ref())?,
+                    s.best_scan(&audio_kinds, Some(true), need_chunks, audio_ids.as_ref())?,
+                    s.best_scan(&screen_kinds, None, need_screens, screen_ids.as_ref())?,
+                    s.best_scan(&audio_kinds, Some(false), need_sounds, audio_ids.as_ref())?,
+                )
+            }
+        }
+    };
     let mut out = Lists::default();
     if want_worded {
-        let lines = s.best(&[Kind::LineText.name(), Kind::CommandText.name()], None, p.worded_candidates_lines)?;
-        let chunks = s.best(&[Kind::AudioChunk.name()], Some(true), p.worded_candidates_chunks)?;
         out.worded = worded(db, lines, chunks, q.limit, now_wall)?;
     }
     if want_screen {
-        let screens = s.best(&[Kind::ScreenSpan.name()], None, p.screen_candidates)?;
         out.screens = distinct(screens).into_iter().take(p.screens_returned).map(|c| screen_hit(db, c, now_wall)).collect::<Result<_>>()?;
     }
     if want_sound && p.sound_candidates > 0 {
-        let sounds = s.best(&[Kind::AudioChunk.name()], Some(false), p.sound_candidates)?;
         out.sounds = distinct(sounds).into_iter().take(p.sounds_returned).map(|c| sound_hit(db, c)).collect::<Result<_>>()?;
     }
     Ok(out)
@@ -194,12 +237,15 @@ struct Scorer<'a> {
     q: &'a Query,
     now: u64,
     model: crate::timeline::Model,
+    query_norm: Option<f64>,
+    scores: std::cell::RefCell<HashMap<String, f32>>,
 }
 impl<'a> Scorer<'a> {
     fn new(db: &'a Connection, q: &'a Query, now: u64) -> Self {
         let mut model = crate::embedding::model();
         model.dimensions = q.vector.len();
-        Scorer { db, q, now, model }
+        let query_norm = crate::timeline::vector_norm(&q.vector).ok();
+        Scorer { db, q, now, model, query_norm, scores: std::cell::RefCell::new(HashMap::new()) }
     }
     /// Ids of `kinds` overlapping the query's range (None: no range). Indexed on (kind, end_wall_ns, start_wall_ns).
     fn range(&self, kinds: &[&str]) -> Result<Option<HashSet<String>>> {
@@ -215,29 +261,35 @@ impl<'a> Scorer<'a> {
         }
         Ok(Some(set))
     }
-    /// The best items of `kinds` (audio chunks: `worded` picks chunks with or without linked lines) until `need`
-    /// distinct vectors are in, best first (exact cosine, ties by item id). Items sharing an included vector stay.
-    fn best(&self, kinds: &[&str], worded: Option<bool>, need: usize) -> Result<Vec<Cand>> {
-        if need == 0 { return Ok(vec![]); }
-        let ids = self.range(kinds)?;
-        if ids.as_ref().is_some_and(|s| s.is_empty()) { return Ok(vec![]); }
-        let codes: Vec<u8> = kinds.iter().filter_map(|k| vi::v2_kind_code(k, worded.unwrap_or(true))).collect();
-        let key = vi::Key::v2(&self.model);
-        let copy = vi::with(self.db, &key, |index, _| self.from_copy(index, &codes, ids.clone(), worded, need));
-        let mut out = match copy {
-            Ok(Some(c)) => c,
-            Ok(None) => self.scan(kinds, worded, ids.as_ref())?,
-            Err(e) if interrupted(&e) => return Err(e),
-            Err(e) => {
-                eprintln!("v2 search copy unavailable ({e:#}); scanning");
-                vi::reset_one(self.db);
-                self.scan(kinds, worded, ids.as_ref())?
-            }
-        };
+    fn retain_top(mut out: Vec<Cand>, need: usize) -> Vec<Cand> {
         out.sort_by(|a, b| b.similarity.total_cmp(&a.similarity).then_with(|| a.item.cmp(&b.item)));
         let mut vectors = HashSet::new();
         out.retain(|c| vectors.contains(&c.vector) || (vectors.len() < need && vectors.insert(c.vector.clone())));
-        Ok(out)
+        out
+    }
+    fn best_from_copy(&self, index: &vi::Index, kinds: &[&str], worded: Option<bool>, need: usize, ids: Option<HashSet<String>>) -> Result<Vec<Cand>> {
+        if need == 0 || ids.as_ref().is_some_and(HashSet::is_empty) { return Ok(vec![]); }
+        let codes: Vec<u8> = kinds.iter().filter_map(|k| vi::v2_kind_code(k, worded.unwrap_or(true))).collect();
+        let out = self.from_copy(index, &codes, ids, worded, need)?;
+        Ok(Self::retain_top(out, need))
+    }
+    fn best_scan(&self, kinds: &[&str], worded: Option<bool>, need: usize, ids: Option<&HashSet<String>>) -> Result<Vec<Cand>> {
+        if need == 0 || ids.is_some_and(HashSet::is_empty) { return Ok(vec![]); }
+        let out = self.scan(kinds, worded, ids)?;
+        Ok(Self::retain_top(out, need))
+    }
+    fn score_vector(&self, vector: &str) -> Result<f32> {
+        if let Some(&cached) = self.scores.borrow().get(vector) {
+            return Ok(cached);
+        }
+        let values = crate::records::vector_values(self.db, vector)?;
+        ensure!(values.len() == self.q.vector.len(), "stored embedding dimension mismatch");
+        let similarity = match self.query_norm {
+            Some(na) => crate::timeline::cosine_with_norm_a(&self.q.vector, na, &values)? as f32,
+            None => crate::timeline::cosine(&self.q.vector, &values)? as f32,
+        };
+        self.scores.borrow_mut().insert(vector.to_owned(), similarity);
+        Ok(similarity)
     }
     fn exact(&self, item: &str) -> Result<Option<(String, f32)>> {
         let vector: Option<String> = self.db
@@ -245,9 +297,8 @@ impl<'a> Scorer<'a> {
             .query_row(params![item, self.model.id, self.model.version, self.model.dimensions as i64], |r| r.get(0))
             .optional()?;
         let Some(vector) = vector else { return Ok(None) };
-        let values = crate::records::vector_values(self.db, &vector)?;
-        ensure!(values.len() == self.q.vector.len(), "stored embedding dimension mismatch");
-        Ok(Some((vector, crate::timeline::cosine(&self.q.vector, &values)? as f32)))
+        let similarity = self.score_vector(&vector)?;
+        Ok(Some((vector, similarity)))
     }
     /// Whether a chunk passes the worded / sound-only test (its line links, checked now, not at copy time).
     fn accept(&self, item: &str, worded: Option<bool>) -> Result<bool> {
@@ -285,7 +336,6 @@ impl<'a> Scorer<'a> {
         let mut stmt = self.db.prepare_cached(
             "SELECT e.item_id,e.vector_id FROM main.embed_vectors e JOIN main.embed_items i ON i.id=e.item_id WHERE i.kind=?1 AND e.model_id=?2 AND e.model_version=?3 AND e.dimensions=?4 ORDER BY e.item_id",
         )?;
-        let mut scores: HashMap<String, f32> = HashMap::new();
         let mut out = vec![];
         for kind in kinds {
             let rows = stmt
@@ -293,16 +343,7 @@ impl<'a> Scorer<'a> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (item, vector) in rows {
                 if ids.is_some_and(|s| !s.contains(&item)) || !self.accept(&item, worded)? { continue; }
-                let similarity = match scores.get(&vector) {
-                    Some(s) => *s,
-                    None => {
-                        let values = crate::records::vector_values(self.db, &vector)?;
-                        ensure!(values.len() == self.q.vector.len(), "stored embedding dimension mismatch");
-                        let s = crate::timeline::cosine(&self.q.vector, &values)? as f32;
-                        scores.insert(vector.clone(), s);
-                        s
-                    }
-                };
+                let similarity = self.score_vector(&vector)?;
                 out.push(Cand { item, vector, similarity });
             }
         }
@@ -319,14 +360,17 @@ pub fn has_lines(db: &Connection, item: &str) -> Result<bool> {
 }
 
 /// A line item's anchor: (session, utterance id, first word, end word).
-fn line_anchor(item: &Item) -> Option<(i64, String, usize, usize)> {
-    let a: serde_json::Value = serde_json::from_str(item.anchor.as_deref()?).ok()?;
+fn line_anchor_str(default_session: i64, anchor: Option<&str>) -> Option<(i64, String, usize, usize)> {
+    let a: serde_json::Value = serde_json::from_str(anchor?).ok()?;
     Some((
-        a["session"].as_i64().unwrap_or(item.session),
+        a["session"].as_i64().unwrap_or(default_session),
         a["utterance"].as_str()?.to_owned(),
         a["first_word"].as_u64().unwrap_or(0) as usize,
         a["end_word"].as_u64().map(|n| n as usize).unwrap_or(usize::MAX),
     ))
+}
+fn line_anchor(item: &Item) -> Option<(i64, String, usize, usize)> {
+    line_anchor_str(item.session, item.anchor.as_deref())
 }
 
 /// The words of a line or piece (its word range of the utterance) and the utterance's speaker. Commands: their
@@ -373,16 +417,28 @@ pub fn anchor_app(item: &Item) -> Option<String> {
 /// The line a chunk scores to: of its linked line items, the one with most words inside the chunk (by the share of
 /// the line's word span inside the chunk); ties go to the earlier line.
 fn chunk_line(db: &Connection, chunk: &Item) -> Result<Option<String>> {
-    let rows: Vec<String> = db
-        .prepare_cached("SELECT l.line_id FROM main.embed_item_lines l JOIN main.embed_items i ON i.id=l.line_id WHERE l.item_id=?1 AND i.kind='line_text' ORDER BY l.line_id")?
-        .query_map([&chunk.id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(String, i64, u64, Option<u64>, Option<String>)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT i.id,i.session,i.start_ns,i.end_ns,i.anchor FROM main.embed_item_lines l JOIN main.embed_items i ON i.id=l.line_id WHERE l.item_id=?1 AND i.kind='line_text' ORDER BY l.line_id",
+        )?;
+        let out = stmt
+            .query_map([&chunk.id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, Option<i64>>(3)?.map(|n| n as u64),
+                    r.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    };
     let (c_start, c_end) = (chunk.start_ns, chunk.end_ns.unwrap_or(u64::MAX));
     let mut best: Option<(f64, String)> = None;
-    for id in rows {
-        let Some(line) = Item::load(db, &id)? else { continue };
-        let (start, end) = (line.start_ns, line.end_ns.unwrap_or(line.start_ns).max(line.start_ns));
-        let words = line_anchor(&line).map_or(1, |(_, _, f, e)| if e == usize::MAX { 1 } else { e.saturating_sub(f).max(1) }) as f64;
+    for (id, session, start, end_opt, anchor) in rows {
+        let end = end_opt.unwrap_or(start).max(start);
+        let words = line_anchor_str(session, anchor.as_deref()).map_or(1, |(_, _, f, e)| if e == usize::MAX { 1 } else { e.saturating_sub(f).max(1) }) as f64;
         let inside = if end == start {
             if (c_start..=c_end).contains(&start) { words } else { 0. }
         } else {
@@ -476,16 +532,21 @@ fn screen_hit(db: &Connection, c: Cand, now: u64) -> Result<Hit> {
     h.text = item.title.clone();
     h.app = anchor_app(&item);
     let end = item.end_wall_ns.unwrap_or(now.max(item.start_wall_ns));
-    let lines: Vec<String> = db
-        .prepare_cached("SELECT id FROM main.embed_items WHERE kind='line_text' AND start_wall_ns<=?2 AND coalesce(end_wall_ns,start_wall_ns)>=?1 ORDER BY start_wall_ns,id LIMIT ?3")?
-        .query_map(params![item.start_wall_ns as i64, end.min(i64::MAX as u64) as i64, SCREEN_LINES as i64], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for id in &lines {
-        if let Some(line) = Item::load(db, id)? {
-            if let (Some(t), speaker) = item_text(db, &line)? {
-                let t = if t.chars().count() > LINE_TEXT_CHARS { format!("{}…", t.chars().take(LINE_TEXT_CHARS).collect::<String>()) } else { t };
-                h.line_texts.push(match speaker { Some(s) => format!("{s}: {t}"), None => t });
-            }
+    let line_items: Vec<Item> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id,kind,session,source,start_ns,end_ns,start_wall_ns,end_wall_ns,anchor,title,presence_rule,words_missing,state,embed_key FROM main.embed_items WHERE kind='line_text' AND start_wall_ns<=?2 AND coalesce(end_wall_ns,start_wall_ns)>=?1 ORDER BY start_wall_ns,id LIMIT ?3",
+        )?;
+        let out = stmt
+            .query_map(params![item.start_wall_ns as i64, end.min(i64::MAX as u64) as i64, SCREEN_LINES as i64], Item::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    };
+    let mut lines = Vec::with_capacity(line_items.len());
+    for line in &line_items {
+        lines.push(line.id.clone());
+        if let (Some(t), speaker) = item_text(db, line)? {
+            let t = if t.chars().count() > LINE_TEXT_CHARS { format!("{}…", t.chars().take(LINE_TEXT_CHARS).collect::<String>()) } else { t };
+            h.line_texts.push(match speaker { Some(s) => format!("{s}: {t}"), None => t });
         }
     }
     h.lines = lines;
@@ -550,4 +611,114 @@ pub fn describe(db: &Connection, id: &str, now: u64) -> Result<Option<Described>
         app,
         text,
     }))
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    fn put_vec(db: &Connection, values: &[f32]) -> String {
+        let bytes = crate::audio::pcm_bytes(values);
+        let id = crate::hash(&bytes);
+        let data = zstd::bulk::compress(&bytes, 1).unwrap();
+        db.execute("INSERT OR IGNORE INTO main.vectors VALUES(?1,?2,?3)", params![id, values.len() as i64, data]).unwrap();
+        id
+    }
+
+    #[test]
+    fn shared_vector_score_cache_reads_each_distinct_vector_once_with_scan_parity() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let db = crate::store::open(t.path())?;
+        let model = crate::embedding::model();
+        let screen_vec = [0.8f32, 0.6, 0.0, 0.0];
+        let vid = put_vec(&db, &screen_vec);
+        let line_vec = [0.6f32, 0.8, 0.0, 0.0];
+        let lvid = put_vec(&db, &line_vec);
+        // 60 repeated screen spans sharing the same reused vector_id (common on static windows).
+        for i in 0..60u64 {
+            let item = Item {
+                id: super::super::span_id(1, "1", i * 1_000_000_000),
+                kind: Kind::ScreenSpan,
+                session: 1,
+                source: "1".into(),
+                start_ns: i * 1_000_000_000,
+                end_ns: Some((i + 1) * 1_000_000_000),
+                start_wall_ns: 10_000 + i * 1_000_000_000,
+                end_wall_ns: Some(10_000 + (i + 1) * 1_000_000_000),
+                anchor: Some(r#"{"app":"com.apple.Safari"}"#.into()),
+                title: Some("Static Page".into()),
+                presence_rule: None,
+                words_missing: false,
+                state: "ready".into(),
+                embed_key: format!("ek-span-{i}"),
+            };
+            item.insert(&db)?;
+            db.execute(
+                "INSERT INTO main.embed_vectors(item_id,model_id,model_version,dimensions,runtime,embed_key,vector_id,origin_item,input_start_ns,input_end_ns,shared_with_old,created_wall_ns) VALUES(?1,?2,?3,4,'test',?4,?5,?1,0,1,0,1)",
+                params![item.id, model.id, model.version, item.embed_key, vid],
+            )?;
+        }
+        // One spoken line overlapping the first screen span to verify screen_hit inline Item::from_row parity.
+        db.execute(
+            "INSERT INTO main.utterances(session,id,wall_ms,source_id,speaker,text,words) VALUES(1,'u1',1,'mic:1','Toby','hello world',NULL)",
+            [],
+        )?;
+        let line = Item {
+            id: super::super::line_id(1, "u1", 0, 100),
+            kind: Kind::LineText,
+            session: 1,
+            source: "mic:1".into(),
+            start_ns: 100,
+            end_ns: Some(200),
+            start_wall_ns: 10_100,
+            end_wall_ns: Some(10_200),
+            anchor: Some(r#"{"session":1,"utterance":"u1","first_word":0}"#.into()),
+            title: None,
+            presence_rule: None,
+            words_missing: false,
+            state: "ready".into(),
+            embed_key: "ek-line-1".into(),
+        };
+        line.insert(&db)?;
+        db.execute(
+            "INSERT INTO main.embed_vectors(item_id,model_id,model_version,dimensions,runtime,embed_key,vector_id,origin_item,input_start_ns,input_end_ns,shared_with_old,created_wall_ns) VALUES(?1,?2,?3,4,'test',?4,?5,?1,0,1,0,1)",
+            params![line.id, model.id, model.version, line.embed_key, lvid],
+        )?;
+
+        let q = Query {
+            vector: vec![0.8, 0.6, 0.0, 0.0],
+            text: Some("page".into()),
+            start_wall_ns: None,
+            end_wall_ns: None,
+            kinds: vec![],
+            limit: 10,
+        };
+        let p = Params::default();
+        // Warm vector copy first so we measure only search-time vector_values reads.
+        let mut m = model.clone();
+        m.dimensions = 4;
+        let _ = vi::with(&db, &vi::Key::v2(&m), |_, _| Ok(()))?;
+        let _ = crate::records::take_vector_values_calls();
+        let got = lists(&db, &q, &p, 100_000_000_000)?;
+        let vec_reads = crate::records::take_vector_values_calls();
+        // Without caching, 60 screen items + 1 line item = 61 vector_values SQLite+zstd+SHA-256 reads;
+        // with Scorer::scores caching, only 2 distinct vector_ids are read (1 screen + 1 line).
+        assert_eq!(vec_reads, 2, "60 shared screen items read vector_values once (2 total distinct vectors)");
+        assert_eq!(got.screens.len(), 1);
+        assert_eq!(got.screens[0].seen, 60);
+        assert_eq!(got.screens[0].app.as_deref(), Some("com.apple.Safari"));
+        assert_eq!(got.screens[0].lines, vec![line.id.clone()]);
+        assert_eq!(got.screens[0].line_texts, vec!["Toby: hello world".to_string()]);
+        assert_eq!(got.worded.len(), 1);
+        assert_eq!(got.worded[0].item_id, line.id);
+        assert_eq!(got.worded[0].text.as_deref(), Some("hello world"));
+
+        // Parity check against direct scan path.
+        let scorer = Scorer::new(&db, &q, 100_000_000_000);
+        let scan_screens = scorer.best_scan(&[Kind::ScreenSpan.name()], None, p.screen_candidates, None)?;
+        let scan_first = distinct(scan_screens).into_iter().next().unwrap();
+        assert_eq!(got.screens[0].item_id, scan_first.item);
+        assert_eq!(got.screens[0].similarity.to_bits(), scan_first.similarity.to_bits());
+        Ok(())
+    }
 }

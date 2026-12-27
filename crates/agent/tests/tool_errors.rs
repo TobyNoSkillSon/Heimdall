@@ -44,11 +44,11 @@ fn number_and_list_bounds_name_the_value_and_the_limit() {
 #[test]
 fn island_titles_over_three_words_are_shortened_not_refused() {
     for (tool, args, want) in [
-        ("islands_view", json!({"path": "/Users/user/Work/Projects/Heimdall-heimdall-goals-scheduled-settled-build-t/islands/lab/one-system-shots/sheet.png", "title": "New Goals, every state"}), "New Goals"),
-        ("islands_view", json!({"path": "/Users/user/Work/Assistant/Research/2026-11-04-deep-thought-infinite-space.html", "title": "Deep thought and infinite space"}), "Deep thought"),
-        ("islands_view", json!({"path": "/Users/user/Work/Assistant/Temp/music/minimax-test-golden-waves.wav", "title": "MiniMax Music 3 test"}), "MiniMax Music 3"),
-        ("islands_view", json!({"path": "/Users/user/Work/Assistant/Research/phone-look-2026-11-10/before-after.png", "title": "Phone app: before / after"}), "Phone app"),
-        ("islands_view", json!({"path": "/Users/user/Work/Assistant/Research/rpms-2026-11-10/data-rules.html", "title": "Law firm data rules"}), "Law firm data"),
+        ("islands_view", json!({"path": "/Users/example/Workspace/Projects/Heimdall-heimdall-goals-scheduled-settled-build-t/islands/lab/one-system-shots/sheet.png", "title": "New Goals, every state"}), "New Goals"),
+        ("islands_view", json!({"path": "/Users/example/Workspace/Assistant/Research/2026-11-04-deep-thought-infinite-space.html", "title": "Deep thought and infinite space"}), "Deep thought"),
+        ("islands_view", json!({"path": "/Users/example/Workspace/Assistant/Temp/music/minimax-test-golden-waves.wav", "title": "MiniMax Music 3 test"}), "MiniMax Music 3"),
+        ("islands_view", json!({"path": "/Users/example/Workspace/Assistant/Research/heimdallremote-look-2026-11-10/before-after.png", "title": "Phone app: before / after"}), "Phone app"),
+        ("islands_view", json!({"path": "/Users/example/Workspace/Assistant/Research/rpms-2026-11-10/data-rules.html", "title": "Law firm data rules"}), "Law firm data"),
         ("islands_put", json!({"id": "task-qwen-3.8-flash", "title": "Flash on 128 GB", "icon": "memorychip"}), "Flash on 128"),
     ] {
         let (a, notes) = fitted(tool, args);
@@ -58,6 +58,9 @@ fn island_titles_over_three_words_are_shortened_not_refused() {
     // Three words or fewer pass untouched, with no note.
     let (a, notes) = fitted("islands_view", json!({"path": "/tmp/a.png", "title": "Phone app"}));
     assert_eq!((a["title"].as_str(), notes.len()), (Some("Phone app"), 0));
+    // names1215: separators are no words: a three-word title with `·` and `&` passes whole.
+    let (a, notes) = fitted("islands_put", json!({"id": "task-training", "title": "Training · Jarvis & mmBERT"}));
+    assert_eq!((a["title"].as_str(), notes.len()), (Some("Training · Jarvis & mmBERT"), 0));
 }
 
 /// An action label of 25 characters (the limit is 24) is shortened at a word break.
@@ -74,10 +77,10 @@ fn action_labels_over_24_characters_are_shortened() {
 /// delegate_task, phone_show. A reference to an existing item is never shortened.
 #[test]
 fn every_title_refused_for_length_is_shortened() {
-    let (a, notes) = fitted("plan_edit", json!({"action": "propose", "list": "scheduled", "item": "Vella: proper Nemotron 3.5 Transcribe run, then add it to the picker", "due": "2026-11-04T23:00", "why": "User 22:54: \"we need to schedule some time where we can do a proper Vella run on the new Nemotron model so we can add it to the selection... after we're done with Vella we can delete the model\""}));
+    let (a, notes) = fitted("plan_edit", json!({"action": "add", "list": "scheduled", "item": "Vella: proper Nemotron 3.5 Transcribe run, then add it to the picker", "due": "2026-11-04T23:00", "quote": "we need to schedule some time where we can do a proper Vella run on the new Nemotron model"}));
     assert_eq!(a["item"], "Vella: proper Nemotron 3.5 Transcribe run");
     assert_eq!(notes.len(), 1);
-    let long = "Heimdall bug round: fix all open bug notes plus log findings, then rebuild, retest every path User uses daily, and install the result on his Mac tonight after a fresh review";
+    let long = "Heimdall bug round: fix all open bug notes plus log findings, then rebuild, retest every path Toby uses daily, and install the result on his Mac tonight after a fresh review";
     let (a, _) = fitted("delegate_task", json!({"title": long, "task": "x", "target": {"model": "claude-opus-5-5", "providerInstanceId": "claudeAgent"}}));
     let t = a["title"].as_str().unwrap();
     assert!(t.chars().count() <= 160 && long.starts_with(t), "{t}");
@@ -89,13 +92,14 @@ fn every_title_refused_for_length_is_shortened() {
     }
 }
 
-/// `screen_frames` at a time without an offset (3 Nov 23:40: "time: use RFC3339 with an explicit offset") is the user's
+/// `screen_frames` at a time without an offset (3 Nov 23:40: "time: use RFC3339 with an explicit offset") is Toby's
 /// local time; the same for timeline_search and archive_clip windows.
 #[test]
-fn a_time_without_offset_is_owners_local_time() {
+fn a_time_without_offset_is_tobys_local_time() {
     let (a, notes) = fitted("screen_frames", json!({"at": "2026-11-03T23:39:58"}));
     assert_eq!(a["at"], "2026-11-03T23:39:58+01:00");
-    assert_eq!(notes, vec!["at had no offset; read as the user's local time, 2026-11-03T23:39:58+01:00.".to_string()]);
+    let user = if cfg!(feature = "public") { "the user" } else { "Toby" };
+    assert_eq!(notes, vec![format!("at had no offset; read as {user}'s local time, 2026-11-03T23:39:58+01:00.")]);
     let (a, _) = fitted("timeline_search", json!({"start": "2026-11-06T12:10", "end": "2026-11-06T12:40:00+01:00", "limit": 5}));
     assert_eq!((a["start"].as_str(), a["end"].as_str()), (Some("2026-11-06T12:10:00+01:00"), Some("2026-11-06T12:40:00+01:00")));
     let (a, notes) = fit_args_in("screen_frames", &json!({"at": "now"}), &cet());

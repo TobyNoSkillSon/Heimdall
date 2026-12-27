@@ -158,16 +158,16 @@ fn only_the_installed_bundle_gets_the_keychain() {
     assert_eq!(choose(Some(&system), Some(home), None).0, Kind::Keychain);
     // 13 Nov's binary, a worktree build, a bundle copied anywhere else, /tmp: refused, never asked.
     for bare in [
-        "/Users/t/Work/Projects/Heimdall/target/release/heimdall",
-        "/Users/t/Work/Projects/Heimdall/.claude/worktrees/x/target/release/heimdall",
-        "/Users/t/Work/Projects/Heimdall/target/bundle/Heimdall.app/Contents/MacOS/Heimdall",
+        "/Users/t/Workspace/Projects/Heimdall/target/release/heimdall",
+        "/Users/t/Workspace/Projects/Heimdall/.claude/worktrees/x/target/release/heimdall",
+        "/Users/t/Workspace/Projects/Heimdall/target/bundle/Heimdall.app/Contents/MacOS/Heimdall",
         "/tmp/Heimdall.app/Contents/MacOS/Heimdall",
     ] {
         let (kind, reason) = choose(Some(Path::new(bare)), Some(home), None);
         assert_eq!(kind, Kind::Off, "{bare}");
         assert!(reason.contains("not the installed Heimdall"), "{reason}");
     }
-    // Morgan item 9 (3 Dec): a bundle run from a build's dist folder or Downloads is told where keys are kept; a bare
+    // Foster item 9 (3 Dec): a bundle run from a build's dist folder or Downloads is told where keys are kept; a bare
     // binary is not (it has no Applications copy to become).
     let dist = Path::new("/Users/f/src/Heimdall/dist/public").join(APP_BUNDLE).join("Contents/MacOS/Heimdall");
     let (kind, reason) = choose(Some(&dist), Some(home), None);
@@ -528,7 +528,7 @@ fn an_undeletable_old_item_never_shadows_the_reentered_key() {
     assert_eq!(login.owner(PROVIDER, "openai-compatible#3"), None);
 }
 
-/// The user's stably signed build owns its items: a read asks one item, a save updates it in place, no generation appears.
+/// Toby's stably signed build owns its items: a read asks one item, a save updates it in place, no generation appears.
 #[test]
 fn a_builds_own_items_read_and_update_as_before() {
     let login = Arc::new(Login::default());

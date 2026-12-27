@@ -1,5 +1,5 @@
 //! ---- t3native ---- Which journal records come from the screen, for a `screen` forget (the archive's default and only
-//! kind, docs/archive.md "Forget a range"; the user's history, 21 Nov: the journal forget follows the archive forget's kinds).
+//! kind, docs/archive.md "Forget a range"; Toby's history, 21 Nov: the journal forget follows the archive forget's kinds).
 //!
 //! Screen-derived: the calls and results of Heimdall's tools that read the screen or the camera: `look` (screenshots),
 //! `screen_frames` (recorded frames), `point` (draws over a screenshot), `gaze` (the camera's gaze track and
@@ -15,7 +15,7 @@
 //! frames in the result) is matched by that time, not by when the tool ran (round 3 review, sol B4 / opus S1: frames of
 //! 14:00 read at 21:00 go with a forget of 14:00); one that names none shows the screen as it was when it ran.
 //!
-//! Never screen-derived: what the user said (`heard`), typed or sent (`user_message`, `sent`), the agents' messages and
+//! Never screen-derived: what Toby said (`heard`), typed or sent (`user_message`, `sent`), the agents' messages and
 //! reasoning, what Heimdall spoke or showed, and tools that mix the transcript in (`timeline_search` other than frames,
 //! `archive_clip`).
 use serde_json::Value;

@@ -54,10 +54,7 @@ There is no follow-up window: a reply right after Heimdall spoke goes to the dec
 `decide::send::FOLLOW_UP_NS` (30 s) survives only to restore Heimdall's finish time across a restart
 (`bridge/tools.rs`). There is no silence wake, score-threshold setting or decider switch.
 
-Which decider runs: `decider_model` (`v8`, `v7`, `v6` or `v5`) at `decider_precision` (`16bit`, `8bit`, `4bit`), default
-V8 4-bit in every edition since 4 Dec 2026 (`decide::precision::Pick::DEFAULT`; the user, 10:53: "we will start using V8";
-09:48: "for use we will only use 4 bit versions because they are way faster"). V8 ships in 4-bit only; V7 is the rollback. Keys, hot swap and missing-folder fallback are in
-[settings.md](settings.md); files and sizes in [models.md](models.md).
+Decider V13 uses mmBERT with INT8 weights and activations. See [models.md](models.md) for the download size.
 
 Other triggers (`decide::send::Trigger`):
 

@@ -1,9 +1,9 @@
 //! The menu's Engine section (30 Oct): every precision of every catalog model, whether it is on this Mac, downloading
-//! one (only on the user's click), deleting one, and which one the engine loads. The engine manager
+//! one (only on Toby's click), deleting one, and which one the engine loads. The engine manager
 //! (`inference_engine::Manager`) only runs Splash; this side decides what it may run: nothing that is not on disk,
-//! so neither startup nor any switch downloads by itself (28 Oct, the user: "dont download them just add in setting").
+//! so neither startup nor any switch downloads by itself (28 Oct, Toby: "dont download them just add in setting").
 //! The engine and the agent's model are independent: loading a model never touches the agent's choice, and an engine
-//! on with no model loaded waits for the user's pick (`ui::EngineState::Waiting`) instead of loading one by itself.
+//! on with no model loaded waits for Toby's pick (`ui::EngineState::Waiting`) instead of loading one by itself.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -202,7 +202,7 @@ impl Pipeline {
                 model_label = config.model(&s.1).map(|m| m.label.clone()).unwrap_or_default();
             }
         }
-        // On with nothing it may load (no pick, or the pick's weights gone): waiting for the user's pick, never a fault and
+        // On with nothing it may load (no pick, or the pick's weights gone): waiting for Toby's pick, never a fault and
         // never a load or download by itself (30 Oct).
         if self.settings.engine_on && state == ui::EngineState::Off && !self.engine_ready(&config) {
             state = ui::EngineState::Waiting;
@@ -235,7 +235,7 @@ impl Pipeline {
     fn agent_picked(&self, id: &str) -> Picked {
         (self.settings.agent_model.clone(), self.settings.agent_relay, self.settings.engine_model.clone(), self.settings.engine_quant.get(id).cloned())
     }
-    /// The model at this precision loaded and the agent on it, the engine on: only for the user's own words
+    /// The model at this precision loaded and the agent on it, the engine on: only for Toby's own words
     /// (`UiAction::SelectEngineModel`: the island's "Switch to the local model?" Yes, the `settings` tool).
     fn engine_select(&mut self, id: &str, quant: &str) -> anyhow::Result<()> {
         let mut next = self.settings.clone();
@@ -326,7 +326,7 @@ impl Pipeline {
         if unchanged { self.sync_engine(true); }
         Ok(())
     }
-    /// The agent on the engine's model at its chosen precision (`UiAction::SelectEngineModel`, the user's own words): the
+    /// The agent on the engine's model at its chosen precision (`UiAction::SelectEngineModel`, Toby's own words): the
     /// agent's model when that precision is here; otherwise it downloads first and is selected when it lands.
     pub(crate) fn select_engine_model(&mut self, id: String) -> anyhow::Result<()> {
         let config = self.engine_config();

@@ -2,7 +2,7 @@
 //!
 //! From 15:47 to 16:02 on 30 Nov the internet dropped and every relay run failed with "Can't reach the API server
 //! (ENOTFOUND)". Heimdall read it as the relay's account failing: it checked every account, put up switch cards, sent
-//! "Your last run failed…" into a dead network, and only came back because the user switched models by hand. The user asked
+//! "Your last run failed…" into a dead network, and only came back because Toby switched models by hand. Toby asked
 //! why. Expected (the note): Heimdall knows it is the network, not the account, holds his words, says so once, and the
 //! moment api.anthropic.com is reachable again puts the held words into the same relay thread within seconds.
 //!
@@ -37,7 +37,7 @@ pub const HOST: &str = "api.anthropic.com";
 // ---- review 1201 #1 ----
 /// A model provider whose host is probed on its own. Until review 1201 only api.anthropic.com was watched, so once it
 /// was down every relay input was held and every background job paused, whichever provider they were on: on 30 Nov
-/// Anthropic's DNS failed while Codex and Grok answered, and the user moved the relay to Codex by hand.
+/// Anthropic's DNS failed while Codex and Grok answered, and Toby moved the relay to Codex by hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Provider { Anthropic, OpenAi, Google, Xai }
 impl Provider {
@@ -52,7 +52,7 @@ impl Provider {
             Provider::Xai => "api.x.ai",
         }
     }
-    /// The provider of a T3 harness instance ("claudeAgent_2", "codex", "antigravity", "grok"), a
+    /// The provider of a T3 harness instance ("claudeAgent_claude_code_2", "codex", "antigravity", "grok"), a
     /// background provider id ("anthropic", "chatgpt", "t3:codex") or an endpoint's URL or host. `None`: a local
     /// engine, a host on this Mac's own network, or a provider with no host of its own here (OpenCode, Cursor, a custom
     /// server): nothing of it is ever held or paused for the network.
@@ -353,7 +353,7 @@ async fn watch_into(path: &dyn Path, into: &watch::Sender<Link>) {
 /// The label of the one action that clears a DNS cache stuck on a failure: macOS lets only an administrator flush
 /// mDNSResponder. Offered on the island after a few minutes stuck (`app::dns_clear`), run only on his tap.
 pub const CLEAR_DNS_CACHE: &str = "Clear the Mac's DNS cache";
-/// The command behind `CLEAR_DNS_CACHE`: macOS asks for an administrator's password itself. Never run without the user's
+/// The command behind `CLEAR_DNS_CACHE`: macOS asks for an administrator's password itself. Never run without Toby's
 /// own click.
 pub fn clear_dns_cache_command() -> std::process::Command {
     let mut c = std::process::Command::new("/usr/bin/osascript");
@@ -1024,7 +1024,7 @@ mod tests {
     #[test]
     fn each_provider_is_known_by_its_own_host_and_a_local_engine_by_none() {
         for (name, p) in [
-            ("claudeAgent", Provider::Anthropic), ("claudeAgent_2", Provider::Anthropic), ("anthropic", Provider::Anthropic),
+            ("claudeAgent", Provider::Anthropic), ("claudeAgent_claude_code_2", Provider::Anthropic), ("anthropic", Provider::Anthropic),
             ("https://api.anthropic.com", Provider::Anthropic), ("t3:claudeAgent", Provider::Anthropic),
             ("codex", Provider::OpenAi), ("t3:codex", Provider::OpenAi), ("chatgpt", Provider::OpenAi), ("https://api.openai.com/v1", Provider::OpenAi),
             ("antigravity", Provider::Google), ("grok", Provider::Xai), ("https://api.x.ai/v1", Provider::Xai),

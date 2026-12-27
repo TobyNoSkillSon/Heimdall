@@ -1,5 +1,5 @@
 //! A job card's header: how it moves when the island opens or closes, and its provider mark as a link to the job's
-//! thread in T3 Code (bug and request).
+//! thread in T3 Code (bug and request, Toby 23 Nov 22:21).
 //!
 //! The header used to "hop" on open: fade out, jump, fade back in. Its keyframes were laid out over 1 s inside a 0.3 s
 //! group, so the group ended while the header was still invisible and at the pill's place; any update or HTML bitmap

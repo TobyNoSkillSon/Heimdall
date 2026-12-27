@@ -1,5 +1,5 @@
 //! Subscription accounts and their quota: which Claude Code account (a T3 instance) or the Codex sign-in has quota
-//! left, and which renews soonest. One interface for everything that chooses an account: the
+//! left, and which renews soonest. One interface for everything that chooses an account (Toby, 30 Oct 07:37): the
 //! background jobs' fallback (`app::background_fallback`) and the relay's choice of a Claude account
 //! (docs/background-call.md, "Merging with the relay's account selection").
 //!
@@ -57,14 +57,14 @@ pub const STALE: &str = "stale since";
 /// The Codex sign-in's instance name in `AccountQuota`.
 pub const CODEX: &str = "codex";
 
-/// T3's Claude instances and their `CLAUDE_CONFIG_DIR`: the user's first account in `~/.claude`, the second in
+/// T3's Claude instances and their `CLAUDE_CONFIG_DIR`: Toby's first account in `~/.claude`, the second in
 /// `~/.claude-account2`. A caller with more accounts passes its own list.
 pub fn default_config_dirs(home: &Path) -> Vec<(String, PathBuf)> {
-    // ---- public-t3 ---- the public edition assumes only the first account; T3's settings name any other.
+    // ---- public-t3 ---- nobody else has the owner's second account; T3's settings name any other.
     #[cfg(feature = "public")]
     return vec![("claudeAgent".into(), home.join(".claude"))];
     #[cfg(not(feature = "public"))]
-    vec![("claudeAgent".into(), home.join(".claude")), ("claudeAgent_2".into(), home.join(".claude-account2"))]
+    vec![("claudeAgent".into(), home.join(".claude")), ("claudeAgent_claude_code_2".into(), home.join(".claude-account2"))]
 }
 
 /// T3's Claude instances and their config folders as T3's settings name them (`providerInstances.*.config.homePath`,
@@ -319,8 +319,9 @@ impl Board {
 }
 
 // ---- night1130 relay-switch (bug notes 2026-11-30T07-24-00 item 1, 2026-11-29T07-16-27) ----
-/// Why an account cannot serve at all, so trying it again is a wasted turn: when quotas reach zero or the sign-in
-/// disappears, Heimdall detects it and offers the user another account to switch to. On 30 Nov 06:44 Claude's "a payment is past due" was read as a passing
+/// Why an account cannot serve at all, so trying it again is a wasted turn: Toby, 29 Nov 07:16, "if something happens,
+/// quotas get to zero or the authentication disappears, then you detect it and Heimdall as a program proposes me:
+/// okay, what do you want me to switch to?". On 30 Nov 06:44 Claude's "a payment is past due" was read as a passing
 /// glitch and the dead account was tried again for 24 s before anything was offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GoneReason {
@@ -411,15 +412,15 @@ mod night1130_gone {
 // night1130 accounts-routing: `gone_reason` is lane relay-switch's above (merged with this lane's phrases).
 
 // ---- night1130 accounts-routing ----
-// Only the accounts the user allows are used, and that holds until they change it; the agent asks when it needs
-// another. Dead accounts stay in T3 Code and on the user's list; Heimdall only skips one that cannot answer and says
-// so once.
+// Toby, 30 Nov 10:05: "only this, that and that sub is available to you, and that will be enforced unless I tell you to
+// change it, or you will ask me if you need it." 12:00-12:02: dead accounts stay in T3 Code and on his list ("I don't
+// want Heimdall to just drop it"); Heimdall only skips one that cannot answer and says so once.
 //
 // Two process-wide rules every account choice reads: delegate_task and its failover (`t3::workers`), the crew's harness
 // engine (`t3::harness::targets`), the relay's and the outage's pickers (`routing`), and the background jobs' fallback
 // (`app::background_fallback`).
 // - The allowed list (`set_allowed`, from Settings ▸ allowed_accounts): `None` or empty, every account; else only the
-//   T3 provider instances it names. An account outside it is never picked by itself; the agent asks the user first.
+//   T3 provider instances it names. An account outside it is never picked by itself; the agent asks Toby first.
 // - Accounts that cannot answer (`mark_gone`): seen failing on billing, sign-in or quota. Skipped while `until_ms` is
 //   ahead (`GONE_RECHECK_MS` after the last failure, or the quota's reset), then tried again by ordinary use; a success
 //   ends the record (`back`). Never removed from T3 or from the list. A new record calls the listener once (the app's
@@ -524,6 +525,11 @@ pub fn back(instance: &str) -> bool {
     if had { eprintln!("Accounts: {instance} answers again"); }
     had
 }
+/// The local Muse harness can be explicitly selected without adding it to
+/// automatic routing. Cloud accounts still require the account allowlist.
+pub fn selectable(instance: &str, now_ms: u64) -> bool {
+    !instance.trim().is_empty() && (instance == "muse" || allowed(instance)) && gone(instance, now_ms).is_none()
+}
 /// Whether Heimdall may route to `instance` now: allowed, and not skipped.
 pub fn routable(instance: &str, now_ms: u64) -> bool { allowed(instance) && gone(instance, now_ms).is_none() }
 
@@ -545,15 +551,13 @@ mod tests {
     fn home() -> PathBuf { PathBuf::from("/Users/t") }
     /// Read live on 30 Oct 07:42 (`subscription_quota.py --claude-dir ~/.claude-account2`, read-only, no prompt).
     fn sample() -> Value { serde_json::from_str(include_str!("accounts_sample.json")).unwrap() }
-    /// Two accounts, as T3 lists them on a Mac with a second one (the public edition's default knows only the first).
-    fn two(h: &Path) -> Vec<(String, PathBuf)> { vec![("claudeAgent".into(), h.join(".claude")), ("claudeAgent_2".into(), h.join(".claude-account2"))] }
     fn at(s: &str) -> u64 { time_ms(&Value::String(s.into())).unwrap() }
 
     #[test]
     fn the_scripts_json_is_read_with_t3_instances() {
-        let a = parse(&sample(), &two(&home()), &home());
+        let a = parse(&sample(), &default_config_dirs(&home()), &home());
         assert_eq!(a.iter().map(|a| (a.instance.as_str(), a.kind)).collect::<Vec<_>>(),
-            [("claudeAgent", Kind::Claude), ("claudeAgent_2", Kind::Claude), ("codex", Kind::Codex)]);
+            [("claudeAgent", Kind::Claude), ("claudeAgent_claude_code_2", Kind::Claude), ("codex", Kind::Codex)]);
         assert_eq!(a[0].windows[1], Window { name: "weekly".into(), used_percent: Some(94.0), resets_at_ms: Some(at("2026-11-02T13:00+01:00")) });
         assert_eq!(a[1].windows[0].resets_at_ms, Some(at("2026-10-30T12:10:00+01:00")));
         assert!(a.iter().all(|a| a.error.is_none()));
@@ -566,11 +570,11 @@ mod tests {
     #[test]
     fn spent_accounts_wait_for_their_reset_and_the_soonest_reset_goes_first() {
         let now = at("2026-10-30T08:00+01:00");
-        let a = parse(&sample(), &two(&home()), &home());
+        let a = parse(&sample(), &default_config_dirs(&home()), &home());
         assert!(a.iter().all(|a| usable(a, now)), "94% is not spent");
         // Account 1's 5-hour window renewed at 07:50, so its next reset is the weekly one (2 Nov); account 2's is 09:00;
         // Codex's 08:13.
-        assert_eq!(earliest_reset_first(&a, now), ["codex", "claudeAgent_2", "claudeAgent"]);
+        assert_eq!(earliest_reset_first(&a, now), ["codex", "claudeAgent_claude_code_2", "claudeAgent"]);
         let mut spent = a.clone();
         spent[1].windows[1].used_percent = Some(100.0);
         assert_eq!(spent_until(&spent[1], now), Some(at("2026-10-30T09:00+01:00")));
@@ -620,11 +624,11 @@ mod tests {
         let f = d.path().join("settings.json");
         std::fs::write(&f, serde_json::json!({"providerInstances":{
             "grok":{"driver":"grok","enabled":true,"config":{}},
-            "claudeAgent_2":{"driver":"claudeAgent","enabled":true,"config":{"homePath":"~/.claude-account2"}},
+            "claudeAgent_claude_code_2":{"driver":"claudeAgent","enabled":true,"config":{"homePath":"~/.claude-account2"}},
             "claudeAgent_3":{"driver":"claudeAgent","enabled":false,"config":{"homePath":"/x"}}
         }}).to_string()).unwrap();
         assert_eq!(config_dirs_from_t3(&f, &home()), [("claudeAgent".to_string(), home().join(".claude")),
-            ("claudeAgent_2".to_string(), home().join(".claude-account2"))]);
+            ("claudeAgent_claude_code_2".to_string(), home().join(".claude-account2"))]);
         assert_eq!(config_dirs_from_t3(&d.path().join("missing.json"), &home()), default_config_dirs(&home()));
     }
 
@@ -717,16 +721,16 @@ mod night1130_accounts_routing_tests {
         }
     }
 
-    /// Only the accounts the user named; none named, every one.
+    /// Toby, 30 Nov 10:05: only the accounts he named; none named, every one.
     #[test]
     fn only_the_listed_accounts_are_allowed() {
         isolate_this_thread();
-        assert!(allowed("claudeAgent") && allowed("claudeAgent_2"), "no list: all");
+        assert!(allowed("claudeAgent") && allowed("claudeAgent_claude_code_2"), "no list: all");
         set_allowed(Some(vec!["claudeAgent".into(), " codex ".into(), "".into()]));
         assert_eq!(allowed_list(), Some(vec!["claudeAgent".to_string(), "codex".to_string()]));
-        assert!(allowed("claudeAgent") && allowed("codex") && !allowed("claudeAgent_2"));
+        assert!(allowed("claudeAgent") && allowed("codex") && !allowed("claudeAgent_claude_code_2"));
         set_allowed(Some(vec![]));
-        assert!(allowed("claudeAgent_2") && allowed_list().is_none(), "an empty list is no list");
+        assert!(allowed("claudeAgent_claude_code_2") && allowed_list().is_none(), "an empty list is no list");
     }
 
     /// A dead account is skipped and told once, tried again after the recheck, and back on its first success; it is
@@ -737,8 +741,8 @@ mod night1130_accounts_routing_tests {
         let told = Arc::new(Mutex::new(Vec::<(String, GoneReason)>::new()));
         let t = told.clone();
         set_gone_listener(Arc::new(move |i, g| t.lock().unwrap().push((i.to_owned(), g.reason))));
-        set_allowed(Some(vec!["claudeAgent".into(), "claudeAgent_2".into()]));
-        let two = "claudeAgent_2";
+        set_allowed(Some(vec!["claudeAgent".into(), "claudeAgent_claude_code_2".into()]));
+        let two = "claudeAgent_claude_code_2";
         let now = 1_000_000;
         assert!(mark_gone(two, GoneReason::Billing, "Claude Code can't use your Claude subscription\nmore", None, now));
         assert!(!routable(two, now + 1) && routable("claudeAgent", now + 1));
@@ -758,9 +762,9 @@ mod night1130_accounts_routing_tests {
     fn a_reading_that_fails_on_billing_marks_the_account() {
         isolate_this_thread();
         let a = |i: &str, e: &str| AccountQuota { instance: i.into(), kind: Kind::Claude, windows: vec![], reached: None, error: Some(e.into()) };
-        let r = [a("claudeAgent_2", "Claude Code can't use your Claude subscription, usually because a payment is past due"),
+        let r = [a("claudeAgent_claude_code_2", "Claude Code can't use your Claude subscription, usually because a payment is past due"),
             a("claudeAgent", "no get_usage reply"), a("claudeAgent_three", "stale since 2026-11-30T07:06+01:00")];
-        assert_eq!(gone_from_reading(&r, 10), ["claudeAgent_2"]);
+        assert_eq!(gone_from_reading(&r, 10), ["claudeAgent_claude_code_2"]);
         assert!(gone("claudeAgent", 10).is_none() && gone("claudeAgent_three", 10).is_none());
     }
 }

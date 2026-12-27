@@ -1,4 +1,4 @@
-//! Whether a click on the island came from the user's hand (4 Nov evening: approval grants switched on). A card option
+//! Whether a click on the island came from Toby's hand (4 Nov evening: approval grants switched on). A card option
 //! that carries a grant (`agent_notice::GrantItem`) approves an exact delete or login-item removal for the deny-list
 //! hook, so it counts only when a real pointer pressed it: a left mouse-down and mouse-up the HID system delivered to
 //! the island's click target, both on that option (`mac/island/host.rs`, `Event::HardwareClick`).
@@ -13,18 +13,18 @@
 //!   from the posting connection: a probe on this Mac (macOS 27, 4 Nov) set the field to 0 on a `CGEvent` and posted
 //!   it to its own pid, and it arrived with the poster's pid. An event made in this process (`NSEvent` or `CGEvent`
 //!   constructors) carries this process's pid. Hardware events carry 0: measured on this Mac (macOS 27, 4 Nov, a
-//!   passive global monitor over seven of the user's trackpad clicks, down and up: pid 0, state 1, user data 0), as
+//!   passive global monitor over seven of Toby's trackpad clicks, down and up: pid 0, state 1, user data 0), as
 //!   Chrome Remote Desktop's input monitor relies on and the window server's own log says ("sender's PID isn't 0 or
-//!   self"). Not probed: `CGEventPost` into the HID tap (it would reach the user's screen); it is a posted event like the
+//!   self"). Not probed: `CGEventPost` into the HID tap (it would reach Toby's screen); it is a posted event like the
 //!   one probed, so it is expected to carry its poster's pid. A card click that is not by hand is logged with its
-//!   source (`island: a click on … is not the user's own pointer`), so a misjudged real click shows up.
+//!   source (`island: a click on … is not Toby's own pointer`), so a misjudged real click shows up.
 //! - `kCGEventSourceStateID` is the HID system state (1): a synthetic event's source is the combined session state
 //!   (0) or a private one, unless its poster asked for the HID state (which the pid then refuses).
 //! - `kCGEventSourceUserData` is 0: tools that tag their own events set it.
 //!
 //! Not covered (a guard like the rest of the deny list, not a boundary): a virtual HID device (Karabiner's driver,
-//! Universal Control from a paired iPad or Mac) looks like hardware; it needs a driver or the user's own devices. A process
-//! that moves the pointer onto a granting option just as the user clicks elsewhere makes his real click land there. A
+//! Universal Control from a paired iPad or Mac) looks like hardware; it needs a driver or Toby's own devices. A process
+//! that moves the pointer onto a granting option just as Toby clicks elsewhere makes his real click land there. A
 //! click through Screen Sharing is refused (its pid is the screen-sharing agent's), so a grant is clicked at the Mac.
 
 /// What one mouse event says about where it came from.

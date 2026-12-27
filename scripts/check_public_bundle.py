@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The public edition's content rule (docs/editions.md): no Python, nothing of User's, every runner native and inside
+"""The public edition's content rule (docs/editions.md): no Python, nothing of Toby's, every runner native and inside
 the app. Exits non-zero on a violation; prints one JSON report (also to --report).
 
 - No Python: no .py/.pyc files, no python executables or site-packages, no script whose #! names python.
@@ -7,8 +7,8 @@ the app. Exits non-zero on a violation; prints one JSON report (also to --report
   @loader_path, @executable_path), and a file that loads through @rpath searches only macOS and the bundle. A
   toolchain search path in a file that never loads through @rpath (SwiftPM adds one), or one searched only after
   macOS and the app, is listed, not failed.
-- Nothing of User's: no Drama 3, Supertonic or tuned Smart Turn assets; Info.plist says HeimdallEdition public.
-- No test data: not the speaker tests' AMI meeting audio or its references (Morgan item 11, 3 Dec).
+- Nothing of Toby's: no Drama 3, Supertonic or tuned Smart Turn assets; Info.plist says HeimdallEdition public.
+- No test data: not the speaker tests' AMI meeting audio or its references (Foster item 11, 3 Dec).
 - Relay-only agent (from 0.2, docs/editions.md): Info.plist says HeimdallAgent relay, and there is no Node/Pi agent
   runtime, no node executable, no Splash engine (heimdall-splash, splash/) and no inference-engine.json.
   `--legacy-agent` checks the alpha.2 shape instead (HeimdallAgent builtin, its runtime allowed).
@@ -24,7 +24,7 @@ SYSTEM = ('/System/Library/', '/usr/lib/')
 INSIDE = ('@rpath/', '@loader_path/', '@executable_path/')
 LOADS = re.compile(r'cmd (LC_LOAD_DYLIB|LC_LOAD_WEAK_DYLIB|LC_REEXPORT_DYLIB|LC_LAZY_LOAD_DYLIB|LC_LOAD_UPWARD_DYLIB)\n\s+cmdsize \d+\n\s+name (.+?) \(offset')
 RPATHS = re.compile(r'cmd LC_RPATH\n\s+cmdsize \d+\n\s+path (.+?) \(offset')
-PERSONAL_MODELS = ('drama3/', 'supertonic-3/', 'smart-turn/owner-', 'gaze/')
+PERSONAL_MODELS = ('drama3/', 'supertonic-3/', 'smart-turn/toby-', 'gaze/')
 # The speaker tests' meeting (crates/speakers/scripts/fetch_models.py --test-data): test and scoring data, never a model.
 TEST_DATA = re.compile(r'^(ES2004a.*\.(wav|rttm)|ami-480\.wav)$')
 
@@ -132,6 +132,16 @@ def check(bundle, builder_home=None, source_root=None, private=(), legacy_agent=
         with p.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
             return any(m.find(n) >= 0 for n in OWNER_TOOLS)
     problems += [f"names the owner's archive tool: {rel(p)}" for p in files if owner_tool(p)][:20]
+    # Inspect the bytes too: strings(1) can omit short labels and Mach-O symbols.
+    for name in ('Heimdall', 'heimdall-clip'):
+        executable = bundle / 'Contents/MacOS' / name
+        if executable.is_file():
+            payload = executable.read_bytes()
+            for url in (b'https://huggingface.co/Toby-NoSkillSon/', b'https://github.com/TobyNoSkillSon/Heimdall/',
+                        b'https://api.github.com/repos/TobyNoSkillSon/Heimdall/'):
+                payload = payload.replace(url, b'')
+            if b'Toby' in payload:
+                problems.append(f'personal owner label in {name}')
     problems += split_problems(bundle, private)
     frameworks = sorted({re.sub(r'.*/([^/]+)\.framework/.*', r'\1', l) for l in links if '.framework/' in l and l.startswith('/System/')})
     return problems, {

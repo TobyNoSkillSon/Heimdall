@@ -274,6 +274,8 @@ struct ParakeetModel {
     metal_decode: Option<crate::metal::MetalDecode>,
     vocab: Vec<String>,
     audio: Array,
+    audio_scratch: Vec<f32>,
+    audio_scratch_len: usize,
     audio_length: Array,
     target: Array,
     target_length: Array,
@@ -316,8 +318,13 @@ impl ParakeetModel {
         let i = MLMultiArrayDataType::Int32;
         let target_length = Array::zeros(&[1], i)?;
         target_length.set(0, 1.0);
-        let mut metal_decode = if backend == "metal" {
-            Some(crate::metal::MetalDecode::load(path)?)
+        let metal_encoder = if backend == "metal" {
+            Some(crate::metal::MetalEncoder::load(path)?)
+        } else {
+            None
+        };
+        let mut metal_decode = if let Some(enc) = &metal_encoder {
+            Some(crate::metal::MetalDecode::load_shared(path, enc)?)
         } else {
             None
         };
@@ -335,11 +342,7 @@ impl ParakeetModel {
             } else {
                 None
             },
-            metal_encoder: if backend == "metal" {
-                Some(crate::metal::MetalEncoder::load(path)?)
-            } else {
-                None
-            },
+            metal_encoder,
             decoder: if backend != "metal" {
                 Some(Model::load(
                     &path.join("Decoder.mlmodelc"),
@@ -359,6 +362,8 @@ impl ParakeetModel {
             metal_decode,
             vocab,
             audio: Array::zeros(&[1, 240000], f)?,
+            audio_scratch: vec![0_f32; 240000],
+            audio_scratch_len: 0,
             audio_length: Array::zeros(&[1], i)?,
             target: Array::zeros(&[1, 1], i)?,
             target_length,
@@ -411,9 +416,12 @@ impl ParakeetModel {
     }
     fn window(&mut self, audio: &[f32], start_ns: u64) -> Result<Transcript> {
         ensure!(audio.len() <= 240000, "Ultra window exceeds 15 seconds");
-        let mut padded = vec![0_f32; 240000];
-        padded[..audio.len()].copy_from_slice(audio);
-        self.audio.copy_f32(&padded)?;
+        self.audio_scratch[..audio.len()].copy_from_slice(audio);
+        if audio.len() < self.audio_scratch_len {
+            self.audio_scratch[audio.len()..self.audio_scratch_len].fill(0.0);
+        }
+        self.audio_scratch_len = audio.len();
+        self.audio.copy_f32(&self.audio_scratch)?;
         self.audio_length.set(0, audio.len() as f32);
         let profile_start = std::time::Instant::now();
         let mel = self.pre.predict(&[
@@ -424,6 +432,47 @@ impl ParakeetModel {
         let length = mel.array("mel_length")?;
         let pre_seconds = profile_start.elapsed().as_secs_f64();
         let encoder_start = std::time::Instant::now();
+        // Zero-copy Metal fast path: keep encoder output on GPU and hand buffer directly to TDT decode.
+        if self.metal_encoder.is_some()
+            && self.metal_decode.is_some()
+            && std::env::var("HEIMDALL_METAL_TDT").as_deref() != Ok("step")
+        {
+            let (enc_buf, len) = self
+                .metal_encoder
+                .as_mut()
+                .unwrap()
+                .encode_device(&mel_array.values()?, length.get(0) as usize)?;
+            self.encoder_calls = self.encoder_calls.saturating_add(1);
+            ensure!(len <= 188, "Unexpected encoder contract");
+            let encoder_seconds = encoder_start.elapsed().as_secs_f64();
+            let decoder_start = std::time::Instant::now();
+            let frames = len.min(audio.len().div_ceil(1280));
+            let gpu = self.metal_decode.as_mut().unwrap();
+            gpu.reset_vocabulary();
+            let tokens = gpu.decode_device(&enc_buf, frames)?;
+            let result = Transcript::from_words(words_from_tokens_with_vocabulary(
+                &tokens,
+                &self.vocab,
+                start_ns,
+                audio.len(),
+                Some(&self.vocabulary),
+            ));
+            if std::env::var_os("HEIMDALL_PARAKEET_PROFILE").is_some() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "parakeet_profile": true,
+                        "backend": self.backend(),
+                        "zero_copy": true,
+                        "precision": self.metal_encoder.as_ref().map(|e| e.precision().as_str()),
+                        "pre_seconds": pre_seconds,
+                        "encoder_seconds": encoder_seconds,
+                        "tdt_seconds": decoder_start.elapsed().as_secs_f64()
+                    })
+                );
+            }
+            return Ok(result);
+        }
         let (enc, len) = if let Some(gpu) = &mut self.metal_encoder {
             let (v, n) = gpu.encode(&mel_array.values()?, length.get(0) as usize)?;
             let a = Array::zeros(&[1, 1024, 188], MLMultiArrayDataType::Float32)?;
@@ -451,7 +500,7 @@ impl ParakeetModel {
         if std::env::var_os("HEIMDALL_PARAKEET_PROFILE").is_some() {
             eprintln!(
                 "{}",
-                serde_json::json!({"parakeet_profile":true,"backend":self.backend(),"pre_seconds":pre_seconds,"encoder_seconds":encoder_seconds,"tdt_seconds":decoder_start.elapsed().as_secs_f64()})
+                serde_json::json!({"parakeet_profile":true,"backend":self.backend(),"zero_copy":false,"pre_seconds":pre_seconds,"encoder_seconds":encoder_seconds,"tdt_seconds":decoder_start.elapsed().as_secs_f64()})
             );
         }
         Ok(result)
@@ -625,6 +674,7 @@ pub struct Parakeet {
     path: std::path::PathBuf,
     encoder_calls: u64,
     vocabulary: crate::vocabulary::Vocabulary,
+    revision: u64,
 }
 #[cfg(target_os = "macos")]
 impl Parakeet {
@@ -637,17 +687,39 @@ impl Parakeet {
             matches!(backend, "coreml" | "metal" | "cpu"),
             "Unknown Parakeet backend {backend}"
         );
+        let revision = crate::vocabulary::revision();
         let vocabulary = crate::vocabulary::Vocabulary::from_env()?;
-        let fallback_backend=if backend=="cpu" {"cpu"} else {"coreml"};
+        let fallback_backend = if backend == "cpu" { "cpu" } else { "coreml" };
+        let use_metal = backend == "metal"
+            && crate::metal::detect_hardware_tier() != crate::metal::HardwareTier::M1M2CoreMl;
         Ok(Self {
             fallback_backend,
-            state: crate::gpu_recovery::Recovery::load(backend == "metal", |gpu| {
-                ParakeetModel::load_backend(path, if gpu { "metal" } else { fallback_backend }, &vocabulary)
+            state: crate::gpu_recovery::Recovery::load(use_metal, |gpu| {
+                ParakeetModel::load_backend(
+                    path,
+                    if gpu { "metal" } else { fallback_backend },
+                    &vocabulary,
+                )
             })?,
             path: path.to_owned(),
             encoder_calls: 0,
             vocabulary,
+            revision,
         })
+    }
+    pub fn precision(&self) -> Option<crate::metal::MetalPrecision> {
+        self.state
+            .model
+            .as_ref()
+            .and_then(|m| m.metal_encoder.as_ref().map(|e| e.precision()))
+    }
+    fn refresh_words(&mut self) -> Result<()> {
+        let revision = crate::vocabulary::revision();
+        if self.revision != revision {
+            self.set_vocabulary(crate::vocabulary::Vocabulary::from_env()?)?;
+            self.revision = revision;
+        }
+        Ok(())
     }
     /// Applies to the next decode, retaining the configuration across GPU recovery.
     pub fn set_vocabulary(&mut self, vocabulary: crate::vocabulary::Vocabulary) -> Result<()> {
@@ -686,6 +758,7 @@ impl Parakeet {
 impl Recognizer for Parakeet {
     fn transcribe(&mut self, audio: &[f32], start_ns: u64) -> Result<Transcript> {
         ensure!(audio.iter().all(|v| v.is_finite()), "Non-finite audio");
+        self.refresh_words()?;
         let (output, calls) = self.state.run(
             |gpu| {
                 ParakeetModel::load_backend(
@@ -704,6 +777,9 @@ impl Recognizer for Parakeet {
         Ok(output)
     }
     fn transcribe_batch(&mut self, inputs: &[(&[f32], u64)]) -> Vec<Result<Transcript>> {
+        if let Err(e) = self.refresh_words() {
+            return inputs.iter().map(|_| Err(anyhow::anyhow!("{e:#}"))).collect();
+        }
         // Validate individually before running the transactional GPU batch.
         if inputs.iter().any(|(a, _)| !a.iter().all(|v| v.is_finite())) {
             return inputs
@@ -1072,5 +1148,120 @@ mod fault_model_tests {
             assert_eq!(a.words, b.words);
         }
         Ok(())
+    }
+    #[test]
+    #[ignore = "requires pinned offline ASR assets"]
+    fn m1_m2_and_selftest_failure_fall_back_gracefully_without_retry_or_banner() -> Result<()> {
+        let root = std::env::var_os("HEIMDALL_REPO_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let path = root.join("models/parakeet-ultra");
+        let audio = crate::file::read_wav(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/en-2.wav"))?;
+        // 1. M5 NAX W8A8 fast path
+        std::env::set_var("HEIMDALL_PARAKEET_HARDWARE_TIER", "m5");
+        std::env::remove_var("HEIMDALL_PARAKEET_SELFTEST");
+        let mut m5 = Parakeet::load_backend(&path, "metal")?;
+        assert_eq!(m5.backend(), "metal");
+        assert_eq!(m5.precision(), Some(crate::metal::MetalPrecision::Int8Nax));
+        let expected = m5.transcribe(&audio, 0)?;
+
+        // 2. M3/M4 Metal W8A16 compatibility path
+        std::env::set_var("HEIMDALL_PARAKEET_HARDWARE_TIER", "m3m4");
+        let mut m3m4 = Parakeet::load_backend(&path, "metal")?;
+        assert_eq!(m3m4.backend(), "metal");
+        assert_eq!(m3m4.precision(), Some(crate::metal::MetalPrecision::Int8WeightOnly));
+        assert_eq!(m3m4.transcribe(&audio, 0)?.text, expected.text);
+
+        // 3. M1/M2 CoreML ANE graceful fallback (no retry loop, no GPU error banner)
+        std::env::set_var("HEIMDALL_PARAKEET_HARDWARE_TIER", "m1m2");
+        let mut m1m2 = Parakeet::load_backend(&path, "metal")?;
+        assert_eq!(m1m2.backend(), "coreml");
+        assert_eq!(gpu_recovery::gpu_status(), None);
+        m1m2.state.retry_now();
+        assert_eq!(m1m2.transcribe(&audio, 0)?.text, expected.text);
+        assert_eq!(m1m2.backend(), "coreml");
+        assert_eq!(gpu_recovery::gpu_status(), None);
+
+        // 4. Forced startup self-test failure -> graceful CoreML ANE fallback (no retry loop, no GPU error banner)
+        std::env::set_var("HEIMDALL_PARAKEET_HARDWARE_TIER", "m5");
+        std::env::set_var("HEIMDALL_PARAKEET_SELFTEST", "fail");
+        let mut failed_st = Parakeet::load_backend(&path, "metal")?;
+        assert_eq!(failed_st.backend(), "coreml");
+        assert_eq!(gpu_recovery::gpu_status(), None);
+        failed_st.state.retry_now();
+        assert_eq!(failed_st.transcribe(&audio, 0)?.text, expected.text);
+        assert_eq!(failed_st.backend(), "coreml");
+        assert_eq!(gpu_recovery::gpu_status(), None);
+
+        std::env::remove_var("HEIMDALL_PARAKEET_HARDWARE_TIER");
+        std::env::remove_var("HEIMDALL_PARAKEET_SELFTEST");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "runs real Parakeet Metal zero-copy vs copy parity & latency benchmark"]
+    fn parakeet_zero_copy_and_speculative_parity_bench() {
+        let root = std::env::var_os("HEIMDALL_REPO_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let model_dir = root.join("models/parakeet-ultra");
+        assert!(model_dir.exists(), "missing parakeet-ultra models");
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut model = Parakeet::load_backend(&model_dir, "metal").unwrap();
+
+        let mut clips: Vec<(String, Vec<f32>)> = vec![];
+        for name in ["en-1.wav", "en-2.wav", "pl-1.wav", "pl-2.wav", "mixed.wav"] {
+            let mut r = hound::WavReader::open(fixtures_dir.join(name)).unwrap();
+            let pcm: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+            clips.push((name.into(), pcm));
+        }
+
+        // Warmup
+        let _ = model.transcribe(&clips[0].1, 0).unwrap();
+
+        let mut zc_ms = vec![];
+        let mut copy_ms = vec![];
+        for (name, pcm) in &clips {
+            // Zero-copy Metal path (default)
+            unsafe { std::env::remove_var("HEIMDALL_METAL_TDT"); }
+            let t0 = std::time::Instant::now();
+            let tr_zc = model.transcribe(pcm, 0).unwrap();
+            let ms_zc = t0.elapsed().as_secs_f64() * 1000.0;
+            zc_ms.push(ms_zc);
+
+            // Speculative 64 ms trailing silence vs 250 ms trailing silence parity
+            let mut pcm_64 = pcm.clone();
+            pcm_64.extend(std::iter::repeat_n(0.0f32, 64 * 16));
+            let mut pcm_250 = pcm.clone();
+            pcm_250.extend(std::iter::repeat_n(0.0f32, 250 * 16));
+            let tr_64 = model.transcribe(&pcm_64, 0).unwrap();
+            let tr_250 = model.transcribe(&pcm_250, 0).unwrap();
+
+            // Non-zero-copy path (step fallback for exact baseline comparison)
+            unsafe { std::env::set_var("HEIMDALL_METAL_TDT", "step"); }
+            let t1 = std::time::Instant::now();
+            let tr_copy = model.transcribe(pcm, 0).unwrap();
+            let ms_copy = t1.elapsed().as_secs_f64() * 1000.0;
+            copy_ms.push(ms_copy);
+            unsafe { std::env::remove_var("HEIMDALL_METAL_TDT"); }
+
+            eprintln!(
+                "Parakeet {name}: zc={ms_zc:.1}ms vs step={ms_copy:.1}ms | exact_zc={} | exact_spec64_vs_250={} | text={:?}",
+                tr_zc.text == tr_copy.text,
+                tr_64.text == tr_250.text,
+                tr_zc.text
+            );
+            assert_eq!(tr_zc.text, tr_copy.text, "zero-copy transcript mismatch on {name}");
+            assert_eq!(tr_64.text, tr_250.text, "speculative 64ms vs 250ms mismatch on {name}");
+        }
+        zc_ms.sort_by(f64::total_cmp);
+        copy_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "SUMMARY Parakeet Metal: zero-copy p50={:.1}ms mean={:.1}ms | step-copy p50={:.1}ms mean={:.1}ms",
+            zc_ms[zc_ms.len() / 2],
+            zc_ms.iter().sum::<f64>() / zc_ms.len() as f64,
+            copy_ms[copy_ms.len() / 2],
+            copy_ms.iter().sum::<f64>() / copy_ms.len() as f64,
+        );
     }
 }

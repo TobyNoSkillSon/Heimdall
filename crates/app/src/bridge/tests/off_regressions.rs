@@ -41,7 +41,7 @@
         let tools=Arc::new(Tools::new(temp.path(),&data));
         let actor=AgentRuntime::start(settings.clone(),data.clone(),session.clone(),tools.clone(),None)?;
         TEST_HARNESS.with(|p| p.borrow_mut().take());
-        actor.send(Command::Observe(Observation {id:"local-1".into(),timestamp_ms:1,source:"mic".into(),speaker:"User".into(),language:"en".into(),text:"a".repeat(256*1024)}))?;
+        actor.send(Command::Observe(Observation {id:"local-1".into(),timestamp_ms:1,source:"mic".into(),speaker:"Toby".into(),language:"en".into(),text:"a".repeat(256*1024)}))?;
         actor.barrier()?;
         actor.send(Command::Wake{images:vec![],urgent:false})?;
         let began=std::time::Instant::now();

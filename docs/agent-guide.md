@@ -85,7 +85,24 @@ Heimdall writes this entry itself at each start for every harness it finds (Clau
 A lab or second instance adds `--data-dir DIR` before `mcp`. Start a new thread after adding the entry: harnesses read
 their MCP servers when a session starts.
 
-## 6. When something fails
+## 6. Reference manuals (deep details)
+
+### Deny-list grants (`ask` → `questions[].options[].grant`)
+Only the user's click on a `questions`-form option grants a deny-list exception (30-minute window; voice or `ask_close` never grants):
+- `delete` (1–8 absolute/`~/` paths outside the workspace or scratch folder, or up to 64 inside `folder`): after click, run one plain `rm -rf "/abs/path" ...` from `/`.
+- `loginItems` (1–4 names): after click, run `osascript -e 'tell application "System Events" to delete login item "Name"'`.
+- `keychain` (one new `.keychain-db` path): after click, run `security create-keychain` / `set-keychain-settings` / `unlock-keychain` / `import -k` / `set-key-partition-list` with the absolute path and no `-P`.
+- `launchAgent {label, plist, thread?}` (plist inside `~/Library/LaunchAgents`, never `grant.delete`): after click, run `launchctl bootout gui/<uid>/<label>` (numeric UID, not `$(id -u)`) and plain `rm` of the absolute plist path.
+- `pruneTranscripts "once"|"daily"` (personal): after click, run `heimdall-emergency prune-transcripts once` in the background (`--check` previews without a click; `schedule off` stops daily).
+- `tccReset {service, bundle, thread?}` (`Accessibility`, `Microphone`, `ScreenCapture`; never `All`): after click, run `tccutil reset <service> <bundle>` once.
+
+### App automation (`computer`)
+Prefer MCP or CLI over UI automation; for UI prefer the hidden work screen (`open` → numbered screenshot, `see`, `click`, `type`, `key`, `scroll`, `done`), which never moves the pointer or steals focus. Native Accessibility (`find`, `press`, `menu`, `pick`, `set`, `type`, `click`) works on standard macOS controls (`find`/`type`/`set` work even when Control Apps is off). Refused: Heimdall, System Settings, passwords, terminals, launchers, installers, Arsenal, Ego agent browser, and payment/buy controls.
+
+### Declarative shared panels (`panel`)
+For a page used on both Mac and paired phone: pass one stable `id`, `source.path`, and `target: "both"`. Put `data-heimdall-action="<id>"` (optional `data-value`) on buttons and `data-heimdall-input="<key>"` on inputs/checkboxes, and declare every action in `actions` with `safety` (`safe` or `confirm`). To update, rewrite the same file and call `panel` with the same `id` and `source.path`. Keep the page declarative so it works with scripts off and never confirms a `confirm` action itself.
+
+## 7. When something fails
 
 - `HOST_UNAVAILABLE`, `CAPTURE_UNAVAILABLE` or "Agent is off": that part of Heimdall is off or not permitted; tell
   the user in one sentence which switch or permission it needs.

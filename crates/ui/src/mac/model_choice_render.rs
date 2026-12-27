@@ -19,7 +19,7 @@ use super::model_choice::{Choice, GLOW_PERIOD_S};
 use super::offscreen::{demo_menu, stack};
 use crate::model::{ApiModelDetail, ApiModelRow, ProviderAuth, RelayAccount, RelayModel, UiAction};
 
-/// The user's list on 28 Oct 17:29 (his screenshot): Claude Opus, Sonnet and Haiku 5.5 by Anthropic key, GPT-6.1 Sol and
+/// Toby's list on 28 Oct 17:29 (his screenshot): Claude Opus, Sonnet and Haiku 5.5 by Anthropic key, GPT-6.1 Sol and
 /// Terra and GPT-6 Luna on ChatGPT, Luna the agent's.
 pub(crate) fn providers() -> crate::ApiProviders {
     let mut api = crate::demo_anthropic_providers(ProviderAuth::Connected);
@@ -43,7 +43,7 @@ pub(crate) fn relay_models() -> Vec<RelayModel> {
 
 type Sent = Rc<RefCell<Vec<UiAction>>>;
 
-/// The demo menu in the user's state, open, with every action it sends kept in the returned list.
+/// The demo menu in Toby's state, open, with every action it sends kept in the returned list.
 fn open_state(mtm: MainThreadMarker, engine_added: bool) -> (super::State, Sent) {
     let mut state = demo_menu(mtm, |s| {
         let all = crate::Permission::ALL.iter().map(|p| (*p, crate::PermissionState::Granted)).collect();
@@ -52,7 +52,7 @@ fn open_state(mtm: MainThreadMarker, engine_added: bool) -> (super::State, Sent)
         s.engine.state = crate::EngineState::Off;
         s.relay_models = relay_models();
         s.settings_value.engine_added = engine_added;
-        // The user's profile: the Claude Code subscription added as a provider (part 0 below checks it not added).
+        // Toby's profile: the Claude Code subscription added as a provider (part 0 below checks it not added).
         s.settings_value.relay_added = true;
     });
     let sent: Sent = Default::default();
@@ -198,7 +198,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     check("blank, relay confirmed: Add Provider offers the other five, by their titles", add == ["Local Splash Engine", "Custom API", "OpenCode Go subscription\u{2026}", "Anthropic API\u{2026}", "Codex subscription\u{2026}"], format!("{add:?}"));
     shot("agent-model-blank-add-provider-open", &mut state, 0.0, &mut check);
 
-    // 9. the access labels. Providers, captions and twins name how each is reached.
+    // 9. Toby, 30 Oct 01:15: the access labels. Providers, captions and twins name how each is reached.
     let (mut state, sent) = open_state(mtm, true);
     state.settings_value.relay_added = false;
     state.add_provider_choice.insert(super::menu::Picker::Agent, true);
@@ -207,7 +207,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     let providers: Vec<String> = menu.itemArray().iter().skip_while(|i| !(i.isSectionHeader() && i.title().to_string() == "Providers")).skip(1)
         .take_while(|i| !i.isSeparatorItem()).map(|i| i.title().to_string()).collect();
     check("Providers say API or subscription", providers == ["OpenCode Go subscription", "Codex subscription", super::menu::BUILT_IN_ENGINE, "Anthropic API"], format!("{providers:?}"));
-    // Part 0 (it was in Cloud and Add Provider at once): not added, the relay is only in Add Provider.
+    // Part 0 (Toby, 30 Oct 01:15: it was in Cloud and Add Provider at once): not added, the relay is only in Add Provider.
     check("relay not added: no row in Cloud", state.relay_row.is_none(), String::new());
     let caption = super::menu::agent_caption(&super::model_choice::drawn(&state.api, &state.settings_value, None), "Qwen3.8 27B", "low");
     check("Agent caption: GPT-6 Luna · Medium · Codex subscription", caption == "GPT-6 Luna · Medium · Codex subscription", caption);
@@ -293,7 +293,7 @@ fn add_titles(state: &super::State) -> Vec<String> {
     state.add_provider_rows.get(&super::menu::Picker::Agent).map(|(_, items)| items.iter().filter(|i| !i.isSectionHeader()).map(|i| i.title().to_string()).collect()).unwrap_or_default()
 }
 
-/// `heimdall-ui-demo --relay-account <dir>`: Agent ▸ Model ▸ Claude Code subscription's accounts under its
+/// `heimdall-ui-demo --relay-account <dir>` (Toby, 30 Oct 06:34): Agent ▸ Model ▸ Claude Code subscription's accounts under its
 /// models (Automatic, then each T3 Claude instance by T3's name), click then Confirm like the other rows, rendered
 /// offscreen at 2×.
 pub(crate) fn render_accounts(dir: &Path) -> Vec<String> {
@@ -320,7 +320,7 @@ pub(crate) fn render_accounts(dir: &Path) -> Vec<String> {
 
     // The relay runs on Sonnet, Automatic; its disclosure open.
     let (mut state, sent) = open_state(mtm, false);
-    state.relay_accounts = [("claudeAgent", "Claude"), ("claudeAgent_2", "Claude Code 2")].map(|(id, name)| RelayAccount { id: id.into(), name: name.into() }).to_vec();
+    state.relay_accounts = [("claudeAgent", "Claude"), ("claudeAgent_claude_code_2", "Claude Code 2")].map(|(id, name)| RelayAccount { id: id.into(), name: name.into() }).to_vec();
     state.settings_value.agent_relay = true;
     state.settings_value.agent_relay_model = Some("claude-sonnet-5-5".into());
     state.api_expanded.insert(key.clone());
@@ -335,9 +335,9 @@ pub(crate) fn render_accounts(dir: &Path) -> Vec<String> {
     shot("relay-account-rest", &mut state, 0.0, &mut check);
 
     // A click on the second account: proposed, not sent; Confirm under the relay's rows; Sonnet stays checked.
-    state.choose(Choice::RelayAccount(Some("claudeAgent_2".into())), key.clone());
+    state.choose(Choice::RelayAccount(Some("claudeAgent_claude_code_2".into())), key.clone());
     check("click: nothing reaches the app", sent.borrow().is_empty(), format!("{:?}", sent.borrow()));
-    check("click: the account takes the check, the model stays", on_accounts(&state) == [Some("claudeAgent_2".to_string())] && on_models(&state) == ["claude-sonnet-5-5"], format!("{:?}", on_accounts(&state)));
+    check("click: the account takes the check, the model stays", on_accounts(&state) == [Some("claudeAgent_claude_code_2".to_string())] && on_models(&state) == ["claude-sonnet-5-5"], format!("{:?}", on_accounts(&state)));
     let menu = agent_menu(&state);
     let confirm_at = state.confirm_row.as_ref().map(|(i, _)| menu.indexOfItem(i));
     let last = state.relay_detail.1.last().map(|i| menu.indexOfItem(i));
@@ -346,12 +346,12 @@ pub(crate) fn render_accounts(dir: &Path) -> Vec<String> {
 
     // Confirm: the account is sent alone; the relay runs on it.
     state.confirm_choice();
-    check("confirm: sends the account", sent.borrow().as_slice() == [UiAction::SelectRelayAccount(Some("claudeAgent_2".into()))], format!("{:?}", sent.borrow()));
-    check("confirm: Confirm leaves, the account stays checked", state.confirm_row.is_none() && on_accounts(&state) == [Some("claudeAgent_2".to_string())], String::new());
+    check("confirm: sends the account", sent.borrow().as_slice() == [UiAction::SelectRelayAccount(Some("claudeAgent_claude_code_2".into()))], format!("{:?}", sent.borrow()));
+    check("confirm: Confirm leaves, the account stays checked", state.confirm_row.is_none() && on_accounts(&state) == [Some("claudeAgent_claude_code_2".to_string())], String::new());
     shot("relay-account-confirmed", &mut state, 0.0, &mut check);
     sent.borrow_mut().clear();
     // Clicking the account it runs on: nothing to confirm. Automatic again: back to `None`.
-    state.choose(Choice::RelayAccount(Some("claudeAgent_2".into())), key.clone());
+    state.choose(Choice::RelayAccount(Some("claudeAgent_claude_code_2".into())), key.clone());
     check("the running account: no Confirm", state.confirm_row.is_none() && sent.borrow().is_empty(), String::new());
     state.choose(Choice::RelayAccount(None), key);
     state.confirm_choice();

@@ -1,5 +1,5 @@
-//! Heimdall pointing at things for the user (the agent's `point` tool): marks drawn on the screen, display-only, in
-//! Heimdall's blue (the user's own drawing is red). Clicks, scrolls and keys pass straight through to the apps below.
+//! Heimdall pointing at things for Toby (the agent's `point` tool): marks drawn on the screen, display-only, in
+//! Heimdall's blue (Toby's own drawing is red). Clicks, scrolls and keys pass straight through to the apps below.
 //! The marks are part of the island (one object, one clock): they arrive with it and hold while Heimdall speaks, and
 //! fade when the voice ends (or after a few seconds without a voice) — their opacity is the island frame's
 //! `pointing`, set by the island's host each frame (`set_opacity`). Nothing here animates on its own. One pointing
@@ -34,7 +34,7 @@ use crate::mac::util::overlay_behavior;
 pub(crate) const INK: (f64, f64, f64) = (10.0 / 255.0, 132.0 / 255.0, 1.0);
 const WIDTH: f64 = 3.0;
 const RIM_EXTRA: f64 = 3.0;
-/// Stronger than the user's ink rim: the light accent needs it on white and on blue controls.
+/// Stronger than Toby's ink rim: the light accent needs it on white and on blue controls.
 const RIM_ALPHA: f64 = 0.4;
 /// Space between a target and the shape drawn round it, and between a shape and its label.
 const OUTSET: f64 = 6.0;
@@ -300,7 +300,7 @@ pub(crate) struct Resolved {
     pub marks: Vec<Mark>,
 }
 
-/// Maps the spec onto a display: `display N`, else the display the user is on (under the pointer).
+/// Maps the spec onto a display: `display N`, else the display Toby is on (under the pointer).
 pub(crate) fn resolve(spec: &Spec, mtm: MainThreadMarker) -> Result<Resolved, String> {
     let mut all = displays(mtm);
     if all.is_empty() {

@@ -8,14 +8,9 @@
 use anyhow::Result;
 use decide::precision::{self, DeciderModel, Pick, Precision};
 use decide::*;
-use std::path::PathBuf;
+mod common;
+use common::models;
 use std::sync::atomic::AtomicUsize;
-
-fn models() -> PathBuf {
-    std::env::var_os("HEIMDALL_DECIDE_MODELS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/decide"))
-}
 
 #[test]
 #[ignore = "model: loads Decider V9 mmBERT (models/decide/d1/mmbert-heimdall-v9, 0.6 GB) on the MLX engine"]
@@ -37,12 +32,12 @@ fn v9_loads_and_answers_through_the_app_path() -> Result<()> {
     let mut c = send::Conversation::default();
     // A long conversation first: V9 keeps about 3,500 tokens of it where V8 kept 2,000.
     for i in 0..400 {
-        c.append(if i % 2 == 0 { "User" } else { "Morgan" }, &format!("line {i} about the weekend plans and the train times to Warsaw"), true);
+        c.append(if i % 2 == 0 { "User" } else { "Foster" }, &format!("line {i} about the weekend plans and the train times to Warsaw"), true);
     }
     c.sent(c.snapshot().through);
     for text in ["Okay.", "Heimdall, what's the weather in Poznań tomorrow?", "So the defaults are fine, I think.",
                  "Heimdall, otwórz proszę kalendarz.", "Yeah, I'll call you back in five minutes."] {
-        c.append("Ada", text, true);
+        c.append("User", text, true);
         let snapshot = c.snapshot();
         let t0 = std::time::Instant::now();
         let (fitted, p) = d.send_decision(&snapshot)?;
@@ -64,7 +59,7 @@ fn v9_loads_and_answers_through_the_app_path() -> Result<()> {
     let input = DecisionInput {
         source: DecisionSource::Microphone,
         is_final: true,
-        current: Turn { id: "v9-check".into(), role: Role::Owner, transcript: "Heimdall, take a screenshot of this.".into(), audio: AudioClip::default() },
+        current: Turn { id: "v9-check".into(), role: Role::Toby, transcript: "Heimdall, take a screenshot of this.".into(), audio: AudioClip::default() },
         context: vec![],
         pending_transcript: String::new(),
         agent_state: "idle".into(),

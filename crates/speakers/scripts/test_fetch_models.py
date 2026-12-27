@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """crates/speakers/scripts/fetch_models.py: an ordinary fetch brings the speaker models only; the AMI meeting, its
-RTTMs and the 480 s clip come only with --test-data (Morgan item 11, 3 Dec). No network: downloads are faked."""
+RTTMs and the 480 s clip come only with --test-data (Foster item 11, 3 Dec). No network: downloads are faked."""
 import hashlib, importlib.util, json, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock

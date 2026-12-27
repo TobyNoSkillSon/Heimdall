@@ -1,4 +1,4 @@
-//! The recovery cards (docs/claude-relay.md, "Accounts and recovery";). When the agent's
+//! The recovery cards (docs/claude-relay.md, "Accounts and recovery"; Toby, 30 Oct 06:30–06:34). When the agent's
 //! account fails, the pull-down shows what can take over, found by a quick scan (T3's catalog and each account's live
 //! quota): other accounts and providers, the local model when it is on this Mac, and waiting for the original, with a
 //! one-minute countdown; unanswered, Heimdall searches by itself (`agent::routing::failover`). When the original works
@@ -10,7 +10,7 @@ use ui::agent_notice::{AgentNotice, AskOption, AskQuestion, NoticeAction, Notice
 /// Request id prefixes: the answers reach the controller by these (`pipeline/actions.rs`).
 pub const PREFIX: &str = "relay-recovery:";
 pub const RETURN_PREFIX: &str = "relay-return:";
-/// How long the user has to pick before Heimdall searches by itself.
+/// How long Toby has to pick before Heimdall searches by itself.
 pub const COUNTDOWN_MS: u64 = if cfg!(test) { 1_500 } else { 60_000 };
 /// The return question stays open this long; unanswered, the replacement stays.
 pub const RETURN_MS: u64 = 4 * 60 * 60_000;
@@ -29,7 +29,7 @@ impl Route {
     /// "Claude code 2 · Opus 5.5".
     pub fn label(&self) -> String { bounded(&format!("{} · {}", self.name, model_name(&self.model))) }
 }
-/// What the user had before the failure, to offer going back to: the built-in agent on its model, or a relay account.
+/// What Toby had before the failure, to offer going back to: the built-in agent on its model, or a relay account.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Original { Pi { model: Option<agent::provider::ApiModel> }, Relay(Route) }
 impl Original {
@@ -242,7 +242,7 @@ mod tests {
     /// Bug note 2026-11-28T05-33-41: the relay moved, T3's window may still show the model picked there before.
     #[test]
     fn the_composer_notice_names_where_the_relay_now_runs() {
-        let r = Route::from(&h("claudeAgent_2", "Claude code 2", "claude-fable-5-2"));
+        let r = Route::from(&h("claudeAgent_claude_code_2", "Claude code 2", "claude-fable-5-2"));
         assert_eq!(composer_may_lag(&r), "Now on Claude code 2 · Fable 5.2 · T3's picker may still show the old model");
     }
 
@@ -250,9 +250,9 @@ mod tests {
 
     #[test]
     fn the_card_offers_what_is_there_with_honest_quotas_and_always_the_wait() {
-        let order = [h("claudeAgent_2", "Claude code 2", "claude-opus-5-5"), h("codex", "Codex", "gpt-6"), h("grok", "Grok", "grok-5")];
+        let order = [h("claudeAgent_claude_code_2", "Claude code 2", "claude-opus-5-5"), h("codex", "Codex", "gpt-6"), h("grok", "Grok", "grok-5")];
         let mut quotas = Quotas::new();
-        quotas.insert("claudeAgent_2".into(), Quota { five_hour: Window { used_pct: Some(25.0), reset_ms: None }, weekly: Window { used_pct: Some(21.0), reset_ms: None }, ..Quota::default() });
+        quotas.insert("claudeAgent_claude_code_2".into(), Quota { five_hour: Window { used_pct: Some(25.0), reset_ms: None }, weekly: Window { used_pct: Some(21.0), reset_ms: None }, ..Quota::default() });
         let original = Original::Relay(Route::from(&h("claudeAgent", "Claude", "claude-opus-5-5")));
         let c = choices(&order, Some("claudeAgent"), &quotas, Some(Local { model: "qwen".into(), label: "Qwen3.8 27B".into(), ready: true, download_bytes: None }), &original, Some(0), &|_| "14:00".into());
         let labels: Vec<&str> = c.iter().map(|c| c.label.as_str()).collect();
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn the_card_and_the_switch_are_announced() {
         let original = Original::Relay(Route::from(&h("claudeAgent", "Claude", "claude-opus-5-5")));
-        let next = Route::from(&h("claudeAgent_2", "Claude code 2", "claude-opus-5-5"));
+        let next = Route::from(&h("claudeAgent_claude_code_2", "Claude code 2", "claude-opus-5-5"));
         let c = vec![Choice { label: next.label(), description: None, pick: Pick::Route(next.clone()) }, Choice { label: "Wait".into(), description: None, pick: Pick::Wait }];
         assert_eq!(card_line(&original, true, Some("13:00"), &c, None), "Opus 5.5 on Claude is out of quota until 13:00. In a minute I'll switch to Opus 5.5 on Claude code 2, unless you pick something else on the card.");
         assert_eq!(card_notice(&original, true, Some("13:00"), true, None), "Claude · Opus 5.5 out till 13:00 · switching in a minute");
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn the_return_question_names_both_choices() {
         let original = Original::Relay(Route::from(&h("claudeAgent", "Claude", "claude-opus-5-5")));
-        let current = Route::from(&h("claudeAgent_2", "Claude code 2", "claude-opus-5-5"));
+        let current = Route::from(&h("claudeAgent_claude_code_2", "Claude code 2", "claude-opus-5-5"));
         let c = return_card("relay-return:1", &original, &current, 0);
         let Some(NoticeAction::Ask { questions, countdown, .. }) = c.action else { panic!() };
         assert!(!countdown);

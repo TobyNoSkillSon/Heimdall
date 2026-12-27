@@ -28,7 +28,7 @@ thread_local! {
 pub(crate) const TAKEN: &str = "Taken by another app";
 pub(crate) const SYSTEM: &str = "Used by a macOS shortcut";
 
-/// Registers every shortcut (the user's own Heimdall only: never in renders or a lab instance). A key another app holds
+/// Registers every shortcut (Toby's own Heimdall only: never in renders or a lab instance). A key another app holds
 /// or a macOS shortcut also uses is said once at the notch ("⌃⌘M unavailable") and marked in the menu.
 pub(crate) fn install(mtm: MainThreadMarker) {
     hotkey::set_action(pressed);
@@ -109,7 +109,7 @@ pub(crate) fn unavailable(s: Shortcut) -> Option<&'static str> {
     UNAVAILABLE.with(|u| u.borrow().iter().find(|(x, _)| *x == s).map(|(_, why)| *why))
 }
 
-/// macOS's own shortcuts as the user's `com.apple.symbolichotkeys` lists them (read only; entries it does not list keep
+/// macOS's own shortcuts as Toby's `com.apple.symbolichotkeys` lists them (read only; entries it does not list keep
 /// their defaults). The domain's dictionary goes through JSON, which holds every value it stores.
 pub(crate) fn system_hotkeys() -> Vec<SystemHotkey> {
     let Some(json) = symbolic_hotkeys_json() else { return vec![] };
@@ -157,8 +157,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owners_symbolic_hotkeys_parse_and_none_clashes() {
-        // The user's file on 24 Oct (`defaults read com.apple.symbolichotkeys`), as JSON.
+    fn tobys_symbolic_hotkeys_parse_and_none_clashes() {
+        // Toby's file on 24 Oct (`defaults read com.apple.symbolichotkeys`), as JSON.
         let json = br#"{"AppleSymbolicHotKeys":{"15":{"enabled":0},"60":{"enabled":1,"value":{"parameters":[32,49,262144],"type":"standard"}},"61":{"enabled":1,"value":{"parameters":[32,49,786432],"type":"standard"}},"164":{"enabled":0,"value":{"parameters":[65535,65535,0],"type":"standard"}},"79":{"enabled":1}}}"#;
         let hotkeys = parse_symbolic_hotkeys(json);
         assert_eq!(

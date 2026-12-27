@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::Path;
 
-/// `--background-probe raw` (27 Oct, the user: the reset time must come from what OpenAI sends): one minimal streamed
+/// `--background-probe raw` (27 Oct, Toby: the reset time must come from what OpenAI sends): one minimal streamed
 /// Responses request on the Codex subscription's route, printed as it arrived (status, every header but cookies, the
 /// first 6 kB of the body) with the token removed. Nothing is parsed or retried.
 pub fn raw(data: &Path) -> Result<String> {

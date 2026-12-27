@@ -1,14 +1,14 @@
 //! The Goals file and the shadow's ops (plan, 31 Oct; reworked 15 Nov). `islands/goals.json` (preset "todo", list
-//! "goals"): `goals`, each a direction the user pointed at in his own words: its name, `about` (one line of what it is) and
-//! `now` (at most one line of where it stands); `items`, the asks (what needs the user now: the To do item shape plus
-//! `goal`). "I don't think goals should be growing all the time. I feel like I just point at the
+//! "goals"): `goals`, each a direction Toby pointed at in his own words: its name, `about` (one line of what it is) and
+//! `now` (at most one line of where it stands); `items`, the asks (what needs Toby now: the To do item shape plus
+//! `goal`). Toby, 15 Nov 20:52: "I don't think goals should be growing all the time. I feel like I just point at the
 //! goal and we just try to do it. You shouldn't be adding stuff by yourself or proposing me something." So the shadow
 //! never adds, proposes or finishes a goal and never writes a step: it moves a goal's `now` line, records finished work
-//! and the user's decisions in Settled, and pauses a goal on his words. Old goals keep their `tasks` (the step history)
+//! and Toby's decisions in Settled, and pauses a goal on his words. Old goals keep their `tasks` (the step history)
 //! in the file, never drawn and never deleted. The model answers with ops, not the whole list (output was the plan refresher's main cost), and
 //! every op quotes the words in the new lines that justify it: code drops an op whose quote is not there, so nothing
 //! is invented. Hard caps live here, not in the prompt: at most `MAX_ACTIVE` active goals, titles `TITLE_CHARS`, the
-//! now line `NOW_CHARS`. The user's ticks and unknown keys survive; an ask he answered by
+//! now line `NOW_CHARS`. Toby's ticks and unknown keys survive; an ask he answered by
 //! a click (chosen or done) leaves.
 
 use crate::islands::files::{read_object, write_atomic, Root};
@@ -29,17 +29,17 @@ pub const QUOTE_MIN: usize = 4;
 /// quote of at least this many words and characters (review 31 Oct: "ok" and "done" were enough to clear an ask).
 pub const REMOVE_WORDS: usize = 3;
 pub const REMOVE_CHARS: usize = 15;
-/// The user's own answer may be short ("Yeah, of course."): an `answered` quoted from his words needs this many words and
+/// Toby's own answer may be short ("Yeah, of course."): an `answered` quoted from his words needs this many words and
 /// characters (climb v3, 31 Oct: the 15-character rule refused his plain yes to two approvals, so they stayed open).
 pub const ANSWER_WORDS: usize = 2;
 pub const ANSWER_CHARS: usize = 6;
 /// A goal's `about`, at most: one line saying what work serves it (the model reads it; the pill does not draw it).
 pub const ABOUT_CHARS: usize = 140;
-/// Marks an ask the shadow raised (`by`): only those may be dropped on the evidence of anything but the user's words.
+/// Marks an ask the shadow raised (`by`): only those may be dropped on the evidence of anything but Toby's words.
 pub const BY: &str = "goals";
-/// What an ask asks of the user (`kind`), drawn as its row's symbol: the To do kinds.
+/// What an ask asks of Toby (`kind`), drawn as its row's symbol: the To do kinds.
 pub const KINDS: [&str; 9] = ["approve", "test", "pick", "send", "decide", "review", "write", "fix", "answer"];
-/// Every op code knows. `ask` is refused:, "clear these orange goals and remember I didn't want them":
+/// Every op code knows. `ask` is refused: Toby, 1 Nov 12:48, "clear these orange goals and remember I didn't want them":
 /// Goals hold the big goals only; what needs him comes as a card when it is needed, never raised by the shadow.
 /// `add_goal`, `finish_goal` and `drop_task` are refused since 15 Nov: goals come from his words only, and no step is
 /// written.
@@ -48,14 +48,13 @@ pub const OPS: [&str; 9] = ["add_goal", "progress", "decided", "finish_goal", "p
 /// The ops the model may write (the schema's enum).
 /// Asks are answered or dropped through the answer's `checked` list, never by an op of the model's own.
 pub const MODEL_OPS: [&str; 3] = ["progress", "decided", "pause_goal"];
-/// Why the ops that grew Goals are refused.
+/// Why the ops that grew Goals are refused (Toby, 15 Nov 20:52).
 pub const NO_GROWTH: &str = "Goals grow only from the user's own words (plan_edit add): the job adds, proposes and finishes no goal and writes no step";
 pub const TASK_STATES: [&str; 3] = ["done", "now", "next"];
 
 /// A seed goal: id, title, SF Symbol, what work serves it.
 pub type Seed = (&'static str, &'static str, &'static str, &'static str);
-/// The public edition seeds nothing (`islands::live` passes `seed` false), and its binary carries none of these
-/// personal goals as text (VM run 14 Nov found them compiled in): `the_public_edition_carries_no_seed_goals`.
+/// The public edition never carries the personal seed data. Live lists start empty in every edition.
 #[cfg(feature = "public")]
 pub const SEED: [Seed; 0] = [];
 /// The four seed goals of the goals lab's `--seed default` (a live first run starts empty since 15 Nov): id, title, SF
@@ -67,34 +66,6 @@ pub const SEED: [Seed; 4] = [
     ("g-heimdall-public", "Ship Heimdall publicly", "eye", "Heimdall's public release (editions, licences, privacy, signing, updater, installer, setup wizard, first run, website and opening film) and product work on Heimdall, Vella and their parts that ships with it (menus, islands, relay, voice features, fixes)."),
     ("g-jarvis", "Make Jarvis efficient", "waveform", "The Jarvis voice (Drama 3) cheaper and faster: power, memory, latency, a Rust/MLX/Metal Drama engine, a tiny Jarvis voice trained to replace it (Kokoro or similar)."),
 ];
-
-/// The answer's schema: every key required, "" when unused (each optional key roughly doubles part of a structured
-/// output grammar), `quote` first so the evidence comes before the op.
-pub fn schema() -> Value {
-    let s = || json!({"type": "string"});
-    let with_empty = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).chain([String::new()]).collect() };
-    let op = json!({
-        "type": "object",
-        "properties": {
-            "quote": {"type": "string", "description": "Words copied from the new lines that justify this op."},
-            "op": {"type": "string", "enum": MODEL_OPS},
-            "goal": s(), "task": s(), "title": s(),
-            "state": {"type": "string", "enum": with_empty(&TASK_STATES)},
-            "now": s(),
-            "kind": {"type": "string", "enum": with_empty(&KINDS)},
-            "detail": s(), "ask": s(), "icon": s(), "about": s()
-        },
-        "required": ["quote", "op", "goal", "task", "title", "state", "now", "kind", "detail", "ask", "icon", "about"],
-        "additionalProperties": false
-    });
-    let (finished, reported, checked) = crate::goals::ledger::schema_properties();
-    json!({
-        "type": "object",
-        "properties": {"finished": finished, "reported": reported, "checked": checked, "ops": {"type": "array", "items": op}},
-        "required": ["finished", "reported", "checked", "ops"],
-        "additionalProperties": false
-    })
-}
 
 /// One op as the model wrote it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -154,28 +125,28 @@ pub fn quoted(quote: &str, lines: &str) -> bool {
     q.chars().count() >= QUOTE_MIN && normalise(lines).contains(&q)
 }
 
-/// What a turn's ops are checked against: all its new lines, and the part that is the user's own (his words, and notices
-/// of his clicks: "the user chose …", "the user ticked …").
-/// `times`: each line's text and when it was written (epoch s), so a quote dates what it shows. `removed`: what the user
+/// What a turn's ops are checked against: all its new lines, and the part that is Toby's own (his words, and notices
+/// of his clicks: "Toby chose …", "Toby ticked …").
+/// `times`: each line's text and when it was written (epoch s), so a quote dates what it shows. `removed`: what Toby
 /// removed from Settled (`{title, quote}`): no task is made of it either.
 #[derive(Clone, Debug, Default)]
 /// `recorded`: proposal titles archived or declined before (`islands::proposals::recorded`): never proposed again.
-pub struct Evidence { pub all: String, pub owner: String, pub times: Vec<(String, i64)>, pub removed: Vec<Value>, pub recorded: Vec<String> }
+pub struct Evidence { pub all: String, pub toby: String, pub times: Vec<(String, i64)>, pub removed: Vec<Value>, pub recorded: Vec<String> }
 
 impl Evidence {
-    /// Plain text: everything is the lines, and the user's (tests, callers without kinds); no times.
+    /// Plain text: everything is the lines, and Toby's (tests, callers without kinds); no times.
     #[cfg(test)]
-    pub fn text(t: &str) -> Evidence { Evidence { all: t.into(), owner: t.into(), ..Evidence::default() } }
+    pub fn text(t: &str) -> Evidence { Evidence { all: t.into(), toby: t.into(), ..Evidence::default() } }
 }
 
 /// An op that takes something away.
 fn removes(op: &str) -> bool { matches!(op, "answered" | "drop_ask" | "finish_goal" | "pause_goal" | "drop_task") }
 
 /// A quote strong enough to take something away: `REMOVE_WORDS` words and `REMOVE_CHARS` characters, or, for an ask
-/// answered in the user's own words, `ANSWER_WORDS` and `ANSWER_CHARS`.
+/// answered in Toby's own words, `ANSWER_WORDS` and `ANSWER_CHARS`.
 fn strong(op: &Op, lines: &Evidence) -> bool {
     let q = normalise(&op.quote);
-    let (words, chars) = if op.op == "answered" && quoted(&op.quote, &lines.owner) { (ANSWER_WORDS, ANSWER_CHARS) } else { (REMOVE_WORDS, REMOVE_CHARS) };
+    let (words, chars) = if op.op == "answered" && quoted(&op.quote, &lines.toby) { (ANSWER_WORDS, ANSWER_CHARS) } else { (REMOVE_WORDS, REMOVE_CHARS) };
     q.split(' ').count() >= words && q.chars().count() >= chars
 }
 
@@ -215,7 +186,7 @@ pub fn goal_state(g: &Map<String, Value>) -> &str {
     match s(g, "state") { "done" => "done", "paused" => "paused", _ => "active" }
 }
 
-// ---- goals: finish on the user's yes, ongoing goals (bug note 2026-11-06T11-42-43) ----
+// ---- goals: finish on Toby's yes, ongoing goals (bug note 2026-11-06T11-42-43) ----
 
 /// An open-ended goal (`ongoing: true`, or `kind: "ongoing"`): it has no end state, so it is never finished or asked
 /// about, and the islands app draws it with a loop in place of the completion ring.
@@ -223,7 +194,7 @@ pub fn ongoing(g: &Map<String, Value>) -> bool {
     g.get("ongoing").and_then(Value::as_bool) == Some(true) || s(g, "kind") == "ongoing"
 }
 
-/// A new goal from the user's own words (`plan_edit` add with his quote; 15 Nov: "I just point at the goal"): active at
+/// A new goal from Toby's own words (`plan_edit` add with his quote; 15 Nov: "I just point at the goal"): active at
 /// once, its name, `about` and icon, `yes` his quote. Refused: no name, a goal of that name already active or paused,
 /// a 7th active goal. Returns its id.
 #[allow(clippy::too_many_arguments)]
@@ -255,7 +226,7 @@ fn unique_goal_id(o: &Map<String, Value>, title: &str) -> String {
     std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}-{n}"))).find(|c| !taken(c)).unwrap()
 }
 
-/// A goal finished on the user's yes (`yes`: how he gave it): state done, `finished` and `moved` stamped. Returns its title.
+/// A goal finished on Toby's yes (`yes`: how he gave it): state done, `finished` and `moved` stamped. Returns its title.
 pub fn finish(g: &mut Map<String, Value>, yes: Value, now: i64) -> std::result::Result<String, String> {
     if goal_state(g) == "done" { return Err("that goal is finished already".into()) }
     if ongoing(g) { return Err("an ongoing goal has no end: it is paused or given an end first (ongoing false)".into()) }
@@ -266,7 +237,7 @@ pub fn finish(g: &mut Map<String, Value>, yes: Value, now: i64) -> std::result::
     Ok(s(g, "title").to_owned())
 }
 
-// ---- end goals: finish on the user's yes, ongoing goals ----
+// ---- end goals: finish on Toby's yes, ongoing goals ----
 
 /// What a new Goals island starts as (docked left first, where To do was).
 pub fn fresh() -> Map<String, Value> {
@@ -274,18 +245,12 @@ pub fn fresh() -> Map<String, Value> {
         .as_object().unwrap().clone()
 }
 
-/// The seed goals, no tasks (the goals lab and tests).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn seed_goals() -> Vec<Value> {
-    SEED.iter().map(|(id, title, icon, about)| json!({"id": id, "title": title, "icon": icon, "about": about, "state": "active", "now": "", "tasks": [], "expanded": false})).collect()
-}
-
-/// The asks the user has answered by a click: ticked done, or a choice made (`chosen`, not "later": that one still waits).
+/// The asks Toby has answered by a click: ticked done, or a choice made (`chosen`, not "later": that one still waits).
 fn answered_by_click(o: &Map<String, Value>) -> bool {
     o.get("done").and_then(Value::as_bool) == Some(true) || o.get("chosen").and_then(Value::as_str).is_some_and(|c| !c.is_empty() && c != "later")
 }
 
-/// Asks the user answered by a click leave; returns their titles.
+/// Asks Toby answered by a click leave; returns their titles.
 pub fn settle_answered(file: &mut Map<String, Value>) -> Vec<String> {
     let items = arr(file, "items");
     let mut gone = Vec::new();
@@ -318,12 +283,12 @@ pub fn apply(file: &mut Map<String, Value>, ops: &[Op], lines: &Evidence, now: i
         let r = if n >= MAX_OPS { Err(format!("over {MAX_OPS} ops in one answer")) }
             else if !quoted(&op.quote, &lines.all) { Err(if op.quote.trim().is_empty() { "no quote".into() } else { "quote not in the new lines".into() }) }
             else if removes(&op.op) && !strong(op, lines) { Err(format!("a quote of {REMOVE_WORDS} words takes something away")) }
-            else if let Some(e) = needs_owner(file, op, &lines.owner) { Err(e) }
-            // Removed stays removed: a new task the user removed from Settled, however it is worded (Goals' own `removed`
+            else if let Some(e) = needs_toby(file, op, &lines.toby) { Err(e) }
+            // Removed stays removed: a new task Toby removed from Settled, however it is worded (Goals' own `removed`
             // holds asks: it keeps asks out, never work; review 2 Nov).
             else if op.op == "progress" && op.task.is_empty()
                 && crate::goals::settled::removed_in(&lines.removed, &op.title, &op.quote, now) {
-                Err("User removed it".into())
+                Err("Toby removed it".into())
             }
             // When it happened: the time of the line its quote comes from (a turn may carry an hour of lines).
             else { apply_one(file, op, lines, crate::goals::settled::when(&op.quote, lines).unwrap_or(now).min(now)) };
@@ -335,14 +300,14 @@ pub fn apply(file: &mut Map<String, Value>, ops: &[Op], lines: &Evidence, now: i
     out
 }
 
-/// An ask is answered on the user's word (or a notice of his click); one the shadow did not raise (Scheduled, `plan_edit`,
+/// An ask is answered on Toby's word (or a notice of his click); one the shadow did not raise (Scheduled, `plan_edit`,
 /// To do's) is dropped only on his word too.
-fn needs_owner(file: &Map<String, Value>, op: &Op, owner: &str) -> Option<String> {
+fn needs_toby(file: &Map<String, Value>, op: &Op, toby: &str) -> Option<String> {
     let own = || file.get("items").and_then(Value::as_array).into_iter().flatten().any(|i| i["id"] == op.ask.as_str() && i["by"] == BY);
     match op.op.as_str() {
-        "answered" if !quoted(&op.quote, owner) => Some("an answer is User's: quote their words or their click".into()),
-        "decided" if !quoted(&op.quote, owner) => Some("a decision is User's: quote their words or their click".into()),
-        "drop_ask" if !quoted(&op.quote, owner) && !own() => Some("an ask the shadow did not raise leaves on User's word".into()),
+        "answered" if !quoted(&op.quote, toby) => Some("an answer is Toby's: quote their words or their click".into()),
+        "decided" if !quoted(&op.quote, toby) => Some("a decision is Toby's: quote their words or their click".into()),
+        "drop_ask" if !quoted(&op.quote, toby) && !own() => Some("an ask the shadow did not raise leaves on Toby's word".into()),
         _ => None,
     }
 }
@@ -389,7 +354,7 @@ fn apply_one(file: &mut Map<String, Value>, op: &Op, lines: &Evidence, now: i64)
         }
         "pause_goal" => {
             // His goal: paused on his words only.
-            if !quoted(&op.quote, &lines.owner) { return Err("a goal is paused on the user's words: quote them".into()) }
+            if !quoted(&op.quote, &lines.toby) { return Err("a goal is paused on the user's words: quote them".into()) }
             goal_known(file)?;
             let g = find_goal(file, &op.goal).unwrap();
             if goal_state(g) != "active" { return Err(format!("goal is {}", goal_state(g))) }
@@ -401,7 +366,7 @@ fn apply_one(file: &mut Map<String, Value>, op: &Op, lines: &Evidence, now: i64)
             if cap(&op.title, TITLE_CHARS).is_empty() { return Err("no title".into()) }
             Ok("decided".into())
         }
-        "ask" => Err("asks are not the shadow's: what needs User comes as a card".into()),
+        "ask" => Err("asks are not the shadow's: what needs Toby comes as a card (Toby, 1 Nov)".into()),
         "answered" | "drop_ask" => {
             if op.ask.is_empty() { return Err("no ask".into()) }
             let items = arr(file, "items");
@@ -415,7 +380,7 @@ fn apply_one(file: &mut Map<String, Value>, op: &Op, lines: &Evidence, now: i64)
 }
 
 /// Settles answered asks and applies `ops` to `islands/goals.json` in one hold of the folder lock, against the file as
-/// it is then (the user's clicks since the call stand). Unknown keys survive; a missing file starts fresh. Writes only
+/// it is then (Toby's clicks since the call stand). Unknown keys survive; a missing file starts fresh. Writes only
 /// when something changed. Returns the outcomes and the file after.
 pub fn apply_file(root: &Root, ops: &[Op], lines: &Evidence, now: i64) -> Result<(Vec<Outcome>, Map<String, Value>)> {
     root.locked(|| {
@@ -442,10 +407,8 @@ pub fn apply_file(root: &Root, ops: &[Op], lines: &Evidence, now: i64) -> Result
     })
 }
 
-/// The Goals as the model and `plan_edit` show read them: each goal with its id, name, state, `about` and `now` line,
-/// then the open asks. Step histories stay in the file and are not shown (15 Nov: goals are directions, not task
-/// lists); `all` is kept for callers and changes nothing.
-pub fn compact(file: &Map<String, Value>, _all: bool) -> String {
+/// Show goal summaries and open asks. Step history stays in the file.
+pub fn compact(file: &Map<String, Value>) -> String {
     let mut out = String::new();
     for g in file.get("goals").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
         let mut head = format!("- {} · {} · {}{}", s(g, "id"), s(g, "title"), goal_state(g), if ongoing(g) { " · ongoing (no end)" } else { "" });
@@ -466,123 +429,6 @@ pub fn compact(file: &Map<String, Value>, _all: bool) -> String {
     out
 }
 
-/// First contact (every start, cheap). A truly first run (no Goals file, closed or kept copy, `seeded` mark or
-/// migrated To do anywhere) starts an empty Goals list (15 Nov: nothing enters Goals but what the user points at); a Goals file that lost
-/// its goals while a copy has them gets them back (`current`; review 31 Oct: a reseed over them lost everything); seed
-/// goals without `about` get theirs, once. An old `todo.json` is migrated once, after a one-time backup of the
-/// islands folder: its open items with a time (`due`, `when`) go to Scheduled, its open waiting items become asks
-/// (goal "": the shadow files them); its running and discussed items are not shown to the shadow and stay in the kept
-/// file, `islands/.todo-migrated.json`; `todo.json` is removed so the dock shows Goals in its
-/// place. Returns what it did.
-pub fn ensure(root: &Root, now: i64, seed: bool) -> Result<Vec<String>> {
-    let todo = root.file("todo");
-    let migrated = root.islands().join(".todo-migrated.json");
-    let copies = || [root.read(ID), read_object(&closed_file(root, ID)), kept(root, ID)];
-    let first_run = !migrated.exists() && !copies().iter().flatten().any(|o| o.contains_key("seeded") || has_goals(o));
-    let cur = current(root, ID);
-    let disk = root.read(ID);
-    let about_missing = |o: &Map<String, Value>| seed && o.get("goals").and_then(Value::as_array).into_iter().flatten()
-        .any(|g| g.get("about").is_none() && SEED.iter().any(|x| g["id"] == x.0));
-    let rescue = disk.is_some() && cur != disk;
-    if !first_run && !rescue && !cur.as_ref().is_some_and(about_missing) && (!todo.exists() || migrated.exists()) { return Ok(Vec::new()) }
-    root.locked(|| {
-        let mut did = Vec::new();
-        let mut file = current(root, ID).unwrap_or_else(fresh);
-        let before = root.read(ID).unwrap_or_default();
-        if first_run {
-            file.insert("goals".into(), json!([]));
-            file.insert("seeded".into(), json!(true));
-            did.push("started an empty Goals list".to_owned());
-        } else if root.read(ID).is_some_and(|d| d != file) {
-            did.push("the Goals file had lost its goals; they are back from the kept copy".into());
-        }
-        if seed {
-            for g in arr(&mut file, "goals").iter_mut().filter_map(Value::as_object_mut) {
-                if g.contains_key("about") { continue }
-                if let Some(x) = SEED.iter().find(|x| g.get("id").and_then(Value::as_str) == Some(x.0)) {
-                    g.insert("about".into(), json!(x.3));
-                }
-            }
-        }
-        // A To do that does not parse is left where it is (never replaced by nothing).
-        let readable = read_object(&todo);
-        if todo.exists() && readable.is_none() { did.push("todo.json does not parse; left as it is".into()) }
-        // Its timed items go to Scheduled: one that is there but does not parse is never replaced from a copy; the
-        // migration waits for a readable one (the next start; review 31 Oct).
-        let sched_broken = root.file("scheduled").exists() && root.read("scheduled").is_none();
-        if sched_broken && readable.is_some() && !migrated.exists() { did.push("scheduled.json does not parse; the old list waits for the next start".into()) }
-        let readable = readable.filter(|_| !sched_broken);
-        let mut timed: Vec<Value> = Vec::new();
-        let moved_todo = if let (Some(old), false) = (readable, migrated.exists()) {
-            backup_once(root)?;
-            let items = arr(&mut file, "items");
-            let mut n = 0;
-            for v in old.get("items").and_then(Value::as_array).into_iter().flatten() {
-                let Some(o) = v.as_object() else { continue };
-                let open = o.get("done").and_then(Value::as_bool) != Some(true);
-                if !open || s(o, "title").trim().is_empty() { continue }
-                let mut a = o.clone();
-                a.remove("group");
-                // An obligation with a time is Scheduled's ("we have to do this because it's
-                // scheduled"), whatever its group.
-                if o.get("due").is_some_and(|d| !d.is_null()) || !s(o, "when").is_empty() {
-                    if a.get("id").and_then(Value::as_str).is_none_or(str::is_empty) { a.insert("id".into(), json!(title_id("s", s(o, "title")))); }
-                    timed.push(Value::Object(a));
-                    continue;
-                }
-                if s(o, "group") != "waiting" { continue }
-                // From its title, so a migration that stopped halfway and ran again finds it (never a duplicate).
-                if a.get("id").and_then(Value::as_str).is_none_or(str::is_empty) { a.insert("id".into(), json!(title_id("a", s(o, "title")))); }
-                if items.iter().any(|i| i["id"] == a["id"]) { continue }
-                a.entry("goal").or_insert(json!(""));
-                a.entry("asked").or_insert(json!(now));
-                items.push(Value::Object(a));
-                n += 1;
-            }
-            did.push(format!("moved {n} waiting To do item(s) into Goals as asks"));
-            Some(old)
-        } else { None };
-        if file != before {
-            file.insert("updated".into(), json!(now));
-            write_list(root, ID, &file)?;
-        }
-        if !timed.is_empty() {
-            let mut sched = current(root, "scheduled").unwrap_or_else(|| json!({"id": "scheduled", "preset": "todo", "list": "scheduled",
-                "title": "Scheduled", "side": "left", "order": 1, "items": []}).as_object().unwrap().clone());
-            let n = timed.len();
-            let its = arr(&mut sched, "items");
-            for t in timed { if !its.iter().any(|i| i["id"] == t["id"]) { its.push(t) } }
-            write_list(root, "scheduled", &sched)?;
-            did.push(format!("moved {n} To do item(s) with a time into Scheduled"));
-        }
-        if let Some(old) = moved_todo {
-            // Goals and Scheduled are written first: a failure here leaves To do where it was, never neither.
-            write_atomic(&migrated, &Value::Object(old))?;
-            std::fs::remove_file(&todo)?;
-            did.push("kept todo.json as islands/.todo-migrated.json".into());
-        }
-        Ok(did)
-    })
-}
-
-/// Before the migration writes: the islands folder's files copied once to `<root>/backup-goals-<YYYYMMDD-HHMMSS>/`
-/// (beside `islands/`, so the helper never shows it; its own prefix because the night-1022 plan migration's `backup-*`
-/// has been in the user's folder since 22 Oct). Nothing when one exists. Call holding the lock.
-pub fn backup_once(root: &Root) -> Result<Option<std::path::PathBuf>> {
-    let taken = std::fs::read_dir(&root.0).into_iter().flatten().flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("backup-goals-") && e.path().is_dir());
-    if taken { return Ok(None) }
-    let dir = root.0.join(format!("backup-goals-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    std::fs::create_dir_all(&dir)?;
-    for e in std::fs::read_dir(root.islands())?.flatten() {
-        let name = e.file_name();
-        if !e.path().is_file() || name.to_string_lossy().ends_with(".tmp") || name.to_string_lossy() == ".write.lock" { continue }
-        std::fs::copy(e.path(), dir.join(&name))?;
-    }
-    eprintln!("Goals: To do migrated to Goals; the islands folder was backed up to {}", dir.display());
-    Ok(Some(dir))
-}
-
 /// The copy of a plan list kept at its last write (`islands/.kept-<list>.json`, hidden from the helper): what a close
 /// that arrives without the island falls back to (bug note 2026-10-31T15-57-16, `islands::plan::keep_closed`).
 pub fn kept_file(root: &Root, list: &str) -> std::path::PathBuf { root.islands().join(format!(".kept-{list}.json")) }
@@ -590,7 +436,7 @@ pub fn kept(root: &Root, list: &str) -> Option<Map<String, Value>> { read_object
 /// Where a closed plan list's content waits for `islands::plan::reopen_closed` (`.closed-<list>.json`).
 pub fn closed_file(root: &Root, list: &str) -> std::path::PathBuf { root.islands().join(format!(".closed-{list}.json")) }
 
-/// A plan list as a writer must start from (call holding the lock): the file; else, when the user closed it and an app
+/// A plan list as a writer must start from (call holding the lock): the file; else, when Toby closed it and an app
 /// deleted the file, the closed copy, still hidden (it stays closed, and `reopen_closed` brings it back with what was
 /// written since); else the copy kept at its last write (a file that went away or no longer parses). `None`: the
 /// list never existed. Review 31 Oct: a writer starting from a fresh list here overwrote both copies and lost Goals.

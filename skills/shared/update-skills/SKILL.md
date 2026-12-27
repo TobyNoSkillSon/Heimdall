@@ -1,6 +1,6 @@
 ---
 name: update-skills
-description: Add, edit or remove a skill for Heimdall or for the agents it starts, copy it into every harness that should load it (Heimdall's Pi, Claude Code, Codex, OpenCode, Grok) and keep Heimdall's index of task skills current. Use whenever a skill changes, after installing a new Heimdall build, and when setting up a machine.
+description: Use when adding, editing, or removing skills, syncing copies across harnesses (Pi, Claude Code, Codex, OpenCode, Grok), or refreshing the task-skills index.
 metadata:
   class: public
 ---

@@ -1,7 +1,9 @@
 use anyhow::Result;
 use std::path::PathBuf;
 fn main() -> Result<()> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::env::var_os("HEIMDALL_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("decoder-profile") {
         println!(
@@ -24,7 +26,7 @@ fn main() -> Result<()> {
         println!(
             "{}",
             listen::metal::compare_turn(
-                &root.join("models/smart-turn/owner-turn.onnx"),
+                &root.join("models/smart-turn/toby-turn.onnx"),
                 &audio,
                 &root.join("models/reference/shader-listen/turn-static")
             )?
@@ -67,7 +69,7 @@ fn main() -> Result<()> {
     } else if args.get(1).map(String::as_str) == Some("daemon-turn") {
         use std::io::{self, BufRead, Write};
         let mut model =
-            listen::onnx::SmartTurn::load(&root.join("models/smart-turn/owner-turn.onnx"))?;
+            listen::onnx::SmartTurn::load(&root.join("models/smart-turn/toby-turn.onnx"))?;
         let audio = listen::file::read_wav(&root.join("crates/listen/tests/fixtures/en-2.wav"))?;
         println!("{{\"ready\":true}}");
         io::stdout().flush()?;
@@ -154,7 +156,7 @@ fn main() -> Result<()> {
             )?
         );
     } else if args.get(1).map(String::as_str) == Some("turn") {
-        let path = root.join("models/smart-turn/owner-turn.onnx");
+        let path = root.join("models/smart-turn/toby-turn.onnx");
         let mut cpu = listen::onnx::SmartTurn::load_backend(&path, "cpu")?;
         let mut gpu = listen::onnx::SmartTurn::load_backend(&path, "metal")?;
         let mut rows = vec![];
@@ -182,7 +184,7 @@ fn main() -> Result<()> {
         let a = listen::file::read_wav(&root.join("crates/listen/tests/fixtures/en-2.wav"))?;
         let mut vad = listen::onnx::Silero::load(&root.join("models/silero/silero_vad.onnx"))?;
         let mut turn =
-            listen::onnx::SmartTurn::load(&root.join("models/smart-turn/owner-turn.onnx"))?;
+            listen::onnx::SmartTurn::load(&root.join("models/smart-turn/toby-turn.onnx"))?;
         let mut states = vec![listen::onnx::VadState::default(); 6];
         for state in &mut states {
             vad.probability(&a[..512].try_into()?, state)?;

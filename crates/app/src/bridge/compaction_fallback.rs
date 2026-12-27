@@ -1,4 +1,4 @@
-//! Compaction on another model (bug note 2026-10-28T19-41-00; "we should have a safe compaction
+//! Compaction on another model (bug note 2026-10-28T19-41-00; Toby, 28 Oct 19:41: "we should have a safe compaction
 //! fallback"). At 17:27:55 the idle compaction of a 334,007-token history failed on the agent's Claude Opus 5.5 with
 //! Anthropic's 400 "Your credit balance is too low", and nothing tried anywhere else.
 //!
@@ -14,7 +14,7 @@
 //! Nothing is ever dropped silently: a failed attempt leaves the session as it was and the island shows one notice;
 //! a fallback that works is a log line.
 //!
-//! Last resort (the user, 19:45: "we programmatically cut to a manageable window … everything else is just cut and not
+//! Last resort (Toby, 19:45: "we programmatically cut to a manageable window … everything else is just cut and not
 //! compacted"): a history past the agent's budget that no model could summarise keeps its newest whole turns up to
 //! `CUT_PERCENT` of the budget and the previous summary; the older part leaves the context, not the session file. One
 //! notice says so; compaction goes on as usual afterwards.
@@ -393,7 +393,7 @@ mod tests {
             images: true, reasoning: true, cost: None, context_budget: None, thinking: None, base_url: None, efforts: vec![] }
     }
     /// 28 Oct 17:27: Opus on the Anthropic key, Luna the background model, Sol and Terra on the same ChatGPT sign-in.
-    fn owner() -> Settings {
+    fn toby() -> Settings {
         let mut s = Settings::default();
         s.background_model = BackgroundModel { provider: agent::provider::CHATGPT.into(), id: "gpt-6-luna".into() };
         s.api_models = vec![agent::provider::ApiModel::anthropic(agent::provider::OPUS).unwrap(), chatgpt("gpt-6.1-sol", "GPT-6.1 Sol", 500_000), chatgpt("gpt-6-luna", "GPT-6 Luna", 272_000)];
@@ -403,20 +403,20 @@ mod tests {
     fn the_order_is_the_background_model_then_other_subscriptions_then_the_local_engine_never_the_failed_provider() {
         let none = |_: &str, _: &str| None;
         let credit = |p: &str| Failed { provider: Some(p.into()), id: "x".into(), whole: true };
-        let c = candidates(&owner(), &credit(agent::provider::ANTHROPIC), Some(262_144), &none);
+        let c = candidates(&toby(), &credit(agent::provider::ANTHROPIC), Some(262_144), &none);
         assert_eq!(c.iter().map(|c| (c.name.as_str(), c.window)).collect::<Vec<_>>(), [("GPT-6 Luna", 272_000), ("GPT-6.1 Sol", 500_000), ("the local model", 262_144)]);
         // The agent on ChatGPT: its own sign-in is never asked again; no engine loaded, none offered.
-        let c = candidates(&owner(), &credit(agent::provider::CHATGPT), None, &none);
+        let c = candidates(&toby(), &credit(agent::provider::CHATGPT), None, &none);
         assert!(c.is_empty(), "{c:?}");
         // The agent on the local engine: the engine is the failed one.
-        let mut s = owner(); s.background_model = BackgroundModel { provider: ui::LOCAL_ENGINE.into(), id: String::new() };
+        let mut s = toby(); s.background_model = BackgroundModel { provider: ui::LOCAL_ENGINE.into(), id: String::new() };
         assert_eq!(candidates(&s, &Failed { provider: None, id: String::new(), whole: false }, Some(262_144), &none).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["GPT-6.1 Sol", "GPT-6 Luna"]);
     }
     /// Review 28 Oct: the agent on Luna (272K) failing with "prompt is too long" still tries Sol (500K) on the same
     /// ChatGPT sign-in; a spent ChatGPT limit rules out every model on it.
     #[test]
     fn a_length_failure_rules_out_only_its_model_a_credit_failure_its_whole_sign_in() {
-        let mut s = owner();
+        let mut s = toby();
         s.agent_model = agent::provider::AgentModel::Api { provider: agent::provider::CHATGPT.into(), id: "gpt-6-luna".into() };
         s.background_model = BackgroundModel { provider: ui::LOCAL_ENGINE.into(), id: String::new() };
         let names = |f: &Failed| candidates(&s, f, Some(262_144), &|_, _| None).iter().map(|c| c.name.clone()).collect::<Vec<_>>();
@@ -429,7 +429,7 @@ mod tests {
     }
     #[test]
     fn only_a_model_whose_window_holds_the_summary_is_asked_and_the_first_answer_wins() {
-        let c = candidates(&owner(), &Failed { provider: Some(agent::provider::ANTHROPIC.into()), id: agent::provider::OPUS.into(), whole: true }, None, &|_, _| None);
+        let c = candidates(&toby(), &Failed { provider: Some(agent::provider::ANTHROPIC.into()), id: agent::provider::OPUS.into(), whole: true }, None, &|_, _| None);
         // 17:27: 334,007 tokens in the history, about 314,000 before Pi's kept tail: past Luna's window, inside Sol's.
         let source = Source { first_kept_entry_id: "k".into(), tokens_before: 334_007, tokens: 314_000, ..Default::default() };
         let mut asked = vec![];

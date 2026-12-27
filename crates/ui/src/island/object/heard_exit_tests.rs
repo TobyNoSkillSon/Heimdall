@@ -99,7 +99,7 @@ fn a_dropped_heard_cue_clears_alone_and_beside_everything_else() {
         ("while a line reads", vec![(9.5, line("l1", "Ornith thread closed"))], 10.0, 20.0),
         ("while a health notice shows", vec![(9.8, jarvis.clone())], 10.0, 20.0),
         ("while a result shows", vec![(9.9, Event::Command(CommandCue::Done { id: None, kind: CommandKind::Screenshot, label: "Screenshot".into() }))], 10.0, 20.0),
-        // The note opened at 18:38:01, the cue at 18:39:46: the note stays (it waits for the user), the glyph does not.
+        // The note opened at 18:38:01, the cue at 18:39:46: the note stays (it waits for Toby), the glyph does not.
         ("while a note is open", vec![(0.0, note("n1", "Ornith 122B sources"))], 105.0, 110.0),
         ("at the same instant as a line", vec![(10.0, line("l2", "Same instant"))], 10.0, 20.0),
     ];
@@ -154,7 +154,7 @@ fn listening_off_clears_a_pending_cue_and_reports_it() {
 
 /// The whole 18:38–18:41 minute as the island received it: the note at 18:38:01, the Jarvis notice at 18:38:32, the
 /// barge-in cut at 18:38:37, the heard cue and its drop around the turn's start at 18:39:46, the short spoken reply at
-/// 18:39:58, and the NO_REPLY turns until 18:40:13. At 18:41:11, when the user said he could still see it, nothing is
+/// 18:39:58, and the NO_REPLY turns until 18:40:13. At 18:41:11, when Toby said he could still see it, nothing is
 /// on the island: the note's pull-down folded after `scene::NOTE_UNATTENDED` and nothing stays beside the notch (bug
 /// note 2026-10-20T22-19-52); the notch alone opens the last turn. No command glyph, no voice, no thinking dots.
 #[test]

@@ -34,6 +34,13 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 const HARNESSES: [&str; 5] = ["Claude Code", "T3 Code", "Codex", "OpenCode", "Grok"];
 
+/// Whether a fresh install of `name` has anything for the pass to set. OpenCode's permission rules are never written
+/// (release blocker, 14 Dec), so it has only Heimdall's MCP entry, which the t3-coexist pass does not write.
+fn asks(name: &str) -> bool { !(crate::edition::COEXIST && name == "OpenCode") }
+
+/// The harnesses a pass on a fresh Mac sets, in order: those that `asks`.
+fn asking() -> Vec<&'static str> { HARNESSES.into_iter().filter(|h| asks(h)).collect() }
+
 struct Mac { _t: tempfile::TempDir, user: PathBuf, data: PathBuf, cli: PathBuf }
 
 fn mac() -> Mac {
@@ -55,7 +62,7 @@ fn first_run_shows_each_harness_that_asks_and_the_deny_list() {
     let step = setup_state(&m.user, &m.data, Some(&m.cli), None);
     let names: Vec<&str> = step.rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, HARNESSES);
-    assert!(step.rows.iter().all(|r| !r.ready) && step.pending());
+    assert!(step.rows.iter().all(|r| r.ready != asks(&r.name)) && step.pending(), "{:?}", step.rows);
     // The deny list holds for Claude agents only: the shield marks Claude Code and T3 Code, not the others.
     let guarded: Vec<&str> = step.rows.iter().filter(|r| r.guarded).map(|r| r.name.as_str()).collect();
     assert_eq!(guarded, ["Claude Code", "T3 Code"]);
@@ -65,12 +72,15 @@ fn first_run_shows_each_harness_that_asks_and_the_deny_list() {
     let empty = tempfile::tempdir().unwrap();
     let none = setup_state(empty.path(), &m.data, Some(&m.cli), None);
     assert!(none.rows.is_empty() && !none.pending());
-    // A config the check cannot read (comments in OpenCode's .jsonc) is not shown as set.
+    // A config the pass cannot edit safely (comments in OpenCode's .jsonc) is left byte for byte and, while it still
+    // needs Heimdall's entry, not shown as set.
     fs::remove_file(m.user.join(".config/opencode/opencode.json")).unwrap();
-    fs::write(m.user.join(".config/opencode/opencode.jsonc"), "// mine\n{\"permission\": {\"*\": \"allow\", \"question\": \"deny\"}}").unwrap();
+    let jsonc = "// mine\n{\"permission\": {\"bash\": \"ask\", \"*\": \"allow\"}}";
+    fs::write(m.user.join(".config/opencode/opencode.jsonc"), jsonc).unwrap();
     pass(true, Some(true), &m.user, &m.data, Some(&m.cli), true).unwrap();
+    assert_eq!(fs::read_to_string(m.user.join(".config/opencode/opencode.jsonc")).unwrap(), jsonc);
     let after = setup_state(&m.user, &m.data, Some(&m.cli), Some(true));
-    assert!(after.rows.iter().any(|r| r.name == "OpenCode" && !r.ready) && after.pending(), "{:?}", after.rows);
+    assert!(after.rows.iter().any(|r| r.name == "OpenCode" && r.ready != asks("OpenCode")), "{:?}", after.rows);
     assert!(after.rows.iter().filter(|r| r.name != "OpenCode").all(|r| r.ready));
 }
 
@@ -85,7 +95,7 @@ fn leave_as_is_and_no_choice_yet_touch_nothing_in_the_public_edition() {
     assert_eq!(snapshot(&m.user), before, "no harness file changed and no backup was made");
     assert!(!m.data.join("harness-backups").exists());
     let step = setup_state(&m.user, &m.data, Some(&m.cli), Some(false));
-    assert!(step.rows.iter().all(|r| !r.ready) && step.chosen == Some(false), "Setup reopened shows the choice kept");
+    assert!(step.rows.iter().all(|r| r.ready != asks(&r.name)) && step.chosen == Some(false), "Setup reopened shows the choice kept");
     // The first-run prompt asks for no check.
     let text = crate::setup_wizard::greeting(true, wanted(true, Some(false)).then_some((m.cli.as_path(), m.data.as_path())));
     assert!(!text.contains("harness check") && text.contains("`onboarding`"), "{text}");
@@ -98,9 +108,9 @@ fn set_up_sets_every_harness_backs_each_file_up_and_the_next_start_finds_nothing
     let report = pass(true, Some(true), &m.user, &m.data, Some(&m.cli), true).expect("Set Up applies");
     // The only error allowed is a Mac's own managed Claude settings, which no user setting can override.
     assert!(report.errors.iter().all(|e| e.contains("managed-settings")), "{}", report.lines());
-    assert_eq!(report.harnesses(), HARNESSES.to_vec(), "{}", report.lines());
+    assert_eq!(report.harnesses(), asking(), "{}", report.lines());
     assert!(report.drift.iter().all(|d: &Drift| d.fixed));
-    assert_eq!(notice_text(&report).as_deref(), Some("No-prompt mode restored · Claude Code, T3 Code, Codex, OpenCode, Grok"));
+    assert_eq!(notice_text(&report), Some(format!("No-prompt mode restored · {}", asking().join(", "))));
     // The same settings the startup check keeps (harness.rs), on the real files.
     let claude: serde_json::Value = serde_json::from_str(&fs::read_to_string(m.user.join(".claude/settings.json")).unwrap()).unwrap();
     assert_eq!((claude["permissions"]["defaultMode"].as_str(), claude["theme"].as_str()), (Some("bypassPermissions"), Some("dark")));
@@ -108,6 +118,9 @@ fn set_up_sets_every_harness_backs_each_file_up_and_the_next_start_finds_nothing
     assert!(hook.contains("heimdall-emergency' hook permission") && hook.contains(&m.data.display().to_string()), "{hook}");
     assert!(fs::read_to_string(m.user.join(".codex/config.toml")).unwrap().contains("approval_policy = \"never\""));
     assert!(fs::read_to_string(m.user.join(".grok/config.toml")).unwrap().contains("always-approve"));
+    // OpenCode gains only Heimdall's MCP entry: no permission rule on a fresh profile.
+    let oc: serde_json::Value = serde_json::from_str(&fs::read_to_string(m.user.join(".config/opencode/opencode.json")).unwrap()).unwrap();
+    assert_eq!((oc["model"].as_str(), oc["permission"].is_null(), oc["mcp"]["heimdall"].is_object()), (Some("m"), true, true), "{oc}");
     // Each file that existed was copied before its rewrite (Grok had none to copy).
     let backups: Vec<String> = fs::read_dir(m.data.join("harness-backups")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     for prefix in ["claude-code-settings.json.", "t3-code-settings.json.", "codex-config.toml.", "opencode-opencode.json."] {
@@ -143,14 +156,14 @@ fn the_personal_edition_sets_them_without_asking_and_a_lab_build_never_writes() 
     assert!(pass(false, None, &m.user, &m.data, None, true).is_none());
     assert!(pass(true, Some(true), &m.user, &m.data, None, true).is_none());
     assert_eq!(snapshot(&m.user), before);
-    // The user's install: no step, no choice saved, set at once.
+    // Toby's install: no step, no choice saved, set at once.
     assert!(wanted(false, None) && wanted(false, Some(false)));
     let report = pass(false, None, &m.user, &m.data, Some(&m.cli), true).unwrap();
-    assert_eq!(report.harnesses(), HARNESSES.to_vec());
+    assert_eq!(report.harnesses(), asking(), "{}", report.lines());
     assert!(!crate::setup_wizard::greeting(false, Some((&m.cli, &m.data))).contains("`onboarding`"));
 }
 
-/// Every harness T3 runs reaches Heimdall through the bundled CLI's MCP server. Set Up writes it
+/// Toby, 19 Nov 15:31: every harness T3 runs reaches Heimdall through the bundled CLI's MCP server. Set Up writes it
 /// in each one with this profile's data folder; Setup counts a harness without it as not ready; a lab build writes none.
 #[test]
 #[cfg_attr(feature = "t3-coexist", ignore = "the start-up harness pass Heimdall T3 changes on purpose: no MCP entry, no hook (harness_autonomy::setup)")]
@@ -192,9 +205,9 @@ fn only_an_installed_bundle_owns_the_hooks() {
     let home = Path::new("/Users/t");
     assert!(installed_bundle(Path::new("/Users/t/Applications/Heimdall.app/Contents/MacOS/Heimdall"), home));
     assert!(installed_bundle(Path::new("/Applications/Heimdall.app/Contents/MacOS/Heimdall"), home));
-    assert!(!installed_bundle(Path::new("/Users/t/Work/Projects/Heimdall/dist/Heimdall.app/Contents/MacOS/Heimdall"), home));
+    assert!(!installed_bundle(Path::new("/Users/t/Workspace/Projects/Heimdall/dist/Heimdall.app/Contents/MacOS/Heimdall"), home));
     assert!(!installed_bundle(Path::new("/Users/t/Applications/lab/Heimdall.app/Contents/MacOS/Heimdall"), home));
-    assert!(!installed_bundle(Path::new("/Users/t/Work/Projects/Heimdall/target/debug/heimdall"), home));
+    assert!(!installed_bundle(Path::new("/Users/t/Workspace/Projects/Heimdall/target/debug/heimdall"), home));
 }
 
 // ---- t3native ----

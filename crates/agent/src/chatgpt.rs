@@ -1,5 +1,5 @@
 //! [providers] Sign in with ChatGPT: OpenAI's token sharing for open-source and locally hosted apps
-//! (developers.openai.com/siwc/token-sharing-open-source, read 23 Oct 2026). The agent's requests then run on the user's
+//! (developers.openai.com/siwc/token-sharing-open-source, read 23 Oct 2026). The agent's requests then run on Toby's
 //! ChatGPT plan through the public Responses API (`https://api.openai.com/v1`), the one route OpenAI documents for
 //! this; ChatGPT's `backend-api` (the Codex CLI's endpoint) is not used, and the Codex CLI's own login
 //! (`~/.codex/auth.json`) is never read: its token lacks `chatgpt.tokens.use.direct` and belongs to OpenAI's client.
@@ -27,7 +27,7 @@ pub const PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
 /// How long the browser has to come back.
 pub const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// Where the user sees and changes the plan's usage for apps.
+/// Where Toby sees and changes the plan's usage for apps.
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 /// The model a new connection selects when the account lists it (OpenAI's own example model for this flow).
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
@@ -150,7 +150,7 @@ pub async fn begin(auth_base: &str, host_id: &str, client_id: Option<&str>, port
 #[derive(Debug, PartialEq)]
 enum Callback {
     Code { code: String, client_id: Option<String> },
-    /// The browser came back with `error=<code>` (`access_denied`: the user said no).
+    /// The browser came back with `error=<code>` (`access_denied`: Toby said no).
     Denied(String),
     /// Not this sign-in's callback (wrong path or state): answered and ignored.
     Ignored,
@@ -364,13 +364,13 @@ fn plan_of(v: &Value) -> Option<String> {
         .filter(|p| !p.is_empty() && p.len() <= 32 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
 }
 
-/// A plan id as the user reads it: "free" → "Free", "plus" → "Plus".
+/// A plan id as Toby reads it: "free" → "Free", "plus" → "Plus".
 pub fn plan_name(plan: &str) -> String {
     let mut c = plan.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// The plan refusal in the user's words, naming his plan when the sign-in said which it is.
+/// The plan refusal in Toby's words, naming his plan when the sign-in said which it is.
 pub fn not_eligible(plan: Option<&str>) -> String {
     match plan.filter(|p| !matches!(*p, "plus" | "pro")) {
         Some(p) => format!("ChatGPT: your {} plan can't share its usage with apps · OpenAI allows Plus and Pro", plan_name(p)),
@@ -530,7 +530,7 @@ pub async fn probe(api_base: &str, access: &str, model: &str) -> Result<()> {
     bail!("{}", explain(&text).unwrap_or_else(|| "ChatGPT did not finish the test request".into()))
 }
 
-/// OpenAI's documented plan-usage errors in the user's words (`None`: not one of them).
+/// OpenAI's documented plan-usage errors in Toby's words (`None`: not one of them).
 pub fn explain(raw: &str) -> Option<String> {
     let says = |code: &str| raw.contains(code);
     // Pi keeps only the message of an SSE `error` event (26 Oct 23:33), so the words count as much as the code.

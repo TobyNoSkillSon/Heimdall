@@ -1,6 +1,9 @@
     use super::*;
+    /// Waits for the journal to show `test`. The limit only guards a hang: the fixture Pi is a Python process, and two
+    /// test suites beside it kept it past 5 s once in about 70 loaded runs on 13 Dec (bug note 2026-12-04T02-10-00);
+    /// `journal_until` below allows the same 20 s.
     fn wait_for(session:&Path,test:impl Fn(&[heimdall_archive::Record])->bool)->Result<()> {
-        let began=std::time::Instant::now();loop{let rows=heimdall_archive::Journal::open_read_only(session)?.records()?;if test(&rows){return Ok(());}anyhow::ensure!(began.elapsed()<std::time::Duration::from_secs(5),"supervisor evidence did not arrive");std::thread::sleep(std::time::Duration::from_millis(20));}
+        let began=std::time::Instant::now();loop{let rows=heimdall_archive::Journal::open_read_only(session)?.records()?;if test(&rows){return Ok(());}anyhow::ensure!(began.elapsed()<std::time::Duration::from_secs(20),"supervisor evidence did not arrive");std::thread::sleep(std::time::Duration::from_millis(20));}
     }
     fn setup() -> Result<(tempfile::TempDir, PathBuf, PathBuf, Arc<Tools>, AgentRuntime)> {
         let d=tempfile::tempdir()?; let data=d.path().join("data"); let session=data.join("archive/session-integration"); std::fs::create_dir_all(&data)?;
@@ -264,7 +267,7 @@
         let reload=rows.iter().position(|e|e.kind=="agent_reload").unwrap(); assert!(tool<settled&&settled<reload);
         // E4.1: the reload's reason is the line before the restart message; nothing continues by itself.
         let note=contexts(&session)?.into_iter().rfind(|c|c.contains("fake Pi integration")).context("no reload context")?;
-        assert!(note.contains("Reloaded: ")&&!note.contains("reload-")&&note.contains("you have just been restarted")&&note.ends_with("Don't do anything unless the user talks to you."),"{note}");
+        assert!(note.contains("Reloaded: ")&&!note.contains("reload-")&&note.contains("you have just been restarted")&&note.ends_with("Don't do anything unless Toby talks to you."),"{note}");
         let actions=tools.mcp_actions.actions.as_ref().unwrap();
         let db=rusqlite::Connection::open(data.join("agent/mcp-actions.sqlite"))?;
         let (id,state):(String,String)=db.query_row("SELECT id,state FROM receipts WHERE operation='stable-fake-reload-call'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -279,7 +282,7 @@
         let p=tools.agent_enabled.permit()?;
         let actions=tools.mcp_actions.actions.as_ref().unwrap().clone();
         actions.enqueue("joined-notice","unique_worker_result",&p)?; actions.drain(&p)?;
-        // Before the user has spoken after the start, a worker event is context (E4.3).
+        // Before Toby has spoken after the start, a worker event is context (E4.3).
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_context"&&e.payload["text"].as_str().is_some_and(|s|s.contains("unique_worker_result"))))?;
         runtime.reload("dedup integration")?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_catchup"&&e.payload["state"]=="added"&&e.payload["reason"].as_str().is_some_and(|s|s.contains("dedup integration"))))?;
@@ -361,23 +364,23 @@
         let id=actions.ask("question-click",&asked("Publish the prepared change?",&yes_no),&p)?;
         let retained=actions.ask("another-question",&asked("Retain this separate question?",&yes_no),&p)?;
         runtime.notice_action(ui::agent_notice::AgentNoticeAction::Answer{request_id:id.clone(),answers:vec![ui::agent_notice::QuestionAnswer{question_id:"q1".into(),labels:vec!["No".into()],other:None}], by_hand: vec![]})?;
-        wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("The user clicked No.")))?;
-        assert_eq!(actions.state(&id)?,"answered"); assert_eq!(delivery_count(&data,"The user clicked No.")?,1);
+        wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("Toby clicked No.")))?;
+        assert_eq!(actions.state(&id)?,"answered"); assert_eq!(delivery_count(&data,"Toby clicked No.")?,1);
         // A second answer to a committed card is no error and no second delivery (R16).
         tools.answer_question(&id,&one_answer("Yes"),&[])?;
-        assert_eq!(delivery_count(&data,"The user clicked Yes.")?,0);
+        assert_eq!(delivery_count(&data,"Toby clicked Yes.")?,0);
         assert!(tools.pending_questions.lock().unwrap().contains_key(&retained));
         let stale=actions.ask("stale-click",&asked("Old question",&yes_no),&p)?;
         tools.agent_enabled.store(false,Ordering::Release); tools.agent_enabled.store(true,Ordering::Release);
         assert!(tools.answer_question(&stale,&one_answer("Yes"),&[]).is_err()); runtime.barrier()?;
         assert!(tools.pending_questions.lock().unwrap().is_empty());
-        assert_eq!(actions.state(&stale)?,"cancelled"); assert_eq!(delivery_count(&data,"The user clicked Yes.")?,0); drop(runtime); Ok(())
+        assert_eq!(actions.state(&stale)?,"cancelled"); assert_eq!(delivery_count(&data,"Toby clicked Yes.")?,0); drop(runtime); Ok(())
     }
-    /// Night review 20 Oct (6), through the real supervisor: a reply still waiting out the user's pause when his words
+    /// Night review 20 Oct (6), through the real supervisor: a reply still waiting out Toby's pause when his words
     /// reach the agent is dropped unsaid, shown as text, and the wake says so (night pass 16-17 Nov).
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
-    fn joined_owner_s_words_drop_the_reply_waiting_for_him() -> Result<()> {
+    fn joined_toby_s_words_drop_the_reply_waiting_for_him() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         struct Synth;
         impl speak::Synthesizer for Synth {
@@ -385,17 +388,17 @@
         }
         struct Speaker;
         impl speak::AudioOutput for Speaker { fn output(&mut self,_:&speak::Audio,_:&dyn Fn()->bool)->Result<()>{Ok(())} }
-        tools.test_guarded_speech_queue(super::hold::HeldSynth{inner:Synth,owner:tools.owner.clone()},super::hold::HeldOutput{inner:Speaker,owner:tools.owner.clone()});
+        tools.test_guarded_speech_queue(super::hold::HeldSynth{inner:Synth,toby:tools.toby.clone()},super::hold::HeldOutput{inner:Speaker,toby:tools.toby.clone()});
         // His pause, long enough to outlast the wake's delivery (a line that would start while he talks is skipped).
-        tools.owner.set_quiet(std::time::Duration::from_secs(3));
+        tools.toby.set_quiet(std::time::Duration::from_secs(3));
         tools.voice("mic:1",true);tools.voice("mic:1",false);
         let reply="The widget thread is started.";
         agent::mcp::ToolHost::speak(&*tools,reply,"en",&tools.agent_enabled.permit()?)?;
         std::thread::sleep(std::time::Duration::from_millis(100));
         let (start,text)=(capture::host_now_ns(),"actually make it a separate project");
-        runtime.send(Command::Observe(Observation{id:"voice-1".into(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-        let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,start+1,json!({"id":"voice-1","start_ns":start}))};
-        runtime.wake_pending_through_with_permit(vec![],false,through,Some("voice-1".into()),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;runtime.barrier()?;
+        runtime.send(Command::Observe(Observation{id:"voice-1".into(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+        let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,start+1,json!({"id":"voice-1","start_ns":start}))};
+        runtime.wake_pending_through_with_permit(vec![],false,through,Some("voice-1".into()),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;runtime.barrier()?;
         tools.voice("mic:1",false);
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("separate project")))?;
         let wake=heimdall_archive::Journal::open_read_only(&session)?.records()?.into_iter().rev().find(|e|e.kind=="agent_send"&&e.payload.to_string().contains("separate project")).unwrap().payload.to_string();
@@ -405,27 +408,27 @@
         assert_eq!(tools.send_context.lock().unwrap().snapshot().turns.iter().filter(|t|t.speaker=="Heimdall"&&t.text==reply).count(),1,"the dropped reply was shown once as text, never said");
         drop(runtime);Ok(())
     }
-    /// Instant acknowledgement, through the real supervisor: the wake carrying the user's words says which
+    /// Instant acknowledgement, through the real supervisor: the wake carrying Toby's words says which
     /// ack Heimdall already said and when, once; a wake for someone else's line does not take it.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
-    fn the_wake_for_owner_s_words_says_the_ack_already_said() -> Result<()> {
+    fn the_wake_for_toby_s_words_says_the_ack_already_said() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         let (start,text)=(capture::host_now_ns(),"rename the island file");
-        runtime.send(Command::Observe(Observation{id:"voice-ack".into(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-        let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,start+1,json!({"id":"voice-ack","start_ns":start}))};
+        runtime.send(Command::Observe(Observation{id:"voice-ack".into(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+        let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,start+1,json!({"id":"voice-ack","start_ns":start}))};
         *tools.ack_said.lock().unwrap()=Some((through,"[Heimdall already said: \"On it.\" at 16:04:10]".into()));
-        runtime.wake_pending_through_with_permit(vec![],false,through,Some("voice-ack".into()),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;runtime.barrier()?;
+        runtime.wake_pending_through_with_permit(vec![],false,through,Some("voice-ack".into()),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;runtime.barrier()?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("rename the island")))?;
         let wake=heimdall_archive::Journal::open_read_only(&session)?.records()?.into_iter().rev().find(|e|e.kind=="agent_send"&&e.payload.to_string().contains("rename the island")).unwrap().payload.to_string();
         assert!(wake.contains(r#"[Heimdall already said: \"On it.\" at 16:04:10]"#),"{wake}");
         assert!(tools.ack_said.lock().unwrap().is_none(),"said once");
         drop(runtime);Ok(())
     }
-    /// Night review A: a wake for someone else's line (a caller d1 sent) never drops the reply waiting for the user.
+    /// Night review A: a wake for someone else's line (a caller d1 sent) never drops the reply waiting for Toby.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
-    fn joined_someone_elses_line_keeps_the_reply_waiting_for_owner() -> Result<()> {
+    fn joined_someone_elses_line_keeps_the_reply_waiting_for_toby() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         struct Synth;
         impl speak::Synthesizer for Synth {
@@ -433,8 +436,8 @@
         }
         struct Speaker;
         impl speak::AudioOutput for Speaker { fn output(&mut self,_:&speak::Audio,_:&dyn Fn()->bool)->Result<()>{Ok(())} }
-        tools.test_guarded_speech_queue(super::hold::HeldSynth{inner:Synth,owner:tools.owner.clone()},super::hold::HeldOutput{inner:Speaker,owner:tools.owner.clone()});
-        tools.owner.set_quiet(std::time::Duration::from_secs(3));
+        tools.test_guarded_speech_queue(super::hold::HeldSynth{inner:Synth,toby:tools.toby.clone()},super::hold::HeldOutput{inner:Speaker,toby:tools.toby.clone()});
+        tools.toby.set_quiet(std::time::Duration::from_secs(3));
         tools.voice("mic:1",true);tools.voice("mic:1",false);
         let reply="The widget thread is started.";
         agent::mcp::ToolHost::speak(&*tools,reply,"en",&tools.agent_enabled.permit()?)?;
@@ -445,13 +448,13 @@
         runtime.wake_pending_through_with_permit(vec![],false,through,Some("call-1".into()),agent::Speaker::Other,tools.agent_enabled.permit()?)?;runtime.barrier()?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("new map")))?;
         let wake=heimdall_archive::Journal::open_read_only(&session)?.records()?.into_iter().rev().find(|e|e.kind=="agent_send"&&e.payload.to_string().contains("new map")).unwrap().payload.to_string();
-        assert!(!wake.contains("never reached User"),"{wake}");
+        assert!(!wake.contains("never reached Toby"),"{wake}");
         std::thread::sleep(std::time::Duration::from_millis(3_600));
         tools.speech_status();
-        assert!(tools.send_context.lock().unwrap().snapshot().turns.iter().any(|t|t.speaker=="Heimdall"&&t.text==reply),"the reply was said once User was quiet");
+        assert!(tools.send_context.lock().unwrap().snapshot().turns.iter().any(|t|t.speaker=="Heimdall"&&t.text==reply),"the reply was said once Toby was quiet");
         drop(runtime);Ok(())
     }
-    /// 19 Oct 18:44–18:47 (bug notes 18-46-19, 18-48-21), through the real supervisor: the user's spoken answer closes the
+    /// 19 Oct 18:44–18:47 (bug notes 18-46-19, 18-48-21), through the real supervisor: Toby's spoken answer closes the
     /// card at its wake, and the wake says so; his late click is dropped; a click made while he was talking is
     /// overridden in the wake; a guarded confirmation stays up; speech from before the card leaves it open.
     #[test]
@@ -461,13 +464,13 @@
         let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
         let opts=["Yes".to_string(),"Later".to_string(),"No".to_string()];
         let mut n=0;
-        // The user's line, delivered in a wake; `for_heimdall`: d1, his name or "send it" sent it (the pipeline's mark).
+        // Toby's line, delivered in a wake; `for_heimdall`: d1, his name or "send it" sent it (the pipeline's mark).
         let mut say_as=|text:&str,start:u64,end:u64,for_heimdall:bool|->Result<()> {
             n+=1; let id=format!("voice-{n}");
-            runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-            let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,end,json!({"id":id,"start_ns":start}))};
+            runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+            let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,end,json!({"id":id,"start_ns":start}))};
             if for_heimdall {tools.spoke_to_heimdall(through);}
-            runtime.wake_pending_through_with_permit(vec![],false,through,Some(id),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;runtime.barrier()
+            runtime.wake_pending_through_with_permit(vec![],false,through,Some(id),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;runtime.barrier()
         };
         let sent=|words:&str|->Result<String>{wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains(words)))?;
             Ok(heimdall_archive::Journal::open_read_only(&session)?.records()?.into_iter().rev().find(|e|e.kind=="agent_send"&&e.payload.to_string().contains(words)).unwrap().payload.to_string())};
@@ -532,15 +535,15 @@
         let mut n=0;
         let mut say_as=|text:&str,start:u64,end:u64,for_heimdall:bool|->Result<()> {
             n+=1; let id=format!("aside-{n}");
-            runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-            let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,end,json!({"id":id,"start_ns":start}))};
+            runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+            let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,end,json!({"id":id,"start_ns":start}))};
             if for_heimdall {tools.spoke_to_heimdall(through);}
-            runtime.wake_pending_through_with_permit(vec![],false,through,Some(id),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;runtime.barrier()
+            runtime.wake_pending_through_with_permit(vec![],false,through,Some(id),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;runtime.barrier()
         };
         let sent=|words:&str|->Result<String>{wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains(words)))?;
             Ok(heimdall_archive::Journal::open_read_only(&session)?.records()?.into_iter().rev().find(|e|e.kind=="agent_send"&&e.payload.to_string().contains(words)).unwrap().payload.to_string())};
         // An aside (not for Heimdall) delivered with a wake: the card stays up, no closed line.
-        let card=actions.ask("q-aside",&asked("Delete Atlas's heavy files and archive the rest?",&yes_no),&p)?;
+        let card=actions.ask("q-aside",&asked("Delete AllForOne's heavy files and archive the rest?",&yes_no),&p)?;
         let now=capture::host_now_ns();
         say_as("Alex, are you coming tonight",now,now+1,false)?;
         let wake=sent("are you coming tonight")?;
@@ -649,7 +652,7 @@
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_reload"))?;
         let rows=heimdall_archive::Journal::open_read_only(&session)?.records()?;let settled=rows.iter().position(|r|r.kind=="agent_transport_reply"&&r.payload["wire"]["type"]=="agent_settled").unwrap();let reloaded=rows.iter().position(|r|r.kind=="agent_reload").unwrap();assert!(settled<reloaded);
         let p=tools.agent_enabled.permit()?;runtime.notice("receipt-1","worker finished",&p)?;runtime.notice("receipt-1","worker finished",&p)?;runtime.barrier()?;
-        // After the reload's start and before the user speaks, the worker event is context, once (E4.3, E6.3).
+        // After the reload's start and before Toby speaks, the worker event is context, once (E4.3, E6.3).
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_context"&&e.payload["text"].as_str().is_some_and(|s|s.contains("worker finished"))))?;
         let c=rusqlite::Connection::open(data.join("pi-spool.sqlite"))?;let count:i64=c.query_row("SELECT count(*) FROM deliveries WHERE id=?",[format!("notice-{}",heimdall_archive::hash(b"receipt-1"))],|r|r.get(0))?;assert_eq!(count,1);
         tools.agent_enabled.store(false,Ordering::Release);tools.agent_enabled.store(true,Ordering::Release);assert!(tools.notice("stale","must not deliver",&p).is_err());drop(runtime);Ok(())
@@ -1000,16 +1003,16 @@
         let runtime=mock_runtime(d.path(),&data,&session,true)?;
         // A first live period: this observation reaches the live spool (the agent got it).
         runtime.send(Command::Restart(Settings{dry_run:false,..Default::default()}))?;runtime.barrier()?;
-        runtime.send(Command::Observe(heard("heard",4,"Call","Dave: already heard part")))?;runtime.barrier()?;
+        runtime.send(Command::Observe(heard("heard",4,"Call","Kuba: already heard part")))?;runtime.barrier()?;
         runtime.send(Command::Restart(Settings{dry_run:true,..Default::default()}))?;runtime.barrier()?;
-        archived(&session,"old",45,"mic:x","Shure MV7i","User","forty five minutes ago")?;
-        archived(&session,"dave",20,"app:discord","Discord","Dave","did you push the audio fix")?;
-        archived(&session,"owner",2,"mic:x","Shure MV7i","User","not yet, after lunch")?;
+        archived(&session,"old",45,"mic:x","Shure MV7i","Toby","forty five minutes ago")?;
+        archived(&session,"kuba",20,"app:discord","Discord","Kuba","did you push the audio fix")?;
+        archived(&session,"toby",2,"mic:x","Shure MV7i","Toby","not yet, after lunch")?;
         // Routed away from the agent: an undiarized call stream.
         archived_as(&session,"call",3,"app:discord","Discord","Call","mixed call audio",r#"{"status":"awaiting_diarization","given_to_agent":false}"#)?;
         // Speech splits: of the observation the agent got (not repeated), and of off-period speech (handed over).
-        archived(&session,"heard:speech:1",4,"app:discord","Discord","Dave","already heard part")?;
-        archived(&session,"dave:speech:1",20,"app:discord","Discord","Erin","and the tests too")?;
+        archived(&session,"heard:speech:1",4,"app:discord","Discord","Kuba","already heard part")?;
+        archived(&session,"kuba:speech:1",20,"app:discord","Discord","Ola","and the tests too")?;
         runtime.send(Command::Restart(Settings{dry_run:false,..Default::default()}))?;runtime.barrier()?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_catchup"&&e.payload["state"]=="added"))?;
         let (_,path)=runtime.inspect()?.context("Pi is not running")?;
@@ -1018,22 +1021,22 @@
         assert_eq!(all.len(),2,"one context per start");
         assert!(all[0].starts_with("Heimdall, you have just been restarted"),"{}",all[0]);
         let first=&all[1..];
-        assert!(first[0].contains(" Discord · Dave] did you push the audio fix")&&first[0].contains(" Mic · User] not yet, after lunch"),"{}",first[0]);
+        assert!(first[0].contains(" Discord · Kuba] did you push the audio fix")&&first[0].contains(" Mic · User] not yet, after lunch"),"{}",first[0]);
         assert!(!first[0].contains("forty five minutes ago"),"speech older than 30 minutes stays in the timeline");
         assert!(!first[0].contains("mixed call audio"),"speech routed away from the agent is never handed over");
         // The spool row the agent was observed with never reached the model (no wake): it is history now (E4.4),
         // once; its speech-split child is not repeated.
         assert_eq!(first[0].matches("already heard part").count(),1,"a split of spooled speech is not repeated: {}",first[0]);
-        assert!(first[0].contains(" Discord · Erin] and the tests too"),"a split of unheard speech is part of it: {}",first[0]);
-        assert!(first[0].contains("nothing here is a request")&&first[0].ends_with("Don't do anything unless the user talks to you."));
+        assert!(first[0].contains(" Discord · Ola] and the tests too"),"a split of unheard speech is part of it: {}",first[0]);
+        assert!(first[0].contains("nothing here is a request")&&first[0].ends_with("Don't do anything unless Toby talks to you."));
         let records=heimdall_archive::Journal::open_read_only(&session)?.records()?;
         assert!(!records.iter().any(|r|r.kind=="agent_transport_reply"&&r.payload["wire"]["type"]=="mock_pi"),"the catch-up started a turn");
         // Heard while on: it reaches the live spool (and the next wake), so it is never a catch-up.
-        runtime.send(Command::Observe(heard("live",0,"User","said while the agent was on")))?;runtime.barrier()?;
-        archived(&session,"live",0,"mic:x","Shure MV7i","User","said while the agent was on")?;
+        runtime.send(Command::Observe(heard("live",0,"Toby","said while the agent was on")))?;runtime.barrier()?;
+        archived(&session,"live",0,"mic:x","Shure MV7i","Toby","said while the agent was on")?;
         // Off again, more talk, and a conversation near the compaction threshold: compact, then add only the new speech.
         runtime.send(Command::Restart(Settings{dry_run:true,..Default::default()}))?;runtime.barrier()?;
-        archived(&session,"later",1,"mic:x","Shure MV7i","User","the second off period")?;
+        archived(&session,"later",1,"mic:x","Shure MV7i","Toby","the second off period")?;
         // Pi compacts Haiku past its in-turn threshold (its default budget's); the catch-up adds about 40.
         std::fs::write(data.join("context-tokens"),(agent::provider::ApiModel::haiku().limits().threshold()-10).to_string())?;
         runtime.send(Command::Restart(Settings{dry_run:false,..Default::default()}))?;runtime.barrier()?;
@@ -1062,18 +1065,18 @@
     fn catchup_includes_speech_from_before_a_relaunch_while_off() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");let session=data.join("archive/session-before");std::fs::create_dir_all(&data)?;
         let before=mock_runtime(d.path(),&data,&session,true)?;
-        archived(&session,"a",10,"mic:x","Shure MV7i","User","before the relaunch")?;
+        archived(&session,"a",10,"mic:x","Shure MV7i","Toby","before the relaunch")?;
         drop(before);
         // The relaunch is a new archive session in the same archive.
         let session=data.join("archive/session-after");
         let after=mock_runtime(d.path(),&data,&session,true)?;
-        archived(&session,"b",1,"app:discord","Discord","Dave","after the relaunch")?;
+        archived(&session,"b",1,"app:discord","Discord","Kuba","after the relaunch")?;
         after.send(Command::Restart(Settings{dry_run:false,..Default::default()}))?;after.barrier()?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_catchup"&&e.payload["state"]=="added"))?;
         let (_,path)=after.inspect()?.context("Pi is not running")?;
         let all=catchups(&path)?;
         assert_eq!(all.len(),1);
-        assert!(all[0].contains(" Mic · User] before the relaunch")&&all[0].contains(" Discord · Dave] after the relaunch"),"{}",all[0]);
+        assert!(all[0].contains(" Mic · User] before the relaunch")&&all[0].contains(" Discord · Kuba] after the relaunch"),"{}",all[0]);
         drop(after);Ok(())
     }
     /// A launch with the agent already on hands over only speech from before this launch that it never got;
@@ -1083,9 +1086,9 @@
     fn launch_with_the_agent_on_hands_over_only_unheard_speech_from_before_the_launch() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");std::fs::create_dir_all(&data)?;
         let earlier=data.join("archive/session-1-earlier");
-        archived(&earlier,"before",5,"mic:x","Shure MV7i","User","said before the relaunch")?;
+        archived(&earlier,"before",5,"mic:x","Shure MV7i","Toby","said before the relaunch")?;
         let session=data.join(format!("archive/session-{}-now",agent::now_ms()));
-        archived(&session,"after",0,"mic:x","Shure MV7i","User","said after the launch")?;
+        archived(&session,"after",0,"mic:x","Shure MV7i","Toby","said after the launch")?;
         std::thread::sleep(std::time::Duration::from_millis(5));
         let runtime=mock_runtime(d.path(),&data,&session,false)?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_catchup"&&e.payload["state"]=="added"))?;
@@ -1094,7 +1097,7 @@
         assert_eq!(all.len(),1);
         assert!(all[0].contains("said before the relaunch")&&!all[0].contains("said after the launch"),"{}",all[0]);
         // As the pipeline does with speech recorded while the agent is on.
-        runtime.send(Command::Observe(heard("after",0,"User","said after the launch")))?;runtime.barrier()?;
+        runtime.send(Command::Observe(heard("after",0,"Toby","said after the launch")))?;runtime.barrier()?;
         drop(runtime);
         // The next launch: the observed line never rode a wake, so it is history now, once (E4.4); the speech handed
         // over before is not repeated.
@@ -1107,7 +1110,7 @@
         assert_eq!(all[1].matches("said after the launch").count(),1,"{}",all[1]);
         drop(runtime);Ok(())
     }
-    /// Night pass 20→21 Oct (the user: "after the compaction, we don't need to send it the last 30 minutes of
+    /// Night pass 20→21 Oct (Toby: "after the compaction, we don't need to send it the last 30 minutes of
     /// transcript … what we need to send is any audio that happened after the compaction started"): the catch-up
     /// begins where the conversation's own record ends, at most 30 minutes back, and names that time.
     #[test]
@@ -1120,17 +1123,17 @@
             json!({"type":"session","version":3,"id":"catchup-window","timestamp":iso,"cwd":"/"}),
             json!({"type":"message","id":"last","parentId":null,"timestamp":iso,"message":{"role":"user","content":"[Heimdall delivery: d]\nTranscript:\n[Mic · User] the last request","timestamp":1}})))?;
         let session=data.join(format!("archive/session-{}-now",agent::now_ms()));
-        archived(&session,"before",20,"mic:x","Shure MV7i","User","said before the conversation's last message")?;
-        archived(&session,"after",2,"app:discord","Discord","Dave","said after it")?;
+        archived(&session,"before",20,"mic:x","Shure MV7i","Toby","said before the conversation's last message")?;
+        archived(&session,"after",2,"app:discord","Discord","Kuba","said after it")?;
         std::thread::sleep(std::time::Duration::from_millis(5));
         let runtime=mock_runtime(d.path(),&data,&session,false)?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_catchup"&&e.payload["state"]=="added"))?;
         let (_,path)=runtime.inspect()?.context("Pi is not running")?;
         let all=catchups(&path)?;
         assert_eq!(all.len(),1);
-        assert!(all[0].contains(" Discord · Dave] said after it")&&!all[0].contains("before the conversation's last message"),"{}",all[0]);
+        assert!(all[0].contains(" Discord · Kuba] said after it")&&!all[0].contains("before the conversation's last message"),"{}",all[0]);
         assert!(all[0].starts_with(&format!("Heimdall catch-up: what was said since {} ",agent::clock::local_hms(ended))),"{}",all[0]);
-        assert!(all[0].ends_with("Don't do anything unless the user talks to you."));
+        assert!(all[0].ends_with("Don't do anything unless Toby talks to you."));
         drop(runtime);Ok(())
     }
     /// A catch-up that cannot be added is tried again on the next verified start, then dropped.
@@ -1139,7 +1142,7 @@
     fn failed_catchup_is_retried_once_on_the_next_start() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");let session=data.join("archive/session-retry");std::fs::create_dir_all(&data)?;
         let runtime=mock_runtime(d.path(),&data,&session,true)?;
-        archived(&session,"a",2,"mic:x","Shure MV7i","User","heard while off")?;
+        archived(&session,"a",2,"mic:x","Shure MV7i","Toby","heard while off")?;
         std::fs::write(data.join("no-context-command"),"")?;
         runtime.send(Command::Restart(Settings{dry_run:false,..Default::default()}))?;runtime.barrier()?;
         wait_long(&session,|r|r.iter().any(|e|e.kind=="agent_catchup"&&e.payload["state"]=="retry_next_start"))?;
@@ -1150,7 +1153,7 @@
         assert_eq!(catchups(&path)?.len(),1);
         // Failing on the second start as well drops it.
         runtime.send(Command::Restart(Settings{dry_run:true,..Default::default()}))?;runtime.barrier()?;
-        archived(&session,"b",1,"mic:x","Shure MV7i","User","heard in the second off period")?;
+        archived(&session,"b",1,"mic:x","Shure MV7i","Toby","heard in the second off period")?;
         std::fs::write(data.join("no-context-command"),"")?;
         runtime.send(Command::Restart(Settings{dry_run:false,..Default::default()}))?;runtime.barrier()?;
         wait_long(&session,|r|r.iter().filter(|e|e.kind=="agent_catchup"&&e.payload["state"]=="retry_next_start").count()==2)?;
@@ -1211,7 +1214,7 @@
         // The reload's reason reaches the conversation only in the context of a start that took it (E4.1, E4.6).
         let notes=|session:&Path|->Result<Vec<String>>{Ok(contexts(session)?.into_iter().filter(|c|c.contains("Reloaded: ")).collect())};
         std::fs::write(data.join("die-on-start"),"")?;
-        runtime.send(Command::Reload{reason:"The user reloaded the agent from the Agent window".into(),abort:false,permit:None})?;
+        runtime.send(Command::Reload{reason:"Toby reloaded the agent from the Agent window".into(),abort:false,permit:None})?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_reload"))?;
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(notes(&session)?.is_empty(),"a failed replacement wrote a note");
@@ -1220,10 +1223,10 @@
         wait_until("automatic restart",||Ok(!data.join("agent/pending-reload.json").exists()))?;runtime.barrier()?;
         let written=notes(&session)?;
         assert_eq!(written.len(),1,"{written:?}");
-        assert!(written[0].contains("Reloaded: The user reloaded the agent")&&written[0].ends_with("Don't do anything unless the user talks to you."),"{}",written[0]);
+        assert!(written[0].contains("Reloaded: Toby reloaded the agent")&&written[0].ends_with("Don't do anything unless Toby talks to you."),"{}",written[0]);
         drop(runtime);
         // A pending reload from an earlier run: cleared at startup, no note.
-        std::fs::write(data.join("agent/pending-reload.json"),serde_json::to_vec(&json!({"wait_for_settlement":true,"reason":"The user reloaded the agent from the Agent window at 05:16","generation":0,"receipts":[]}))?)?;
+        std::fs::write(data.join("agent/pending-reload.json"),serde_json::to_vec(&json!({"wait_for_settlement":true,"reason":"Toby reloaded the agent from the Agent window at 05:16","generation":0,"receipts":[]}))?)?;
         let session=data.join("archive/session-relaunch");
         let relaunched=mock_runtime(dir.path(),&data,&session,false)?;
         assert!(!data.join("agent/pending-reload.json").exists());
@@ -1276,13 +1279,13 @@
         assert!(section.contains("`reload_me` does not change Heimdall itself: changes to the app come with an update."),"{section}");
     }
 
-    /// Review of night pass 3 (finding 1): the user's name-wake restarts a turn that has not acted (night pass H2). The
+    /// Review of night pass 3 (finding 1): Toby's name-wake restarts a turn that has not acted (night pass H2). The
     /// aborted turn's completions arrive after his wake set the address flag, while the restarted turn runs; they
     /// must not clear it, or the restarted turn answering him during a call is held silent. The restarted turn's own
     /// settlement clears it.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
-    fn a_rejoined_turns_aborted_completion_keeps_owners_address() -> Result<()> {
+    fn a_rejoined_turns_aborted_completion_keeps_tobys_address() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         tools.speech_policy.other_line(capture::host_now_ns());
         runtime.send(Command::Send{text:"[fixture:steering-thinking]".into(),steer:false})?;
@@ -1294,7 +1297,7 @@
         // The aborted turn's completion has been handled once the actor answers the barrier after it.
         wait_for(&session,|rows|rows.iter().any(|r|r.kind=="agent_reply"&&r.payload["event"]["kind"]=="complete"))?;
         runtime.barrier()?;
-        assert!(tools.speech_policy.addressed_now(), "the aborted turn's completion cleared User's address");
+        assert!(tools.speech_policy.addressed_now(), "the aborted turn's completion cleared Toby's address");
         drop(runtime);
         Ok(())
     }
@@ -1310,14 +1313,14 @@ fn one_answer(label: &str) -> Vec<ui::agent_notice::QuestionAnswer> {
     vec![ui::agent_notice::QuestionAnswer { question_id: "q1".into(), labels: vec![label.into()], other: None }]
 }
 
-/// The user says `text` for Heimdall now (the wake carries his words; the card voice path runs inside it, 24 Oct).
+/// Toby says `text` for Heimdall now (the wake carries his words; the card voice path runs inside it, 24 Oct).
 fn say_for_heimdall(tools:&Arc<Tools>,runtime:&AgentRuntime,n:u64,text:&str)->Result<()> {
     let now=capture::host_now_ns();
     let id=format!("choice-{n}");
-    runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-    let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,now+1,json!({"id":id,"start_ns":now}))};
+    runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+    let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,now+1,json!({"id":id,"start_ns":now}))};
     tools.spoke_to_heimdall(through);
-    runtime.wake_pending_through_with_permit(vec![],false,through,Some(id),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;
+    runtime.wake_pending_through_with_permit(vec![],false,through,Some(id),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;
     runtime.barrier()
 }
 
@@ -1344,20 +1347,19 @@ fn a_two_question_card_commits_once_with_each_answer_keyed_by_its_question()->Re
     ];
     tools.answer_question(&card,&answers,&[])?;
     assert_eq!(actions.state(&card)?,"answered");
-    wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("The user answered")))?;
-    assert_eq!(delivery_count(&data,"The user answered q1")?,1);
-    assert_eq!(delivery_count(&data,"The user answered q2")?,1);
+    wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("Toby answered")))?;
+    assert_eq!(delivery_count(&data,"Toby answered q1")?,1);
+    assert_eq!(delivery_count(&data,"Toby answered q2")?,1);
     assert_eq!(delivery_count(&data,"Soft; Other:")?,1,"the second answer keeps its words of his own");
     // Committed once: a second Send finds the card answered and changes nothing (R16: no "Question unavailable").
     tools.answer_question(&card,&answers,&[])?;
     assert_eq!(actions.state(&card)?,"answered");
-    assert_eq!(delivery_count(&data,"The user answered q1")?,1);
+    assert_eq!(delivery_count(&data,"Toby answered q1")?,1);
     Ok(())
 }
 
 /// Approval grants (4 Nov evening): a click on a granting option writes the grant only when the island marks the pick as
-/// the user's own pointer (`by_hand`); the same answer from a key, an accessibility press or a posted event writes none.
-#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
+/// Toby's own pointer (`by_hand`); the same answer from a key, an accessibility press or a posted event writes none.
 #[test]
 fn a_grant_is_written_only_for_a_pick_by_hand()->Result<()> {
     let (_d,data,_session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
@@ -1383,7 +1385,6 @@ fn a_grant_is_written_only_for_a_pick_by_hand()->Result<()> {
 
 /// Bug note 2026-11-04T23-01-22: a keychain grant on a card reaches the hook through the same signed writer, only for
 /// his own click, and covers exactly the one new file.
-#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
 #[test]
 fn a_keychain_grant_is_written_signed_for_a_pick_by_hand()->Result<()> {
     let (_d,data,_session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
@@ -1423,14 +1424,14 @@ fn spoken_choices_fill_a_card_one_question_at_a_time_and_talk_leaves_it_open()->
     // "both" on the two-option multi-select: the card completes and is committed with both answers.
     say_for_heimdall(&tools,&runtime,2,"both")?;
     wait_state(actions,&card,"answered")?;
-    wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("The user answered")))?;
+    wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("Toby answered")))?;
     assert_eq!(delivery_count(&data,"Soft, Loud")?,1);
     // A single-question card: "Yes" is its option, so it completes with the legacy line, as a click would.
     let yes_no=["Yes".to_string(),"No".to_string()];
     let yes=actions.ask("q-yes",&asked("Push it too?",&yes_no),&p)?;
     say_for_heimdall(&tools,&runtime,3,"Yes")?;
     wait_state(actions,&yes,"answered")?;
-    wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("The user clicked Yes. Question: Push it too?")))?;
+    wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("Toby clicked Yes. Question: Push it too?")))?;
     // A letter past the last option is talk, not an answer: the card stays open until a click or ask_close.
     let late=actions.ask("q-late",&asked("Push it too?",&yes_no),&p)?;
     say_for_heimdall(&tools,&runtime,4,"D")?;
@@ -1516,19 +1517,19 @@ fn a_late_close_after_a_voice_commit_says_already_answered_without_a_click()->Re
     Ok(())
 }
 
-/// The user says each of `texts` for Heimdall, all in one wake, so the card sees them together (R9, 24 Oct).
+/// Toby says each of `texts` for Heimdall, all in one wake, so the card sees them together (R9, 24 Oct).
 fn say_together_for_heimdall(tools:&Arc<Tools>,runtime:&AgentRuntime,n:u64,texts:&[&str])->Result<()> {
     let mut through=0;
     let mut last_id=String::new();
     for (k,&text) in texts.iter().enumerate() {
         let now=capture::host_now_ns();
         let id=format!("together-{n}-{k}");
-        runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-        through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,now+1,json!({"id":id,"start_ns":now}))};
+        runtime.send(Command::Observe(Observation{id:id.clone(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+        through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,now+1,json!({"id":id,"start_ns":now}))};
         tools.spoke_to_heimdall(through);
         last_id=id;
     }
-    runtime.wake_pending_through_with_permit(vec![],false,through,Some(last_id),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;
+    runtime.wake_pending_through_with_permit(vec![],false,through,Some(last_id),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;
     runtime.barrier()
 }
 
@@ -1666,7 +1667,7 @@ fn a_summary_pi_cancels_leaves_the_history_intact_with_one_notice() -> Result<()
     assert_eq!(agent_notices(&tools),["Agent history not compacted: no model could summarise it"]);
     drop(runtime);Ok(())
 }
-/// a history past the agent's budget that no model's window holds is cut to the newest whole turns
+/// Toby, 28 Oct 19:45: a history past the agent's budget that no model's window holds is cut to the newest whole turns
 /// (80% of the budget) without a summary, with one notice; the entries stay in the session file.
 #[test]
 #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
@@ -1691,9 +1692,9 @@ fn a_history_no_model_can_summarise_is_cut_to_the_newest_turns_with_one_notice()
         let (start,text)=(capture::host_now_ns(),"what is on my calendar");
         crate::latency::admitted("voice-lat","mic:1",start,false);
         crate::latency::decided("voice-lat",Some("name"));
-        runtime.send(Command::Observe(Observation{id:"voice-lat".into(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"User".into(),language:"en".into(),text:text.into()}))?;
-        let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("User",text,start+1,json!({"id":"voice-lat","start_ns":start}))};
-        runtime.wake_pending_through_with_permit(vec![],false,through,Some("voice-lat".into()),agent::Speaker::Owner,tools.agent_enabled.permit()?)?;runtime.barrier()?;
+        runtime.send(Command::Observe(Observation{id:"voice-lat".into(),timestamp_ms:agent::now_ms(),source:"Mic".into(),speaker:"Toby".into(),language:"en".into(),text:text.into()}))?;
+        let through={let mut c=tools.send_context.lock().unwrap();c.observe_at("Toby",text,start+1,json!({"id":"voice-lat","start_ns":start}))};
+        runtime.wake_pending_through_with_permit(vec![],false,through,Some("voice-lat".into()),agent::Speaker::Toby,tools.agent_enabled.permit()?)?;runtime.barrier()?;
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_reply"&&e.payload.to_string().contains("\"complete\"")))?;
         runtime.barrier()?;
         let r=crate::latency::live_current().expect("the delivered request is the current one");
@@ -1705,7 +1706,6 @@ fn a_history_no_model_can_summarise_is_cut_to_the_newest_turns_with_one_notice()
 /// Bug note 2026-11-17T12-10-53 ("There should be more than four"): a reviewed batch of 40 cache folders is one card
 /// and one click. The card gets the count and size, the folder once and the names; his click grants exactly the 40
 /// paths, never the folder or a 41st.
-#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
 #[test]
 fn a_batch_of_forty_is_one_card_and_one_click()->Result<()> {
     let (_d,data,_session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);

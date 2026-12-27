@@ -231,7 +231,7 @@ impl Live {
             }
             if s.worst > limit {
                 // A latency bound holds on a quiet Mac (bug note 2026-12-04T02-10-00: "or states the load it needs");
-                // islands1204 check: retire waited 2.3 s while Spotlight, bfs and the full check loaded the
+                // islands1204 check, 4 Dec 20:09: retire waited 2.3 s while Spotlight, bfs and the full check loaded the
                 // disk (load 27), with no lock held over 15 ms. Errors, missed calls and lock holds count at any load.
                 match busy_mac() {
                     Some(load) => eprintln!("{label}: {name} waited {:?} (limit {limit:?}); not counted: load {load:.1} on {} cores", s.worst, cores()),

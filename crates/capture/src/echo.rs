@@ -38,6 +38,7 @@ pub(crate) struct EchoRing {
     mask: usize,
     write: AtomicUsize,
     read: AtomicUsize,
+    session_start: AtomicUsize,
     /// Set by the session while its unit runs; the mux substitutes only while this is true.
     pub live: AtomicBool,
     /// Set by the mux while any frame it delivers carries cleaned audio (`EchoCancel::Active`).
@@ -62,6 +63,7 @@ impl EchoRing {
             mask: capacity - 1,
             write: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
+            session_start: AtomicUsize::new(0),
             live: AtomicBool::new(false),
             substituting: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
@@ -72,6 +74,12 @@ impl EchoRing {
     /// Half a second at the microphone's rate.
     pub fn for_rate(rate: u32) -> Arc<Self> {
         Self::new(rate as usize / 2)
+    }
+    /// Called between serialized units, before the next producer starts. Only
+    /// the IOProc advances read, even when it slept through the entire shutdown.
+    pub(crate) fn begin_session(&self) {
+        self.session_start.store(self.write.load(Ordering::Acquire), Ordering::Release);
+        self.substituting.store(false, Ordering::Release);
     }
     /// Producer only (the voice-processing input callback). A full ring drops the newest samples and counts them.
     pub fn push_clean(&self, samples: &[f32]) {
@@ -112,6 +120,7 @@ enum Phase {
 pub(crate) struct EchoMux {
     ring: Arc<EchoRing>,
     phase: Phase,
+    session_start: usize,
     /// 10 ms in frames: the base prefill and the crossfade length.
     base: usize,
     /// Fill required (beyond the buffer about to be read) before substitution starts. Grows by 10 ms per underrun up
@@ -135,6 +144,7 @@ impl EchoMux {
         Self {
             ring,
             phase: Phase::Raw,
+            session_start: 0,
             base,
             prefill: base,
             steady: 0,
@@ -149,8 +159,20 @@ impl EchoMux {
     pub fn plan(&mut self, frames: usize) -> bool {
         let ring = &*self.ring;
         let live = ring.live.load(Ordering::Acquire);
+        let start = ring.session_start.load(Ordering::Acquire);
         let w = ring.write.load(Ordering::Acquire);
         let mut r = ring.read.load(Ordering::Relaxed);
+        if self.session_start != start {
+            self.session_start = start;
+            self.phase = Phase::Raw;
+            self.prefill = self.base;
+            self.steady = 0;
+            // Do not rewind if an intervening raw callback already drained it.
+            if start.wrapping_sub(r) <= w.wrapping_sub(r) {
+                r = start;
+                ring.read.store(r, Ordering::Release);
+            }
+        }
         if frames > self.clean.len() {
             self.phase = Phase::Raw;
             ring.read.store(w, Ordering::Release);
@@ -424,6 +446,49 @@ mod tests {
         run(&mut m, 512, 1, 0.0);
         assert_eq!(ring.fill(), 0);
         assert!(!ring.substituting.load(Ordering::Acquire));
+    }
+
+    // Controlled VPIO output isolates the mux from the device. Both paths contain the
+    // same near-end voice. Only the raw path carries the delayed speaker signal.
+    #[test]
+    fn double_talk_keeps_near_speech_through_prefill_and_underrun() {
+        let (ring, mut mux) = mux();
+        let near: Vec<f32> = (0..1024).map(|i| 0.3 * (i as f32 * 0.034).sin()).collect();
+        let raw: Vec<f32> = near.iter().enumerate().map(|(i, v)| {
+            v + 0.08 * ((i as f32 - 96.) * 0.073).sin()
+        }).collect();
+        ring.live.store(true, Ordering::Release);
+        ring.push_clean(&near[..992]);
+        let mut out = [0.; 1024];
+        for base in [0, 512] {
+            mux.mix_into(512, 1, |i, _| raw[base + i], &mut out[base..base + 512]);
+        }
+        for i in 0..480 {
+            let wet = (i + 1) as f32 / 480.;
+            assert!((out[i] - (near[i] * wet + raw[i] * (1. - wet))).abs() < 1e-5);
+        }
+        assert_eq!(&out[480..992], &near[480..992]);
+        assert_eq!(&out[992..], &raw[992..]);
+        assert_eq!(ring.underruns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn restart_without_a_raw_callback_never_replays_previous_voice() {
+        let (ring, mut m) = mux();
+        ring.live.store(true, Ordering::Release);
+        ring.push_clean(&[1.; 4000]);
+        run(&mut m, 960, 1, 0.);
+        ring.live.store(false, Ordering::Release);
+        // No IOProc callback until the replacement unit is already live.
+        ring.begin_session();
+        ring.push_clean(&[-0.5; 900]);
+        ring.live.store(true, Ordering::Release);
+        assert_eq!(run(&mut m, 512, 2, -0.25), vec![-0.25; 1024]);
+        assert_eq!(ring.fill(), 900);
+        ring.push_clean(&[-0.5; 200]);
+        let out = run(&mut m, 512, 1, -0.25);
+        assert!(out.iter().all(|&x| x <= -0.25));
+        assert_eq!(out[479], -0.5);
     }
 
     #[test]

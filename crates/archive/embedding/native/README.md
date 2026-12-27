@@ -103,21 +103,28 @@ to 8 chunks, length groups padded and masked); `{"op":"trim"}` frees the MLX cac
 
 ## Rerank mode
 
-- `heimdall-embedding-worker --rerank <Qwen3-Reranker-0.6B dir>` serves the reranker (revision `e61197ed`,
-  `model_version` `e61197ed:bf16:rerank-v1`); the embedding paths are unchanged.
+- `heimdall-embedding-worker --rerank <Qwen3-Reranker-0.6B dir>` serves the reranker (revision `e61197ed`) under a
+  crash-isolated startup self-test gate (`RerankGate`, cached in `$HEIMDALL_RERANK_STATE/rerank-gate.json`):
+  1. `nax-w8a16` (`e61197ed:nax-w8a16:rerank-v2`, M5+ fast path): Metal 4 NAX `matmul2d<bfloat, int8_t> -> float`
+     (64×64 tile, per-channel symmetric INT8 linear weights, BF16 activations) + MLX INT8-g64 `embed_tokens` + exact
+     BF16 2-row yes/no head (~579 MB active RAM).
+  2. `int8-g64` (`e61197ed:int8-g64:rerank-v2`, M1–M4 compatible path): stock MLX affine 8-bit group-64 `quantizedMM`
+     + INT8-g64 `embed_tokens` + exact BF16 2-row yes/no head (~604 MB active RAM).
+  3. `bf16` (`e61197ed:bf16:rerank-v1`, safe mode / fallback): stock BF16 MLX everywhere (`HEIMDALL_RERANK_SAFE=1`
+     after 2 consecutive crashes of one helper build, or when all fast tiers fail self-test).
 - Method: Qwen's yes/no prompt; the system, instruction and query prefix run once per request and their keys and values
   are shared by every document batch; documents are `" " + text` cut to `max_doc_tokens`, then the suffix; stable
-  length-sorted right-padded batches; score = FP32 softmax over the last position's [no, yes] rows, P(yes). Weights
-  must be BF16 (any other dtype is refused); activations are BF16.
+  length-sorted right-padded batches; score = FP32 softmax over the last position's [no, yes] rows, P(yes). Checkpoint
+  weights on disk stay BF16 and are quantized down on load; nothing quantized is ever upcast to BF16.
 - Memory: cache limit 256 MB, cleared after every reply; memory limit 3 GB. Before start and each request it needs
   3 GB free and no swap growth (over 16 MB within 120 s); otherwise the reply is `{"id":N,"error":"rerank paused: …"}`,
   or at start exit 75 with `rerank paused:` on stderr. A missing or bad model dir exits 1. Nothing is printed before
   the first request.
 - Request: `{"id":N,"query":"…","documents":["…"],"max_doc_tokens":256,"instruction":"…","batch":32}`; at most 500
   documents (`maxDocuments`), empty ones scored, lines up to 16 MB, `max_doc_tokens` clamped to 2048, `batch` to 128.
-- Reply: `{"id","model_id":"Qwen/Qwen3-Reranker-0.6B","model_version","scores":[P(yes) in input order],"stats":{"seconds",
-  "load_seconds","tokens","peak_bytes","active_bytes","batch"}}`. `{"id":N,"op":"usage"}` returns process usage and
-  MLX counters.
+- Reply: `{"id","model_id":"Qwen/Qwen3-Reranker-0.6B","model_version","path","scores":[P(yes) in input order],"stats":{"seconds",
+  "load_seconds","tokens","peak_bytes","active_bytes","batch"}}`. `{"id":N,"op":"usage"}` returns process usage, active
+  `path` and MLX counters.
 - Default batch 32 (`defaultBatch`): batch 16 and 32 were fastest on 100 documents of 60 to 200 tokens, measured on
   an M5 Max in use; peak about 2 GB for every batch size (weights 1.19 GB).
 - Parity check (opt-in, runs the model): `uv run --offline --no-project --with mlx-lm==0.32.2 python3

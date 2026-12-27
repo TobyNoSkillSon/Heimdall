@@ -3,7 +3,7 @@
 //! word, and names the thing itself. A negation or an "if" just before it voids it ("don't press Send").
 //!
 //! Writing at the caret needs no words of theirs any more, and neither does turning Control Apps on (bug note
-//! 2026-11-12T14-04-13; "when I say you write it, just write it"), except after the owner switched
+//! 2026-11-12T14-04-13; Toby, 18 Nov 17:44: "when I say you write it, just write it"), except after the owner switched
 //! Control Apps off themself (`asks_for_control`, review 19 Nov S2).
 //!
 //! Matching is on whole words, lower-cased, with apostrophes dropped ("don't" is "dont"). English only.
@@ -51,7 +51,7 @@ enum Slot {
     W(&'static [&'static str]),
     /// Any of these words, or nothing.
     Opt(&'static [&'static str]),
-    /// Up to [`GAP_WORDS`] free words ("click it for me", "press Mute on morgan for me").
+    /// Up to [`GAP_WORDS`] free words ("click it for me", "press Mute on foster for me").
     Gap,
     /// The computer tool by any of its names ([`CONTROL_OBJ`]).
     Obj,
@@ -99,7 +99,7 @@ fn first_ask(line: &[String], from: usize, to: usize, asks: &[&[Slot]]) -> Optio
     (from..to).find(|&i| asks.iter().any(|p| go(p, line, i, to).is_some_and(|end| end > i)))
 }
 
-/// `quote` is the user's: in one of his `recent` lines word for word, asking to turn on control of apps, with no negation
+/// `quote` is Toby's: in one of his `recent` lines word for word, asking to turn on control of apps, with no negation
 /// just before the ask. Err says which part failed, for the agent.
 pub fn asks_for_control(quote: &str, recent: &[String]) -> Result<(), &'static str> {
     let Some((line, at, len)) = locate(quote, recent) else {
@@ -120,7 +120,7 @@ pub fn theirs(quote: &str, recent: &[String]) -> bool {
     locate(quote, recent).is_some()
 }
 
-/// `quote` is the user's (in a recent line of his, word for word) and names `label` itself, whole, with no negation just
+/// `quote` is Toby's (in a recent line of his, word for word) and names `label` itself, whole, with no negation just
 /// before it: "press Send" names “Send”, "send it" does not name “Send Message”.
 pub fn names_label(quote: &str, recent: &[String], label: &str) -> bool {
     let want = words(label);
@@ -131,7 +131,7 @@ pub fn names_label(quote: &str, recent: &[String], label: &str) -> bool {
     (at..=at + len - want.len()).any(|i| line[i..i + want.len()] == want[..] && !negated(&line, i))
 }
 
-// ---- send on his request ("When I say you can control it, you can fucking control it.") ----
+// ---- send on his request (Toby, 19 Nov 13:13: "When I say you can control it, you can fucking control it.") ----
 /// Words that ask to send or post what was typed, English and Polish. "reply" and "answer" are left out: they are
 /// as often the thing typed into ("write see you then in the reply").
 const SEND_VERBS: &[&str] = &[
@@ -324,7 +324,7 @@ const QUESTION_WORDS: &[&str] = &["why", "what", "which", "how", "is", "are", "w
 const PICK_VERBS: &[&str] = &["use", "switch", "pick", "choose", "select", "change", "uzyj", "użyj", "wybierz", "przełącz", "przelacz"];
 /// Bug note 2026-11-20T13-35-29: `quote` is the owner's, in one of their `recent` lines word for word, and picks the
 /// camera named `camera` (as the Camera menu lists it): a picking verb ("use", "switch to") at most four words before a
-/// word of that camera's own name ("iPhone" in "the user's iPhone Camera"; "phone" counts for "iPhone"), not inside a
+/// word of that camera's own name ("iPhone" in "Toby's iPhone Camera"; "phone" counts for "iPhone"), not inside a
 /// question ("why is it using my phone camera", "why did you switch to the iPhone"), with no negation just before it.
 /// Err says which part failed, for the agent.
 pub fn asks_for_camera_device(quote: &str, recent: &[String], camera: &str) -> Result<(), &'static str> {
@@ -369,6 +369,35 @@ const FORGET_OBJECTS: &[&str] = &[
     "ekran", "ekranu", "wideo", "minut", "minuty", "minutę", "godzinę", "godziny", "zrzuty", "zrzut",
 ];
 
+/// The wider scope needs an unqualified range or explicit all-recording
+/// request. Check the surrounding line too, so trimming the quoted words
+/// cannot turn "delete the last minute of screen only" into consent.
+pub fn asks_to_forget_all(quote:&str,recent:&[String])->Result<(),&'static str> {
+    asks_to_forget(quote,recent)?;
+    let (line,at,len)=locate(quote,recent).ok_or("missing request")?;
+    let has=|words:&[String],set:&[&str]|words.iter().any(|w|set.contains(&w.as_str()));
+    let quoted=&line[at..at+len];
+    let broad=has(quoted,&["everything","all","every","wszystko","wszystkie"]);
+    // A list of forbidden nouns misses new sources ("gaze", an app name, etc.).
+    // Only expand a plain time request or a request for all recordings. Any
+    // unrecognised qualifier anywhere in the original line needs clarification.
+    let plain = line.iter().all(|word| FORGET_VERBS.contains(&word.as_str())
+        || word.bytes().all(|c| c.is_ascii_digit())
+        || matches!(word.as_str(),
+            "heimdall" | "please" | "can" | "could" | "you" | "the" | "my" | "last" | "past" | "previous" |
+            "a" | "an" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" |
+            "ten" | "eleven" | "twelve" | "fifteen" | "twenty" | "thirty" | "forty" | "fifty" | "half" |
+            "minute" | "minutes" | "hour" | "hours" | "seconds" | "from" | "of" | "to" | "between" | "and" |
+            "all" | "everything" | "every" | "recording" | "recordings" | "recorded" |
+            "proszę" | "wszystko" | "wszystkie" | "nagrania" | "nagranie" | "z" | "ostatnich" | "ostatnią" |
+            "dwie" | "trzy" | "pięć" | "dziesięć" | "minut" | "minuty" | "minutę" | "godzinę" | "godziny"));
+    let interval=has(quoted,&["minute","minutes","hour","hours","seconds","minut","minuty","minutę","godzinę","godziny"]);
+    if !plain || !(broad || interval) {
+        return Err("the request must cover the entire recording interval, including sound and transcripts")
+    }
+    Ok(())
+}
+
 /// `quote` is the owner's: in one of their `recent` lines word for word, asking to delete or forget recorded footage
 /// ("delete the last five minutes of seeing footage", "usuń nagranie ekranu z ostatnich dziesięciu minut"): a verb
 /// that removes, then what it removes, with no negation just before the verb. Err says which part failed.
@@ -397,16 +426,16 @@ mod tests {
 
     #[test]
     fn a_label_counts_only_when_his_words_name_it_whole() {
-        let recent = said(&["Yes, press Send on that draft", "don't delete anything", "delete message from morgan please"]);
+        let recent = said(&["Yes, press Send on that draft", "don't delete anything", "delete message from foster please"]);
         assert!(names_label("press Send", &recent, "Send"));
         assert!(!names_label("press Send", &recent, "Send Message"), "the whole label");
         assert!(!names_label("delete anything", &recent, "Delete"), "negated");
-        assert!(names_label("delete message from morgan", &recent, "Delete Message"));
+        assert!(names_label("delete message from foster", &recent, "Delete Message"));
         assert!(!names_label("send it now", &recent, "Send"), "not his words");
         assert!(!names_label("press Send", &recent, ""), "an unnamed element is never named");
     }
 
-    /// His words asking to send are the whole check; no label, no confirmation. Buying and paying
+    /// Toby, 19 Nov 13:13: his words asking to send are the whole check; no label, no confirmation. Buying and paying
     /// stay his.
     #[test]
     fn asks_to_send_takes_his_words_asking_to_send() {
@@ -468,7 +497,7 @@ mod tests {
             "is the iPhone camera on",
             "why did you switch to the iPhone camera",
         ]);
-        let phone = "User’s iPhone Camera";
+        let phone = "Toby’s iPhone Camera";
         assert!(asks_for_camera_device("use the iPhone camera", &recent, phone).is_ok());
         assert!(asks_for_camera_device("switch to the Logitech", &recent, "Logitech BRIO").is_ok());
         assert!(asks_for_camera_device("use my phone camera", &recent, phone).is_err(), "negated just before");
@@ -525,7 +554,7 @@ mod tests {
             "the controller is broken",
             "turn on the remote control",
             "I control my own schedule",
-            "mute morgan in Discord",
+            "mute foster in Discord",
         ] {
             assert!(asks_for_control(line, &said(&[line])).is_err(), "{line}");
         }
@@ -545,7 +574,7 @@ mod tests {
     #[test]
     fn the_quote_must_be_his_words() {
         // The agent's paraphrase, or an ask he never made.
-        assert!(asks_for_control("turn on computer control", &said(&["Can you mute morgan?"])).is_err());
+        assert!(asks_for_control("turn on computer control", &said(&["Can you mute foster?"])).is_err());
         assert!(asks_for_control("turn on computer control", &[]).is_err());
     }
 }

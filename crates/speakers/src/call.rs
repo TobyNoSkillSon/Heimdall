@@ -78,6 +78,80 @@ fn write_reply(out: &mut impl Write, reply: &Reply) -> Result<()> {
         },
     )
 }
+const FRAME_JSON: u8 = 0;
+const FRAME_PUSH_F32: u8 = 1;
+const FRAME_EMBED_F32: u8 = 2;
+const FRAME_EMBED_SHORT_F32: u8 = 3;
+
+fn write_f32_frame(out: &mut impl Write, tag: u8, samples: &[f32]) -> Result<()> {
+    let byte_len = samples
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("speaker audio frame overflow"))?;
+    ensure!(byte_len <= MAX_MESSAGE, "speaker request too large");
+    let mut buf = Vec::with_capacity(5 + byte_len);
+    buf.push(tag);
+    buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    for &s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    out.write_all(&buf)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write_request(out: &mut impl Write, request: &Request) -> Result<()> {
+    match request {
+        Request::Push(a) => write_f32_frame(out, FRAME_PUSH_F32, a),
+        Request::Embed(a) => write_f32_frame(out, FRAME_EMBED_F32, a),
+        Request::EmbedShort(a) => write_f32_frame(out, FRAME_EMBED_SHORT_F32, a),
+        _ => {
+            let bytes = serde_json::to_vec(request)?;
+            ensure!(bytes.len() <= MAX_MESSAGE, "speaker request too large");
+            let mut buf = Vec::with_capacity(5 + bytes.len());
+            buf.push(FRAME_JSON);
+            buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&bytes);
+            out.write_all(&buf)?;
+            out.flush()?;
+            Ok(())
+        }
+    }
+}
+
+fn read_f32_payload(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("speaker audio frame overflow"))?;
+    ensure!(byte_len <= MAX_MESSAGE, "speaker request too large");
+    let mut raw = vec![0u8; byte_len];
+    input.read_exact(&mut raw)?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(out)
+}
+
+fn read_request(input: &mut impl Read) -> Result<Request> {
+    let mut header = [0u8; 5];
+    input.read_exact(&mut header)?;
+    let tag = header[0];
+    let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    match tag {
+        FRAME_JSON => {
+            ensure!(len <= MAX_MESSAGE, "speaker request too large");
+            let mut bytes = vec![0u8; len];
+            input.read_exact(&mut bytes)?;
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+        FRAME_PUSH_F32 => Ok(Request::Push(read_f32_payload(input, len)?)),
+        FRAME_EMBED_F32 => Ok(Request::Embed(read_f32_payload(input, len)?)),
+        FRAME_EMBED_SHORT_F32 => Ok(Request::EmbedShort(read_f32_payload(input, len)?)),
+        _ => anyhow::bail!("unknown speaker request frame tag {tag}"),
+    }
+}
+
 fn write_message(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= MAX_MESSAGE, "speaker request too large");
@@ -106,7 +180,7 @@ impl Helper {
         self.request_within(request, Duration::from_secs(60))
     }
     fn request_within(&mut self, request: Request, limit: Duration) -> Result<Reply> {
-        write_message(&mut self.input, &request)?;
+        write_request(&mut self.input, &request)?;
         // Read every part under the same deadline, including a partial frame.
         let deadline = Instant::now() + limit;
         let mut reader = DeadlineReader {
@@ -505,7 +579,7 @@ fn run_encoder(models: &Path, input: &mut impl Read, output: &mut impl Write) ->
     };
     write_reply(output, &Reply::Ready { speakers: 0, seconds_per_frame: 0. })?;
     loop {
-        let request: Request = read_message(input)?;
+        let request: Request = read_request(input)?;
         let reply = match request {
             Request::EmbedShort(a) => encoder.embed_short(&a).map(Reply::Embedding),
             Request::Embed(a) => encoder.embed(&a).map(Reply::Embedding),
@@ -524,7 +598,7 @@ fn run_encoder(models: &Path, input: &mut impl Read, output: &mut impl Write) ->
 pub fn run_helper() -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let (models, gpu) = match read_message(&mut input)? {
+    let (models, gpu) = match read_request(&mut input)? {
         Request::Start { models, gpu } => (models, gpu),
         Request::StartEncoder { models } => return run_encoder(&models, &mut input, &mut output),
         _ => anyhow::bail!("first speaker request must start"),
@@ -551,7 +625,7 @@ pub fn run_helper() -> Result<()> {
         },
     )?;
     loop {
-        let request: Request = read_message(&mut input)?;
+        let request: Request = read_request(&mut input)?;
         let reply = (|| -> Result<Reply> {
             match request {
                 Request::Push(a) => {
@@ -606,5 +680,39 @@ mod gpu_status_tests {
         let reply: WorkerReply = read_message(&mut wire.as_slice()).unwrap();
         assert_eq!(reply.gpu_status.as_deref(), Some(status));
         assert!(matches!(reply.reply, Reply::Pushed { frames: 17,revision:9,stable_frames:16 }));
+    }
+
+    #[test]
+    fn binary_request_roundtrip_and_compact_wire_size() {
+        let pcm: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.001).sin()).collect();
+        for (req, expected_tag) in [
+            (Request::Embed(pcm.clone()), FRAME_EMBED_F32),
+            (
+                Request::EmbedShort(pcm[..16_000].to_vec()),
+                FRAME_EMBED_SHORT_F32,
+            ),
+            (Request::Push(pcm[..512].to_vec()), FRAME_PUSH_F32),
+        ] {
+            let mut wire = Vec::new();
+            write_request(&mut wire, &req).unwrap();
+            assert_eq!(wire[0], expected_tag);
+            let decoded = read_request(&mut wire.as_slice()).unwrap();
+            match (req, decoded) {
+                (Request::Embed(a), Request::Embed(b))
+                | (Request::EmbedShort(a), Request::EmbedShort(b))
+                | (Request::Push(a), Request::Push(b)) => {
+                    assert_eq!(wire.len(), 5 + a.len() * 4);
+                    assert_eq!(a, b);
+                }
+                _ => panic!("variant mismatch"),
+            }
+        }
+        let mut wire = Vec::new();
+        write_request(&mut wire, &Request::Probabilities(42)).unwrap();
+        assert_eq!(wire[0], FRAME_JSON);
+        assert!(matches!(
+            read_request(&mut wire.as_slice()).unwrap(),
+            Request::Probabilities(42)
+        ));
     }
 }

@@ -1,6 +1,6 @@
 ---
 name: question-cards
-description: How the `ask` card works beyond one quick yes or no. Covers several related questions on one card, multiple picks, the typed Other row, numbered options, closing a card their words answered, and spoken questions. Use when a question has more than two options, several parts, or several items to choose among.
+description: Use `ask` cards beyond yes/no — multi-question forms, multiSelect, typed Other, numbered options, `ask_close`, and voice vs card rules.
 metadata:
   class: public
 ---

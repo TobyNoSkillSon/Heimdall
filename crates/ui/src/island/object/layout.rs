@@ -6,7 +6,7 @@
 //!  [               content column, centred under the notch         ]   ← y 32 down
 //! ```
 //!
-//! Numbers are the mockup renderer's (`lab/island-design/render/render.swift`), so the app draws what the user saw.
+//! Numbers are the mockup renderer's (`lab/island-design/render/render.swift`), so the app draws what Toby saw.
 //! Everything is centred on the notch line or mirrored about it; the only deliberate exception is a reader unit,
 //! whose recognition letter sits on the centre line.
 
@@ -82,6 +82,17 @@ pub const LIP_BAND: f64 = 22.0;
 /// The composer at the foot of the pulled-down conversation: its height and the gap above it.
 pub const COMPOSER_H: f64 = 36.0;
 pub const COMPOSER_GAP: f64 = 8.0;
+/// Bug note 2026-12-15T00-00-49-2 ("the line shifts horizontally instead of wrapping"): a long message wraps, and the
+/// composer grows by one line of its field's font for each wrapped line, up to this many; past them its text scrolls
+/// inside the field, the caret kept in view. One line is the composer as it was.
+pub const COMPOSER_LINES: u8 = 5;
+/// The native field's line height for `Font::Field` (SF 15 pt: ascender 14.3 + descender 3.6, laid out at 18).
+pub const COMPOSER_LINE_H: f64 = 18.0;
+
+/// How much taller the composer is for text wrapped onto `lines` lines.
+pub fn composer_grow(lines: u8) -> f64 {
+    f64::from(lines.clamp(1, COMPOSER_LINES) - 1) * COMPOSER_LINE_H
+}
 /// A drop in the composer: its thumbnail's side, the gap between two, and their inset from the composer's edge.
 pub const ATTACH: f64 = 52.0;
 const ATTACH_GAP: f64 = 6.0;
@@ -182,7 +193,7 @@ const GRANT_BELOW: f64 = 12.0;
 /// A grant's delete list shows at most this many lines; more scroll inside the well (bug note 2026-11-17T12-10-53;
 /// `agent::actions` counts a list as this many at most).
 pub(crate) const GRANT_LIST_LINES: usize = 12;
-/// On a short display (a "Larger Text" scaling, Morgan item 3) a card whose grant list would reach past the island's
+/// On a short display (a "Larger Text" scaling, Foster item 3) a card whose grant list would reach past the island's
 /// window shows fewer of its names at a time, never fewer than this; the rest scroll in the well as before.
 pub(crate) const GRANT_LIST_MIN: usize = 4;
 /// A batch's names hang this far under their folder.
@@ -193,7 +204,7 @@ const GRANT_FADE: f64 = 14.0;
 const GRANT_TEXT_W: f64 = ASK_INNER - 28.0 + GRANT_PAD_X - 12.0 - 2.0 * GRANT_PAD_X - GRANT_INDENT;
 /// The system blue (#0A84FF), the accent every island uses for the one thing to act on (islands climb, 11 Nov).
 const ASK_BLUE: Rgba = Rgba([0x0A, 0x84, 0xFF, 255]);
-/// The Other row's placeholder: the one line the user reads before he types his own answer.
+/// The Other row's placeholder: the one line Toby reads before he types his own answer.
 const OTHER_PLACEHOLDER: &str = "Type your own answer";
 /// The send arrow inside the Other row's right edge (lit once he types); its hit area is a whole 44 pt target.
 const ASK_ARROW_D: f64 = 26.0;
@@ -244,7 +255,7 @@ pub const HELMET: &str = "heimdall.helmet";
 pub const STOP: &str = "stop.fill";
 /// Stop's hit target (points): a trackpad tap's size, inside the ear pair's rounded shape.
 const STOP_HIT: (f64, f64) = (30.0, 24.0);
-/// Vella's mark (its app icon, not an SF Symbol): the user dictates to Vella.
+/// Vella's mark (its app icon, not an SF Symbol): Toby dictates to Vella.
 pub const VELLA: &str = "vella.mark";
 
 impl Glyph {
@@ -284,7 +295,7 @@ pub enum Ear {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lip {
-    /// The user's words went to the agent.
+    /// Toby's words went to the agent.
     Sent,
     /// The agent thinks (or works with nothing new to say).
     Dots,
@@ -295,7 +306,7 @@ pub enum Lip {
     /// turn. Gone as soon as the pointer leaves: nothing draws at rest and no strip takes clicks below the notch
     /// (bug note 2026-10-20T22-43-17, option a).
     Peek,
-    /// A floating island newly needs the user (night 1022): an orange bell (waiting) or a blue question mark under the
+    /// A floating island newly needs Toby (night 1022): an orange bell (waiting) or a blue question mark under the
     /// notch for about a second while the pill jiggles (`Island::shape_at`), then it retracts.
     Nudge { question: bool },
 }
@@ -343,7 +354,7 @@ pub struct Ask {
     pub card: Card,
 }
 
-/// A question card as the layout draws it: its questions, the tab on screen, the user's picks so far, and its look.
+/// A question card as the layout draws it: its questions, the tab on screen, Toby's picks so far, and its look.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub questions: Vec<AskQuestion>,
@@ -352,7 +363,7 @@ pub struct Card {
     pub look: QLook,
     /// A countdown card's time left (`NoticeAction::Ask::countdown`); None for every other card.
     pub countdown: Option<crate::agent_notice::Countdown>,
-    /// How far the user scrolled each grant list, by question and option (bug note 2026-11-17T12-10-53).
+    /// How far Toby scrolled each grant list, by question and option (bug note 2026-11-17T12-10-53).
     pub well_scroll: Vec<(usize, usize, f64)>,
     /// night1206 secret: a secret card's field holds something (its placeholder goes and OK lights).
     pub secret_typed: bool,
@@ -381,16 +392,16 @@ pub enum Scene {
     /// The last turn pulled down: the voice's ears (flat bars when it is quiet), the whole reply as written
     /// (paragraphs), then the notes the agent showed in that turn (each with its close X), all scrolling as one when
     /// long, the lip band.
-    /// Pulled down by the user, the conversation around the turn (`chat`) sits above and below it; `follow`: until he
+    /// Pulled down by Toby, the conversation around the turn (`chat`) sits above and below it; `follow`: until he
     /// scrolls, it opens on the latest exchange (his last words, then the reply) rather than at `scroll`.
-    /// A question open while the user has the conversation pulled down docks at its bottom (`ask`), above the band.
+    /// A question open while Toby has the conversation pulled down docks at its bottom (`ask`), above the band.
     /// `working`: the agent's turn runs (Pi's or the relay's, docs/claude-relay.md): the thinking dots sit under the
     /// conversation, above the composer (bug note 30 Oct 03:00).
-    Reply { paragraphs: Vec<String>, notes: Vec<NoteView>, chat: crate::island::chat::Around, follow: bool, tail: bool, ask: Option<Ask>, status: Option<(Glyph, String)>, level: u16, flat: bool, scroll: f64, hot: bool, composer_empty: bool, secret: bool, secret_empty_said: bool, attached: Vec<crate::island::drop::DropItem>, working: bool, copied: bool, persona: Option<PersonaHead> },
+    Reply { paragraphs: Vec<String>, notes: Vec<NoteView>, chat: crate::island::chat::Around, follow: bool, tail: bool, ask: Option<Ask>, status: Option<(Glyph, String)>, level: u16, flat: bool, scroll: f64, hot: bool, composer_empty: bool, composer_lines: u8, secret: bool, secret_empty_said: bool, attached: Vec<crate::island::drop::DropItem>, working: bool, copied: bool, persona: Option<PersonaHead> },
     Listening,
-    /// A question card; while Heimdall speaks (`speech`), his words stay on top and the card docks below them (the user, 23
+    /// A question card; while Heimdall speaks (`speech`), his words stay on top and the card docks below them (Toby, 23
     /// Oct 22:07: "I should see you talking, and the decision goes down").
-    /// `thinking`: the agent is working on the user's words while the card stays up; its dots sit above the card.
+    /// `thinking`: the agent is working on Toby's words while the card stays up; its dots sit above the card.
     /// An open card ends in the pull-down's lip band (`hot`: the pointer is on it), which tucks it away
     /// (`Target::AskTuck`, bug note 2026-10-28T19-45-55); it has no close X.
     Question { id: String, status: Option<(Glyph, String)>, card: Card, speech: Option<Speech>, thinking: bool, hot: bool },
@@ -639,7 +650,7 @@ impl B<'_> {
     fn ask_fit(&mut self, name: &str, id: &str, card: &Card, top: f64, reserve: f64) -> (f64, f64) {
         // A grant's list shows `GRANT_LIST_LINES` names at a time; on a display too short for the card that makes, it
         // shows fewer (down to `GRANT_LIST_MIN`), so the card and its lip stay inside the island's window and every
-        // option takes its click (Morgan item 3: on a "Larger Text" 14" a 12-line list ran past the window's foot).
+        // option takes its click (Foster item 3: on a "Larger Text" 14" a 12-line list ran past the window's foot).
         // The fit is the card's own height and its `reserve`, wherever it sits, so a docked card's dry layout and its
         // real one agree.
         // Only below the default scalings (`Display::below_default`): at a default size or taller the card is laid
@@ -724,7 +735,7 @@ impl B<'_> {
         // element let them slide over one another on arrival and when the card moved).
         let beside = card.countdown.is_some() && n == 1;
         // The side islands' header (islands climb, 11 Nov): a symbol at the content's left edge, the question beside it
-        // and wrapping under itself, not under the symbol. A question waits on the user (orange); an expired one is grey.
+        // and wrapping under itself, not under the symbol. A question waits on Toby (orange); an expired one is grey.
         let q_x = left + ASK_SYMBOL_ROOM;
         // An expired card holds its Dismiss beside the question's first line: the question wraps short of it.
         let q_w = if beside { ASK_INNER - ASK_COUNT_ROOM } else if dim { ASK_INNER - DISMISS_ROOM } else { ASK_INNER } - ASK_SYMBOL_ROOM;
@@ -760,7 +771,7 @@ impl B<'_> {
             self.push(&qid, Content::Text { lines, font: Font::Question, color, line_h: ASK_Q_LINE }, Rect::new(q_x, first - ASK_Q_LINE / 2.0, lw, ASK_Q_LINE * count as f64));
         }
         let qbottom = first + ASK_Q_LINE * (count - 1) as f64 + ASK_Q_LINE / 2.0;
-        // ---- night1126 mic-neon-cards ---- bug note 2026-11-23T21-16-48 ("I had no idea that you
+        // ---- night1126 mic-neon-cards ---- bug note 2026-11-23T21-16-48 (Toby, 23 Nov 21:16: "I had no idea that you
         // even asked me that"): what the question decides, quiet under it, in the question's column.
         let qbottom = match q.context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             Some(c) => {
@@ -796,7 +807,7 @@ impl B<'_> {
             _ => None,
         };
         let mut y = qbottom + 14.0;
-        // A naming card (a voice card): the guessed names as chips, the name field, then "Not
+        // A naming card (a voice card, Toby 3 Nov 19:22): the guessed names as chips, the name field, then "Not
         // important": quote, chips, field, last the quiet answer. One question, one click.
         if let Some(f) = q.field.as_ref().filter(|_| n == 1 && !q.multi_select && q.allow_other) {
             let split = q.options.len().saturating_sub(f.after);
@@ -824,15 +835,31 @@ impl B<'_> {
             }
             return (ASK_W, self.ask_bottom(from, top));
         }
+        // A cost disclosure can include download, RAM and disk. Reserve the control column
+        // even before selection so ticking the row cannot reflow its text.
+        let max_label = ASK_INNER - ASK_SYMBOL_ROOM - 12.0 - 20.0 - 12.0;
+        let described = q.options.iter().any(|o| o.description.is_some());
         for (i, o) in q.options.iter().enumerate() {
             let on = picked.contains(&o.label) || chosen == Some(i);
             let a = if chosen.is_some() && !on { 0.35 } else { 1.0 };
             // An option that grants (approval grants, 4 Nov): the row grows by a well that names each path and login
-            // item in full, so the user sees exactly what his click approves.
+            // item in full, so Toby sees exactly what his click approves.
             let well = self.grant_lines(&o.grant, cap);
             let well_h = well.h();
-            // One row height per question: a question with a description anywhere keeps all its rows at the taller height.
-            let oh = if q.options.iter().any(|o| o.description.is_some()) { ASK_OPT_DESC_H } else { ASK_OPT_H };
+            let description = o.description.as_ref().map(|d| {
+                if self.width(d, Font::Describe) > max_label {
+                    // Prefer a complete cost per line over splitting a quantity from its unit.
+                    if let Some((head, tail)) = d.split_once(" · ") {
+                        let width = self.width(head, Font::Describe).max(self.width(tail, Font::Describe));
+                        if width <= max_label {
+                            return (vec![head.to_owned(), tail.to_owned()], width);
+                        }
+                    }
+                }
+                super::measure::wrap_even(self.m, d, Font::Describe, max_label, 2)
+            });
+            let extra = if description.as_ref().is_some_and(|(lines, _)| lines.len() > 1) { 16.0 } else { 0.0 };
+            let oh = if described { ASK_OPT_DESC_H + extra } else { ASK_OPT_H };
             let row = Rect::new(left, y, ASK_INNER, oh + if well.is_empty() { 0.0 } else { well_h + GRANT_BELOW });
             let cy = y + oh / 2.0;
             // Flat rows, as the side islands' lists (islands climb, 11 Nov): no slab at rest, a fill only once picked,
@@ -842,8 +869,7 @@ impl B<'_> {
                 self.push(&format!("{name}.o{i}.rule"), Content::Panel { fill: Rgba::white(0.09), ring: None, radius: 0.0 }, Rect::new(left + ASK_SYMBOL_ROOM, row.max_y() + ASK_OPT_GAP / 2.0 - 0.25, ASK_INNER - ASK_SYMBOL_ROOM, 0.5));
             }
             let text_x = left + ASK_SYMBOL_ROOM;
-            let max_label = ASK_INNER - ASK_SYMBOL_ROOM - 12.0 - 20.0 - 12.0;
-            let label_cy = if o.description.is_some() { cy - 9.0 } else { cy };
+            let label_cy = if description.is_some() { cy - 9.0 - extra / 2.0 } else { cy };
             // With several questions a tab's labels are its own elements, so a tab change cross-fades them rather than
             // gliding one tab's label over the other's leaving description (islands climb, 11 Nov).
             let tabk = if n > 1 { format!(".t{tab}") } else { String::new() };
@@ -853,10 +879,8 @@ impl B<'_> {
             let label = super::measure::ellipsize(self.m, &o.label, Font::OptionLabel, max_label, false);
             let lw = self.width(&label, Font::OptionLabel).clamp(1.0, max_label);
             self.push(&format!("{name}{tabk}.o{i}.label"), Content::Text { lines: vec![label], font: Font::OptionLabel, color: Rgba::white(a), line_h: 20.0 }, Rect::new(text_x, label_cy - 10.0, lw, 20.0));
-            if let Some(d) = &o.description {
-                let dt = super::measure::ellipsize(self.m, d, Font::Describe, max_label, false);
-                let dw = self.width(&dt, Font::Describe).clamp(1.0, max_label);
-                self.push(&format!("{name}{tabk}.o{i}.desc"), Content::Text { lines: vec![dt], font: Font::Describe, color: Rgba::white(0.72 * a), line_h: 16.0 }, Rect::new(text_x, cy + 10.0 - 8.0, dw, 16.0));
+            if let Some((lines, width)) = description {
+                self.push(&format!("{name}{tabk}.o{i}.desc"), Content::Text { lines, font: Font::Describe, color: Rgba::white(0.72 * a), line_h: 16.0 }, Rect::new(text_x, label_cy + 11.0, width.clamp(1.0, max_label), 16.0 + extra));
             }
             // The control: a dot (one answer) or a box (several), filled blue with a tick when picked.
             // A single answer shows no ring until it is picked: the number tile already marks the row as a choice
@@ -874,7 +898,7 @@ impl B<'_> {
                 let pick = Target::AskPick { id: id.into(), question: tab, option: i };
                 self.grant_well(&format!("{name}.o{i}.grant"), &well, a, text_x - GRANT_PAD_X, y + oh, right - 12.0, scroll, pick);
             }
-            // A grant cut off by the window's bottom is not one the user could read: it takes no click (review 4 Nov
+            // A grant cut off by the window's bottom is not one Toby could read: it takes no click (review 4 Nov
             // evening; `agent::actions` keeps a card's grants short enough to fit).
             let whole = well.is_empty() || row.max_y() + PAD_BOTTOM_MAX <= self.max_h;
             if open && whole {
@@ -1045,6 +1069,8 @@ impl B<'_> {
                 GrantItem::LaunchAgent { label, plist } => well.fixed.push(("gearshape", wrap(label, room).into_iter().chain(wrap(plist, room)).collect())),
                 GrantItem::Prune(lines) => well.fixed.push(("archivebox", lines.iter().flat_map(|l| wrap(l, room)).collect())),
                 // ---- end night1201 system ----
+                // night1213 grant-tcc: "Reset Accessibility for" over the app's bundle id.
+                GrantItem::TccReset { service, bundle } => well.fixed.push(("lock.shield", wrap(&format!("Reset {service} for"), room).into_iter().chain(wrap(bundle, room)).collect())),
             }
         }
         let count = size.map_or(count, |s| s.0.max(count));
@@ -1118,7 +1144,7 @@ impl B<'_> {
                 let fade_w = right - x - 2.0;
                 let fade = self.push(&format!("{name}.fade"), Content::Fade { on: at < max - 0.5 }, Rect::new(x + 1.0, ly + window - GRANT_FADE, fade_w, GRANT_FADE));
                 fade.live = true;
-                let fade_top = self.push(&format!("{name}.fade.top"), Content::FadeTop { on: at > 0.5 }, Rect::new(x + 1.0, ly, fade_w, GRANT_FADE));
+                let fade_top = self.push(&format!("{name}.fade.top"), Content::FadeTop { on: at > 0.5, surface: Rgba::BLACK }, Rect::new(x + 1.0, ly, fade_w, GRANT_FADE));
                 fade_top.live = true;
                 self.wells.push((pick, Rect::new(x, top, right - x, h), max));
             }
@@ -1211,10 +1237,10 @@ pub(crate) fn bytes_text(bytes: u64, complete: bool) -> String {
 
 /// Lays `scene` out for `d`, measuring with `m`.
 ///
-/// The template's rows are placed for the design's 32 pt notch (`NOTCH_H`: the user's MacBook Pro at its default scaling).
+/// The template's rows are placed for the design's 32 pt notch (`NOTCH_H`: Toby's MacBook Pro at its default scaling).
 /// The notch is a fixed piece of glass, so in points it changes with the display's scaling (System Settings ▸
 /// Displays, "Larger Text" to "More Space"): about 24 pt deep at a 14" Larger Text, about 38 pt at a 16" More Space.
-/// Morgan item 3 (3 Dec): every row below the notch moves with its bottom edge, the ears stay centred in its band,
+/// Foster item 3 (3 Dec): every row below the notch moves with its bottom edge, the ears stay centred in its band,
 /// and the depth budgets shrink by the same amount, so nothing sits under the camera housing or past the window. At a
 /// 32 pt notch (and on every display without one) this is the template exactly.
 pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
@@ -1499,7 +1525,7 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                 (b.col_w(widest).max(pair), last + 23.0, Class::Row)
             }
         }
-        Scene::Reply { paragraphs, notes, chat, follow, tail, ask, status, level, flat, scroll, hot, composer_empty, secret, secret_empty_said, attached, working, copied, persona } => {
+        Scene::Reply { paragraphs, notes, chat, follow, tail, ask, status, level, flat, scroll, hot, composer_empty, composer_lines, secret, secret_empty_said, attached, working, copied, persona } => {
             // Persona mode: Heimdall's own ears in his accent (helmet quiet, Stop while he speaks). Quiet, they keep
             // the notch's ids (`ear.l`, `ear.r`: the same helmet and waveform at rest), so they glide.
             match persona {
@@ -1611,7 +1637,7 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             let (before, after): (&[crate::island::chat::ChatKind], &[crate::island::chat::ChatKind]) = (&chat.before, &chat.after);
             let pre = super::chat_layout::lay_cached(b.m, before, doc_w);
             let post = super::chat_layout::lay_cached(b.m, after, doc_w);
-            // The turn is Heimdall's: it sits under his own rows close, under the user's a turn apart.
+            // The turn is Heimdall's: it sits under his own rows close, under Toby's a turn apart.
             let turn = turn_h > 0.0;
             let reply_row = crate::island::chat::ChatKind::Heimdall { text: String::new(), heard: crate::island::chat::Heard::Whole };
             let shift = if pre.h > 0.0 && turn { pre.h + super::chat_layout::gap(before.last(), Some(&reply_row)) } else { pre.h };
@@ -1627,19 +1653,21 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             // The dock's height is that of the open card: answering it retracts the dock as one piece, not by stepping the
             // conversation's height down under the motion.
             let work_h = if *working { WORKING_ROW } else { 0.0 };
+            // The composer's wrapped lines past the first (the secret field is always one line).
+            let grow = if *secret { 0.0 } else { composer_grow(*composer_lines) };
             // What the pull-down needs besides a docked card at its smallest: the top bar, three lines of conversation,
             // the working row, the composer and the band (a grant's list shortens to leave it, `B::ask_fit`).
-            let dock_reserve = y0 + LINE * 3.0 + work_h + Q_DOCK_TOP + COMPOSER_GAP + attach_row(attached) + COMPOSER_H + 8.0 + LIP_BAND;
+            let dock_reserve = y0 + LINE * 3.0 + work_h + Q_DOCK_TOP + COMPOSER_GAP + attach_row(attached) + grow + COMPOSER_H + 8.0 + LIP_BAND;
             let dock = ask.as_ref().map(|a| {
                 let mut open = a.card.clone();
                 open.look = QLook::Open;
                 let mut dry = B { m: b.m, items: vec![], targets: vec![], loop_fps: 0.0, nw, nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: b.max_h, wells: vec![] };
                 dry.ask_fit("q.dock", &a.id, &open, 0.0, dock_reserve).1 + Q_DOCK_TOP
             });
-            let max_h = (d.height / 2.0 - y0 - 8.0 - LIP_BAND - dock.unwrap_or(0.0) - work_h - COMPOSER_GAP - COMPOSER_H - attach_row(attached)).max(LINE * 3.0);
+            let max_h = (d.height / 2.0 - y0 - 8.0 - LIP_BAND - dock.unwrap_or(0.0) - work_h - COMPOSER_GAP - COMPOSER_H - grow - attach_row(attached)).max(LINE * 3.0);
             let visible = if placed.is_empty() && !talk { full.min((max_h / LINE).floor() * LINE) } else { full.min(max_h.floor()) };
             b.scroll_max = (full - visible).max(0.0);
-            // Following, it opens on the latest exchange: the user's last words before the turn at the top, else the turn,
+            // Following, it opens on the latest exchange: Toby's last words before the turn at the top, else the turn,
             // and the end of the conversation when that is all there is (the newest at the bottom, as in Messages).
             // After a send or a new message it follows the conversation's end, all the way down (bug note
             // 2026-10-26T19-14-21-3).
@@ -1753,7 +1781,15 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                 let fade = b.push("reply.fade", Content::Fade { on: scroll < b.scroll_max - 0.5 }, Rect::new(left, y0 + visible - FADE_H, doc_w, FADE_H));
                 fade.live = true;
                 // The body goes on above too: its top fades into the veil under the bar rather than cutting a line.
-                let top = b.push("reply.fade.top", Content::FadeTop { on: scroll > 0.5 }, Rect::new(left, y0, doc_w, FADE_H));
+                // Blend into the actual surface. A black band over a tinted chat
+                // leaves a hard horizontal seam underneath the blurred header.
+                let surface = persona.as_ref().map_or(Rgba::BLACK, |p| {
+                    let [r, g, b, _] = p.accent.0;
+                    let wash = |v: u8| (v as f64 * crate::island::persona::TINT).round() as u8;
+                    Rgba([wash(r), wash(g), wash(b), 255])
+                });
+                let height = if persona.is_some() { FADE_H * 0.5 } else { FADE_H };
+                let top = b.push("reply.fade.top", Content::FadeTop { on: scroll > 0.5, surface }, Rect::new(left, y0, doc_w, height));
                 top.live = true;
             }
             // The turn runs: the thinking dots under the conversation, outside its scroll (always in view), centred as
@@ -1775,15 +1811,15 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             let comp_top = y0 + visible + work_h + dock.unwrap_or(0.0) + COMPOSER_GAP;
             // What was dropped into it sits in the composer above its line (`attach_row`).
             let row = attach_row(attached);
-            let h = comp_top + row + COMPOSER_H + 8.0 + LIP_BAND;
+            let h = comp_top + row + COMPOSER_H + grow + 8.0 + LIP_BAND;
             // As wide as the speaking row was: the same object, pulled down (wider only for a note that needs it; a
             // note keeps the note's 28 either side, clear of the corners while it retracts).
             let side = if notes.is_empty() { PAD } else { PAD_MAX };
             let width = (doc_w + 2.0 * side).ceil().clamp(nw.min(MAX_W), reply_max_w(d)).max(pair);
             let cw = (width - 2.0 * PAD).max(160.0);
-            let composer = Rect::new(-cw / 2.0, comp_top, cw, COMPOSER_H + row);
+            let composer = Rect::new(-cw / 2.0, comp_top, cw, COMPOSER_H + grow + row);
             let comp_from = b.items.len();
-            // G1122 [secret glow]: locked, the whole composer glows ("it's special, it's not a normal
+            // G1122 [secret glow]: locked, the whole composer glows (Toby 22 Nov: "it's special, it's not a normal
             // message"), under its fill; unlocked nothing is drawn. It arrives and leaves with the lock's motion.
             if *secret {
                 b.push("reply.composer.glow", Content::Glow { color: SECRET_GLOW, radius: COMPOSER_H / 2.0, spread: SECRET_GLOW_SPREAD }, composer.inset(-SECRET_GLOW_SPREAD));
@@ -1793,12 +1829,13 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             // Night 1111 [input]: the lock at the composer's right end (bug note 2026-11-10T16-30-03). Locked, the
             // field is a secure one for a secret, and the lock is lit; its placeholder says only "Secret".
             let lock_x = cw / 2.0 - 16.0 - LOCK_SIZE / 2.0;
-            let lock_y = comp_top + row + COMPOSER_H / 2.0;
+            // On the last line, where the caret is as he types.
+            let lock_y = comp_top + row + grow + COMPOSER_H / 2.0;
             let lock = if *secret { Glyph::new("lock.fill").alpha(0.92) } else { Glyph::new("lock").alpha(0.38) };
             // Free, as the placeholder and the band's pin are: it sits at one end, outside the column's symmetry (I2).
             b.glyph(if *secret { "reply.composer.lock.on" } else { "reply.composer.lock" }, &lock, LOCK_SIZE, lock_x, lock_y).free = true;
             b.targets.push((Target::ComposerLock, Rect::centered(lock_x, lock_y, 28.0, COMPOSER_H)));
-            let field = Rect::new(-cw / 2.0 + 16.0, comp_top + row + 7.0, cw - 32.0 - LOCK_SIZE - 8.0, 22.0);
+            let field = Rect::new(-cw / 2.0 + 16.0, comp_top + row + 7.0, cw - 32.0 - LOCK_SIZE - 8.0, 22.0 + grow);
             let (owner, message) = match (*secret, *secret_empty_said, persona) {
                 (true, true, _) => (Target::ComposerSecret, SECRET_EMPTY_PLACEHOLDER.to_string()),
                 (true, false, _) => (Target::ComposerSecret, SECRET_PLACEHOLDER.to_string()),
@@ -1882,10 +1919,10 @@ fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                     // The most his words may take above the card: the newest sentences whose lines still leave the card
                     // inside the deepest a shape may be on this display (`Display::shape_max_h`, the island window less
                     // the spring's overshoot; the sim's I10). A normal display keeps all six lines; a short one (a
-                    // "Larger Text" scaling, Morgan item 3) keeps fewer, so the card stays whole.
+                    // "Larger Text" scaling, Foster item 3) keeps fewer, so the card stays whole.
                     let mut probe = B { m: b.m, items: vec![], targets: vec![], loop_fps: 0.0, nw: b.nw, nh: b.nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: b.max_h, wells: vec![] };
                     let card_h = probe.ask("q.under", id, card, 0.0).1;
-                    // At the default scalings and taller, as tuned: `(height / 2 + 120) × 0.97`. Below them (Morgan
+                    // At the default scalings and taller, as tuned: `(height / 2 + 120) × 0.97`. Below them (Foster
                     // item 3) that bound is deeper than the window (`height / 2 + 80`) and the card's foot was cut
                     // off, so there the bound is the window less the spring's overshoot, the card's lip included (an
                     // open card under a notch ends in its lip band, laid out further down).
@@ -2171,7 +2208,7 @@ mod question_line_tests {
     #[test]
     fn the_one_line_estimate_matches_the_renders() {
         for (text, one) in [
-            ("Are you talking to Alex? \u{201c}It was way faster than last…\u{201d}", true),
+            ("Are you talking to Kanan? \u{201c}It was way faster than last…\u{201d}", true),
             ("New voice: \u{201c}It was way faster than last week, honestly.\u{201d}", false),
             ("Are you talking to Mari? Or Ellie? \u{201c}It was way faster than…\u{201d}", false),
             ("New voice: \u{201c}Whoever wins Monday's WWDC Workshop owes…\u{201d}", false),

@@ -87,7 +87,7 @@ impl DropItem {
     }
 }
 
-/// One drop: everything the user let go of at once, in the drag's order.
+/// One drop: everything Toby let go of at once, in the drag's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dropped {
     pub items: Vec<DropItem>,
@@ -151,7 +151,7 @@ pub fn kind_of(path: &Path, is_dir: bool) -> DropKind {
     } else if is_dir && ext.is_empty() {
         DropKind::Folder
     } else if is_dir {
-        // A bundle (.app, .xcodeproj, .photoslibrary): a folder on disk, one thing to the user.
+        // A bundle (.app, .xcodeproj, .photoslibrary): a folder on disk, one thing to Toby.
         if ["app", "bundle", "framework", "xcodeproj", "xcworkspace", "photoslibrary", "playground"].contains(&ext) {
             DropKind::File
         } else {
@@ -312,7 +312,7 @@ fn capitalised(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-/// Where a drop goes (30 Oct 03:00, the user: "dropping should attach to the message being typed (or send it, like a
+/// Where a drop goes (30 Oct 03:00, Toby: "dropping should attach to the message being typed (or send it, like a
 /// notch drop)").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn files_map_by_extension_and_folders_are_folders() {
         let dir = |p: &Path| p.extension().is_none() || p.extension().is_some_and(|e| e == "app");
-        let files = ["/a/shot.PNG", "/a/clip.mov", "/a/talk.m4a", "/a/Work", "/a/notes.md", "/a/paper.pdf", "/a/main.rs", "/a/Heimdall.app", "/a/archive.zip", "/a/Makefile"];
+        let files = ["/a/shot.PNG", "/a/clip.mov", "/a/talk.m4a", "/a/Vault", "/a/notes.md", "/a/paper.pdf", "/a/main.rs", "/a/Heimdall.app", "/a/archive.zip", "/a/Makefile"];
         let s = Snapshot { files: files.iter().map(PathBuf::from).collect(), text: Some("shot.PNG".into()), ..Default::default() };
         let items = classify(s, &dir, &mut |_, _| None, "x");
         let kinds: Vec<_> = items.iter().map(|i| i.kind).collect();
@@ -685,7 +685,7 @@ mod tests {
         let (items, saved) = classify_simple(Snapshot { files: vec![tmp.join("x.mov")], ..Default::default() });
         assert_eq!((items[0].kind, saved.len()), (DropKind::Video, 0));
         std::fs::remove_dir_all(&tmp).ok();
-        assert!(!is_temporary(Path::new("/Users/owner/Desktop/a.png")));
+        assert!(!is_temporary(Path::new("/Users/toby/Desktop/a.png")));
     }
 
     /// Bug note 2026-11-18T23-51-26: a screenshot dragged off its floating thumbnail arrived as a path in

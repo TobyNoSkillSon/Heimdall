@@ -28,7 +28,7 @@ def requirement(bundle):
     return next(line for line in text.splitlines() if line.startswith('designated => '))
 
 def same_signer(candidate, installed, installed_id):
-    """Whether the candidate keeps the owner's permissions: the installed app's designated requirement. Since the rename of
+    """Whether the candidate keeps Toby's permissions: the installed app's designated requirement. Since the rename of
     4 Dec the installed Heimdall.app is the t3 edition (`dev.heimdall.t3app`); the personal candidate then only has to
     be signed by the same certificate, its identifier aside (islands1204 check: "installed designated requirement
     changed" on every full check after the rename)."""
@@ -133,9 +133,9 @@ def verify(bundle, evidence, lab=None):
     assert same_signer(dr, requirement(installed), installed_id), 'installed designated requirement changed'
     plist = command(['/usr/bin/plutil','-extract','CFBundleIdentifier','raw',str(bundle/'Contents/Info.plist')])
     assert plist == 'dev.heimdall.app'
-    # The user's install is the personal edition (docs/editions.md); a public build must never replace it.
+    # Toby's install is the personal edition (docs/editions.md); a public build must never replace it.
     edition = command(['/usr/bin/plutil','-extract','HeimdallEdition','raw',str(bundle/'Contents/Info.plist')])
-    assert edition == 'personal', f'candidate is the {edition} edition; User installs only personal'
+    assert edition == 'personal', f'candidate is the {edition} edition; Toby installs only personal'
     agent_runtime = bundle/'Contents/Resources/agent-runtime'
     runtime_code = sorted(f for f in agent_runtime.rglob('*') if f.is_file() and macho(f))
     assert agent_runtime/'node/bin/node' in runtime_code

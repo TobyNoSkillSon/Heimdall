@@ -1,6 +1,6 @@
 //! Jarvis gives way to Phonon S when memory runs short (bug note 2026-11-03T22-38-44).
 //!
-//! "whenever the model needs more RAM or is just not enough, then you should switch to a Phonon
+//! Toby, 3 Nov 22:38: "whenever the model needs more RAM or is just not enough, then you should switch to a Phonon
 //! model for speaking... you should absolutely by yourself decide to switch to a much lighter speaking model... so
 //! that we can lift like 20 GB from RAM." His standing rule kept the whole Mac under 95 GB
 //! in use; 6 Nov 13:13 he raised Jarvis's line to 105 GB ("why is the limit 95? ... like 105").
@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GIB: u64 = 1 << 30;
-/// The user's line: Jarvis gives way before the whole Mac passes 105 GB in use (Activity Monitor's "Memory Used", which
-/// counts GiB)., raising it from 95: "Let's make a limit like 100 something, like 105."
+/// Toby's line: Jarvis gives way before the whole Mac passes 105 GB in use (Activity Monitor's "Memory Used", which
+/// counts GiB). Toby, 6 Nov 13:13, raising it from 95: "Let's make a limit like 100 something, like 105."
 pub const LINE: u64 = 105 * GIB;
 /// What Jarvis takes when he loads: about 22 GB measured resident (bug note 2026-11-03T22-38-44, the 4 Nov 02:18 lag
 /// sample) plus the 2 GB word-check decoder, rounded up. The sidecar's own admission still books its 29 GB against
@@ -152,7 +152,7 @@ pub fn back(sample: &Sample, jarvis: u64) -> bool {
         && sample.available.is_none_or(|free| free >= ADMISSION)
 }
 
-// ---- night1208 voice: the user's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
+// ---- night1208 voice: Toby's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
 /// Why the engine would refuse to load Jarvis now (free + inactive under `ADMISSION`), if it would. 7 Dec 23:04:32: with
 /// 48.1 GB in use the line let a load start, and the engine refused it at once ("Need 55 GB available before loading
 /// Drama 3"); the load is no longer started, and the hold says why.
@@ -160,12 +160,12 @@ pub fn no_admission(sample: &Sample) -> Option<String> {
     sample.available.filter(|free| *free < ADMISSION).map(|free| format!(
         "Not enough free memory for Jarvis ({} GB free, he needs {} GB). Phonon S speaks.", gb(free), gb(ADMISSION)))
 }
-/// What the user choosing Jarvis (the menu, the agent's settings tool, the phone) does to a memory hold (`Policy::pick`).
+/// What Toby choosing Jarvis (the menu, the agent's settings tool, the phone) does to a memory hold (`Policy::pick`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
     /// No hold: he loads as usual.
     Free,
-    /// He was held, and memory has room for him now: the hold ends at once (no waiting out its hysteresis: the user asked).
+    /// He was held, and memory has room for him now: the hold ends at once (no waiting out its hysteresis: Toby asked).
     Released,
     /// Still no room: why, as the log and the island say it.
     Held(String),
@@ -288,7 +288,7 @@ impl Policy {
         self.held.as_deref()
     }
     // ---- night1208 voice (bug note 2026-12-07T23-06-34) ----
-    /// The user chose Jarvis (7 Dec 23:05:06: he clicked Drama again while Jarvis was held, and nothing happened until the
+    /// Toby chose Jarvis (7 Dec 23:05:06: he clicked Drama again while Jarvis was held, and nothing happened until the
     /// hold had been waited out 45 s later; the lines between came in Phonon S). Held, with room for him now by the
     /// same rule as a return (`back`), the hold ends at once; without room it stays, and says why.
     pub fn pick(&mut self, sample: &Sample, now: Instant) -> Pick {
@@ -413,7 +413,7 @@ impl Gate {
         self.policy.decide_exiting(&sample, resident, exiting, quiet_for, now)
     }
     // ---- night1208 voice (bug note 2026-12-07T23-06-34) ----
-    /// The user chose Jarvis: a fresh reading, and the policy's `pick` on it. None when memory cannot be read (the hold
+    /// Toby chose Jarvis: a fresh reading, and the policy's `pick` on it. None when memory cannot be read (the hold
     /// stays as it is).
     pub fn pick(&mut self) -> Option<(Pick, Sample)> {
         let now = self.now();

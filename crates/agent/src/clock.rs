@@ -56,7 +56,7 @@ fn local(ms: u64) -> Option<chrono::DateTime<chrono::Local>> {
     use chrono::TimeZone;
     chrono::Local.timestamp_millis_opt(ms as i64).single()
 }
-/// Local time of day `HH:MM:SS`, the stamp every transcript line the agent receives carries (`[17:52:38 Mic · User]`).
+/// Local time of day `HH:MM:SS`, the stamp every transcript line the agent receives carries (`[17:52:38 Mic · Toby]`).
 pub fn local_hms(ms: u64) -> String {
     local(ms).map(|t| t.format("%H:%M:%S").to_string()).unwrap_or_else(|| "--:--:--".into())
 }
@@ -75,7 +75,7 @@ pub fn now_line(ms: u64) -> String {
     let at = local(ms).map(|t| t.format("%A %-d %b %Y, %H:%M").to_string()).unwrap_or_else(|| "unknown".into());
     format!("{NOW_PREFIX}{at}]")
 }
-/// `now_line` with `extra` inside the same brackets after " · " (`[Now: Thursday 13 Nov 2026, 09:02 · the user: away since
+/// `now_line` with `extra` inside the same brackets after " · " (`[Now: Thursday 13 Nov 2026, 09:02 · Toby: away since
 /// 08:43 · reply: phone]`), so it stays one line and `strip_now_line` and the history summary take it off as before.
 /// A `]` or line break in `extra` is dropped, so it can never end the stamp early.
 pub fn now_line_with(ms: u64, extra: Option<&str>) -> String {
@@ -120,7 +120,7 @@ mod clock_lint {
         assert_eq!(super::now_line(after), "[Now: Wednesday 21 Oct 2026, 00:03]");
         let body = "[Heimdall typed message]\nhello";
         assert_eq!(super::strip_now_line(&format!("{}\n{body}", super::now_line(ms))), body);
-        // Only a whole leading stamp line goes; the user's own words that start alike stay.
+        // Only a whole leading stamp line goes; Toby's own words that start alike stay.
         assert_eq!(super::strip_now_line(body), body);
         assert_eq!(super::strip_now_line("[Now: what\nis this]\nx"), "[Now: what\nis this]\nx");
         assert_eq!(super::strip_now_line("[Now: no newline]"), "[Now: no newline]");
@@ -129,8 +129,8 @@ mod clock_lint {
     fn now_line_with_adds_presence_inside_the_one_stamp() {
         use chrono::TimeZone;
         let ms = chrono::Local.with_ymd_and_hms(2026, 11, 13, 9, 2, 0).single().unwrap().timestamp_millis() as u64;
-        let line = super::now_line_with(ms, Some("User: away since 08:43 · reply: phone"));
-        assert_eq!(line, "[Now: Friday 13 Nov 2026, 09:02 · User: away since 08:43 · reply: phone]");
+        let line = super::now_line_with(ms, Some("Toby: away since 08:43 · reply: phone"));
+        assert_eq!(line, "[Now: Friday 13 Nov 2026, 09:02 · Toby: away since 08:43 · reply: phone]");
         assert_eq!(super::strip_now_line(&format!("{line}\nhi")), "hi");
         assert_eq!(super::now_line_with(ms, None), super::now_line(ms));
         assert_eq!(super::now_line_with(ms, Some("  ")), super::now_line(ms));

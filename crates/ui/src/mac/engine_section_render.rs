@@ -1,4 +1,4 @@
-//! `heimdall-ui-demo --engine-section <dir>`: the Engine section, the Engine tile and the foldable sections (the user,
+//! `heimdall-ui-demo --engine-section <dir>`: the Engine section, the Engine tile and the foldable sections (Toby,
 //! 30 Oct 01:15–01:23), driven through the real State and menu builder and rendered offscreen at 2× (nothing on screen),
 //! with the checks behind them:
 //! - the section header says every engine state in words (off, starting, loading with its spinner or ring, waiting for
@@ -25,7 +25,7 @@ use crate::model::{EngineDownload, EngineState, EngineStatus, MenuSection, Tile,
 
 type Sent = Rc<RefCell<Vec<UiAction>>>;
 
-/// The engine the user would meet: Qwen3.8 27B at UD-Q4_K_XL and Q8_0 on this Mac, Flint at Q4_K_M too, in `state`.
+/// The engine Toby would meet: Qwen3.8 27B at UD-Q4_K_XL and Q8_0 on this Mac, Flint at Q4_K_M too, in `state`.
 pub(crate) fn engine(state: EngineState) -> EngineStatus {
     let mut models = super::engine_render::splash_catalog();
     for m in &mut models {

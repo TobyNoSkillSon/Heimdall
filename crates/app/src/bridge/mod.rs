@@ -34,10 +34,12 @@ pub(crate) mod echo_cancel;
 mod intent;
 mod tools;
 mod voice_preview;
-/// Replies shown as text that the user has probably not read yet (bug note 22 Oct 15:13).
+/// Replies shown as text that Toby has probably not read yet (bug note 22 Oct 15:13).
 mod unread;
 mod supervisor;
 mod delivery;
+/// A phone attachment turn's acknowledgement: sent only once the spool holds it (review 14 Dec).
+mod phone_drop;
 mod typed_arrival;
 mod health;
 mod startup;
@@ -48,7 +50,7 @@ mod window;
 /// Voice answers to `ask` cards (night-ask).
 pub(crate) mod questions;
 pub(crate) mod ask_voice;
-use self::{adapters::*, speech::*, intent::*, delivery::*, health::*, startup::*, window::*, compaction_hold::*, compaction_fallback::CompactionFallback};
+use self::{adapters::*, speech::*, intent::*, delivery::*, phone_drop::*, health::*, startup::*, window::*, compaction_hold::*, compaction_fallback::CompactionFallback};
 pub(crate) use self::health::LabAgentHealth;
 pub(crate) use self::speech::LazySynth;
 pub(crate) use self::speech::SampleVoice;
@@ -62,6 +64,7 @@ pub(crate) use self::tools::archive_screenshot_action;
 pub(crate) use self::tools::{context_attachment, CONTEXT_EDGE_PX};
 pub use self::supervisor::AgentRuntime;
 pub(crate) use self::delivery::window_problem;
+pub(crate) use self::phone_drop::delivery_refused;
 pub(crate) use self::delivery::connection_notice_ids;
 pub(crate) use self::delivery::notice_outcome;
 pub(crate) use self::delivery::notice_outcomes;
@@ -75,8 +78,8 @@ pub enum Command {
         images: Vec<Attachment>,
         urgent: bool,
     },
-    /// `speaker`: whose line the decision sent (`agent::Speaker`: the user's microphone or another source).
-    WakePending { images:Vec<Attachment>, urgent:bool, through:u64, observation:Option<String>, speaker:agent::Speaker },
+    /// `speaker`: whose line the decision sent (`agent::Speaker`: Toby's microphone or another source).
+    WakePending { images:Vec<Attachment>, urgent:bool, through:u64, observation:Option<String>, speaker:agent::Speaker, reservation:Option<Arc<()>> },
     /// A screenshot that arrived after its words went out: a steer into the running turn, or held for the next wake.
     LateImages { caption:String, images:Vec<Attachment> },
     Notice { id:String, text:String, permit:agent::delivery::DeliveryPermit, ack:std::sync::mpsc::Sender<std::result::Result<(),String>> },
@@ -87,12 +90,16 @@ pub enum Command {
     /// A provider's key was connected, replaced or forgotten: an agent on that provider restarts with it.
     ProviderKeyChanged(String),
     Send { text:String, steer:bool },
-    /// The user's typed message whose bubble already shows (`Tools::window_action`, bug note 2026-11-01T00-20-27): sent
+    /// Toby's typed message whose bubble already shows (`Tools::window_action`, bug note 2026-11-01T00-20-27): sent
     /// as `Send`, under the delivery ID `echo` the bubble carries, so the delivered row replaces it in place.
     Typed { text:String, steer:bool, echo:String },
-    /// A drop onto the notch on its own (no words of his took it): the user's typed message with its images
-    /// (pipeline/drops.rs).
-    Dropped { text:String, images:Vec<Attachment> },
+    /// A drop onto the notch on its own (no words of his took it): Toby's typed message with its images
+    /// (pipeline/drops.rs). `echo`: a phone attachment turn's delivery id (its turn id, remote/attachments.rs): the
+    /// delivery goes under it, once, and belongs to that phone turn, never to a Mac turn. None for a notch drop.
+    Dropped { text:String, images:Vec<Attachment>, echo:Option<String> },
+    /// A phone attachment turn (`Tools::send_phone_drop`): handled as `Dropped` under its `echo`, and `ack` answered
+    /// only once the spool holds that exact delivery, or nothing went (bridge/phone_drop.rs).
+    PhoneDrop { text:String, images:Vec<Attachment>, echo:String, ack:PhoneDropAck },
     EditAndResend { session_entry_id:String, text:String },
     Reload { reason:String, abort:bool, permit:Option<agent::delivery::DeliveryPermit> },
     ResolveDelivery { id:String, completed:bool },
@@ -112,7 +119,21 @@ pub enum Command {
 #[cfg(test)]
 thread_local! { static TEST_HARNESS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
 #[cfg(test)]
-pub(crate) fn test_harness(path: Option<PathBuf>) { TEST_HARNESS.with(|p| *p.borrow_mut() = path); }
+pub(crate) fn test_harness(path: Option<PathBuf>) {
+    if path.is_some() { require_test_guardian(); }
+    TEST_HARNESS.with(|p| *p.borrow_mut() = path);
+}
+/// The fixture Pi runs under the test guardian, `target/debug/heimdall-agent-runtime` (agent's `process_owner`), which
+/// `cargo test -p app` does not build. Without it the supervisor's start fails, and the tests used to time out with
+/// "supervisor evidence did not arrive" or "emergency mode did not turn on" (bug note 2026-12-04T02-10-00, 12 Dec).
+#[cfg(test)]
+fn require_test_guardian() {
+    let exe = std::env::current_exe().ok();
+    let Some(deps) = exe.as_deref().and_then(Path::parent).filter(|d| d.file_name().is_some_and(|n| n == "deps")) else { return };
+    let guardian = std::env::var_os("HEIMDALL_TEST_GUARDIAN_EXECUTABLE").map(PathBuf::from)
+        .unwrap_or_else(|| deps.parent().unwrap().join("heimdall-agent-runtime"));
+    assert!(guardian.is_file(), "the fixture Pi needs the test guardian {}, which is not built: run `cargo build -p agent --bin heimdall-agent-runtime` first (scripts/check.sh builds it)", guardian.display());
+}
 pub(crate) fn fixture_executable()->Option<PathBuf>{
     #[cfg(test)] {return TEST_HARNESS.with(|p|p.borrow().clone()).or_else(|| {
         // Explicit real-Pi labs (never set in ordinary test runs) exercise the production start path.

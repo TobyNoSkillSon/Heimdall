@@ -1,8 +1,8 @@
 //! Camera ▸ Show Gaze (personal edition; bug note 2026-11-20T13-34-01): a small live marker where the gaze estimate is,
-//! so the user can compare it with where he really looks. "Visible on the screen, of course. And of
+//! so Toby can compare it with where he really looks. Toby, 20 Nov 13:35: "Visible on the screen, of course. And of
 //! course when I turn off the visibility of it, eye tracking still works. It's just that it's not drawing on the screen."
 //!
-//! - What it draws (22 Nov, the user: "right now I could only click on like a massive area"): a small precise point, a
+//! - What it draws (22 Nov, Toby: "right now I could only click on like a massive area"): a small precise point, a
 //!   blue dot with a white rim and a thin dark halo so it reads on light and dark pages, and only a faint hairline
 //!   where his gaze falls 9 times in 10 (the calibration's held-out misses). Until 22 Nov the circle was a bold ring
 //!   with a tinted area, 450 pt in radius after his evening calibration, which drew the eye more than the point.
@@ -11,7 +11,7 @@
 //! - Motion only from gaze updates: each point moves the window; the picture is drawn again only when the radius
 //!   changes. No implicit animation, nothing idle.
 //! - Never in the way: click-through (`ignoresMouseEvents`), non-activating, on every Space.
-//! - In his screen shares and streams, out of Heimdall's own recording (bug note 2026-12-02T14-12-23,
+//! - In his screen shares and streams, out of Heimdall's own recording (bug note 2026-12-02T14-12-23; Toby, 2 Dec 14:12,
 //!   sharing his screen on Discord, his friends could not see the dot: "the gaze should show it on the stream."):
 //!   `sharingType` read-only, so Discord, OBS and macOS capture see it. Until 2 Dec it was none ("the marker is for his
 //!   eyes only", 20 Nov), which also hid it from Heimdall's capture; that capture leaves it out by its title instead
@@ -216,7 +216,7 @@ mod tests {
     use super::*;
     use objc2_core_graphics::{CGBitmapContextGetBytesPerRow, CGBitmapContextGetData};
 
-    /// Bug note 2026-12-02T14-12-23: the user's friends on Discord could not see the dot (2 Dec 14:12, "the gaze should
+    /// Bug note 2026-12-02T14-12-23: Toby's friends on Discord could not see the dot (2 Dec 14:12, "the gaze should
     /// show it on the stream"). The window is shared read-only with other apps' captures; Heimdall's own capture still
     /// leaves it out, by the title its filters match.
     #[test]
@@ -240,7 +240,7 @@ mod tests {
         unsafe { [*at, *at.add(1), *at.add(2), *at.add(3)] }
     }
 
-    /// "right now I could only click on like a massive area": the point leads, the 9-in-10 circle is a
+    /// Toby, 22 Nov: "right now I could only click on like a massive area": the point leads, the 9-in-10 circle is a
     /// faint hairline with nothing filled inside it.
     #[test]
     fn the_marker_draws_a_precise_point_and_only_a_faint_nine_in_ten_hairline() {

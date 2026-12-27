@@ -3,22 +3,8 @@
 use anyhow::Result;
 use decide::*;
 use serde_json::Value;
-use std::path::PathBuf;
-fn crate_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-fn models() -> PathBuf {
-    std::env::var_os("HEIMDALL_DECIDE_MODELS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            crate_root()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("models/decide")
-        })
-}
+mod common;
+use common::models;
 #[test]
 #[ignore = "model: loads Decider V6 16-bit (models/decide/d1/d1-2B-heimdall-v6) on the MLX engine"]
 fn thirty_english_utterances_use_the_production_text_send_path() -> Result<()> {

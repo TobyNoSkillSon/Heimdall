@@ -1,4 +1,4 @@
-//! A reply's text as the user reads it on the island (bug note 2026-10-21T19-21-01: "it's just one long paragraph and I'm
+//! A reply's text as Toby reads it on the island (bug note 2026-10-21T19-21-01: "it's just one long paragraph and I'm
 //! unable to read through this"): each line as written starts its own line, a blank line is a paragraph gap, a list
 //! line ("- ", "* ", "• ", "1. ", "2) ") keeps a bullet or its number with its wrapped lines hung under its text, and
 //! the first sentence (the answer) is bold when more follows it. Markdown's `**`, backticks and heading marks are

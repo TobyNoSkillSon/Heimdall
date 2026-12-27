@@ -150,7 +150,7 @@ mod tests {
     /// combining marks.
     pub(crate) fn broad_text() -> Vec<String> {
         let mut v: Vec<String> = [
-            "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.",
+            "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.",
             "AV WA Ta To Yo P. T. \"Quoted\" 'single' (paren) [bracket] {brace} — dash – en-dash … ellipsis!",
             "Your Vella, Vireo and Arsenal builds are green; Verdict's tests: 412 passed, 2 failed (timeouts).",
             "Zażółć gęślą jaźń. Pociąg do Poznania odjeżdża o 17:45 z peronu 3, a bilet kosztuje 49,90 zł.",
@@ -173,7 +173,7 @@ mod tests {
         .collect();
         // Generated sentences from the bench's vocabulary, many lengths.
         let words = [
-            "the", "build", "is", "green", "and", "I", "kept", "old", "one", "as", "rollback", "Dave", "User", "Verdict", "Wi-Fi", "Thursday",
+            "the", "build", "is", "green", "and", "I", "kept", "old", "one", "as", "rollback", "Kuba", "Toby", "Verdict", "Wi-Fi", "Thursday",
             "Arsenal", "Vella", "AV", "Poznań", "gigabytes", "sixty-two", "I'll", "you're", "today's", "GPU", "memory", "48", "3.5", "99%",
         ];
         let mut x = 7u64;

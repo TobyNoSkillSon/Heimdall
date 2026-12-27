@@ -1,4 +1,4 @@
-//! The arithmetic of the left islands' pictures (bug note 2026-11-17T17-25-02, "we need some
+//! The arithmetic of the left islands' pictures (bug note 2026-11-17T17-25-02, Toby 17 Nov 17:24: "we need some
 //! better visual representation of what they actually do"), kept apart from AppKit so it tests in plain `cargo test`:
 //! - Scheduled's week: seven day columns from today, the hour as the height down a column, marks stacked when they
 //!   share an hour, and which promises the guarantee line already carries.
@@ -269,8 +269,8 @@ mod tests {
 
     #[test]
     fn a_crewmate_is_on_the_first_sentence_of_its_latest_words() {
-        assert_eq!(first_sentence("Moved: tiny Jarvis now runs first tonight, then Shadow User. I changed nothing else.", 200).as_deref(), Some("Moved: tiny Jarvis now runs first tonight, then Shadow User"));
-        assert_eq!(first_sentence("**User's two decisions are in:** the rows are rebuilt", 200).as_deref(), Some("User's two decisions are in: the rows are rebuilt"));
+        assert_eq!(first_sentence("Moved: tiny Jarvis now runs first tonight, then Shadow Toby. I changed nothing else.", 200).as_deref(), Some("Moved: tiny Jarvis now runs first tonight, then Shadow Toby"));
+        assert_eq!(first_sentence("**Toby's two decisions are in:** the rows are rebuilt", 200).as_deref(), Some("Toby's two decisions are in: the rows are rebuilt"));
         assert_eq!(first_sentence("COLMAP 4.2.1 is installed and runs at 1.6 cm. More.", 200).as_deref(), Some("COLMAP 4.2.1 is installed and runs at 1.6 cm"));
         assert_eq!(first_sentence("- `islands` fixed", 200).as_deref(), Some("islands fixed"));
         assert_eq!(first_sentence("  ", 200), None);

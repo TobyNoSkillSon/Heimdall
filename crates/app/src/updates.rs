@@ -1,7 +1,7 @@
 //! The public edition's in-app updates (docs/updates.md), without UI: the menu and alerts live in crates/ui.
 //!
 //! Policy: on for the public edition only (`edition::PUBLIC`) and only when running from an app bundle;
-//! in this alpha it is off unless `HEIMDALL_UPDATE=1` (`enabled`). The personal edition never checks: the user's app installs through the night pass.
+//! in this alpha it is off unless `HEIMDALL_UPDATE=1` (`enabled`). The personal edition never checks: Toby's app installs through the night pass.
 //! - At launch, before anything else touches the bundle: repair an interrupted swap and pick up the last update's
 //!   result for an alert.
 //! - Check at launch when due, then every 24 hours (an hourly wake-up, so a Mac that slept checks soon after waking).
@@ -77,8 +77,9 @@ const SAVED: &str = "check.json";
 const IDLE_WAIT: Duration = Duration::from_secs(15 * 60);
 
 pub fn enabled() -> bool {
-    // Alpha: updates are off until the release feed exists; `HEIMDALL_UPDATE=1` turns them on.
-    enabled_for(edition::PUBLIC, std::env::var("HEIMDALL_UPDATE").as_deref() != Ok("1"), || running_app().is_some())
+    enabled_for(edition::PUBLIC, std::env::var("HEIMDALL_UPDATE").as_deref() == Ok("0"), || {
+        running_app().is_some_and(|app| !app.join("Contents/Frameworks/Sparkle.framework").exists())
+    })
 }
 
 /// Updates run only in the public edition, not turned off, from an app bundle.

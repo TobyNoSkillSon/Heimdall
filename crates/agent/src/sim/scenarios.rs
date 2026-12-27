@@ -39,7 +39,7 @@ fn s02_asides_carry_times_and_age_out_after_30_minutes() {
     let mut sim = Sim::new(EVENING_MS);
     let t0 = sim.now();
     let a = "the build is green on my side";
-    sim.aside("User", a);
+    sim.aside("Toby", a);
     sim.advance(5 * MIN);
     sim.say("so what do you think");
     let wake1 = sim.wakes()[0].text.clone();
@@ -47,10 +47,10 @@ fn s02_asides_carry_times_and_age_out_after_30_minutes() {
     sim.settle();
     let b_at = t0 + 6 * MIN;
     sim.clock.set(b_at);
-    let b = sim.aside("User", "this line is going to be old");
+    let b = sim.aside("Toby", "this line is going to be old");
     sim.clock.set(t0 + 40 * MIN);
     let c = "and this one is fresh";
-    sim.aside("User", c);
+    sim.aside("Toby", c);
     sim.advance(MIN);
     sim.say("now answer");
     let wake2 = sim.wakes().last().unwrap().text.clone();
@@ -120,18 +120,17 @@ fn s07_question_wakes_once_per_request_set() {
 }
 
 /// S08 (E7.2): an approval wait reported on ten passes wakes once.
-#[cfg_attr(feature = "public", ignore = "personal edition: the built-in Pi agent's wake path (public is relay-only)")]
 #[test]
 fn s08_approval_wait_wakes_once() {
     let mut sim = Sim::new(EVENING_MS);
     sim.say("start");
     sim.settle();
     for _ in 0..10 {
-        sim.t3(T3Event::Waiting { thread: "thread-b".into(), run: "r7".into(), owned: false, requests: vec![], text: "Thread B waits for an approval only User can give in T3".into() });
+        sim.t3(T3Event::Waiting { thread: "thread-b".into(), run: "r7".into(), owned: false, requests: vec![], text: "Thread B waits for an approval only Toby can give in T3".into() });
         sim.advance(30 * S);
     }
     sim.settle();
-    assert_eq!(sim.wakes().iter().filter(|i| i.text.contains("approval only User")).count(), 1);
+    assert_eq!(sim.wakes().iter().filter(|i| i.text.contains("approval only Toby")).count(), 1);
     sim.check_global();
 }
 
@@ -143,7 +142,7 @@ fn approval_waits_on_different_runs_each_wake_once() {
     sim.say("start");
     sim.settle();
     let approval = |run: &str| T3Event::Waiting { thread: "thread-c".into(), run: run.into(), owned: false, requests: vec![],
-        text: "Thread C waits for an approval only User can give in T3".into() };
+        text: "Thread C waits for an approval only Toby can give in T3".into() };
     assert!(sim.t3(approval("run-1")));
     assert!(!sim.t3(approval("run-1")), "the same approval reported again is one");
     sim.settle();
@@ -154,9 +153,8 @@ fn approval_waits_on_different_runs_each_wake_once() {
     sim.check_global();
 }
 
-/// E11.3 (18 Oct 17:43:07 +5.1 s, 17:43:38 +9.2 s): the user's click on a question Heimdall asked is not held behind the
+/// E11.3 (18 Oct 17:43:07 +5.1 s, 17:43:38 +9.2 s): Toby's click on a question Heimdall asked is not held behind the
 /// 30-second notice gap. The notice turn here runs 20 s; the answer steers it (19 Oct 18:48) instead of waiting.
-#[cfg_attr(feature = "public", ignore = "personal edition: the built-in Pi agent's wake path (public is relay-only)")]
 #[test]
 fn an_answer_never_waits_behind_the_notice_gap() {
     let mut sim = Sim::new(EVENING_MS);
@@ -166,9 +164,9 @@ fn an_answer_never_waits_behind_the_notice_gap() {
     let event_at = sim.now();
     assert!(sim.t3(T3Event::Finished { thread: "worker-2".into(), run: "r1".into(), owned: true, text: "Worker finished: tests pass".into() }));
     sim.advance(5 * S);
-    assert!(sim.notice("ask-1b2c", "Question ask-1b2c: User clicked Yes. Question: Install?"));
+    assert!(sim.notice("ask-1b2c", "Question ask-1b2c: Toby clicked Yes. Question: Install?"));
     sim.settle();
-    let answer = sim.wakes().into_iter().find(|i| i.text.contains("User clicked Yes")).expect("the answer woke the agent");
+    let answer = sim.wakes().into_iter().find(|i| i.text.contains("Toby clicked Yes")).expect("the answer woke the agent");
     assert!(answer.at < event_at + crate::notice::NOTICE_GAP_MS, "the answer waited for the gap: delivered at +{} ms", answer.at - event_at);
     sim.check_global();
 }
@@ -181,7 +179,7 @@ fn a_start_context_that_fails_twice_keeps_its_speech_for_the_next_start() {
     sim.say("start");
     sim.settle();
     let aside = "the build is green on my side";
-    sim.aside("User", aside);
+    sim.aside("Toby", aside);
     for _ in 0..2 {
         sim.advance(MIN);
         sim.world.lock().unwrap().failing_appends = 1;
@@ -223,12 +221,12 @@ fn s09_owned_worker_result_wakes_once() {
     sim.check_global();
 }
 
-/// S10 (E2.1–E2.3, E11.3, incident 17:43:07/17:43:37; 19 Oct 18:46:53): during the user's six-tool turn a worker notice
-/// and a question answer arrive, then the user speaks. The answer click is the user's own input and steers the turn the moment
+/// S10 (E2.1–E2.3, E11.3, incident 17:43:07/17:43:37; 19 Oct 18:46:53): during Toby's six-tool turn a worker notice
+/// and a question answer arrive, then Toby speaks. The answer click is Toby's own input and steers the turn the moment
 /// it arrives (card answers "should not be queued, they should be steering messages"); his speech
 /// steers at the next tool boundary; the worker notice waits for settlement and is never a steer.
 #[test]
-fn s10_worker_notices_queue_behind_owners_turn_and_answer_clicks_steer() {
+fn s10_worker_notices_queue_behind_tobys_turn_and_answer_clicks_steer() {
     let mut sim = Sim::new(EVENING_MS);
     sim.world.lock().unwrap().replies.push_back(vec![Step::Think(1_000), Step::Tool("island_notice", 3_000), Step::Tool("island_notice", 3_000),
         Step::Tool("island_notice", 3_000), Step::Tool("island_notice", 3_000), Step::Tool("island_notice", 3_000), Step::Tool("island_notice", 3_000)]);
@@ -238,7 +236,7 @@ fn s10_worker_notices_queue_behind_owners_turn_and_answer_clicks_steer() {
     sim.notice("terminal:worker-1:r1:completed", "Worker worker-1 finished: build green");
     sim.advance(4 * S);
     let clicked_at = sim.now();
-    sim.notice("ask-7", "Question ask-7: User clicked Yes. Question: Keep the new icon?");
+    sim.notice("ask-7", "Question ask-7: Toby clicked Yes. Question: Keep the new icon?");
     let click = sim.wakes().into_iter().find(|i| i.text.contains("Keep the new icon")).expect("the click reached the turn");
     assert_eq!(click.kind, InputKind::Steer, "the click steers the running turn");
     assert_eq!(click.at, clicked_at, "the click waited {} ms", click.at - clicked_at);
@@ -246,7 +244,7 @@ fn s10_worker_notices_queue_behind_owners_turn_and_answer_clicks_steer() {
     sim.say("and make the last one bigger");
     let steer = sim.wakes().into_iter().find(|i| i.text.contains("make the last one bigger")).unwrap();
     assert_eq!(steer.kind, InputKind::Steer);
-    assert!(click.at < steer.at, "delivered in the order User gave them");
+    assert!(click.at < steer.at, "delivered in the order Toby gave them");
     assert!(sim.wakes().iter().all(|i| !(i.kind == InputKind::Steer && i.text.contains("build green"))), "a worker notice steered");
     let settled_at = sim.turns()[0].0;
     sim.settle();
@@ -254,12 +252,12 @@ fn s10_worker_notices_queue_behind_owners_turn_and_answer_clicks_steer() {
     assert_eq!(notices.len(), 1, "{:#?}", texts(&notices));
     assert_eq!(notices[0].kind, InputKind::Prompt);
     assert!(!notices[0].text.contains("Keep the new icon"), "the click is not delivered twice: {}", notices[0].text);
-    assert!(notices[0].at >= t0 + 19 * S, "after User's turn settled (started {settled_at})");
-    assert_eq!(sim.turns().len(), 2, "User's turn (with both steers) and one notice turn");
+    assert!(notices[0].at >= t0 + 19 * S, "after Toby's turn settled (started {settled_at})");
+    assert_eq!(sim.turns().len(), 2, "Toby's turn (with both steers) and one notice turn");
     sim.check_global();
 }
 
-/// 19 Oct 18:44–18:47: two answer clicks during one long turn steer it in the order the user clicked; a click while idle
+/// 19 Oct 18:44–18:47: two answer clicks during one long turn steer it in the order Toby clicked; a click while idle
 /// starts a turn at once, even inside the notice gap.
 #[test]
 fn answer_clicks_steer_in_click_order_and_wake_an_idle_agent_at_once() {
@@ -267,9 +265,9 @@ fn answer_clicks_steer_in_click_order_and_wake_an_idle_agent_at_once() {
     sim.world.lock().unwrap().replies.push_back(vec![Step::Think(1_000), Step::Tool("bash", 20_000)]);
     sim.say("start the widget thread and ask me two things");
     sim.advance(3 * S);
-    sim.notice("ask-a", "Question ask-a: User clicked Later. Question: Start a thread?");
+    sim.notice("ask-a", "Question ask-a: Toby clicked Later. Question: Start a thread?");
     sim.advance(S);
-    sim.notice("ask-b", "Question ask-b: User clicked Keep going. Question: Stop it?");
+    sim.notice("ask-b", "Question ask-b: Toby clicked Keep going. Question: Stop it?");
     let steers: Vec<_> = sim.wakes().into_iter().filter(|i| i.kind == InputKind::Steer).collect();
     assert_eq!(steers.len(), 2, "{:#?}", texts(&steers));
     assert!(steers[0].text.contains("clicked Later") && steers[1].text.contains("clicked Keep going"), "{:#?}", texts(&steers));
@@ -279,7 +277,7 @@ fn answer_clicks_steer_in_click_order_and_wake_an_idle_agent_at_once() {
     assert!(sim.t3(T3Event::Finished { thread: "worker-2".into(), run: "r1".into(), owned: true, text: "Worker finished: tests pass".into() }));
     sim.settle();
     let at = sim.now();
-    sim.notice("ask-c", "Question ask-c: User clicked Yes. Question: Install?");
+    sim.notice("ask-c", "Question ask-c: Toby clicked Yes. Question: Install?");
     let wake = sim.wakes().into_iter().find(|i| i.text.contains("clicked Yes")).expect("the click woke the agent");
     assert_eq!(wake.kind, InputKind::Prompt);
     assert!(wake.at - at < crate::notice::NOTICE_GAP_MS, "the click waited {} ms", wake.at - at);
@@ -304,7 +302,7 @@ fn s11_context_only_notices_are_appends() {
     for words in ["390 wpm", "still running tests", "without sound"] {
         assert_eq!(appends.iter().filter(|a| a.contains(words)).count(), 1, "{words}: {appends:#?}");
     }
-    sim.notice("ask-1", "Question ask-1: User clicked No. Question: Delete the branch?");
+    sim.notice("ask-1", "Question ask-1: Toby clicked No. Question: Delete the branch?");
     sim.settle();
     assert_eq!(sim.turns().len(), turns + 1, "an answer wakes");
     sim.check_global();
@@ -332,14 +330,14 @@ fn s13_notices_coalesce_and_pace_at_one_turn_per_30_seconds() {
 }
 
 /// S14 (E4.1, E4.3, E4.5): the agent turns on after five hours off with 40 minutes of speech in the archive. The
-/// catch-up holds the last 30 minutes with clock times, the restart message comes last, no turn runs, and the user's next
+/// catch-up holds the last 30 minutes with clock times, the restart message comes last, no turn runs, and Toby's next
 /// utterance wakes with only post-start speech.
 #[test]
 fn s14_turn_on_after_hours_off() {
     let on = EVENING_MS + 5 * 60 * MIN;
     let mut sim = Sim::new(EVENING_MS);
     for n in 0..40u64 {
-        let speaker = if n % 3 == 0 { "Dave" } else { "User" };
+        let speaker = if n % 3 == 0 { "Kuba" } else { "Toby" };
         sim.heard_while_off(on - (40 - n) * MIN, speaker, &format!("off-period line {n:02}"));
     }
     sim.clock.set(on);
@@ -348,22 +346,22 @@ fn s14_turn_on_after_hours_off() {
     assert!(append.ends_with(&restart_message(on)), "{append}");
     assert!(!append.contains("off-period line 09"), "older than 30 minutes");
     for n in 10..40u64 {
-        let speaker = if n % 3 == 0 { "Dave" } else { "User" };
+        let speaker = if n % 3 == 0 { "Kuba" } else { "Toby" };
         assert!(append.contains(&format!("[{} Mic · {speaker}] off-period line {n:02}", hms(on - (40 - n) * MIN))), "line {n}: {append}");
     }
     sim.advance(10 * MIN);
-    assert_eq!(sim.turns().len(), 0, "zero turns until User speaks");
-    sim.say("what did Dave say about the build");
+    assert_eq!(sim.turns().len(), 0, "zero turns until Toby speaks");
+    sim.say("what did Kuba say about the build");
     let wake = sim.wakes()[0].text.clone();
     assert!(!wake.contains("off-period"), "the first wake carries only post-start speech: {wake}");
     sim.settle();
     sim.check_global();
 }
 
-/// S15 (E1.16, E4.3, E7.4, incident 17:41:59 "Done. I circled the failed."): the conversation ends with the user's redo
+/// S15 (E1.16, E4.3, E7.4, incident 17:41:59 "Done. I circled the failed."): the conversation ends with Toby's redo
 /// request whose turn failed; four hours later the app launches with the provider key missing; a T3 line for a
 /// thread Heimdall did not start, a T3 update and an owned worker result arrive before the key is connected 52 s
-/// later. Until the user speaks, the only turn is the worker's result (pi-exit, 21 Oct: a task's result wakes the agent,
+/// later. Until Toby speaks, the only turn is the worker's result (pi-exit, 21 Oct: a task's result wakes the agent,
 /// once, after the start context); the stale redo is never a request, nothing else wakes it, and nothing looks,
 /// points or speaks.
 #[test]
@@ -410,12 +408,12 @@ fn s16_spool_leftovers_from_before_the_start_are_history() {
     let mut old = vec![];
     for n in 0..6 {
         sim.clock.set(start - 2 * 60 * MIN + n * MIN);
-        old.push(sim.aside("User", &format!("old aside {n}")));
+        old.push(sim.aside("Toby", &format!("old aside {n}")));
     }
     let mut recent = vec![];
     for n in 0..2 {
         sim.clock.set(start - 10 * MIN + n * MIN);
-        recent.push((sim.now(), sim.aside("User", &format!("recent aside {n}"))));
+        recent.push((sim.now(), sim.aside("Toby", &format!("recent aside {n}"))));
     }
     sim.clock.set(start);
     sim.restart(None);
@@ -503,7 +501,7 @@ fn s18_interrupted_tool_turn_is_never_replayed() {
 }
 
 /// S19 (E4.1–E4.4, E5.2, E2.2): restart with everything pending at once: the history at 98 % of the threshold, a
-/// the user wake queued 2 s before (Pi compacting), a T3 question on another thread, an owned worker result, 25 minutes
+/// Toby wake queued 2 s before (Pi compacting), a T3 question on another thread, an owned worker result, 25 minutes
 /// of off-period speech. In order: compaction, then the catch-up with the restart message last, then his request from
 /// 2 s before as a wake (night pass 3, bug note 20 Oct 22:12:57: it never reached the model, so it is still a
 /// request, not history); the question and the worker's result (pi-exit, 21 Oct: a task's result is never history)
@@ -514,7 +512,7 @@ fn s19_restart_with_everything_pending() {
     sim.say("first request of the session");
     sim.settle();
     let restart_at = EVENING_MS;
-    for n in 0..25u64 { sim.heard_while_off(restart_at - (25 - n) * MIN, "User", &format!("background {n:02}")); }
+    for n in 0..25u64 { sim.heard_while_off(restart_at - (25 - n) * MIN, "Toby", &format!("background {n:02}")); }
     sim.clock.set(restart_at - 10 * S);
     sim.compaction();
     sim.clock.set(restart_at - 2 * S);
@@ -534,7 +532,7 @@ fn s19_restart_with_everything_pending() {
     assert!(!text.contains(queued), "his request is not history: {text}");
     assert!(!text.contains("lint clean"), "the worker's result is a wake, not history: {text}");
     assert!(text.contains("background 24") && text.ends_with(&restart_message(restart_at)), "{text}");
-    assert!(!text.contains("which branch"), "the open question waits for User");
+    assert!(!text.contains("which branch"), "the open question waits for Toby");
     let after: Vec<_> = sim.wakes().into_iter().filter(|i| i.at >= restart_at).collect();
     assert_eq!(after.len(), 2, "{:#?}", texts(&after));
     assert!(after[0].text.contains(queued) && after[0].kind == InputKind::Prompt && after[0].at >= start_append.at, "{:#?}", texts(&after));
@@ -589,9 +587,9 @@ fn s22_start_retries_append_once() {
     sim.check_global();
 }
 
-/// S24 (E2.1): the user speaks during a tool turn: one steer, taken at the next tool boundary, never a second turn.
+/// S24 (E2.1): Toby speaks during a tool turn: one steer, taken at the next tool boundary, never a second turn.
 #[test]
-fn s24_owner_speech_steers_the_running_turn() {
+fn s24_toby_speech_steers_the_running_turn() {
     let mut sim = Sim::new(EVENING_MS);
     sim.world.lock().unwrap().replies.push_back(vec![Step::Think(500), Step::Tool("bash", 4_000), Step::Tool("speak", 1_000)]);
     sim.say("run the tests");
@@ -626,9 +624,9 @@ fn s25_s26_stop_while_thinking_and_during_a_tool() {
     sim.check_global();
 }
 
-/// S27 (E3.4, E3.6): Stop during a compaction with a the user wake and a T3 question queued behind it. No turn when the
-/// compaction ends; the queued wake is not delivered but its words stay context for the user's next wake; the question
-/// becomes context; the user's next words start a fresh turn.
+/// S27 (E3.4, E3.6): Stop during a compaction with a Toby wake and a T3 question queued behind it. No turn when the
+/// compaction ends; the queued wake is not delivered but its words stay context for Toby's next wake; the question
+/// becomes context; Toby's next words start a fresh turn.
 #[test]
 fn s27_stop_during_compaction() {
     let mut sim = Sim::new(EVENING_MS);
@@ -653,7 +651,7 @@ fn s27_stop_during_compaction() {
     sim.check_global();
 }
 
-/// S29 (E3.5): Stop, then the user speaks 150 ms later: a fresh turn with only the new words.
+/// S29 (E3.5): Stop, then Toby speaks 150 ms later: a fresh turn with only the new words.
 #[test]
 fn s29_stop_then_immediate_speech_starts_fresh() {
     let mut sim = Sim::new(EVENING_MS);
@@ -670,7 +668,7 @@ fn s29_stop_then_immediate_speech_starts_fresh() {
     sim.check_global();
 }
 
-/// S31 / S59 (E5.5, E10.1): a thinking-signature 400 that still reaches the harness is resent once; each of the user's
+/// S31 / S59 (E5.5, E10.1): a thinking-signature 400 that still reaches the harness is resent once; each of Toby's
 /// sentences reaches the model once besides a marked resend. Before the turn acted, his second sentence restarts it
 /// (night pass H2), so the first is already in the conversation and only the restarted request's words are resent;
 /// after a tool ran, the second sentence steers, the tool-bearing first is settled (never replayed) and the
@@ -725,7 +723,7 @@ fn s34_s35_wake_during_compaction_goes_out_once_with_its_image() {
     sim.check_global();
 }
 
-/// S44 (E9.1, incident 17:45:04–17:45:15): the follow-up trigger sends the user's words at once and the screenshot is
+/// S44 (E9.1, incident 17:45:04–17:45:15): the follow-up trigger sends Toby's words at once and the screenshot is
 /// ready 1.4 s later, never a message with an empty transcript; a screenshot arriving with no turn running starts
 /// nothing, and a notice during the turn still waits for it to settle. While the turn has not acted, the screenshot
 /// restarts it, so the one answer sees words and image together (night pass H2); once a tool ran, it steers the
@@ -764,9 +762,9 @@ fn s44_late_screenshot_steers_the_running_turn() {
     assert!(steers[0].text.contains(&caption), "{}", steers[0].text);
     let steer_id = steers[0].id.clone().expect("a delivery id");
     sim.settle();
-    // The notice runs its own turn once the user's settles; the screenshot never does.
+    // The notice runs its own turn once Toby's settles; the screenshot never does.
     assert!(sim.turns().iter().all(|t| t.1 != steer_id), "the screenshot is no turn of its own");
-    assert_eq!(sim.turns().len(), 2, "User's turn, then the notice's");
+    assert_eq!(sim.turns().len(), 2, "Toby's turn, then the notice's");
     assert!(sim.wakes().iter().all(|i| !i.text.trim().is_empty()));
     // Idle: held for the next wake, nothing starts.
     let before = sim.inputs().len();
@@ -790,7 +788,7 @@ fn s39_content_derived_ids_and_repeat_words() {
     sim.check_global();
 }
 
-/// S58 (E10.2, E6.6): a 400 "image exceeds limit" on the request that carried the user's steered screenshot: the turn
+/// S58 (E10.2, E6.6): a 400 "image exceeds limit" on the request that carried Toby's steered screenshot: the turn
 /// fails once, the island gets words, the steered words ride the next wake once without that image, no resend.
 #[test]
 fn s58_provider_400_mid_steer() {
@@ -813,7 +811,7 @@ fn s58_provider_400_mid_steer() {
     sim.check_global();
 }
 
-/// S60 (E10.3, E4): the key is rejected at the start; the user speaks twice; the key is connected two minutes later: no
+/// S60 (E10.3, E4): the key is rejected at the start; Toby speaks twice; the key is connected two minutes later: no
 /// restart loop, the restart message goes in, then both utterances go out (they came within `START_RESUME_MS` of the
 /// start and never reached the model: night pass 3, bug note 20 Oct 22:12:57), and his next words wake.
 #[test]
@@ -879,9 +877,9 @@ fn e2_4_a_notice_older_than_30_minutes_becomes_context() {
     sim.check_global();
 }
 
-/// TOOLING §2.5 random interleavings: seeded mixes of the user's speech, asides, notices of every kind, provider
+/// TOOLING §2.5 random interleavings: seeded mixes of Toby's speech, asides, notices of every kind, provider
 /// failures, compactions, Stop, restarts and crashes, checked only against the global properties: G1, G2, no notice
-/// ever steers a turn, nothing but a task's result starts a turn between a start and the user's next addressed words
+/// ever steers a turn, nothing but a task's result starts a turn between a start and Toby's next addressed words
 /// (pi-exit, 21 Oct: a result wakes the agent like a scheduled wake), no result reaches the model twice, and nothing
 /// delivered before a start is delivered again after it. `HEIMDALL_SIM_CASES` raises the number of seeds.
 #[test]
@@ -897,7 +895,7 @@ fn random_interleavings_keep_the_global_properties() {
             counter += 1;
             match next(12) {
                 0 | 1 | 2 => { sim.say(&format!("request {seed}-{counter}")); }
-                3 => { sim.aside("User", &format!("aside {seed}-{counter}")); }
+                3 => { sim.aside("Toby", &format!("aside {seed}-{counter}")); }
                 4 => { sim.notice(&format!("terminal:w{counter}:r1:completed"), &format!("worker {seed}-{counter} finished")); }
                 5 => { sim.t3(T3Event::Waiting { thread: format!("t{counter}"), run: "r".into(), owned: false, requests: vec![format!("q{counter}")], text: format!("thread {seed}-{counter} asks") }); }
                 6 => { sim.notice(&format!("fastread-{counter}"), &format!("Fast read: read at {} wpm.", 200 + counter)); }
@@ -936,12 +934,12 @@ fn random_interleavings_keep_the_global_properties() {
             // His own request from just before the start that never reached the model goes out after the start
             // context (night pass 3): it is his addressed words, like anything he says after the start.
             let recent: Vec<String> = sim.said.iter().filter(|s| s.3 && s.1 < *start && start - s.1 <= crate::notice::START_RESUME_MS)
-                .map(|s| format!("User] {}", s.2)).collect();
+                .map(|s| format!("Toby] {}", s.2)).collect();
             let resumed = inputs.iter().filter(|i| i.at >= *start && i.at < end && i.kind != InputKind::Append && recent.iter().any(|l| i.text.contains(l.as_str())))
                 .map(|i| i.at).min();
-            let first_owner = sim.said.iter().filter(|s| s.3 && s.1 >= *start && s.1 < end).map(|s| s.1).chain(resumed).min().unwrap_or(end);
-            let early: Vec<_> = sim.turns().into_iter().filter(|t| t.0 >= *start && t.0 < first_owner && !t.1.starts_with("terminal:")).collect();
-            assert!(early.is_empty(), "seed {seed}: a turn started after the start at {start} before User spoke: {early:?}");
+            let first_toby = sim.said.iter().filter(|s| s.3 && s.1 >= *start && s.1 < end).map(|s| s.1).chain(resumed).min().unwrap_or(end);
+            let early: Vec<_> = sim.turns().into_iter().filter(|t| t.0 >= *start && t.0 < first_toby && !t.1.starts_with("terminal:")).collect();
+            assert!(early.is_empty(), "seed {seed}: a turn started after the start at {start} before Toby spoke: {early:?}");
             let before: std::collections::HashSet<_> = inputs.iter().filter(|i| i.at < *start).filter_map(|i| i.id.clone()).collect();
             let crossed: Vec<_> = inputs.iter().filter(|i| i.at >= *start && i.id.as_ref().is_some_and(|id| before.contains(id))).collect();
             assert!(crossed.is_empty(), "seed {seed}: a delivery crossed the start at {start}: {crossed:#?}\nresolutions {:#?}", sim.resolutions);
@@ -963,9 +961,9 @@ fn mobius(sim: &mut Sim, run: u64) {
 
 /// S64 — the regression gate: 18 Oct 17:39–17:54 replayed on the virtual clock from the evening's evidence
 /// (EXPECTED.md Appendix A: archive timelines, Pi session entries, spool rows), the harness's part. Against the new
-/// rules: zero turns before the user's 17:42:33 request; the stale 13:50 redo and the 13:52 spool row never act as
+/// rules: zero turns before Toby's 17:42:33 request; the stale 13:50 redo and the 13:52 spool row never act as
 /// requests; no "Done. I circled" (no tool before 17:42:33); zero Mobius deliveries as turns; no notice steers the
-/// icon test and no the user request waits behind a notice turn; the spoken stop at 17:44:06 is a harness Stop, not a
+/// icon test and no Toby request waits behind a notice turn; the spoken stop at 17:44:06 is a harness Stop, not a
 /// turn; the 17:45:04 words and their screenshot go out in one delivery and no input is image-only; the 17:46:14 and
 /// 17:46:22 asides ride the 17:46:28 wake with their times; the 17:54:46 crash replays nothing.
 /// Island, speed-sample, speaking-animation and Agent-window checks of S64 belong to their own domains' replays.
@@ -980,7 +978,7 @@ fn s64_replay_of_18_oct_17_39_to_17_54() {
     let redo = sim.say("can you do it again, I'm back on the T3 screen");
     sim.settle();
     sim.clock.set(EVENING_MS - (3 * 60 + 47) * MIN + 4 * S); // 13:52:04
-    let stale_aside = sim.aside("User", "okay that's enough for now");
+    let stale_aside = sim.aside("Toby", "okay that's enough for now");
     let afternoon_inputs = sim.inputs().len();
 
     // 17:41:07 Heimdall turned on (Opus via Anthropic).
@@ -992,7 +990,7 @@ fn s64_replay_of_18_oct_17_39_to_17_54() {
     sim.clock.set(at(41, 59));
     mobius(&mut sim, 629);
 
-    // 17:42:33 the user's first request.
+    // 17:42:33 Toby's first request.
     sim.clock.set(at(42, 33));
     assert_eq!(sim.turns().iter().filter(|t| t.0 >= at(41, 7)).count(), 0, "zero turns before 17:42:33");
     assert!(sim.effects().iter().all(|e| e.at < at(41, 7)), "no look/point/speak: no 'Done. I circled the failed turn'");
@@ -1020,7 +1018,7 @@ fn s64_replay_of_18_oct_17_39_to_17_54() {
     sim.advance(2 * S);
     let stop_at = at(44, 8);
     sim.clock.set(stop_at);
-    sim.aside("User", "Can you stop completely? I want to talk to you.");
+    sim.aside("Toby", "Can you stop completely? I want to talk to you.");
     sim.stop();
     sim.advance(10 * S);
     assert_eq!(sim.turns().iter().filter(|t| t.0 >= stop_at && t.0 < at(44, 50)).count(), 0, "no turn after the spoken stop");
@@ -1033,10 +1031,10 @@ fn s64_replay_of_18_oct_17_39_to_17_54() {
     // 17:46:14 and 17:46:22: not-for-Heimdall decisions (the name trigger lacked "Hiimdoll"), then "Heimdall."
     sim.clock.set(at(46, 14));
     let missed = "I think it didn't hear me at all";
-    sim.aside("User", missed);
+    sim.aside("Toby", missed);
     sim.clock.set(at(46, 22));
     let hiimdoll = "Oh, and now you couldn't hear me. Hiimdoll, come on.";
-    sim.aside("User", hiimdoll);
+    sim.aside("Toby", hiimdoll);
     sim.clock.set(at(46, 28));
     sim.say("Heimdall.");
     let wake = sim.wakes().into_iter().find(|i| i.at == at(46, 28)).expect("17:46:28 wake");
@@ -1050,7 +1048,7 @@ fn s64_replay_of_18_oct_17_39_to_17_54() {
     sim.clock.set(at(50, 25));
     sim.say("Yeah, I can, but that's strange");
     sim.settle();
-    for n in 0..5 { sim.clock.set(at(52, 50) + n * 20 * S); sim.aside("User", &format!("this one is wrong too, number {n}")); }
+    for n in 0..5 { sim.clock.set(at(52, 50) + n * 20 * S); sim.aside("Toby", &format!("this one is wrong too, number {n}")); }
     sim.clock.set(at(54, 30));
     sim.world.lock().unwrap().replies.push_back(vec![Step::Think(1_000), Step::Tool("speak", 30_000)]);
     sim.say("so tell me what's wrong with all of them");
@@ -1068,10 +1066,10 @@ fn s64_replay_of_18_oct_17_39_to_17_54() {
     let mobius_turns = evening.iter().filter(|i| i.kind != InputKind::Append && i.text.contains("'Mobius' completed")).count();
     assert!(mobius_turns <= 1, "Mobius woke the agent {mobius_turns} times");
     assert!(evening.iter().all(|i| !(i.kind == InputKind::Steer && i.text.contains("[Heimdall notice"))), "a notice steered a turn");
-    // Every the user request reached Pi at the moment he finished it (as a prompt or a steer): none waited behind a notice.
+    // Every Toby request reached Pi at the moment he finished it (as a prompt or a steer): none waited behind a notice.
     for (_, said_at, words, addressed) in sim.said.iter().filter(|s| s.3 && s.1 >= at(41, 7)) {
         let _ = addressed;
-        let got = evening.iter().find(|i| i.kind != InputKind::Append && i.text.contains(&format!("User] {words}"))).unwrap_or_else(|| panic!("{words} never reached Pi"));
+        let got = evening.iter().find(|i| i.kind != InputKind::Append && i.text.contains(&format!("Toby] {words}"))).unwrap_or_else(|| panic!("{words} never reached Pi"));
         assert_eq!(got.at, *said_at, "{words:?} waited {} ms", got.at - said_at);
     }
     assert!(sim.inputs().iter().filter(|i| i.at == next_request).all(|i| i.kind == InputKind::Steer), "17:43 request steers the icon test");
@@ -1099,7 +1097,7 @@ const COVERAGE: &[(&str, &str)] = &[
     ("S07", "sim:s07_question_wakes_once_per_request_set"),
     ("S08", "sim:s08_approval_wait_wakes_once"),
     ("S09", "sim:s09_owned_worker_result_wakes_once"),
-    ("S10", "sim:s10_worker_notices_queue_behind_owners_turn_and_answer_clicks_steer"),
+    ("S10", "sim:s10_worker_notices_queue_behind_tobys_turn_and_answer_clicks_steer"),
     ("S11", "sim:s11_context_only_notices_are_appends"),
     ("S12", "domain:speech own-voice filter (own_voice_never_interrupts)"),
     ("S13", "sim:s13_notices_coalesce_and_pace_at_one_turn_per_30_seconds"),
@@ -1113,7 +1111,7 @@ const COVERAGE: &[(&str, &str)] = &[
     ("S21", "sim:s20_s21_model_switch_and_reload_are_starts"),
     ("S22", "sim:s22_start_retries_append_once"),
     ("S23", "test:every_restart_path_resumes_the_same_pi_session (app bridge)"),
-    ("S24", "sim:s24_owner_speech_steers_the_running_turn"),
+    ("S24", "sim:s24_toby_speech_steers_the_running_turn"),
     ("S25", "sim:s25_s26_stop_while_thinking_and_during_a_tool"),
     ("S26", "sim:s25_s26_stop_while_thinking_and_during_a_tool"),
     ("S27", "sim:s27_stop_during_compaction"),

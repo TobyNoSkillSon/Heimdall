@@ -23,7 +23,7 @@ const PHRASE_FALLBACK_NS: u64 = 1_000_000_000;
 /// Screen timeline origin (host ns) and the first utterance block.
 const SCREEN_START_NS: u64 = 10_000_000_000;
 const LEAD_SILENCE: usize = RATE; // 1 s before speech
-const TAIL_SILENCE: usize = 3 * RATE; // > 1.5 s the user policy pause and 2.5 s forced end
+const TAIL_SILENCE: usize = 3 * RATE; // > 1.5 s Toby policy pause and 2.5 s forced end
 const SPEECH_RMS: f64 = 0.06; // ≈ -24 dBFS over speech
 
 #[derive(Deserialize, Clone)]
@@ -580,7 +580,7 @@ pub fn run(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> {
     // a command is selected the moment its final is emitted, from the still-open recording segment.
     let mut recorder = Recorder { next: 0, frames, period, w, h, display: display.clone(), draw_s: 0.0, push_s: 0.0, push_ms: vec![], block: Instant::now() };
 
-    // Listen: the app's engine construction (Metal Parakeet and turn backend, the user's turn policy).
+    // Listen: the app's engine construction (Metal Parakeet and turn backend, Toby's turn policy).
     let asr = listen::asr::Parakeet::load_backend(&models.join("parakeet-ultra"), "metal")?;
     let mut engine = ListenEngine::load_with_turn_backend(&models, asr, Some("metal"))?;
     let mut silero = listen::onnx::Silero::load(&models.join("silero/silero_vad.onnx"))?;

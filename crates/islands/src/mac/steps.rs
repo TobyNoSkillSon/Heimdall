@@ -4,12 +4,12 @@
 //! stage, widths by time, the stage in hand lit) and the step list (a glyph, the stage in words, past tense once
 //! finished, its length on the right; the newest at the bottom, the oldest leaving at the top).
 //!
-//! Bug note 2026-12-07T21-30-06 ("they should just have more details"): under the now line, the
+//! Bug note 2026-12-07T21-30-06 (Toby, 7 Dec 21:29: "they should just have more details"): under the now line, the
 //! plan's step in hand (`plan`: "3/5  Benchmark 32 lines"), the last few things the job did (`log`: "Edited
 //! pocket_engine.mm"), one compact row each, and how much it did on the meta row beside the model (`tally`: "42 tools ·
 //! 6 files"). Each only when the band carries it; with a log the step list keeps at most three rows.
 //!
-//! Neutral like the band before it: white and greys; orange only while the user must answer, red for a
+//! Neutral like the band before it (Toby, 3 Nov): white and greys; orange only while the user must answer, red for a
 //! failure, green once done. Each row, the meta row and the bar are keyed layers (`row:step<n>`, `row:meta`,
 //! `row:bar`), so an update slides kept rows, raises a new step in from below and cross-fades a row whose words
 //! changed (`Ctl::transition_rows`). Native layers; nothing moves at rest.
@@ -21,18 +21,13 @@ use objc2_quartz_core::CALayer;
 use super::look::*;
 use super::parts::{band_mark, band_segments, Body, Control, HitRegion, MarkTone};
 use crate::model::geometry::Rect;
-use crate::model::provider::{glyph, past, step_len};
+use crate::model::provider::{past, step_len};
 use crate::model::{j, time, Island, Json};
 
 /// Row heights and gaps (points).
 const META_H: f64 = 16.0;
-const BAR_H: f64 = 3.0;
-const BAR_GAP: f64 = 3.0;
-const ROW_H: f64 = 24.0;
 /// A plan or log row.
 const WORK_H: f64 = 19.0;
-/// One step's segment on the bar when no share is measured.
-const TALLY_W: f64 = 22.0;
 
 /// One step as the list shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -131,149 +126,343 @@ fn keyed_row(root: &CALayer, body: &mut Body, key: &str, sig: String, y: f64, w:
 }
 
 /// Draws the card's run part into `root` from `y0`; returns the y under it.
+/// When `has_graphic` is true (the island agent drew the HTML body), this renders a single unified quiet footer
+/// (optional non-redundant status line + subtle hairline + model and elapsed clock — zero competing progress lists,
+/// zero raw tool dumps, zero bookkeeping counters).
+/// When `has_graphic` is false (model-offline deterministic fallback), this promotes thread-pulled data (`plan`,
+/// `progress`, milestones, `subtitle`) into the same 3-layer focal visual hierarchy as the HTML islands.
 #[allow(clippy::too_many_arguments)]
-pub fn build(island: &Island, p: &Json, root: &CALayer, y0: f64, w: f64, scale: f64, born: Option<f64>, max: usize, body: &mut Body) -> f64 {
+pub fn build(
+    island: &Island,
+    p: &Json,
+    root: &CALayer,
+    y0: f64,
+    w: f64,
+    scale: f64,
+    born: Option<f64>,
+    max: usize,
+    has_graphic: bool,
+    body: &mut Body,
+) -> f64 {
     let state = j::str(p.get("state")).unwrap_or(island.state());
     let state = if island.state() == "done" { "done" } else { state };
-    // What it is doing now, or why it failed, opens the card (bug notes 2026-11-30T09-45-54 and 09-46-45): the pill
-    // keeps one line and says only "Failed"; the reason is here, whole, up to three lines, one click away.
-    let mut y = y0;
-    if let Some((text, tone)) = subtitle(island).filter(|(_, t)| *t != Tone::Green) {
-        let colour = match tone {
-            Tone::Quiet => white(0.75),
-            Tone::Old => white(0.45),
-            Tone::Amber => orange(),
-            Tone::Green => green(),
-            Tone::Red => red(),
-        };
-        let t = text_layer(&text, &system(13.0, Weight::Regular), &colour, w, 3, Align::Left, false, scale);
-        let th = t.bounds().size.height.ceil();
-        let row = keyed_row(root, body, "now", format!("{tone:?}|{text}"), y, w, th);
-        t.setPosition(pt(0.0, 0.0));
-        row.addSublayer(&t);
-        y += th + 10.0;
-    }
-    let mut y = helper_rows(p, root, y, w, scale);
-    y = work_rows(p, root, y, w, scale, body);
-    let has_log = j::arr(p.get("log")).is_some_and(|l| !l.is_empty());
-    let rows = steps(p, state, if has_log { max.min(3) } else { max });
     let question = island.raw.get("attention").and_then(serde_json::Value::as_str) == Some("question");
-    // The meta row: the model on the left, how long on the right.
-    // How much it did beside the model ("Gemini 4 Neon · 42 tools · 6 files").
-    let label = match (island.model_label(), tally_words(p)) {
-        (Some(m), Some(t)) => Some(format!("{m} \u{b7} {t}")),
-        (m, t) => m.or(t),
-    };
-    let len = length(island, born);
-    if label.is_some() || len.is_some() {
-        let meta_font = system(11.5, Weight::Regular);
-        let tint = white(0.5);
-        let clock_text = len.as_ref().map(|(f, _)| f()).unwrap_or_default();
-        let row = keyed_row(root, body, "meta", format!("{}|{}", label.clone().unwrap_or_default(), len.as_ref().is_some_and(|(_, live)| *live)), y, w, META_H);
-        if let Some(l) = &label {
-            let t = text1(l, &meta_font, &tint, (w - 110.0).max(w * 0.6), scale);
-            t.setPosition(pt(0.0, (META_H - t.bounds().size.height) / 2.0));
-            row.addSublayer(&t);
-        }
-        if let Some(v) = island.progress().filter(|_| state == "running") {
-            // The measured share, before the clock, in the same grey digits.
-            let pc = text1(&format!("{}%", (v * 100.0).round() as i64), &digits(11.5, Weight::Medium), &white(0.85), 60.0, scale);
-            let cw = len.as_ref().map_or(0.0, |(f, _)| text_width(&f(), &digits(11.5, Weight::Regular)) + 10.0);
-            pc.setPosition(pt(w - cw - pc.bounds().size.width, (META_H - pc.bounds().size.height) / 2.0));
-            row.addSublayer(&pc);
-        }
-        if let Some((f, live)) = len {
-            let cw = 90.0;
-            let t = text_layer(&clock_text, &digits(11.5, Weight::Regular), &tint, cw, 1, Align::Right, false, scale);
-            let th = t.bounds().size.height;
-            t.setBounds(cgr(Rect::new(0.0, 0.0, cw, th)));
-            t.setPosition(pt(w - cw, (META_H - th) / 2.0));
-            row.addSublayer(&t);
-            if live {
-                body.clock = Some((t, f));
-            }
-        }
-        y += META_H + 7.0;
-    }
-    // The bar answers "how far" (climb round 2, 22 Nov). A measured share: one continuous track filled to it, the
-    // number on the meta row. Otherwise one equal segment per step so far, finished ones a quiet grey, the one in
-    // hand white (orange waiting, red failed); done, all a neutral grey: the check already says done.
-    let all = steps(p, state, usize::MAX);
-    if !all.is_empty() {
-        let progress = island.progress().filter(|_| state == "running");
-        let row = keyed_row(root, body, "bar", format!("{}|{state}|{}", all.len(), progress.map_or(-1, |v| (v * 20.0).round() as i64)), y, w, BAR_H + 2.0);
-        if let Some(v) = progress {
-            row.addSublayer(&boxed(0.0, 1.0, w, BAR_H, &white(0.16), BAR_H / 2.0));
-            row.addSublayer(&boxed(0.0, 1.0, (w * v).max(BAR_H), BAR_H, &white(0.95), BAR_H / 2.0));
-        } else {
-            // Truth fix after climb round 4 (both judges): with no measured share the bar claims no denominator. It
-            // is a tally of the steps so far, short segments of one width from the left with no track behind them;
-            // only a run with too many steps to fit shrinks them to the width.
-            let n = all.len() as f64;
-            let sw = TALLY_W.min(((w - BAR_GAP * (n - 1.0)) / n).max(2.0));
-            for (k, s) in all.iter().enumerate() {
-                let colour: Retained<NSColor> = match (state, s.kind) {
-                    ("done", _) => white(0.42),
-                    (_, Kind::Failed) => red(),
-                    (_, Kind::Waiting) => orange(),
-                    (_, Kind::Now) => white(0.95),
-                    (_, Kind::Paused) => white(0.4),
-                    _ => white(0.34),
+    let mut y = y0;
+
+    if has_graphic {
+        // Unified quiet footer below the LLM HTML graphic: never stack a second progress list, raw tool bullets,
+        // bookkeeping counters (`73 tools · 1 file`), or contradictory phase history.
+        if let Some((text, tone)) = subtitle(island).filter(|(_, t)| *t != Tone::Green) {
+            // Strip leading `64% · ` when the graphic already carries the primary metric.
+            let clean_text = if state == "running" {
+                strip_leading_percent(&text)
+            } else {
+                text
+            };
+            if !clean_text.is_empty() && (matches!(tone, Tone::Amber | Tone::Red) || state == "running") {
+                let colour = match tone {
+                    Tone::Quiet => white(0.68),
+                    Tone::Old => white(0.45),
+                    Tone::Amber => orange(),
+                    Tone::Green => green(),
+                    Tone::Red => red(),
                 };
-                row.addSublayer(&boxed(k as f64 * (sw + BAR_GAP), 1.0, sw, BAR_H, &colour, BAR_H / 2.0));
+                let t = text_layer(&clean_text, &system(12.5, Weight::Regular), &colour, w, 2, Align::Left, false, scale);
+                let th = t.bounds().size.height.ceil();
+                let row = keyed_row(root, body, "now", format!("{tone:?}|{clean_text}"), y, w, th);
+                t.setPosition(pt(0.0, 0.0));
+                row.addSublayer(&t);
+                if matches!(tone, Tone::Amber) {
+                    if let Some(link) = island.raw.get("t3link").and_then(serde_json::Value::as_str).filter(|l| crate::model::island::t3_thread_link(l)) {
+                        body.regions.push(HitRegion { rect: Rect::new(0.0, y, w, th), control: Control::Open { target: link.to_owned(), from: None, image: None } });
+                    }
+                }
+                y += th + 8.0;
             }
         }
-        y += BAR_H + 2.0;
-        if !rows.is_empty() {
-            y += 10.0;
-        }
-    } else if label.is_some() || island.started().or(born).is_some() {
-        // The meta row alone: no gap under it.
-        y -= 7.0;
+        // Subtle 1-pt hairline separating body from quiet meta footer.
+        let rule = boxed(0.0, y, w, 0.5, &white(0.18), 0.0);
+        root.addSublayer(&rule);
+        y += 8.0;
+        y = draw_meta_row(island, root, y, w, scale, born, body, false);
+        return y;
     }
-    // The steps, newest at the bottom.
-    let font = system(13.0, Weight::Regular);
-    let now_font = system(13.0, Weight::Medium);
-    let len_font = digits(12.0, Weight::Regular);
-    for s in &rows {
-        let (g, gc, tc, lc): (&str, Retained<NSColor>, Retained<NSColor>, Retained<NSColor>) = match s.kind {
-            // Finished steps a quieter grey, so the step in hand leads (climb round 3).
-            Kind::Past => (glyph(&s.stage), white(0.36), white(0.58), white(0.36)),
-            Kind::Now => (glyph(&s.stage), white(0.95), white(0.95), white(0.55)),
-            // Anything waiting on the user is amber, a question too (colour carries the state).
-            Kind::Waiting if question => ("questionmark.circle.fill", orange(), orange(), white(0.55)),
-            Kind::Waiting => ("bell.fill", orange(), orange(), white(0.55)),
-            Kind::Failed => ("xmark", red(), red(), white(0.4)),
-            Kind::Paused => ("pause", white(0.55), white(0.6), white(0.4)),
-        };
-        let label = s.label();
-        // What the job is doing now is the line under the title (`subtitle`), so the steps
-        // carry no second line of their own.
-        let dh = 0.0;
-        let row = keyed_row(root, body, &format!("step{}", s.index), format!("{label}|{:?}", s.kind), y, w, ROW_H);
-        let g = if symbol_exists(g) { g } else { "circle.dotted" };
-        let gl = symbol_layer(g, 11.5, &[gc], Weight::Medium, scale);
-        gl.setPosition(pt(7.0, ROW_H / 2.0));
-        row.addSublayer(&gl);
-        let lt = text1(&step_len(s.secs), &len_font, &lc, 70.0, scale);
-        let lw = lt.bounds().size.width;
-        lt.setPosition(pt(w - lw, (ROW_H - lt.bounds().size.height) / 2.0));
-        let t = text1(&label, if s.kind == Kind::Now { &now_font } else { &font }, &tc, w - 24.0 - lw - 10.0, scale);
-        t.setPosition(pt(22.0, (ROW_H - t.bounds().size.height) / 2.0));
-        row.addSublayer(&t);
-        // A failure has no length worth saying.
-        if s.kind != Kind::Failed {
-            row.addSublayer(&lt);
-        }
-        // Bug note 2026-11-20T17-56-51, kept: a real wait opens its thread in T3 at the question or approval.
-        if s.kind == Kind::Waiting {
-            if let Some(link) = island.raw.get("t3link").and_then(serde_json::Value::as_str).filter(|l| crate::model::island::t3_thread_link(l)) {
-                body.regions.push(HitRegion { rect: Rect::new(0.0, y, w, ROW_H + dh), control: Control::Open { target: link.to_owned(), from: None, image: None } });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Model-offline deterministic-only fallback: first-class 3-layer focal layout matching the HTML grammar.
+    let accent: Retained<NSColor> = match state {
+        "done" => green(),
+        "waiting" => orange(),
+        "failed" => red(),
+        _ => blue(),
+    };
+    let plan_obj = j::obj(p.get("plan"));
+    let plan_pair = plan_obj.and_then(|pl| {
+        let step = j::num(pl.get("step"))? as i64;
+        let total = j::num(pl.get("total"))? as i64;
+        (step >= 1 && total >= step).then_some((step, total))
+    });
+    let prog = island
+        .progress()
+        .filter(|v| *v >= 0.0 && *v <= 1.0)
+        .or_else(|| plan_pair.map(|(s, t)| (s as f64 / t as f64).clamp(0.0, 1.0)));
+
+    // 1. Focal Hero row (big tabular number + unit/denominator + subtle right-aligned Local tag).
+    let (hero_val, hero_unit) = if let Some((step, total)) = plan_pair {
+        (format!("{step}"), format!("of {total} steps"))
+    } else if let Some(v) = prog {
+        (format!("{}%", (v * 100.0).round() as i64), island.stage().unwrap_or_else(|| "In progress".into()))
+    } else {
+        (island.stage().unwrap_or_else(|| "Working".into()), String::new())
+    };
+    let hero_h = 34.0;
+    let hero_row = keyed_row(root, body, "hero", format!("{hero_val}|{hero_unit}|{state}"), y, w, hero_h);
+    let big_font = if plan_pair.is_some() || prog.is_some() {
+        digits(30.0, Weight::Bold)
+    } else {
+        system(22.0, Weight::Bold)
+    };
+    let hv = text1(&hero_val, &big_font, &accent, w * 0.55, scale);
+    let hvh = hv.bounds().size.height;
+    let hvw = hv.bounds().size.width;
+    hv.setPosition(pt(0.0, hero_h - hvh));
+    hero_row.addSublayer(&hv);
+    if !hero_unit.is_empty() {
+        let hu = text1(&hero_unit, &system(13.0, Weight::Medium), &white(0.62), w - hvw - 98.0, scale);
+        hu.setPosition(pt(hvw + 8.0, hero_h - hu.bounds().size.height - 4.0));
+        hero_row.addSublayer(&hu);
+    }
+    // Right-aligned baseline metadata (matching `L4 · 23 GB` in HTML islands — never a button-like capsule border).
+    let badge_text = if state == "waiting" { "Waiting" } else if state == "failed" { "Failed" } else { "Offline \u{b7} local" };
+    let badge_col = if state == "waiting" { orange() } else if state == "failed" { red() } else { orange() };
+    let bt = text1(badge_text, &system(12.0, Weight::Medium), &badge_col, 108.0, scale);
+    let btw = bt.bounds().size.width;
+    let bth = bt.bounds().size.height;
+    bt.setPosition(pt(w - btw, hero_h - bth - 4.0));
+    hero_row.addSublayer(&bt);
+    y += hero_h + 7.0;
+
+    // 2. Full-width semantic progress track (7 pt tall, matching <x-bar>).
+    if let Some(v) = prog {
+        let bh = 7.0;
+        let bar_row = keyed_row(root, body, "bar", format!("{state}|{}", (v * 100.0).round() as i64), y, w, bh);
+        bar_row.addSublayer(&boxed(0.0, 0.0, w, bh, &white(0.20), bh / 2.0));
+        bar_row.addSublayer(&boxed(0.0, 0.0, (w * v).max(bh), bh, &accent, bh / 2.0));
+        y += bh + 9.0;
+    }
+
+    // 3. Frameless milestone list aligned on the card rail (zero box-inside-a-box); active row gets a soft tonal lift.
+    let mut milestones: Vec<(String, &'static str, String)> = Vec::new();
+    if let Some(arr) = plan_obj.and_then(|pl| j::arr(pl.get("steps"))) {
+        for item in arr.iter().take(5) {
+            if let Some(pair) = item.as_array().filter(|a| a.len() >= 2) {
+                let st = pair[0].as_str().unwrap_or("todo");
+                let title = pair[1].as_str().unwrap_or("").trim();
+                let meta = pair.get(2).and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+                if !title.is_empty() {
+                    let kind = match st {
+                        "done" | "completed" => "done",
+                        "now" | "in_progress" => "now",
+                        "failed" => "failed",
+                        _ => "wait",
+                    };
+                    let right = if !meta.is_empty() {
+                        meta
+                    } else {
+                        match kind {
+                            "done" => "done".into(),
+                            "now" => "active".into(),
+                            "failed" => "failed".into(),
+                            _ => "next".into(),
+                        }
+                    };
+                    milestones.push((title.to_owned(), kind, right));
+                }
             }
         }
-        y += ROW_H + dh;
     }
+    if milestones.is_empty() {
+        if let Some((_, title)) = plan_words(p) {
+            milestones.push((title, "now", "active".into()));
+        }
+        for line in log_lines(p).into_iter().rev().take(2) {
+            let clean = humanize_activity(&line);
+            if !clean.is_empty() && !milestones.iter().any(|(t, _, _)| t == &clean) {
+                milestones.push((clean, "done", "done".into()));
+            }
+        }
+        milestones.sort_by_key(|(_, k, _)| match *k { "done" => 0, "now" => 1, _ => 2 });
+    }
+    if milestones.is_empty() {
+        let rows = steps(p, state, max.min(3));
+        for s in rows {
+            let k = match s.kind {
+                Kind::Past => "done",
+                Kind::Now => "now",
+                Kind::Waiting => "wait",
+                Kind::Failed => "failed",
+                Kind::Paused => "wait",
+            };
+            milestones.push((s.label(), k, step_len(s.secs)));
+        }
+    }
+
+    if !milestones.is_empty() {
+        let item_h = 23.0;
+        for (title, kind, right) in &milestones {
+            let cy = y + item_h / 2.0;
+            if *kind == "now" {
+                let hl = boxed(-7.0, y, w + 14.0, item_h, &white(0.115), 8.0);
+                root.addSublayer(&hl);
+            }
+            let rw = if !right.is_empty() {
+                let rc = if *kind == "now" { white(0.72) } else { white(0.40) };
+                let rt = text1(right, &digits(12.0, Weight::Medium), &rc, 76.0, scale);
+                let w_r = rt.bounds().size.width;
+                rt.setPosition(pt(w - w_r, cy - rt.bounds().size.height / 2.0));
+                root.addSublayer(&rt);
+                w_r + 10.0
+            } else {
+                0.0
+            };
+            match *kind {
+                "done" => {
+                    let sym = symbol_layer("checkmark", 10.5, &[green()], Weight::Semibold, scale);
+                    sym.setPosition(pt(6.0, cy));
+                    root.addSublayer(&sym);
+                    let t = text1(title, &system(13.0, Weight::Medium), &white(0.62), w - 21.0 - rw, scale);
+                    t.setPosition(pt(21.0, cy - t.bounds().size.height / 2.0));
+                    root.addSublayer(&t);
+                }
+                "now" => {
+                    let dot_c = if state == "waiting" { orange() } else if state == "failed" { red() } else { blue() };
+                    let dot = boxed(2.0, cy - 4.0, 8.0, 8.0, &dot_c, 4.0);
+                    root.addSublayer(&dot);
+                    let t = text1(title, &system(13.5, Weight::Semibold), &white(0.95), w - 21.0 - rw, scale);
+                    t.setPosition(pt(21.0, cy - t.bounds().size.height / 2.0));
+                    root.addSublayer(&t);
+                }
+                "failed" => {
+                    let sym = symbol_layer("xmark", 10.5, &[red()], Weight::Semibold, scale);
+                    sym.setPosition(pt(6.0, cy));
+                    root.addSublayer(&sym);
+                    let t = text1(title, &system(13.0, Weight::Medium), &red(), w - 21.0 - rw, scale);
+                    t.setPosition(pt(21.0, cy - t.bounds().size.height / 2.0));
+                    root.addSublayer(&t);
+                }
+                _ => {
+                    let hollow = boxed(2.0, cy - 4.0, 8.0, 8.0, &white(0.0), 4.0);
+                    hollow.setBorderColor(Some(&cg(&white(0.32))));
+                    hollow.setBorderWidth(1.5);
+                    root.addSublayer(&hollow);
+                    let t = text1(title, &system(13.0, Weight::Regular), &white(0.40), w - 21.0 - rw, scale);
+                    t.setPosition(pt(21.0, cy - t.bounds().size.height / 2.0));
+                    root.addSublayer(&t);
+                }
+            }
+            y += item_h + 1.0;
+        }
+        y += 6.0;
+    }
+
+    // Optional concise status line (if not identical to the active milestone).
+    if let Some((text, tone)) = subtitle(island).filter(|(_, t)| *t != Tone::Green) {
+        let clean = strip_leading_percent(&text);
+        if !clean.is_empty() && !milestones.iter().any(|(m, _, _)| m.eq_ignore_ascii_case(&clean)) {
+            let colour = match tone {
+                Tone::Quiet => white(0.62),
+                Tone::Old => white(0.42),
+                Tone::Amber => orange(),
+                Tone::Green => green(),
+                Tone::Red => red(),
+            };
+            let t = text_layer(&clean, &system(12.5, Weight::Regular), &colour, w, 2, Align::Left, false, scale);
+            let th = t.bounds().size.height.ceil();
+            let row = keyed_row(root, body, "now", format!("{tone:?}|{clean}"), y, w, th);
+            t.setPosition(pt(0.0, 0.0));
+            row.addSublayer(&t);
+            if state == "waiting" || question {
+                if let Some(link) = island.raw.get("t3link").and_then(serde_json::Value::as_str).filter(|l| crate::model::island::t3_thread_link(l)) {
+                    body.regions.push(HitRegion { rect: Rect::new(0.0, y, w, th), control: Control::Open { target: link.to_owned(), from: None, image: None } });
+                }
+            }
+            y += th + 8.0;
+        }
+    }
+
+    let _ = helper_rows;
+    let _ = work_rows;
+    let rule = boxed(0.0, y, w, 0.5, &white(0.18), 0.0);
+    root.addSublayer(&rule);
+    y += 8.0;
+    y = draw_meta_row(island, root, y, w, scale, born, body, false);
     y
+}
+
+/// Quiet unified meta footer: model name on the left (no bookkeeping tool/file counts), elapsed time on the right.
+fn draw_meta_row(island: &Island, root: &CALayer, y0: f64, w: f64, scale: f64, born: Option<f64>, body: &mut Body, _show_pct: bool) -> f64 {
+    let label = island.model_label();
+    let len = length(island, born);
+    if label.is_none() && len.is_none() {
+        return y0;
+    }
+    let meta_font = system(11.5, Weight::Regular);
+    let tint = white(0.48);
+    let clock_text = len.as_ref().map(|(f, _)| f()).unwrap_or_default();
+    let row = keyed_row(root, body, "meta", format!("{}|{}", label.clone().unwrap_or_default(), len.as_ref().is_some_and(|(_, live)| *live)), y0, w, META_H);
+    if let Some(l) = &label {
+        let t = text1(l, &meta_font, &tint, (w - 96.0).max(w * 0.6), scale);
+        t.setPosition(pt(0.0, (META_H - t.bounds().size.height) / 2.0));
+        row.addSublayer(&t);
+    }
+    if let Some((f, live)) = len {
+        let cw = 90.0;
+        let t = text_layer(&clock_text, &digits(11.5, Weight::Regular), &white(0.55), cw, 1, Align::Right, false, scale);
+        let th = t.bounds().size.height;
+        t.setBounds(cgr(Rect::new(0.0, 0.0, cw, th)));
+        t.setPosition(pt(w - cw, (META_H - th) / 2.0));
+        row.addSublayer(&t);
+        if live {
+            body.clock = Some((t, f));
+        }
+    }
+    y0 + META_H
+}
+
+/// Strips a redundant leading `64% · ` prefix from a subtitle when the hero already shows the percentage.
+fn strip_leading_percent(s: &str) -> String {
+    if let Some((head, tail)) = s.split_once(" \u{b7} ") {
+        if head.ends_with('%') && head[..head.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+            return tail.trim().to_owned();
+        }
+    }
+    s.trim().to_owned()
+}
+
+/// Turns raw tool/script log lines (`Ran du ×4`, `Used build_outputs.py`, `Looked at stale_targets_report.txt`) into
+/// clean human-readable milestone phrases for the deterministic offline fallback.
+fn humanize_activity(line: &str) -> String {
+    let l = line.trim();
+    let low = l.to_ascii_lowercase();
+    if low.starts_with("ran du") || low.starts_with("ran df") {
+        return "Measured folder sizes".into();
+    }
+    if low.contains("build_outputs") {
+        return "Checked build claims".into();
+    }
+    if low.contains("ego-browser") {
+        return "Checked browser page".into();
+    }
+    if low.contains("wine64") || low.contains("wine ") {
+        return "Updated Windows runtime".into();
+    }
+    if low.contains("schedule") {
+        return "Updated task schedule".into();
+    }
+    if low.starts_with("looked at ") && (low.ends_with(".txt") || low.ends_with(".log") || low.ends_with(".json") || low.ends_with(".png")) {
+        return "Reviewed output snapshot".into();
+    }
+    l.to_owned()
 }
 
 /// The band's `tally` in words: "42 tools · 6 files" (one tool, one file), only what is there.
@@ -340,7 +529,7 @@ fn work_rows(p: &Json, root: &CALayer, y0: f64, w: f64, scale: f64, body: &mut B
     y
 }
 
-/// The tone of the line under a job's title: the state at a glance.
+/// The tone of the line under a job's title: the state at a glance (Toby, 22 Nov 18:54).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Quiet,
@@ -350,10 +539,16 @@ pub enum Tone {
     Red,
 }
 
-/// The first line of a job's open card ("oh, we are doing this"; under the title until the slim
+/// The first line of a job's open card ("oh, we are doing this", Toby 22 Nov 18:52; under the title until the slim
 /// pill of night1130): what it
 /// does now while it runs (the measured share first), what it waits on, how long it took, or why it failed.
 pub fn subtitle(island: &Island) -> Option<(String, Tone)> {
+    // Truthful job control feedback (bug note 2026-12-15T14-52-46): "Stopping…" while in flight, or the exact
+    // failure with a retry cue when cancellation was not confirmed.
+    let tracker = crate::model::job_control::Tracker::default();
+    if let Some((line, is_error)) = tracker.status_line(island, 0.0) {
+        return Some((line, if is_error { Tone::Red } else { Tone::Amber }));
+    }
     let state = island.state();
     let stage = island.stage().filter(|s| !s.trim().is_empty());
     match state {
@@ -466,7 +661,7 @@ mod tests {
         assert_eq!(steps(&band(&[("Reading", 5.0), ("Failed", 0.0)]), "failed", 5).last().unwrap().kind, Kind::Failed);
     }
 
-    /// 18:52-18:54: the line under the title says what the job does, in its state's colour.
+    /// Toby, 22 Nov 18:52-18:54: the line under the title says what the job does, in its state's colour.
     #[test]
     fn the_line_under_the_title_says_what_it_does_in_its_states_colour() {
         let i = |o: Json| Island::new("j", o);

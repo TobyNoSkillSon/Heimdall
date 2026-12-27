@@ -125,7 +125,6 @@
         assert_eq!(a.settings.background_model.provider,ui::LOCAL_ENGINE,"an unknown provider is refused");
         a.action(ui::UiAction::SetBackgroundModel{provider:"anthropic".into(),id:"claude-sonnet-5-5".into()}).unwrap();
         assert_eq!(crate::background_model::current().id,"claude-sonnet-5-5");
-        assert_eq!(crate::plan_refresher::request_body("x")["model"],"claude-sonnet-5-5");
         assert_eq!(crate::voice_namer::request_body("x")["model"],"claude-sonnet-5-5");
         // Background Tasks ▸ Voice Names off: published, shown, saved; Islands stays on.
         a.action(ui::UiAction::SetBackgroundTask{task:ui::BackgroundTask::VoiceNames,on:false}).unwrap();
@@ -145,7 +144,7 @@
     #[test]
     fn a_background_models_level_persists_and_reaches_the_menu_and_the_calls() {
         let (_temp,mut a)=app();
-        let t3="t3:claudeAgent_2";
+        let t3="t3:claudeAgent_claude_code_2";
         a.action(ui::UiAction::SetBackgroundModel{provider:t3.into(),id:"claude-haiku-5-5".into()}).unwrap();
         assert_eq!(crate::background_model::current().provider,t3);
         a.action(ui::UiAction::SetBackgroundEffort{provider:t3.into(),id:"claude-haiku-5-5".into(),level:"low".into()}).unwrap();
@@ -170,7 +169,40 @@
         crate::background_model::publish(&Default::default(),&[]);
         crate::background_model::publish_efforts(&[]);
     }
-    // Background Tasks ▸ a task's own Model: the island agent's default, a pick, back to the
+    #[test]
+    fn an_agent_relay_models_level_persists_and_reaches_relay_selection() {
+        let (_temp, mut a) = app();
+        a.tools.relay_catalog.take(&serde_json::json!({"providers":[
+            {"providerInstanceId":"opencode_ultra","driverKind":"opencode","displayName":"OpenCode Ultra","runtimeModes":["full-access"],
+             "models":[{"id":"google-ai-plan/gemini-4-neon","label":"Gemini 4 Neon","options":[{"id":"variant","values":["low","medium","high"],"default":"medium"}]}]},
+            {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","displayName":"Claude","runtimeModes":["full-access"],
+             "models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5","options":[{"id":"effort","values":["low","medium","high","max"],"default":"medium"}]}]}
+        ]}), |_| {});
+        a.action(ui::UiAction::SetAgentRelayEffort { provider: "t3:opencode_ultra".into(), id: "google-ai-plan/gemini-4-neon".into(), level: "high".into() }).unwrap();
+        assert_eq!(a.ui_settings_value().agent_relay_efforts, [("t3:opencode_ultra".to_string(), "google-ai-plan/gemini-4-neon".to_string(), "high".to_string())]);
+        assert_eq!(crate::relay_catalog::effort_for("opencode_ultra", "google-ai-plan/gemini-4-neon").as_deref(), Some("high"));
+        assert_eq!(crate::relay_catalog::model_selection("opencode_ultra", "google-ai-plan/gemini-4-neon"),
+            serde_json::json!({"instanceId": "opencode_ultra", "model": "google-ai-plan/gemini-4-neon", "options": {"variant": "high"}}));
+        // Refused picks change nothing.
+        a.action(ui::UiAction::SetAgentRelayEffort { provider: "anthropic".into(), id: "claude-opus-5-5".into(), level: "high".into() }).unwrap();
+        a.action(ui::UiAction::SetAgentRelayEffort { provider: "t3:opencode_ultra".into(), id: "google-ai-plan/gemini-4-neon".into(), level: "bad level".into() }).unwrap();
+        assert_eq!(a.settings.agent_relay_efforts.len(), 1);
+        // Persists across save/load and Pipeline restart.
+        let path = a.data.join("agent-effort-settings.json");
+        a.settings.save(&path).unwrap();
+        let saved = crate::settings::Settings::load(&path).unwrap();
+        assert_eq!(saved.agent_relay_efforts, a.settings.agent_relay_efforts);
+        crate::relay_catalog::publish_efforts(&[]);
+        let t = tempfile::tempdir().unwrap();
+        let _b = Pipeline::new(t.path().join("data"), t.path().join("missing-models"), saved, None, true).unwrap();
+        assert_eq!(crate::relay_catalog::effort_for("opencode_ultra", "google-ai-plan/gemini-4-neon").as_deref(), Some("high"));
+        // Empty level clears back to T3's default.
+        a.action(ui::UiAction::SetAgentRelayEffort { provider: "t3:opencode_ultra".into(), id: "google-ai-plan/gemini-4-neon".into(), level: String::new() }).unwrap();
+        assert_eq!(crate::relay_catalog::effort_for("opencode_ultra", "google-ai-plan/gemini-4-neon"), None);
+        assert_eq!(crate::relay_catalog::model_selection("opencode_ultra", "google-ai-plan/gemini-4-neon"),
+            serde_json::json!({"instanceId": "opencode_ultra", "model": "google-ai-plan/gemini-4-neon"}));
+    }
+    // Background Tasks ▸ a task's own Model (Toby, 30 Oct 03:37): the island agent's default, a pick, back to the
     // shared model; saved, shown, published; a relaunch publishes it; the shared model stays his.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
@@ -209,21 +241,19 @@
         let saved=crate::settings::Settings{background_model:crate::background_model::BackgroundModel{provider:"anthropic".into(),id:"claude-opus-5-5".into()},background_off:vec!["islands".into()],..Default::default()};
         let _a=Pipeline::new(t.path().join("data"),t.path().join("missing-models"),saved,None,true).unwrap();
         assert_eq!(crate::background_model::current().id,"claude-opus-5-5");
-        assert_eq!(crate::plan_refresher::request_body("x")["model"],"claude-opus-5-5");
+        assert_eq!(crate::voice_namer::request_body("x")["model"],"claude-opus-5-5");
         assert!(!crate::background_model::enabled(ui::BackgroundTask::Islands));
         crate::background_model::publish(&Default::default(),&[]);
     }
     #[test]
-    /// 30 Oct 01:2x: a connection is not a pick. Anthropic connected adds Claude Opus 5.5 to the list (again, if the user
-    /// had removed it); the agent keeps its model until the user picks Opus himself.
+    /// 30 Oct 01:2x: a connection is not a pick. Anthropic connected adds Claude Opus 5.5 to the list (again, if Toby
+    /// had removed it); the agent keeps its model until Toby picks Opus himself.
     fn anthropic_connection_adds_opus_without_switching_and_the_slider_and_credit_persist() {
         use agent::provider::{AgentModel, ApiModel, ANTHROPIC, OPUS};
         let (_temp,mut a)=app();
         let p=agent::provider::provider(ANTHROPIC).unwrap();let _key=crate::api_providers::ANTHROPIC_KEY.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os(p.key_env).is_some() { return; }
         agent::provider::forget_key(p).unwrap();
-        // The public edition starts with nothing chosen, where the first connection becomes the agent (tested below).
-        if !a.settings.agent_model.is_chosen() { a.action(ui::UiAction::SelectLocalAgent).unwrap(); }
         let before=a.settings.agent_model.clone();
         // Without a key nothing is added.
         let mut next=a.settings.clone();next.api_models.retain(|m|m.id!=OPUS);a.apply_menu_settings(next).unwrap();
@@ -234,7 +264,7 @@
         a.action(ui::UiAction::AddProviderDefault{provider:ANTHROPIC.into()}).unwrap();
         assert!(a.settings.api_models.iter().any(|m|m.key()==(ANTHROPIC,OPUS)));
         assert_eq!(a.settings.agent_model,before,"a connection never switches the agent's model");
-        // The user's own pick switches it.
+        // Toby's own pick switches it.
         a.action(ui::UiAction::SelectApiModel{provider:ANTHROPIC.into(),id:OPUS.into()}).unwrap();
         assert_eq!(a.settings.agent_model,AgentModel::Api{provider:ANTHROPIC.into(),id:OPUS.into()});
         assert!(!a.settings.engine_on);
@@ -247,10 +277,10 @@
         let _=ApiModel::haiku();
         agent::provider::forget_key(p).unwrap();
     }
-    /// Audit 27 Oct, F2: the account's list reaches rows added earlier (Sol at 272K, Terra as the placeholder); the user's
+    /// Audit 27 Oct, F2: the account's list reaches rows added earlier (Sol at 272K, Terra as the placeholder); Toby's
     /// thinking stays his, a refresh never raises his budget, and the selection is untouched.
     #[test]
-    fn a_catalog_refresh_updates_added_chatgpt_rows_and_keeps_owner_s_choices() {
+    fn a_catalog_refresh_updates_added_chatgpt_rows_and_keeps_toby_s_choices() {
         use agent::provider::{Api, ApiModel, AgentModel, CHATGPT};
         let (_temp,mut a)=app();
         let row=|id:&str,context:u64,max_output:u64,budget:Option<u64>| ApiModel{provider:CHATGPT.into(),id:id.into(),name:id.into(),api:Api::OpenaiResponses,context,max_output,
@@ -369,12 +399,12 @@
         let (_temp,mut a)=app();
         let model=a.settings.agent_model.clone();
         a.action(ui::UiAction::SelectRelayModel("claude-sonnet-5-5".into())).unwrap();
-        a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent_2".into()))).unwrap();
+        a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent_claude_code_2".into()))).unwrap();
         assert!(a.settings.agent_relay && a.settings.agent_model==model);
-        assert_eq!((a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (Some("claudeAgent_2"), Some("claude-sonnet-5-5")));
-        assert_eq!(a.ui_settings_value().agent_relay_account.as_deref(), Some("claudeAgent_2"), "the menu draws its check");
+        assert_eq!((a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (Some("claudeAgent_claude_code_2"), Some("claude-sonnet-5-5")));
+        assert_eq!(a.ui_settings_value().agent_relay_account.as_deref(), Some("claudeAgent_claude_code_2"), "the menu draws its check");
         a.hooks.ui.lock().unwrap().clear();
-        a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent_2".into()))).unwrap();
+        a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent_claude_code_2".into()))).unwrap();
         assert!(a.hooks.ui.lock().unwrap().is_empty(), "the account it runs on: nothing to apply");
         a.action(ui::UiAction::SelectRelayAccount(None)).unwrap();
         assert_eq!(a.settings.agent_relay_account, None, "Automatic");
@@ -384,6 +414,17 @@
         a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent".into()))).unwrap();
         assert!(a.settings.agent_relay && a.settings.agent_relay_account.as_deref()==Some("claudeAgent"));
     }
+    #[test]
+    fn refresh_harness_models_action_is_accepted_without_mutating_selection() {
+        let (_temp, mut a) = app();
+        let before = a.settings.clone();
+        a.action(ui::UiAction::RefreshHarnessModels { provider: "t3:opencode".into() }).unwrap();
+        a.action(ui::UiAction::RefreshHarnessModels { provider: String::new() }).unwrap();
+        a.action(ui::UiAction::RefreshHarnessModels { provider: "relay".into() }).unwrap();
+        assert_eq!(a.settings, before);
+        assert!(!a.tools.api.refresh_provider("not-a-real-provider"));
+    }
+
     // ---- t3native ----
     /// Review F29: in Heimdall T3, Automatic after a Codex or Grok model drops that model (Automatic starts with Claude,
     /// which does not offer it), so a restart never names a model the relay does not run; a Claude model stays.
@@ -412,13 +453,38 @@
         let (_temp,mut a)=app();
         a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent".into()))).unwrap();
         a.hooks.ui.lock().unwrap().clear();
-        a.action(ui::UiAction::SelectRelayRoute { model: Some("claude-opus-5-5".into()), account: "claudeAgent_2".into() }).unwrap();
-        assert_eq!((a.settings.agent_relay, a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (true, Some("claudeAgent_2"), Some("claude-opus-5-5")));
+        a.action(ui::UiAction::SelectRelayRoute { model: Some("claude-opus-5-5".into()), account: "claudeAgent_claude_code_2".into() }).unwrap();
+        assert_eq!((a.settings.agent_relay, a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (true, Some("claudeAgent_claude_code_2"), Some("claude-opus-5-5")));
         a.hooks.ui.lock().unwrap().clear();
-        a.action(ui::UiAction::SelectRelayRoute { model: Some("claude-opus-5-5".into()), account: "claudeAgent_2".into() }).unwrap();
+        a.action(ui::UiAction::SelectRelayRoute { model: Some("claude-opus-5-5".into()), account: "claudeAgent_claude_code_2".into() }).unwrap();
         assert!(a.hooks.ui.lock().unwrap().is_empty(), "already so: nothing applied");
         a.action(ui::UiAction::SelectRelayRoute { model: None, account: "codex".into() }).unwrap();
         assert_eq!((a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (Some("codex"), Some("claude-opus-5-5")));
+    }
+    #[cfg(feature="relay-only")]
+    #[test]
+    fn glimmer_explicit_route_is_atomic_and_stale_or_spent_picks_are_refused() {
+        let (_temp,mut a)=app();
+        agent::accounts::isolate_this_thread();
+        let id = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+        a.settings.allowed_accounts = vec!["codex".into()];
+        a.tools.relay_catalog.take(&serde_json::json!({"providers":[
+            {"providerInstanceId":"muse","driverKind":"muse","models":[{"id":id}]},
+            {"providerInstanceId":"codex","driverKind":"codex","models":[{"id":"gpt-6.3-astra"}]},
+            {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","models":[{"id":"claude-opus-5-5"}]}
+        ]}), |_| {});
+        let route = |account:&str, model:&str| ui::UiAction::SelectRelayRoute {account:account.into(),model:Some(model.into())};
+        a.action(route("muse",id)).unwrap();
+        assert_eq!(a.settings.agent_relay_account.as_deref(),Some("muse"));
+        assert_eq!(a.settings.agent_relay_model.as_deref(),Some(id));
+        assert_eq!(a.settings.allowed_accounts,["codex"]);
+        a.action(route("codex",id)).unwrap();
+        let now=agent::now_ms();
+        crate::background_gate::quota_spent("t3:claudeAgent",Some(now+60000),now);
+        a.action(route("claudeAgent","claude-opus-5-5")).unwrap();
+        crate::background_gate::quota_back("t3:claudeAgent");
+        assert_eq!(a.settings.agent_relay_account.as_deref(),Some("muse"));
+        assert_eq!(a.settings.agent_relay_model.as_deref(),Some(id));
     }
     /// VM run 5 Nov: the voice list reaches the UI at launch, before any agent start (Setup's Voice step comes first).
     #[test]
@@ -431,7 +497,7 @@
     }
     /// Agent-selection audit (4 Nov): on a blank start (nothing chosen, the public edition's), the first provider
     /// connected becomes the agent: its default model added and selected, also when the catalog loads after the
-    /// connection. A second connection only adds its row; an agent that has a model is never switched.
+    /// connection. A second connection only adds its row; an agent that has a model is never switched (Toby, 30 Oct).
     #[test]
     fn the_first_connection_on_a_blank_start_becomes_the_agent_and_never_switches_one_chosen() {
         use agent::provider::{AgentModel, ApiModel, HAIKU, OPENCODE_GO};
@@ -453,7 +519,7 @@
         a.action(offer.clone()).unwrap();
         assert_eq!(a.settings.agent_model,AgentModel::Api{provider:OPENCODE_GO.into(),id:HAIKU.into()});
         assert_eq!(a.settings.api_models,[ApiModel::haiku()]);
-        // Morgan item 6 (3 Dec): the API chosen at first run runs the background jobs too, not "No model".
+        // Foster item 6 (3 Dec): the API chosen at first run runs the background jobs too, not "No model".
         assert_eq!(a.settings.background_model.ui(),(OPENCODE_GO.to_string(),HAIKU.to_string()));
         assert_eq!(crate::background_model::current().ui(),(OPENCODE_GO.to_string(),HAIKU.to_string()), "published: every job's next pass reads it");
         // Chosen now: another offer (a second sign-in, the catalog's resend) changes nothing; the relay tile adds the
@@ -463,7 +529,7 @@
         assert!(a.settings.relay_added && !a.settings.agent_relay && a.settings.agent_model.api()==Some((OPENCODE_GO,HAIKU)));
         agent::provider::forget_key(p).unwrap();
     }
-    /// Morgan item 6 (3 Dec): only a background model still unchosen follows the agent's API pick; one chosen stays,
+    /// Foster item 6 (3 Dec): only a background model still unchosen follows the agent's API pick; one chosen stays,
     /// and the relay (no API) gives it nothing.
     #[test]
     fn a_chosen_background_model_never_follows_the_agent() {
@@ -477,7 +543,7 @@
         s.agent_relay=true;
         assert!(!follow_agent(&mut s) && s.background_model.is_none(), "the relay is not an API model");
         s.agent_relay=false;s.agent_model=AgentModel::Local;
-        assert!(!follow_agent(&mut s) && s.background_model.is_none(), "API means API: a local agent leaves it to User");
+        assert!(!follow_agent(&mut s) && s.background_model.is_none(), "API means API: a local agent leaves it to Toby");
         s.agent_model=AgentModel::Api{provider:OPENCODE_GO.into(),id:HAIKU.into()};
         assert!(follow_agent(&mut s));
         assert_eq!(s.background_model.ui(),(OPENCODE_GO.to_string(),HAIKU.to_string()));
@@ -516,15 +582,13 @@
         let anthropic=provider(ANTHROPIC).unwrap();
         assert_eq!(connection_default(&[], anthropic, Some(OPUS), none, None), ApiModel::anthropic(OPUS), "Anthropic's row is known offline");
     }
-    /// Part 0 (listed in Cloud and in Add Provider at once): Add Provider's and Setup's "Claude Code
+    /// Part 0 (Toby, 30 Oct 01:15: listed in Cloud and in Add Provider at once): Add Provider's and Setup's "Claude Code
     /// subscription" adds the relay as a provider (kept across launches) and never makes it the agent; Remove puts it
     /// back, refused while it is the agent; picking it in the picker adds it too.
     #[test]
     #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn the_claude_subscription_provider_row_adds_the_relay_without_switching() {
         let (temp,mut a)=app();
-        // The public edition starts with nothing chosen, where the tile makes the relay the agent (tested below).
-        if !a.settings.agent_model.is_chosen() { a.action(ui::UiAction::SelectLocalAgent).unwrap(); }
         let model=a.settings.agent_model.clone();
         assert!(!a.settings.relay_added && !a.ui_settings_value().relay_added);
         a.action(ui::UiAction::ClaudeViaT3).unwrap();
@@ -613,7 +677,7 @@
 
 
     /// Review C1 (night 10-11 Nov): any shell can write settings.json, so a file edit never turns Control Apps or its
-    /// pointer clicks on; the user's click on the row does, and the file may still turn them off.
+    /// pointer clicks on; Toby's click on the row does, and the file may still turn them off.
     #[test]
     fn settings_json_never_turns_control_apps_on() {
         let (_temp, mut a) = app();
@@ -632,7 +696,7 @@
         // Only Control Apps is checked on the process-wide gate: clicks are on by default now, and other tests applying
         // default settings in parallel set that switch (review 19 Nov).
         assert!(!heimdall_computer::gate::enabled(), "the tool's gate stays off");
-        // The user's click on Control Apps turns it on.
+        // Toby's click on Control Apps turns it on.
         a.action(ui::UiAction::SetComputerControl(true)).unwrap();
         assert!(a.settings.computer_control);
         // With Control Apps on, the file still cannot add pointer clicks, but it can turn Control Apps off.
@@ -660,10 +724,10 @@
         assert_eq!(heimdall_computer::workscreen::releases(), before + 1, "already off");
     }
 
-    /// Review 19 Nov (S2): the menu remembers who switched Control Apps off. The user's own click off is marked (and kept in
+    /// Review 19 Nov (S2): the menu remembers who switched Control Apps off. Toby's own click off is marked (and kept in
     /// settings.json); the agent's off is not; any on clears the mark.
     #[test]
-    fn control_apps_remembers_whether_owner_switched_it_off() {
+    fn control_apps_remembers_whether_toby_switched_it_off() {
         let (_temp, mut a) = app();
         a.action(ui::UiAction::SetComputerControl(true)).unwrap();
         a.action(ui::UiAction::SetComputerControl(false)).unwrap();
@@ -679,7 +743,7 @@
     }
 
     // ---- night1130 accounts-routing ----
-    /// Bug note 2026-11-30T07-13-55 and All Background Tasks off stops every job (each keeps its own
+    /// Bug note 2026-11-30T07-13-55 and Toby, 30 Nov 10:05: All Background Tasks off stops every job (each keeps its own
     /// switch), and the allowed accounts reach every account choice; both are saved and shown in the menu.
     #[test]
     fn all_background_tasks_and_the_allowed_accounts_reach_the_jobs_and_the_choices() {
@@ -693,12 +757,12 @@
         assert!(ui::BackgroundTask::ALL.iter().all(|t| crate::background_model::enabled(*t)));
         a.action(ui::UiAction::SetAllowedAccounts(vec!["claudeAgent".into()," ".into()])).unwrap();
         assert_eq!(a.ui_settings_value().allowed_accounts,["claudeAgent"]);
-        assert!(agent::accounts::allowed("claudeAgent") && !agent::accounts::allowed("claudeAgent_2"),"enforced where accounts are chosen");
+        assert!(agent::accounts::allowed("claudeAgent") && agent::accounts::allowed("claudeAgent_claude_code_2"),"T3 Code is the single source of truth for accounts");
         let path=a.data.join("night1130-settings.json");
         a.settings.save(&path).unwrap();
         assert_eq!(crate::settings::Settings::load(&path).unwrap().allowed_accounts,["claudeAgent"]);
         a.action(ui::UiAction::SetAllowedAccounts(vec![])).unwrap();
-        assert!(agent::accounts::allowed("claudeAgent_2"),"empty: every account");
+        assert!(agent::accounts::allowed("claudeAgent_claude_code_2"),"empty: every account");
     }
 
     /// ---- custom1204 allow ---- Connecting the Custom provider (its OpenCode instance) adds that instance to a set list
@@ -711,7 +775,7 @@
         a.action(allow("opencode")).unwrap();
         assert!(a.settings.allowed_accounts.is_empty(),"every account was allowed: still every account");
         a.action(ui::UiAction::SetAllowedAccounts(vec!["claudeAgent".into(),"codex".into(),"antigravity".into()])).unwrap();
-        assert!(!agent::accounts::allowed("opencode"));
+        assert!(agent::accounts::allowed("opencode"), "T3 Code is the single source of truth for accounts");
         a.action(allow("opencode")).unwrap();
         a.action(allow("opencode")).unwrap();
         assert_eq!(a.settings.allowed_accounts,["claudeAgent","codex","antigravity","opencode"]);

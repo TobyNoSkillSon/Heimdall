@@ -1,5 +1,5 @@
 //! Night pass 20→21 Oct (docs/briefs/night-1021.md, lab/harness/EXPECTED.md E4.1, E4.4): what a start hands the
-//! agent. The user (20 Oct): "after the compaction, we don't need to send it the last 30 minutes of transcript … it's
+//! agent. Toby (20 Oct): "after the compaction, we don't need to send it the last 30 minutes of transcript … it's
 //! already compacted. What we need to send is any audio that happened after the compaction started … we need to be
 //! smart about when do we actually recover". So a start's catch-up begins where the conversation's own record ends —
 //! its newest message, or the start of its last compaction, whichever is later — never more than 30 minutes back,
@@ -20,16 +20,16 @@ fn c1_a_plain_restart_sends_only_what_came_after_the_last_message() {
     let mut sim = Sim::new(EVENING_MS);
     sim.advance(20 * MIN);
     let before = sim.now();
-    sim.heard_while_off(before - 5 * MIN, "Dave", "this was before the last message");
+    sim.heard_while_off(before - 5 * MIN, "Kuba", "this was before the last message");
     sim.say("what's on my calendar?");
     sim.settle();
     let history_end = sim.world.lock().unwrap().history_end.unwrap();
     sim.advance(2 * MIN);
-    sim.heard_while_off(sim.now(), "Dave", "said after the answer, never handed over");
+    sim.heard_while_off(sim.now(), "Kuba", "said after the answer, never handed over");
     sim.advance(MIN);
-    sim.aside("Dave", "a pending line after the answer");
+    sim.aside("Kuba", "a pending line after the answer");
     sim.advance(7 * MIN);
-    sim.restart(Some("Reloaded: User reloaded the agent"));
+    sim.restart(Some("Reloaded: Toby reloaded the agent"));
     let text = catch_up(&sim);
     assert!(!text.contains("this was before the last message"), "{text}");
     assert!(!text.contains("what's on my calendar?"), "already in the conversation: {text}");
@@ -50,22 +50,22 @@ fn c2_after_a_compaction_the_archive_from_when_it_began_and_every_line_never_rec
     sim.say("show me YouTube");
     sim.settle();
     sim.advance(2 * MIN);
-    let waiting = sim.aside("User", "talking to Dave before the compaction");
+    let waiting = sim.aside("Toby", "talking to Kuba before the compaction");
     let waiting_at = sim.now();
-    sim.heard_while_off(sim.now() + MIN, "Dave", "archived before the compaction");
+    sim.heard_while_off(sim.now() + MIN, "Kuba", "archived before the compaction");
     sim.advance(3 * MIN);
     sim.compaction();
     sim.advance(5 * S);
-    sim.aside("User", "said while it compacted");
+    sim.aside("Toby", "said while it compacted");
     sim.settle();
     assert!(!sim.world.lock().unwrap().compacting());
     sim.advance(MIN);
-    sim.aside("Dave", "said after the compaction");
+    sim.aside("Kuba", "said after the compaction");
     sim.advance(MIN);
     sim.restart(Some("Reloaded: Session storage maintenance"));
     let text = catch_up(&sim);
     assert!(text.contains("said while it compacted") && text.contains("said after the compaction"), "{text}");
-    assert!(text.contains("talking to Dave before the compaction"), "never received, so no summary holds it: {text}");
+    assert!(text.contains("talking to Kuba before the compaction"), "never received, so no summary holds it: {text}");
     assert!(!text.contains("archived before the compaction"), "{text}");
     assert!(!text.contains("show me YouTube"), "{text}");
     assert!(text.starts_with(&format!("Heimdall catch-up: what was said since {} ", crate::clock::local_hms(waiting_at))), "{text}");
@@ -74,10 +74,10 @@ fn c2_after_a_compaction_the_archive_from_when_it_began_and_every_line_never_rec
     sim.check_global();
 }
 
-/// C3: the user talks during an idle compaction: it finishes, his words follow, and a later start's catch-up still begins
+/// C3: Toby talks during an idle compaction: it finishes, his words follow, and a later start's catch-up still begins
 /// at the conversation's last message.
 #[test]
-fn c3_a_compaction_owner_talks_over_finishes_and_the_catch_up_follows_it() {
+fn c3_a_compaction_toby_talks_over_finishes_and_the_catch_up_follows_it() {
     let mut sim = Sim::new(EVENING_MS);
     sim.bridge.set_compaction_policy(Some(crate::maintenance::CompactionPolicy::for_limits(crate::provider::Limits::for_context(252_571, Some(128_000)), true)));
     sim.world.lock().unwrap().context_tokens = Some(220_000);
@@ -87,7 +87,7 @@ fn c3_a_compaction_owner_talks_over_finishes_and_the_catch_up_follows_it() {
     sim.settle();
     sim.advance(31 * S);
     assert!(sim.world.lock().unwrap().idle_compacting(), "an idle compaction runs");
-    sim.aside("Dave", "before User talks over it");
+    sim.aside("Kuba", "before Toby talks over it");
     sim.say("second, which waits for it");
     sim.settle();
     let w = sim.world.lock().unwrap();
@@ -95,13 +95,13 @@ fn c3_a_compaction_owner_talks_over_finishes_and_the_catch_up_follows_it() {
     drop(w);
     let history_end = sim.world.lock().unwrap().history_end.unwrap();
     sim.advance(MIN);
-    sim.aside("Dave", "after the answer");
+    sim.aside("Kuba", "after the answer");
     sim.restart(None);
     // A history this long compacts before its start context goes in (E4.2); that compaction holds nothing said
     // after the start, so the context it then adds is the same.
     sim.settle();
     let text = catch_up(&sim);
-    assert!(text.contains("after the answer") && !text.contains("before User talks over it"), "{text}");
+    assert!(text.contains("after the answer") && !text.contains("before Toby talks over it"), "{text}");
     assert!(text.starts_with(&format!("Heimdall catch-up: what was said since {} ", crate::clock::local_hms(history_end))), "{text}");
     sim.check_global();
 }
@@ -113,9 +113,9 @@ fn c4_after_hours_off_the_catch_up_still_reaches_back_only_30_minutes() {
     sim.say("good night");
     sim.settle();
     let off = sim.now();
-    sim.heard_while_off(off + 60 * MIN, "User", "an hour later");
-    sim.heard_while_off(off + 160 * MIN, "User", "twenty minutes before the start");
-    sim.heard_while_off(off + 175 * MIN, "Dave", "five minutes before the start");
+    sim.heard_while_off(off + 60 * MIN, "Toby", "an hour later");
+    sim.heard_while_off(off + 160 * MIN, "Toby", "twenty minutes before the start");
+    sim.heard_while_off(off + 175 * MIN, "Kuba", "five minutes before the start");
     sim.advance(180 * MIN);
     sim.restart(None);
     let text = catch_up(&sim);
@@ -125,7 +125,7 @@ fn c4_after_hours_off_the_catch_up_still_reaches_back_only_30_minutes() {
     sim.check_global();
 }
 
-/// C5, the 20 Oct 19:22–19:24 replay: every request failed; the user asked twice and reloaded twice. Each failed request
+/// C5, the 20 Oct 19:22–19:24 replay: every request failed; Toby asked twice and reloaded twice. Each failed request
 /// left his words in the conversation, so no restart's catch-up repeats them (they came back in every catch-up that
 /// evening), each restart message is last, and his next words go out at once as a wake.
 #[test]
@@ -136,7 +136,7 @@ fn c5_words_of_a_failed_request_never_come_back_in_a_catch_up() {
     sim.say("Hi Heimdall, you there?");
     sim.settle();
     sim.advance(10 * S);
-    sim.restart(Some("Reloaded: User reloaded the agent from the Agent window at 19:23"));
+    sim.restart(Some("Reloaded: Toby reloaded the agent from the Agent window at 19:23"));
     assert!(!catch_up(&sim).contains("you there"), "{}", catch_up(&sim));
     sim.say("Hi Heimdall, are you there?");
     sim.settle();
@@ -165,8 +165,8 @@ fn c6_seeded_starts_never_repeat_what_the_conversation_holds() {
             sim.advance(next(8 * MIN));
             match next(7) {
                 0 | 1 => { sim.say(&format!("request {seed}-{i}")); }
-                2 => { sim.aside(if next(2) == 0 { "User" } else { "Dave" }, &format!("aside {seed}-{i}")); }
-                3 => { let at = sim.now().saturating_sub(next(40 * MIN)); sim.heard_while_off(at, "Dave", &format!("archived {seed}-{i}")); }
+                2 => { sim.aside(if next(2) == 0 { "Toby" } else { "Kuba" }, &format!("aside {seed}-{i}")); }
+                3 => { let at = sim.now().saturating_sub(next(40 * MIN)); sim.heard_while_off(at, "Kuba", &format!("archived {seed}-{i}")); }
                 4 => { if !sim.world.lock().unwrap().turn_running() { sim.compaction(); } }
                 5 => { reply(&sim, vec![Step::Think(1_000), Step::Fail("400 invalid_request_error: messages.3.content.0.image.source.base64: refused".into())]); sim.say(&format!("failing {seed}-{i}")); }
                 _ => {
@@ -202,7 +202,7 @@ fn c7_a_reload_after_an_idle_compaction_brings_back_what_was_waiting() {
     sim.world.lock().unwrap().window = 1_000_000;
     sim.say("what's the weather?");
     sim.settle();
-    let waiting = sim.aside("User", "remind me to call Dave later");
+    let waiting = sim.aside("Toby", "remind me to call Kuba later");
     sim.advance(31 * S);
     assert!(sim.world.lock().unwrap().idle_compacting(), "the idle compaction runs");
     sim.settle();
@@ -210,13 +210,13 @@ fn c7_a_reload_after_an_idle_compaction_brings_back_what_was_waiting() {
     sim.advance(MIN);
     sim.restart(Some("Reloaded: Session storage maintenance"));
     let text = catch_up(&sim);
-    assert!(text.contains("remind me to call Dave later"), "{text}");
+    assert!(text.contains("remind me to call Kuba later"), "{text}");
     assert!(!text.contains("what's the weather?"), "{text}");
     assert_eq!(sim.dropped(&waiting), None);
     sim.check_global();
 }
 
-/// C8, night review 21 Oct (MUST 1): the provider is slow, then refuses the request; the user turns the agent off and on.
+/// C8, night review 21 Oct (MUST 1): the provider is slow, then refuses the request; Toby turns the agent off and on.
 /// The request's words are in the conversation (Pi read them before it failed) and stay out; a line heard while the
 /// provider was slow, and a steer the failed run never read, never reached the model and come back.
 #[test]
@@ -226,7 +226,7 @@ fn c8_after_a_failed_request_and_a_toggle_only_what_the_model_never_read_comes_b
     reply(&sim, vec![Step::Stream(1_000), Step::Think(30_000), Step::Fail(refused.into())]);
     let asked = sim.say("open the quarterly report");
     sim.advance(10 * S);
-    let during = sim.aside("User", "while the provider was slow");
+    let during = sim.aside("Toby", "while the provider was slow");
     sim.advance(5 * S);
     let steer = sim.say("and show it full screen");
     sim.settle();
@@ -279,7 +279,7 @@ fn c10_a_refusal_says_after_repair_only_when_a_repair_ran() {
     sim.check_global();
 }
 
-/// Bug notes 26 Oct 00:52:29 and 00:54:39: the model request for the user's wake timed out six times in a row; Heimdall
+/// Bug notes 26 Oct 00:52:29 and 00:54:39: the model request for Toby's wake timed out six times in a row; Heimdall
 /// resent it once, then nothing went out until he spoke again. A passing failure is resent after 5 s, 15 s and 45 s
 /// (`notice::RETRY_DELAYS_MS`), each resend marked, and the wake gets through on the fourth attempt.
 #[test]
@@ -324,7 +324,7 @@ fn r2_a_wake_that_keeps_timing_out_is_given_up_after_three_resends() {
     sim.check_global();
 }
 
-/// The user speaks while a resend waits out its delay: it goes at once with his new words, not 45 s later.
+/// Toby speaks while a resend waits out its delay: it goes at once with his new words, not 45 s later.
 #[test]
 fn r3_new_words_during_a_retry_delay_send_it_now() {
     let mut sim = Sim::new(EVENING_MS);
@@ -356,7 +356,7 @@ fn r4_other_failures_keep_their_single_immediate_resend() {
 
 /// 26 Oct 23:33–23:35: ChatGPT's usage limit was spent and every wake went out twice ("resent after a delivery
 /// interruption"), each failing in about 11 s. A spent limit lasts until its window resets: the wake is not resent,
-/// the island names the limit, and the user's words ride his next wake.
+/// the island names the limit, and Toby's words ride his next wake.
 #[test]
 fn r5_a_spent_usage_limit_is_never_resent() {
     let mut sim = Sim::new(EVENING_MS);

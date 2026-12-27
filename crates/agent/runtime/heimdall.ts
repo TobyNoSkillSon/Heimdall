@@ -34,7 +34,7 @@ export default function heimdall(pi: ExtensionAPI) {
   if (anthropicKey) pi.registerProvider('anthropic', { apiKey: anthropicKey });
   for (const p of PROVIDERS) { delete process.env[p.keyEnv]; if (p.tokenEnv) delete process.env[p.tokenEnv]; }
   // A cold prompt cache is compacted by Heimdall while the agent is idle (crates/agent/src/maintenance.rs), never
-  // inside a wake's prompt (19 Oct 18:12: the user's first words waited 45 s for it).
+  // inside a wake's prompt (19 Oct 18:12: the first words waited 45 s for it).
   // Speed (service-tier.mjs): Fast asks OpenAI routes for the priority tier; the requested and reported tiers are logged.
   registerServiceTier(pi, process.env.HEIMDALL_API_PROVIDER ?? '', process.env.HEIMDALL_SETTINGS_FILE, process.env.HEIMDALL_TIER_LOG);
   // Setup ▸ Arsenal ▸ Use it: Arsenal's MCP bridge for this session (arsenal.mjs); a restart picks up a change.
@@ -122,7 +122,7 @@ export default function heimdall(pi: ExtensionAPI) {
     }
   });
   pi.on('tool_call', async (event) => {
-    // Instruction files are the user's (18 Oct 13:38: the agent edited the Vault AGENTS.md although its prompt forbids
+    // Instruction files belong to the user (18 Oct 13:38: the agent edited the Vault AGENTS.md although its prompt forbids
     // it). Corrections are recorded by a T3 worker in Heimdall's own prompt. The shell path stays open; the
     // prompt rule covers it.
     const target = (event.toolName === 'edit' || event.toolName === 'write') ? String((event.input as any)?.path ?? '') : '';

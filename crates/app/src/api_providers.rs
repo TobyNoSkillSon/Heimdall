@@ -236,6 +236,21 @@ impl Hub {
         self.publish();
     }
 
+    /// Refresh one provider's catalog on demand (e.g. when its disclosure opens), bypassing `CATALOG_FRESH` while
+    /// keeping the single-flight `fetching` guard. Returns whether `id` matches a known provider.
+    pub fn refresh_provider(self: &Arc<Self>, id: &str) -> bool {
+        let Some(p) = provider::PROVIDERS.iter().find(|p| p.id == id) else { return false };
+        let due = {
+            let mut st = self.state.lock().unwrap();
+            if st.fetching.contains(p.id) { false } else { st.fetching.insert(p.id); true }
+        };
+        if due {
+            let hub = self.clone();
+            spawn(move || hub.load_catalog(p));
+        }
+        true
+    }
+
     /// Check every saved key or sign-in again (the agent saw a credential failure).
     pub fn recheck(self: &Arc<Self>) {
         if !starts_providers() { return; } // ---- t3native ---- (F21)
@@ -262,7 +277,7 @@ impl Hub {
         let key = provider::api_key(p).ok().or_else(|| (p.id == provider::CHATGPT).then(|| self.chatgpt_token()).flatten());
         let workspace = key.as_ref().and_then(|_| provider::workspace_id(p));
         let pi = agent::runtime::Runtime::installed().ok().and_then(|r| provider::pi_catalog(&r.root, p));
-        // [providers] A provider on the user's own URL lists `<base>/models` once connected.
+        // [providers] A provider on Toby's own URL lists `<base>/models` once connected.
         let base = provider::base_url(p);
         let custom = base.as_ref().map(|b| provider::models_url_at(p, b));
         let result = block_on(async {
@@ -458,7 +473,7 @@ impl Hub {
     }
 
     /// A sign-in (ChatGPT, OpenCode Go's console) offers its default only to an agent that has no model yet: signing in
-    /// never switches a chosen agent, nor adds a row the user did not ask for.
+    /// never switches a chosen agent, nor adds a row Toby did not ask for.
     fn offer_if_unchosen(&self, p: &'static ProviderInfo) {
         let unchosen = { let st = self.state.lock().unwrap(); !st.selection.is_chosen() && !st.relay };
         if unchosen { self.offer_default(p); }
@@ -575,7 +590,7 @@ impl Hub {
         // The list may differ for a subscriber; reload it with the key.
         self.state.lock().unwrap().catalog.remove(p.id);
         self.refresh(false);
-        // A new connection adds its default model to the list; the agent keeps its model until the user picks another
+        // A new connection adds its default model to the list; the agent keeps its model until Toby picks another
         // (30 Oct 01:2x: until then a connection made it the agent's). An agent with none takes it (`offer_default`).
         if first { self.offer_default(p); } else { self.offer_if_unchosen(p); }
         Ok(())
@@ -694,7 +709,7 @@ impl Hub {
 /// signed out), which also updates its OpenCode Go endpoint. The error is the reason the menu shows.
 pub async fn check_credential(p: &'static ProviderInfo, credential: &provider::Credential, data: &std::path::Path, models_url: Option<&str>)
     -> Result<agent::runtime::PiAuth, String> {
-    // [providers] A provider on the user's own URL is checked against that URL's model list.
+    // [providers] A provider on Toby's own URL is checked against that URL's model list.
     let custom = p.custom_url.then(|| provider::models_url_for(p)).flatten();
     if p.custom_url && custom.is_none() { return Err(provider::KeyMissing(p.name).to_string()); }
     let models_url = custom.as_deref().or(models_url);
@@ -985,7 +1000,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
         assert_eq!(hub.connect_key_now("anthropic", "sk-ant-api03-good-0123456789abcdefghij"), Ok(()));
         // A catalog load may still resend the first offer (harmless); a replaced key makes no new one.
-        assert!(!hub.offered("anthropic"), "a replaced key keeps User's selection");
+        assert!(!hub.offered("anthropic"), "a replaced key keeps Toby's selection");
         wait(|| hub.snapshot().catalog.iter().filter(|r| r.provider == "anthropic").count() == 2);
         let s = hub.snapshot();
         let row = |id: &str| s.catalog.iter().find(|r| r.provider == "anthropic" && r.id == id).unwrap().clone();
@@ -1001,7 +1016,7 @@ mod tests {
         task.abort();
     }
 
-    /// The user's key (18 Oct) is not scoped to a workspace. Against a fake that answers like Anthropic (400 "must include
+    /// Toby's key (18 Oct) is not scoped to a workspace. Against a fake that answers like Anthropic (400 "must include
     /// the anthropic-workspace-id header" without it, the organisation's workspaces on /v1/organizations/workspaces),
     /// Connect keeps the key and the Default workspace, the picker's list names it, the agent's check hands it to Pi;
     /// a key stored without its workspace (by hand) finds and keeps it on the next check; a refusal shows Anthropic's
@@ -1224,10 +1239,7 @@ mod tests {
         let hub = Hub::new(None, dir.path().into(), Urls { chatgpt: Some((base, 0)), ..Default::default() });
         let (tx, rx) = crossbeam_channel::unbounded();
         hub.set_actions(tx);
-        // An agent with a model (the personal default; the public edition starts unchosen, and there a first sign-in
-        // offers its default: `offer_if_unchosen`).
-        let chosen = agent::provider::AgentModel::Api { provider: agent::provider::OPENCODE_GO.into(), id: agent::provider::HAIKU.into() };
-        hub.set_settings(&crate::settings::Settings { agent_model: chosen, ..Default::default() });
+        hub.set_settings(&crate::settings::Settings::default());
         // The browser: the consent page's redirect, as a consenting user's browser follows it.
         let consent = |hub: &Arc<Hub>, issued: &str, registers: bool| {
             let mut url = String::new();

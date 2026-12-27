@@ -135,7 +135,6 @@ impl Pipeline {
         self.voice_namer_tick();
         self.heimdall_voice_tick();
         self.hold_verify_tick();
-        self.suggest_tick();
         self.inference_engine_events();
         let now = Instant::now();
         if let Some(cue) = self.mics.tick(now) {
@@ -388,7 +387,7 @@ impl Pipeline {
     }
 
     /// The supervisor could not start a replacement owner (a thread could not spawn): commands stay off until
-    /// the user restarts Heimdall himself.
+    /// Toby restarts Heimdall himself.
     pub(super) fn decider_owner_stopped(&mut self, error: String) {
         self.errors += 1;
         self.note_line(&format!("Decision owner stopped; transcript retained: {error}"));
@@ -513,7 +512,7 @@ impl Pipeline {
                         self.apply_menu_settings(next)?;
                     }
                     Err(failure) => {
-                        // Not accepted: Agent goes back off, as if the user had clicked it off.
+                        // Not accepted: Agent goes back off, as if Toby had clicked it off.
                         self.tools.menu_intent(StopReason::Agent, false);
                         self.tools.menu_intent_processed(StopReason::Agent);
                         let (label, action, control) = failure.island();

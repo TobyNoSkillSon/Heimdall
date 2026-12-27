@@ -4,6 +4,8 @@
 //! With FLOATING_ISLANDS_RENDER_EXISTING=1 the lab folder's own islands are drawn as they are (one PNG per island);
 //! FLOATING_ISLANDS_RENDER_OPEN="key,…" opens those plan rows first (else the first waiting proposal), Day
 //! Timeline rows keyed `tl:<start>`, Crew rows `crew:<name>`, Settled's `settled:all` and `proof:<key>`, and a proposal's `why:<id>`.
+//! Goals' `goals:goal:<key>` (a goal's detail) and `goals:done`. FLOATING_ISLANDS_RENDER_TAPS clicks real hit targets
+//! instead (see `existing`).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -525,6 +527,32 @@ fn files() -> Vec<(String, Json)> {
     v
 }
 
+/// A click at a window point, handed to the island's own mouse handlers (the production hit test: header, body regions,
+/// press and release on the same control). The window is never ordered on screen while rendering, so AppKit would drop
+/// the event if it went through `sendEvent`; nothing global is posted.
+fn tap(c: &std::rc::Rc<super::island::Ctl>, p: CGPoint) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    for ty in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            ty,
+            p,
+            NSEventModifierFlags::empty(),
+            sys::uptime(),
+            c.panel.windowNumber(),
+            None,
+            0,
+            1,
+            if ty == NSEventType::LeftMouseUp { 0.0 } else { 1.0 },
+        );
+        let Some(e) = e else { continue };
+        if ty == NSEventType::LeftMouseDown {
+            c.mouse_down(&e);
+        } else {
+            c.mouse_up(&e);
+        }
+    }
+}
+
 /// The folder's islands as they are, each alone, once their arrival has settled; then the whole layout.
 fn existing(r: Rc<Render>) {
     if let Ok(id) = std::env::var("FLOATING_ISLANDS_RENDER_SEQ") {
@@ -550,7 +578,7 @@ fn existing(r: Rc<Render>) {
                     }
                     // Settled's and Scheduled's own keys ("settled:all", "scheduled:all": every row), a proposal's why ("why:<id>"), a proof
                     // shown under its row ("proof:<key>").
-                    for k in keys.split(',').filter(|k| ["settled:", "scheduled:", "why:", "proof:"].iter().any(|p| k.starts_with(p))) {
+                    for k in keys.split(',').filter(|k| ["settled:", "scheduled:", "goals:", "why:", "proof:"].iter().any(|p| k.starts_with(p))) {
                         c.lab_perform(Control::Disclose { key: k.into() });
                     }
                     // "no:<proposal id>": its No clicked (the lab folder's responses), drawn answered.
@@ -569,11 +597,48 @@ fn existing(r: Rc<Render>) {
             }
         }
     });
+    // FLOATING_ISLANDS_RENDER_TAPS="goals:pill,goals:goals:goal:g-ship": clicks handed to the island's own mouse
+    // handlers (`tap`) at each step's production hit target ("<island>:pill" its header; "<island>:<key>" the region
+    // whose control discloses that key), one every TAP_GAP seconds from 1.4 s; the shots wait for the last to settle.
+    // Each tap prints "render: tap <island>:<target> ok|missing", and after the shots every island prints its state as
+    // one JSON line ("render: state {...}") for the lab script to check.
+    const TAP_GAP: f64 = 0.9;
+    let taps: Vec<(String, String)> = std::env::var("FLOATING_ISLANDS_RENDER_TAPS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|t| t.split_once(':'))
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .collect();
+    for (k, (id, target)) in taps.iter().cloned().enumerate() {
+        sys::after(1.4 + k as f64 * TAP_GAP, move || {
+            let Some(c) = app().ctl(&id) else {
+                println!("render: tap {id}:{target} missing");
+                return;
+            };
+            let point = if target == "pill" {
+                let r = c.shape_rect();
+                Some(c.panel.convertPointFromScreen(objc2_foundation::NSPoint::new(r.mid_x(), r.max_y() - PILL_H / 2.0)))
+            } else {
+                c.control_centre(|x| matches!(x, Control::Disclose { key } if *key == target))
+            };
+            let ok = point.is_some();
+            if let Some(p) = point {
+                tap(&c, p);
+            }
+            println!("render: tap {id}:{target} {}", if ok { "ok" } else { "missing" });
+        });
+    }
+    let shots_at = if taps.is_empty() { 2.0 } else { 1.4 + taps.len() as f64 * TAP_GAP + 1.2 };
     let r1 = r.clone();
-    sys::after(2.0, move || {
+    sys::after(shots_at, move || {
         let ids: Vec<String> = app().controllers.borrow().keys().cloned().collect();
         for id in &ids {
             r1.shot(id, Some(&[id.as_str()]), None);
+        }
+        for id in &ids {
+            let Some(c) = app().ctl(id) else { continue };
+            let size = c.shape_rect();
+            println!("render: state {}", serde_json::json!({"id": id, "expanded": c.expanded(), "texts": c.body_texts(), "w": size.w, "h": size.h}));
         }
         r1.shot("layout", None, Some(screen()));
         for id in ids.iter().filter(|id| app().ctl(id).is_some_and(|c| c.island().look() == "task")) {
@@ -643,7 +708,7 @@ fn existing(r: Rc<Render>) {
             draw(r2.clone(), crop, 150);
         });
     }
-    sys::after(6.8, move || {
+    sys::after(6.8_f64.max(shots_at + 1.0), move || {
         for l in r.log.borrow().iter() {
             println!("{l}");
         }

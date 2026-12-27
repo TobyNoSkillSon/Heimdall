@@ -2,7 +2,7 @@
 //! state, with Stop (while a turn runs) and Reload (only once the agent failed). Under it the conversation's telemetry strip (context fill,
 //! tokens, tool calls and failed edits, latency, compactions, errors; `agent_debug`), and, while a reload waits, its
 //! reason with Reload Now. Below, one block per entry, newest at the bottom, grouped into turns: each request
-//! (a wake, the user's typed message with Edit, context) heads its turn with how it ended, and what the agent did
+//! (a wake, Toby's typed message with Edit, context) heads its turn with how it ended, and what the agent did
 //! (thinking, tool calls and results, failed edits, images, replies, failures) sits indented under it. A streaming
 //! entry replaces its own block. At the bottom the composer (Send; Interrupt while a turn runs), or, while a wake waits for review, the
 //! interrupted wake with its evidence and Completed / Abandon. The content is `agent_view`'s; this file draws it.
@@ -57,7 +57,60 @@ enum Img {
     Missing,
 }
 
-/// Typed text the user is editing to resend in place of an earlier message.
+/// How an update reaches the timeline: drawn now, held while the window is closed, or a full rebuild because the
+/// window came back after missing some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Draw {
+    Now,
+    Wait,
+    Rebuild,
+}
+
+/// A closed Debug Agent window draws nothing: the view (`State::agent_view`) keeps the model, the text storage and
+/// its layout wait, and the first update or the reopening after that rebuilds the timeline from the view.
+#[derive(Default)]
+struct Dormancy {
+    /// Closed by Toby (`NSWindowWillCloseNotification`) and not shown since.
+    closed: std::cell::Cell<bool>,
+    /// Updates were held: the drawn timeline is behind the view.
+    stale: std::cell::Cell<bool>,
+}
+
+impl Dormancy {
+    fn close(&self) {
+        self.closed.set(true);
+    }
+
+    /// Whether an update must wait (`shown`: the window is on screen or in the Dock); a held update marks the
+    /// timeline stale. Consumes nothing, for readers that cannot rebuild.
+    fn waiting(&self, shown: bool) -> bool {
+        let wait = self.closed.get() && !shown;
+        if wait {
+            self.stale.set(true);
+        }
+        wait
+    }
+
+    /// What to do with an update now. A shown window is no longer closed; one that missed updates rebuilds once.
+    fn plan(&self, shown: bool) -> Draw {
+        if self.waiting(shown) {
+            return Draw::Wait;
+        }
+        self.closed.set(false);
+        if self.stale.replace(false) {
+            Draw::Rebuild
+        } else {
+            Draw::Now
+        }
+    }
+
+    /// The timeline was rebuilt from the view.
+    fn rebuilt(&self) {
+        self.stale.set(false);
+    }
+}
+
+/// Typed text Toby is editing to resend in place of an earlier message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Editing {
     pub session_entry_id: String,
@@ -108,6 +161,7 @@ pub struct AgentWindow {
     state: Option<AgentWindowState>,
     images: HashMap<String, Img>,
     image_order: Vec<String>,
+    dormancy: Dormancy,
 }
 
 impl AgentWindow {
@@ -267,6 +321,7 @@ impl AgentWindow {
             state: None,
             images: HashMap::new(),
             image_order: vec![],
+            dormancy: Dormancy::default(),
         };
         w.layout();
         w
@@ -287,6 +342,7 @@ impl AgentWindow {
 
     /// Everything from the view: the first frame, or after a history replacement.
     pub fn reset(&mut self, view: &AgentView) {
+        self.dormancy.rebuilt();
         self.state = view.state.clone();
         let storage = unsafe { self.text.textStorage() }.expect("text view has storage");
         storage.deleteCharactersInRange(NSRange::new(0, storage.length()));
@@ -299,6 +355,9 @@ impl AgentWindow {
 
     /// The telemetry strip from the view; it redraws only when a number changed.
     pub fn refresh_telemetry(&self, view: &AgentView) {
+        if self.dormancy.waiting(self.shown()) {
+            return;
+        }
         let t = agent_debug::telemetry(&view.rows, view.session.as_ref(), &view.ttft, running(view.state.as_ref()));
         let tiles = agent_debug::tiles(&t, &|ms| short_time(ms));
         if self.strip.set_tiles(tiles) {
@@ -334,7 +393,7 @@ impl AgentWindow {
         self.scroll.reflectScrolledClipView(&clip);
     }
 
-    /// The newest entry in view (the first frame, and following the stream while the user is at the bottom).
+    /// The newest entry in view (the first frame, and following the stream while Toby is at the bottom).
     fn scroll_to_end(&self) {
         if let (Some(manager), Some(container)) = (unsafe { self.text.layoutManager() }, unsafe { self.text.textContainer() }) {
             manager.ensureLayoutForTextContainer(&container);
@@ -352,7 +411,20 @@ impl AgentWindow {
     }
 
     /// One update's changes: the view follows the newest text when it was at the bottom before the first of them.
+    /// Closed, the timeline waits for the reopening; a refused send still gives Toby his text back.
     pub fn apply_changes(&mut self, changes: &[Change], view: &AgentView) {
+        let plan = self.plan();
+        if plan != Draw::Now {
+            if plan == Draw::Rebuild {
+                self.reset(view);
+            }
+            for change in changes {
+                if let Change::Append(start) = change {
+                    self.after_new_rows(*start, view);
+                }
+            }
+            return;
+        }
         let follow = self.at_bottom();
         for change in changes {
             match change {
@@ -400,6 +472,15 @@ impl AgentWindow {
 
     /// A new run state: the header, the buttons, the composer or the review, and the Edit links that depend on it.
     pub fn set_state(&mut self, view: &AgentView) {
+        match self.plan() {
+            // Stop and Reload read the newest state even while the window is closed.
+            Draw::Wait => {
+                self.state = view.state.clone();
+                return;
+            }
+            Draw::Rebuild => return self.reset(view),
+            Draw::Now => {}
+        }
         let old = self.state.clone();
         self.state = view.state.clone();
         let last_turn = view.rows.len().checked_sub(1).map(|i| agent_debug::turn_start(&view.rows, i));
@@ -415,7 +496,7 @@ impl AgentWindow {
         }
     }
 
-    /// New rows: a refused send gives the user his text back; the accepted one is now in the list.
+    /// New rows: a refused send gives Toby his text back; the accepted one is now in the list.
     fn after_new_rows(&mut self, start: usize, view: &AgentView) {
         let Some(sent) = self.last_sent.clone() else { return };
         for row in &view.rows[start.min(view.rows.len())..] {
@@ -722,6 +803,30 @@ impl AgentWindow {
         self.state.as_ref().is_some_and(|s| s.can_reload)
     }
 
+    /// On screen or in the Dock: a miniaturized window keeps drawing so it comes back current.
+    fn shown(&self) -> bool {
+        self.window.isVisible() || self.window.isMiniaturized()
+    }
+
+    fn plan(&self) -> Draw {
+        self.dormancy.plan(self.shown())
+    }
+
+    /// Closing: the timeline stops drawing until the window is shown again.
+    pub fn closing(&self) {
+        self.dormancy.close();
+    }
+
+    /// Shown again: a timeline that missed updates while closed is rebuilt from the view, scrolled to the newest.
+    pub fn reopen(&mut self, view: &AgentView) {
+        if self.plan() == Draw::Rebuild {
+            self.reset(view);
+            if self.review.is_some() {
+                self.fill_review(view);
+            }
+        }
+    }
+
     fn at_bottom(&self) -> bool {
         let visible = self.scroll.contentView().bounds();
         visible.origin.y + visible.size.height >= self.text.frame().size.height - 24.0
@@ -739,6 +844,17 @@ impl AgentWindow {
         while self.image_order.len() > IMAGE_CACHE {
             let old = self.image_order.remove(0);
             self.images.remove(&old);
+        }
+        match self.plan() {
+            Draw::Wait => return,
+            Draw::Rebuild => {
+                self.reset(view);
+                if self.review.is_some() {
+                    self.fill_review(view);
+                }
+                return;
+            }
+            Draw::Now => {}
         }
         let follow = self.at_bottom();
         for (i, row) in view.rows.iter().enumerate() {
@@ -1258,6 +1374,23 @@ define_class!(
         fn review_abandoned(&self, _sender: &AnyObject) {
             super::with_state(|s| s.agent_resolve(false));
         }
+        #[unsafe(method(agentWindowWillClose:))]
+        fn will_close(&self, _notification: &NSNotification) {
+            super::with_state(|s| {
+                if let Some(w) = &s.agent_window {
+                    w.closing();
+                }
+            });
+        }
+        /// Shown again (`State::show_agent` makes it key): catch up on what arrived while it was closed.
+        #[unsafe(method(agentWindowBecameKey:))]
+        fn became_key(&self, _notification: &NSNotification) {
+            super::with_state(|s| {
+                if let Some(w) = s.agent_window.as_mut() {
+                    w.reopen(&s.agent_view);
+                }
+            });
+        }
         #[unsafe(method(agentWindowResized:))]
         fn resized(&self, _notification: &NSNotification) {
             super::with_state(|s| {
@@ -1310,17 +1443,17 @@ impl AgentDelegate {
     }
 }
 
-/// Lays the window out again whenever it resizes.
+/// Lays the window out again whenever it resizes; stops drawing the timeline when it closes and catches up when it
+/// is shown again.
 pub fn observe_resize(w: &AgentWindow) {
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
-    unsafe {
-        center.addObserver_selector_name_object(
-            &w.delegate,
-            sel!(agentWindowResized:),
-            Some(objc2_app_kit::NSWindowDidResizeNotification),
-            Some(w.window.as_ref()),
-        )
-    };
+    for (selector, name) in [
+        (sel!(agentWindowResized:), unsafe { objc2_app_kit::NSWindowDidResizeNotification }),
+        (sel!(agentWindowWillClose:), unsafe { objc2_app_kit::NSWindowWillCloseNotification }),
+        (sel!(agentWindowBecameKey:), unsafe { objc2_app_kit::NSWindowDidBecomeKeyNotification }),
+    ] {
+        unsafe { center.addObserver_selector_name_object(&w.delegate, selector, Some(name), Some(w.window.as_ref())) };
+    }
 }
 
 #[cfg(test)]
@@ -1330,5 +1463,36 @@ mod tests {
     fn display_strings_drop_plumbing() {
         assert_eq!(model_name("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(model_name("gpt-6.1-sol"), "gpt-6.1-sol");
+    }
+
+    #[test]
+    fn a_closed_window_holds_updates_and_rebuilds_once_when_shown() {
+        let d = Dormancy::default();
+        // Open (or never shown, as in the offscreen renders): every update draws at once.
+        assert_eq!(d.plan(true), Draw::Now);
+        assert_eq!(d.plan(false), Draw::Now, "a window that was never closed is not dormant");
+        d.close();
+        // AppKit posts the close while the window is still on screen: that update still draws.
+        assert_eq!(d.plan(true), Draw::Now);
+        d.close();
+        assert_eq!(d.plan(false), Draw::Wait);
+        assert!(d.waiting(false), "telemetry waits too");
+        assert_eq!(d.plan(false), Draw::Wait);
+        // Shown again: one rebuild, then live drawing.
+        assert_eq!(d.plan(true), Draw::Rebuild);
+        assert_eq!(d.plan(true), Draw::Now);
+        assert_eq!(d.plan(false), Draw::Now, "reopened is no longer closed");
+    }
+
+    #[test]
+    fn a_closed_window_that_missed_nothing_does_not_rebuild() {
+        let d = Dormancy::default();
+        d.close();
+        assert_eq!(d.plan(true), Draw::Now);
+        // A rebuild by other means (a history reset) clears what was missed.
+        d.close();
+        assert_eq!(d.plan(false), Draw::Wait);
+        d.rebuilt();
+        assert_eq!(d.plan(true), Draw::Now);
     }
 }

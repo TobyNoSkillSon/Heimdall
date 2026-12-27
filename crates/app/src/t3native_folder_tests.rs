@@ -7,7 +7,6 @@ fn statics() -> std::sync::MutexGuard<'static, ()> {
     STATICS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
 #[test]
 fn the_engine_path_is_under_the_users_home() {
     // Opus note 9: the old check passed for any absolute path.
@@ -17,7 +16,6 @@ fn the_engine_path_is_under_the_users_home() {
     assert_eq!(p, Path::new("/Users/anna").join(&raw[2..]));
 }
 
-#[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
 #[test]
 fn heimdall_t3_reads_the_same_weights_from_its_own_path() {
     // Integration, 20 Nov: the folder lane's engine path was the personal edition's, so a folder with weights made the
@@ -131,7 +129,6 @@ fn a_folder_link_pointing_at_nothing_is_repointed_at_weights_this_mac_has() {
     assert_eq!(fs::read_link(data.join(DRAMA3_IN_FOLDER)).unwrap(), engine);
 }
 
-#[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
 #[test]
 fn a_named_lab_folder_never_links_the_users_engine_path() {
     let _g = statics();
@@ -161,24 +158,22 @@ fn a_first_start_before_the_folder_exists_records_it_once_the_log_opens() {
     assert_eq!(relocate::read(&data).map(|p| p.data), Some(data.clone()));
 }
 
-#[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
 #[test]
 fn start_rewrites_a_moved_folder_and_leaves_a_line_for_the_log() {
     let _g = statics();
     let t = TempDir::new().unwrap();
     let data = t.path().join("new");
     fs::create_dir_all(&data).unwrap();
-    let old = Places { data: t.path().join("old"), home: "/Users/sam/Vault".into(), user_home: "/Users/sam".into() };
+    let old = Places { data: t.path().join("old"), home: "/Users/sam/Workspace".into(), user_home: "/Users/sam".into() };
     fs::write(data.join(relocate::FILE), serde_json::to_vec(&old).unwrap()).unwrap();
-    fs::write(data.join("settings.json"), r#"{"bug_inbox":"/Users/sam/Work/bugs"}"#).unwrap();
+    fs::write(data.join("settings.json"), r#"{"bug_inbox":"/Users/sam/Workspace/bugs"}"#).unwrap();
     let user = t.path().join("user");
-    start(&data, Path::new("/Users/anna/Vault"), &user, false);
-    assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"bug_inbox":"/Users/anna/Work/bugs"}"#);
+    start(&data, Path::new("/Users/anna/Workspace"), &user, false);
+    assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), r#"{"bug_inbox":"/Users/anna/Workspace/bugs"}"#);
     let lines = take_lines();
     assert!(lines.iter().any(|l| l.contains("moved from") && l.contains("1 files")), "{lines:?}");
 }
 
-#[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
 #[test]
 fn a_first_start_links_the_voice_weights_once_the_folder_exists() {
     let _g = statics();

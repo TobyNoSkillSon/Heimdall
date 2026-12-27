@@ -1,31 +1,38 @@
-//! The island agent: "background jobs already run one call per island. Keep that shape. Add the
+//! The island agent (Toby, 30 Oct 01:11): "background jobs already run one call per island. Keep that shape. Add the
 //! code-driven updates, and use them to wake the island agent at the right moments, because its point is to make the
 //! island rich: little graphics, a loss curve going down for training, a screenshot, animation, not just text."
 //!
 //! Code owns a bound island's state, stage, clock, progress and the band (helper rows and the stage ribbon), written
 //! by the binding within one T3 pass (`islands::stages`). This job draws what code cannot choose: the now line, the
-//! moment's graphic, the icon and title, the helpers' short names and the open target. Its instructions are the final
-//! `Assistant/Plans/island-design/agent-prompt.md` (the user 03:37: "use them as they are"), its contract the island-design
+//! moment's graphic, the icon and title and the open target (never a helper's name: own1810, below). Its instructions are the final
+//! `Assistant/Plans/island-design/agent-prompt.md` (Toby 03:37: "use them as they are"), its contract the island-design
 //! README's: one user message `<signals>{…}</signals>` (task, brief, now, elapsed_min, state_hint, stage, history,
-//! recent, actions, helpers, counters with the latest picture and its age and the tool calls and files touched, plan,
-//! thinking, question, owner, metrics, previous_island; bug note 2026-12-07T21-30-06 added actions, plan, thinking and
+//! recent, actions, counters with the latest picture and its age and the tool calls and files touched, plan,
+//! thinking, question, toby, metrics, previous_island; bug note 2026-12-07T21-30-06 added actions, plan, thinking and
 //! the two counts, and reasoning lines in `recent`), one JSON
 //! island back (title, icon, state, stage, summary, parts, helpers, open, progress), checked (title and stage words,
 //! the 44-character now line, known parts, real picture and open paths, numbers that are in the signals, no zero or
 //! bookkeeping counters); a failed check gets ONE repair turn: a second full call carrying the input, the answer and
 //! the failures, never more. What still fails after it is not written.
 //!
-//! ONE stateless call per island (never a long-lived thread or a shared session, the user 01:08), through the shared call
+//! ONE stateless call per island (never a long-lived thread or a shared session, Toby 01:08), through the shared call
 //! path (`background_call::ask`) on the Islands task's own model (`background_model::task_endpoint(Task::Islands)`:
-//! Claude Haiku 5.5 through T3 by default, selectable apart from the shared model; the user 03:37).
+//! Claude Haiku 5.5 through T3 by default, selectable apart from the shared model; Toby 03:37).
 //!
 //! When: the binding sends every bound island's signals after each pass (`Snapshot`); a call is due on a stage change
 //! (of the compact history's stage: Reading to Building is not one), the first time a working job has something to
-//! show, its plan's next step, a run end, a new picture, any helper's state
-//! changing, a new eval, the status file, something new the agent said, or training loss with `LOSS_POINTS` new points
+//! show, its plan's next step, a run end, a new picture, a new eval, the status file, something new the agent said, or training loss with `LOSS_POINTS` new points
 //! (at most one such call per `LOSS_EVERY`), and a heartbeat every `HEARTBEAT` while the job works (never at rest). Per island at least `MIN_GAP` between calls and `COALESCE` after the first
 //! reason, so a burst of changes is one call; one call in flight across islands. Nothing while emergency mode pauses
 //! background work, while Background Tasks ▸ Islands is off, or without a credential.
+//!
+//! own1810 (Toby, 14 Dec 18:10): only the workers the relay manages directly reach Toby. T3's record of ancestry decides
+//! (`islands::worker_surface`, injected as `Config::surface`; no title or text is read for it): an island is drawn only
+//! for a thread verified direct (`Some(true)`, or verified once and unknown now). A confirmed nested thread gets no call,
+//! loses any call queued for it, and a call already in flight is not written; an island hidden as nested
+//! (`surface::NESTED_KEY`) is never written. A parent's call carries its real status, stage, metrics and its own task,
+//! never its helpers: no names, states, counts or helper start lines in the signals, no wake when a helper moves, and no
+//! helper names written back.
 
 use crate::islands::{binding, digest, files::Root, stages};
 
@@ -39,19 +46,23 @@ mod html_charts;
 pub mod island_html;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// The log and ledger label.
 pub const JOB: &str = "island agent";
-/// The held-out climb ran Opus 5.5 at medium; Haiku without a level. A per-model level in Background Tasks wins.
-pub const EFFORT: &str = "medium";
-pub const MIN_GAP: f64 = 120.0;
-pub const COALESCE: f64 = 90.0;
-/// While the job works, a call at least this often (islands audit, 17 Nov: 137 gaps over 30 minutes while the work
-/// went on); nothing while it rests.
-pub const HEARTBEAT: f64 = 10.0 * 60.0;
+/// Default high reasoning effort for HTML island composition; a per-model level in Background Tasks wins.
+pub const EFFORT: &str = "high";
+/// Default refresh cadence (cloud/shared models): responsive without wasting tokens on bursts or idle threads.
+pub const MIN_GAP: f64 = 60.0;
+pub const COALESCE: f64 = 20.0;
+/// While the job works, a heartbeat keeps long quiet runs fresh; stops after `QUIET_BEATS` with no thread movement.
+pub const HEARTBEAT: f64 = 5.0 * 60.0;
+/// Fast local-model cadence (e.g. Splash / Glimmer on 127.0.0.1): zero cloud token cost, so islands feel live.
+pub const LOCAL_MIN_GAP: f64 = 20.0;
+pub const LOCAL_COALESCE: f64 = 8.0;
+pub const LOCAL_HEARTBEAT: f64 = 2.0 * 60.0;
 /// Heartbeats in a row with no change in the thread, after which they stop until the thread moves (review 18 Nov: a
 /// background command left open kept a quiet job drawn every ten minutes).
 pub const QUIET_BEATS: u32 = 3;
@@ -68,8 +79,6 @@ pub const SUMMARY_CHARS: usize = 44;
 /// lines, 2 Nov), tighter than `islands_put`'s 110.
 pub const SENT_CHARS: usize = 90;
 pub const PARTS_CAP: usize = 2;
-/// Short helper names an answer may give (the band draws four rows; the names are kept for every helper shown).
-pub const HELPERS_CAP: usize = 12;
 pub const LIST_CAP: usize = 6;
 pub const BARS_CAP: usize = 6;
 pub const LINE_POINTS: usize = 40;
@@ -85,9 +94,9 @@ pub const OWN_PART: &str = "islandAgent";
 /// The plan refresher's mark: on a bound island its old parts give way to this job's.
 const REFRESHER_PART: &str = "refresher";
 
-/// The instructions, then the design guide for the HTML body (6 Nov 12:03, the user: "I don't want a fixed visual
+/// The instructions, then the design guide for the HTML body (6 Nov 12:03, Toby: "I don't want a fixed visual
 /// skeleton. I want to add some structured guidance."): one document in two files, replacing the 30 Oct prompt and
-/// its 4 Nov addendum, which contradicted each other. The public edition has its own copy without the user's quotes and
+/// its 4 Nov addendum, which contradicted each other. The public edition has its own copy without Toby's quotes and
 /// paths (docs/editions.md).
 #[cfg(not(feature = "public"))]
 pub const SYSTEM: &str = concat!(include_str!("../prompt/island-agent.md"), "\n", include_str!("../prompt/island-agent-html.md"));
@@ -116,6 +125,7 @@ impl Snapshot {
     /// What a call looks at, for its triggers.
     fn seen(&self) -> Seen {
         let s = &self.signals;
+        // Read only for the parent's own working state: a helper's move is no wake (own1810).
         let helpers = helpers_of(self);
         let run = self.raw.read["thread"]["status"].as_str().unwrap_or("");
         Seen {
@@ -123,10 +133,9 @@ impl Snapshot {
             key_stage: key_stage(&s.stage).to_owned(),
             ended: matches!(self.state.as_str(), "done" | "failed"),
             picture: self.image.clone(),
-            helpers: crate::islands::helpers::key(&helpers),
             said: s.say.clone(),
             // The job works: its turn runs, a helper works, or a background command it started is open. Not a job at
-            // rest (its turn over, nothing known to run) nor a helper waiting on the user (review 18 Nov): no heartbeat then.
+            // rest (its turn over, nothing known to run) nor a helper waiting on Toby (review 18 Nov): no heartbeat then.
             working: self.state == "running" && (matches!(run, "preparing" | "queued" | "starting" | "running")
                 || helpers.iter().any(|h| h.state == crate::islands::helpers::State::Working) || s.background_open > 0),
             thread: thread_key(&self.raw),
@@ -140,8 +149,9 @@ impl Snapshot {
 
 use stages::key_stage;
 
-/// A key that changes when the thread or its helpers move, never with the clock: its status, questions and items (how
-/// many, and the newest one's last change), each sub-agent thread's, and each native sub-agent item's.
+/// A key that changes when the thread moves, never with the clock: its status, questions and items (how many, and the
+/// newest one's last change). Its helpers' threads and items are not in it (own1810: a nested job moving is no news of
+/// the parent's).
 fn thread_key(raw: &digest::ThreadRaw) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -149,8 +159,6 @@ fn thread_key(raw: &digest::ThreadRaw) -> u64 {
     let items = raw.read["items"].as_array();
     (t["status"].as_str(), t["pendingRequestCount"].as_u64(), t["itemCount"].as_u64(), items.map(Vec::len),
         items.and_then(|i| i.last()).map(|i| i["updatedAt"].to_string())).hash(&mut h);
-    for k in &raw.children { (k["threadId"].as_str(), k["status"].as_str(), k["itemCount"].as_u64(), k["updatedAt"].as_str()).hash(&mut h) }
-    for n in &raw.native { (n["itemId"].as_str(), n["status"].as_str(), n["updatedAt"].as_str()).hash(&mut h) }
     h.finish()
 }
 
@@ -161,8 +169,6 @@ struct Seen {
     key_stage: String,
     ended: bool,
     picture: Option<String>,
-    /// Every helper's state (`helpers::key`): any change is news.
-    helpers: u64,
     /// The agent's latest sentence: something new said is news (islands audit, 17 Nov: the same now line stood
     /// through 204 new replies in a week).
     said: Option<String>,
@@ -181,7 +187,8 @@ struct Seen {
 // When to call (pure; the clock is the caller's, in seconds).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason { Stage, End, Picture, Helper, Eval, Loss, Status, Said, Heartbeat, Work, Plan }
+/// own1810: no reason for a helper's move (it is not the parent's news; the `Helper` reason is gone).
+pub enum Reason { Stage, End, Picture, Eval, Loss, Status, Said, Heartbeat, Work, Plan }
 
 impl Reason {
     pub fn says(self) -> &'static str {
@@ -189,7 +196,6 @@ impl Reason {
             Reason::Stage => "the stage changed",
             Reason::End => "the run ended",
             Reason::Picture => "a new picture",
-            Reason::Helper => "a helper's state changed",
             Reason::Eval => "a new eval",
             Reason::Loss => "new training loss points",
             Reason::Status => "the task's status file changed",
@@ -217,15 +223,55 @@ struct Island {
     quiet: u32,
 }
 
-/// Per island: what the last call saw, what is due, and when.
-#[derive(Default)]
+/// own1810: where a thread stands, from T3's record of ancestry (`islands::worker_surface` in the app): `Some(true)` a
+/// worker the relay manages directly, `Some(false)` nested under another worker, `None` unknown.
+pub type Surface = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
+/// The app's answer: T3's cached record, no call (unknown before the binding loop starts, in replays and on a failed read).
+pub fn live_surface() -> Surface { Arc::new(|thread: &str| crate::islands::worker_surface(thread)) }
+
+/// Per island: what the last call saw, what is due, and when; and which threads may be drawn at all.
 pub struct Triggers {
     islands: HashMap<String, Island>,
+    surface: Surface,
+    /// Threads verified direct at least once: a later unknown keeps them followed (a slow lookup never freezes a
+    /// parent), a later confirmed nested drops them.
+    direct: HashSet<String>,
+    /// True when the configured island endpoint is local (e.g. Splash on 127.0.0.1), enabling faster refresh cadence.
+    local: bool,
 }
 
 impl Triggers {
-    /// A new snapshot of one island at `now`.
+    pub fn new(surface: Surface) -> Self { Triggers { islands: HashMap::new(), surface, direct: HashSet::new(), local: false } }
+
+    /// Configures whether the island agent uses a local endpoint (faster cadence) or cloud endpoint.
+    pub fn set_local(&mut self, local: bool) { self.local = local; }
+
+    fn min_gap(&self) -> f64 { if self.local { LOCAL_MIN_GAP } else { MIN_GAP } }
+    fn coalesce(&self, r: Reason) -> f64 {
+        if r == Reason::End { return 0.0 }
+        if self.local { LOCAL_COALESCE } else { COALESCE }
+    }
+    fn heartbeat(&self) -> f64 { if self.local { LOCAL_HEARTBEAT } else { HEARTBEAT } }
+
+    /// own1810: whether `island` (bound to `thread`) may be drawn now: its thread verified direct now, or once before
+    /// and unknown now. Confirmed nested: no, and whatever was kept or queued for the island goes (no call follows).
+    /// Never verified and unknown: no (nothing is kept, so a later `Some(true)` starts it as first sight).
+    pub fn admits(&mut self, island: &str, thread: &str) -> bool {
+        match (self.surface)(thread) {
+            Some(true) => { self.direct.insert(thread.to_owned()); true }
+            Some(false) => { self.direct.remove(thread); self.islands.remove(island); false }
+            None => self.direct.contains(thread),
+        }
+    }
+
+    /// The thread the island's latest snapshot follows.
+    fn thread_of(&self, island: &str) -> Option<String> { Some(self.islands.get(island)?.latest.as_ref()?.thread.clone()) }
+
+    /// A new snapshot of one island at `now`. A thread not admitted (`admits`) is dropped: no trigger, nothing queued.
     pub fn observe(&mut self, snap: Snapshot, now: f64) {
+        if !self.admits(&snap.island, &snap.thread) { return }
+        let heartbeat = self.heartbeat();
         let i = self.islands.entry(snap.island.clone()).or_default();
         let seen = snap.seen();
         let snap_drawn = snap.drawn;
@@ -244,7 +290,6 @@ impl Triggers {
             Some(s) if seen.ended && !s.ended => Some(Reason::End),
             Some(s) if seen.key_stage != s.key_stage && !seen.ended => Some(Reason::Stage),
             Some(s) if seen.picture.is_some() && seen.picture != s.picture => Some(Reason::Picture),
-            Some(s) if seen.helpers != s.helpers && !seen.ended => Some(Reason::Helper),
             Some(s) if seen.evals > s.evals => Some(Reason::Eval),
             Some(s) if seen.status.is_some() && seen.status != s.status && !seen.ended => Some(Reason::Status),
             Some(s) if seen.said.is_some() && seen.said != s.said && !seen.ended => Some(Reason::Said),
@@ -252,7 +297,7 @@ impl Triggers {
             Some(s) if seen.loss_n >= s.loss_n + LOSS_POINTS && i.loss_call.is_none_or(|t| now - t >= LOSS_EVERY) => Some(Reason::Loss),
             // While the job works, every `HEARTBEAT`; never at rest, and not after `QUIET_BEATS` in a row with the
             // thread unmoved until it moves.
-            Some(s) if seen.working && i.last_call.is_some_and(|t| now - t >= HEARTBEAT) && (i.quiet < QUIET_BEATS || seen.thread != s.thread) => Some(Reason::Heartbeat),
+            Some(s) if seen.working && i.last_call.is_some_and(|t| now - t >= heartbeat) && (i.quiet < QUIET_BEATS || seen.thread != s.thread) => Some(Reason::Heartbeat),
             Some(_) => None,
         };
         // A run end outranks what was waiting; anything else keeps the first reason's clock.
@@ -266,12 +311,13 @@ impl Triggers {
     /// An island gone from the binding.
     pub fn forget(&mut self, island: &str) { self.islands.remove(island); }
 
-    /// The island to call now, if any: due for `COALESCE`, `MIN_GAP` after its last call; the longest waiting first.
+    /// The island to call now, if any: due after coalesce window (`Reason::End` is immediate), `min_gap` after its last
+    /// call; the longest waiting first.
     pub fn next(&self, now: f64) -> Option<(String, Reason)> {
         self.islands.iter()
             .filter_map(|(id, i)| {
                 let (at, r) = i.due?;
-                let ready = (at + COALESCE).max(i.last_call.map_or(0.0, |t| t + MIN_GAP));
+                let ready = (at + self.coalesce(r)).max(i.last_call.map_or(0.0, |t| t + self.min_gap()));
                 (ready <= now && i.latest.is_some()).then(|| (ready, id.clone(), r))
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)))
@@ -281,8 +327,8 @@ impl Triggers {
     /// When `next` could next answer (the loop sleeps until then).
     pub fn wake_at(&self) -> Option<f64> {
         self.islands.values().filter_map(|i| {
-            let (at, _) = i.due?;
-            Some((at + COALESCE).max(i.last_call.map_or(0.0, |t| t + MIN_GAP)))
+            let (at, r) = i.due?;
+            Some((at + self.coalesce(r)).max(i.last_call.map_or(0.0, |t| t + self.min_gap())))
         }).min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }
 
@@ -371,6 +417,7 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
     let task = snap.raw.read["thread"]["title"].as_str().map(digest::without_tag).map(str::to_owned)
         .or_else(|| island.get("title").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
     let picture_min_ago = snap.image.as_ref().and(s.picture_at).map(|t| ((s.now - t) / 60.0).round().max(0.0));
+    // own1810: read for the parent's own working state only; none of them (name, state, count) is in the signals.
     let helpers = helpers_of(snap);
     let mut v = json!({
         "task": task,
@@ -384,24 +431,22 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
         // The stage word is code's, as the island shows it (the prompt: copy it exactly): Background, Needs approval,
         // Downloading, Labelling and Drafting included.
         "stage": island.get("stage").and_then(Value::as_str).filter(|st| !st.is_empty() && *st != "Starting")
-            .unwrap_or(if shown == stages::Shown::Asking { "Your answer" } else if s.stage == "Starting" { "Reading" } else { s.stage.as_str() }),
+            .unwrap_or(if shown == stages::Shown::Asking { "Asks Heimdall" } else if s.stage == "Starting" { "Reading" } else { s.stage.as_str() }),
         "history": s.history_minutes(shown, &snap.state),
         "recent": s.recent.iter().map(|(t, l)| format!("{} {l}", hhmm(*t))).collect::<Vec<_>>(),
-        "subagents": crate::islands::helpers::for_writer(&helpers, s.now),
         "counters": counters(snap, picture_min_ago),
     });
-    // Counted in code, so no number on the island is the model's own count.
-    if !helpers.is_empty() { v["helper_counts"] = crate::islands::helpers::counts(&helpers) }
     v["job"] = job_of(snap, &helpers);
+    // Bug note 2026-12-13T00-19-34: what the job asks is Heimdall's to answer, not the user's: no options to draw.
     if let Some(q) = &snap.question {
         let first = q.items.first();
-        v["question"] = json!({"kind": "question", "prompt": first.map(|i| i.text.clone()).unwrap_or_default(),
-            "reason": first.and_then(|i| i.header.clone()), "options": first.map(|i| i.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>()).unwrap_or_default()});
+        v["question"] = json!({"kind": "question", "to": "Heimdall", "prompt": first.map(|i| i.text.clone()).unwrap_or_default(),
+            "reason": first.and_then(|i| i.header.clone())});
     } else if let Some(a) = s.approval.as_ref().filter(|_| snap.state == "waiting") {
         let mut l = a.lines();
-        v["question"] = json!({"kind": "command", "prompt": l.next().unwrap_or(""), "reason": l.next().unwrap_or(""), "options": ["Decline", "Approve"]});
+        v["question"] = json!({"kind": "command", "to": "Heimdall", "prompt": l.next().unwrap_or(""), "reason": l.next().unwrap_or("")});
     }
-    if let Some(t) = &s.owner { v["user"] = json!(t) } // the prompt's `user` signal (was `the user` before 14 Nov)
+    if let Some(t) = &s.toby { v["user"] = json!(t) } // the prompt's `user` signal (was `toby` before 14 Nov)
     if let Some(t) = &s.train {
         let evals: Map<String, Value> = t.evals.last().map(|(_, e)| e.iter().map(|(k, x)| (k.clone(), if (0.0..=1.0).contains(x) { json!((x * 1000.0).round() / 10.0) } else { json!(x) })).collect()).unwrap_or_default();
         v["metrics"] = json!({"run": t.run, "status": t.status, "step": t.step, "total_steps": t.total, "loss": t.loss,
@@ -409,7 +454,8 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
     }
     if !s.merged.is_empty() { v["merged"] = json!(s.merged) }
     // Bug note 2026-12-07T21-30-06: what it did lately in words, its latest reasoning line and its plan.
-    if !s.actions.is_empty() { v["actions"] = json!(s.actions.iter().map(|(t, l)| format!("{} {l}", hhmm(*t))).collect::<Vec<_>>()) }
+    let actions: Vec<String> = s.actions.iter().filter(|(_, l)| !helper_action(l)).map(|(t, l)| format!("{} {l}", hhmm(*t))).collect();
+    if !actions.is_empty() { v["actions"] = json!(actions) }
     if let Some(t) = &s.thought { v["thinking"] = json!(t) }
     if !s.plan.is_empty() {
         let steps: Vec<Value> = s.plan.iter().take(stages::worklog::PLAN_STEPS).map(|(t, st)| json!([st, t])).collect();
@@ -419,23 +465,29 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
     if let Some(st) = s.status.as_deref().and_then(read_status) { v["status"] = st }
     if let Some(p) = previous { v["previous_island"] = carried(p) }
     v["sent"] = json!(island.get("sent").and_then(Value::as_str).map(digest::one_line).unwrap_or_default());
-    if !crate::islands::names::worker_may_name(island, &task) { v["title_fixed"] = json!(true) }
+    if !crate::islands::names::worker_may_name(island, &task, s.toby_at) { v["title_fixed"] = json!(true) }
     v
 }
 
-// The smart input ("the whole thread is wasteful, and only the last message is too little"): the
-// brief's goal, a compact window of the agent's recent lines and signals, each sub-agent's state, and the previous
+// The smart input (Toby, 6 Nov 12:06: "the whole thread is wasteful, and only the last message is too little"): the
+// brief's goal, a compact window of the agent's recent lines and signals (own1810: no sub-agent's), and the previous
 // island as the carried history ("this was happening"); no running notes beside it.
+
+/// own1810: a work-log line that tells of starting helpers (`stages::worklog`'s own wording for its `helper` kind:
+/// "Started a helper", "Started a review", "Started 3 helpers", "Started 2 reviews"): a count of nested jobs, left out.
+pub fn helper_action(line: &str) -> bool {
+    matches!(line, "Started a helper" | "Started a review")
+        || line.strip_prefix("Started ").and_then(|r| r.strip_suffix(" helpers").or_else(|| r.strip_suffix(" reviews")))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
 
 /// The goal the island serves: the brief itself (never Heimdall's task preamble, `stages::brief_of`), its opening at
 /// most `GOAL_CHARS`, on one line.
 pub const GOAL_CHARS: usize = 1000;
 fn goal(brief: &str) -> String { digest::clip(&digest::one_line(brief), GOAL_CHARS) }
 
-/// Every helper of the job, as code read it from the thread (`islands::helpers`): its id (the answer names helpers by
-/// it), its name, its state (`working`, `waiting`, `finished`, `failed`, `stopped`, `replaced`, `unknown`), its model
-/// when given, and minutes since its state changed. All of them: the old cap of eight turned eleven lanes into "of 8"
-/// (islands audit, 17 Nov). A stopped helper is told as stopped, never failed (it drew a red cross for hours).
+/// Every helper of the job, as code read it from the thread (`islands::helpers`). own1810: only the parent's own
+/// working state is read from them (`job_of`, the heartbeat); they never reach the signals.
 pub fn helpers_of(snap: &Snapshot) -> Vec<crate::islands::helpers::Helper> {
     let hs = crate::islands::helpers::read(&snap.raw.native, &snap.raw.children);
     if hs.is_empty() { crate::islands::helpers::from_names(&snap.signals.subs_open, &snap.signals.subs_names) } else { hs }
@@ -444,8 +496,8 @@ pub fn helpers_of(snap: &Snapshot) -> Vec<crate::islands::helpers::Helper> {
 /// The whole job's state as code reads it from the thread (islands audit, 17 Nov): `working` while T3 runs its turn, a
 /// helper works or a background command it started has not reported back; `waiting` on a question; `finished`,
 /// `failed` or `stopped` once over; `unknown` when nothing says (its turn ended, no helper or command is known to run,
-/// and the binding has not settled it: a delegated helper idle between turns looks like this). With T3's run status,
-/// and the helpers and background commands at work when there are any.
+/// and the binding has not settled it: a delegated helper idle between turns looks like this). With T3's run status and
+/// its own background commands at work; own1810: never how many helpers work.
 pub fn job_of(snap: &Snapshot, helpers: &[crate::islands::helpers::Helper]) -> Value {
     let run = snap.raw.read["thread"]["status"].as_str().unwrap_or("");
     let active = matches!(run, "preparing" | "queued" | "starting" | "running");
@@ -461,7 +513,6 @@ pub fn job_of(snap: &Snapshot, helpers: &[crate::islands::helpers::Helper]) -> V
     };
     let mut v = json!({"state": state});
     if !run.is_empty() { v["run"] = json!(run) }
-    if open > 0 { v["helpers_at_work"] = json!(open) }
     if background > 0 { v["background_commands"] = json!(background) }
     v
 }
@@ -532,11 +583,11 @@ pub fn read_status(p: &str) -> Option<Value> {
     v.is_object().then_some(v)
 }
 
-// What it was sent to do (bug note 2026-11-01T05-50-57;, looking at an island: "I just don't know"
+// What it was sent to do (bug note 2026-11-01T05-50-57; Toby, 1 Nov 05:50, looking at an island: "I just don't know"
 // what it's for). The binding writes `sent` from the task title when the island is made; an island still without one
 // (a title that gave nothing, an island older than the line) gets it from this job, once: the signals carry `sent` ("" while
 // there is none), the message asks for it only then, `check` holds it to one plain line and `apply` never replaces one.
-// The system prompt is the frozen copy of the final agent prompt (the user 03:37: "use them as they are"), so the ask
+// The system prompt is the frozen copy of the final agent prompt (Toby 03:37: "use them as they are"), so the ask
 // rides in the message.
 
 /// The message's ask for the sent line, while the island has none.
@@ -597,9 +648,8 @@ fn word_numbers(text: &str) -> Vec<f64> {
     out
 }
 
-/// The counts the signals carry as lists rather than digits: each list's length, and the sub-agents working, done
-/// and failed (F7, 10 Nov: "4 sub-agents" and "3 done" drawn from the `subagents` list failed as numbers "not in the
-/// signals", a repair turn each). Only lists: an object's key count is no count the user reads.
+/// The counts the signals carry as lists rather than digits: each list's length (F7, 10 Nov; own1810: no sub-agent
+/// list is carried, so no helper count is grounded). Only lists: an object's key count is no count Toby reads.
 fn implied_counts(signals: &Value) -> Vec<f64> {
     fn walk(v: &Value, out: &mut Vec<f64>) {
         match v {
@@ -613,10 +663,6 @@ fn implied_counts(signals: &Value) -> Vec<f64> {
     }
     let mut out = vec![];
     walk(signals, &mut out);
-    for state in crate::islands::helpers::State::ALL.map(|s| s.word()) {
-        let n = signals["subagents"].as_array().into_iter().flatten().filter(|a| a["state"] == state).count();
-        if n > 0 { out.push(n as f64) }
-    }
     out.sort_by(f64::total_cmp);
     out.dedup();
     out
@@ -653,6 +699,7 @@ pub struct Checked {
     pub icon: Option<String>,
     pub summary: Option<String>,
     pub parts: Vec<Value>,
+    /// own1810: always empty (no helper is named); `apply` never writes names.
     pub helpers: Option<Vec<Value>>,
     pub open: Option<String>,
     /// What the job was sent to do, only for an island without one (written once, never replaced).
@@ -752,18 +799,9 @@ pub fn check(answer: &str, signals: &Value, snap: &Snapshot) -> Checked {
         part[OWN_PART] = json!(true);
         c.parts.push(part);
     }
-    if let Some(h) = o.get("helpers").and_then(Value::as_array) {
-        // Short names only, each for a helper the signals name by id (the band puts it on that helper's row; the
-        // mark is always code's, islands audit 17 Nov).
-        let ids: Vec<&str> = signals["subagents"].as_array().into_iter().flatten().filter_map(|a| a["id"].as_str()).collect();
-        let rows: Vec<Value> = h.iter().filter_map(|x| {
-            let id = x["id"].as_str()?.trim();
-            let t = digest::one_line(x["title"].as_str()?);
-            let ok = ids.contains(&id) && !t.is_empty() && t.split_whitespace().count() <= 4;
-            ok.then(|| json!({"id": id, "title": t}))
-        }).take(HELPERS_CAP).collect();
-        c.helpers = Some(rows);
-    }
+    // own1810: no helper is named on a parent's island; an answer's `helpers` is accepted and dropped, and names an
+    // earlier answer wrote are cleared.
+    c.helpers = Some(vec![]);
     let sent = digest::one_line(&s("sent"));
     if wants_sent(signals) && !sent.is_empty() {
         let n = sent.chars().count();
@@ -835,7 +873,7 @@ pub fn quit_wait_live(signals: &Value) -> bool {
 }
 
 /// The model's HTML against the gate and the signals: it must pass the app's sanitizer untouched (nothing stripped);
-/// every number the user reads in it (its text, the chart tags' data as the gate parsed it, percentages in its styles such
+/// every number Toby reads in it (its text, the chart tags' data as the gate parsed it, percentages in its styles such
 /// as a bar's width) must be in the signals (a share of two numbers there counts, as a percentage or a ring); no
 /// bookkeeping counter (`BANNED`); and every picture must be the island's latest (fresh unless the job is done) or
 /// the status file's own.
@@ -858,7 +896,7 @@ pub fn check_html(html: &str, signals: &Value, known: &[f64], snap: &Snapshot) -
     let text = island_html::visible_text(&clean.html);
     let mut shown = text.clone();
     for d in &clean.chart_data { shown.push(' '); shown.push_str(&d.replace('|', " ").replace(':', " ")) }
-    // A width in percent (a bar) is a number the user reads as a length; other percentages (a radius) are style.
+    // A width in percent (a bar) is a number Toby reads as a length; other percentages (a radius) are style.
     for st in &clean.styles {
         let l = st.to_lowercase();
         for (k, _) in l.match_indices("width:") {
@@ -869,8 +907,8 @@ pub fn check_html(html: &str, signals: &Value, known: &[f64], snap: &Snapshot) -
     if let Some(why) = banned(&json!({"label": text})) { return Err(why) }
     // A failure mark only where the signals say failed: a stopped or replaced helper is not failed (islands audit, 17
     // Nov: 54 updates in a week drew a red cross where nothing had failed).
-    let failed = signals["state_hint"] == "failed" || signals["subagents"].as_array().into_iter().flatten().any(|a| a["state"] == "failed");
-    if !failed && (html.contains('\u{2717}') || html.contains('\u{2718}') || html.contains("class=\"bad")) {
+    let failed = signals["state_hint"] == "failed";
+    if !failed && (html.contains('\u{2717}') || html.contains('\u{2718}') || html.contains("class=\"bad") || html.contains("class='bad")) {
         return Err("the html marks a failure (\u{2717}) where nothing failed: stopped or replaced is not failed".into());
     }
     let invented: Vec<f64> = numbers(&shown).into_iter().filter(|x| !grounded(*x, &known) && *x != 100.0 && *x != 0.0).collect();
@@ -923,13 +961,22 @@ fn number(v: f64) -> String {
 /// Writes the checked answer into the island under the folder lock: this job's parts replace its last ones (and the
 /// plan refresher's old ones), before every other writer's (the question text, the band last); an answer without parts
 /// clears its graphic (each moment's graphic is drawn anew). The now line marks the run as the agent's
-/// (`summaryRun`, `summaryStage`: code's first-sentence fallback steps back while the moment lasts). Title, icon, helpers' names and the open target are
-/// written as checked; the state never (it is code's). Returns whether anything changed.
-pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, c: &Checked) -> Result<bool> {
+/// (`summaryRun`, `summaryStage`: code's first-sentence fallback steps back while the moment lasts). Title, icon and the open target are
+/// written as checked; helpers' names never (own1810: any left from before are cleared); the state never (it is code's).
+/// A nested worker's hidden island is never written. Returns whether anything changed.
+pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, asked_at: Option<f64>, c: &Checked) -> Result<bool> {
     let named = std::cell::RefCell::new(None);
     let out = root.locked(|| {
         // Lane R: nor written over once it became its report island during the call.
         let Some(mut o) = root.read(island).filter(|o| !crate::islands::kept_report::is_report(o)) else { return Ok(false) };
+        // own1810: an island hidden as a nested worker's is never written (its answer may have been asked before).
+        if crate::islands::surface::nested(&o) { return Ok(false) }
+        // A slow answer or repair can arrive after the worker has moved to another run or stage.
+        // Compare under the same folder lock as the write, before replacing any part of the island.
+        if o.contains_key("jobHold") || o.get("boundRun").and_then(Value::as_str).is_some_and(|id| id != run)
+            || o.get("boundMoment").and_then(Value::as_str).is_some_and(|stage| stage != moment)
+            || (matches!(o.get("state").and_then(Value::as_str), Some("done" | "failed")) && moment != "end")
+        { return Ok(false) }
         let mut patch = Map::new();
         let others: Vec<Value> = o.get("parts").and_then(Value::as_array).into_iter().flatten()
             .filter(|p| p.get(OWN_PART).is_none() && p.get(REFRESHER_PART).is_none()).cloned().collect();
@@ -947,17 +994,19 @@ pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, c: 
             patch.insert("summaryStage".into(), json!(moment));
         }
         // The island agent names the thing (bug note 2026-11-10T17-13-24): over code's placeholder and its own earlier
-        // name, never over one Heimdall gave (`names::worker_may_name`), and never a name another island shows (bug
+        // name, over one Heimdall gave only once the thread was sent newer work (`names::worker_may_name`, bug note
+        // 2026-12-12T15-17-44), and never a name another island shows (bug
         // note 2026-11-06T12-02-01: three islands said "Feedback inbox").
         let taken = |t: &str| root.all().iter().any(|(id, x)| id != island && x.get("title").and_then(Value::as_str).is_some_and(|y| y.trim().eq_ignore_ascii_case(t.trim())));
-        if let Some(t) = c.title.as_ref().filter(|t| crate::islands::names::worker_may_name(&o, task) && !taken(t)) {
+        if let Some(t) = c.title.as_ref().filter(|t| crate::islands::names::worker_may_name(&o, task, asked_at) && !taken(t)) {
             if o.get("title").and_then(Value::as_str) != Some(t.as_str()) {
                 patch.insert("title".into(), json!(t));
                 patch.insert("titleBy".into(), json!(crate::islands::names::BY_WORKER));
             }
         }
         if let Some(i) = &c.icon { patch.insert("icon".into(), json!(i)); }
-        if let Some(h) = &c.helpers { patch.insert("helpers".into(), if h.is_empty() { Value::Null } else { Value::Array(h.clone()) }); }
+        // own1810: no helper is named on the island, whatever the answer held; names written before are cleared.
+        patch.insert("helpers".into(), Value::Null);
         if let Some(t) = &c.open { patch.insert("open".into(), json!(t)); }
         // Written once: an island that has its errand keeps it, whatever a later answer says.
         if let Some(t) = c.sent.as_ref().filter(|_| o.get("sent").and_then(Value::as_str).is_none_or(|x| x.trim().is_empty())) { patch.insert("sent".into(), json!(t)); }
@@ -982,14 +1031,14 @@ pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, c: 
 /// The model behind the call (`Live`: the shared call path; tests: a fake).
 #[async_trait::async_trait]
 pub trait Model: Send + Sync {
-    async fn ask(&self, e: &crate::plan_refresher::Endpoint, message: String) -> Result<String>;
+    async fn ask(&self, e: &crate::background_call::Endpoint, message: String) -> Result<String>;
 }
 
 pub struct Live;
 
 #[async_trait::async_trait]
 impl Model for Live {
-    async fn ask(&self, e: &crate::plan_refresher::Endpoint, message: String) -> Result<String> {
+    async fn ask(&self, e: &crate::background_call::Endpoint, message: String) -> Result<String> {
         let model = e.model.clone().unwrap_or_else(crate::background_model::anthropic_model);
         Ok(crate::background_call::ask(e, &call(&model, SYSTEM, message.into())).await?.text)
     }
@@ -998,10 +1047,12 @@ impl Model for Live {
 #[derive(Clone)]
 pub struct Config {
     pub root: Root,
-    pub endpoint: Arc<dyn Fn() -> crate::plan_refresher::Endpoint + Send + Sync>,
+    pub endpoint: Arc<dyn Fn() -> crate::background_call::Endpoint + Send + Sync>,
     /// Background Tasks ▸ Islands on and the agent allowed.
     pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     pub model: Arc<dyn Model>,
+    /// own1810: whose islands are drawn (`live_surface` in the app; tests inject their own).
+    pub surface: Surface,
 }
 
 fn now_s() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() }
@@ -1035,7 +1086,7 @@ pub fn note_out(root: &Root, line: Option<&str>) {
 }
 
 /// Why a task endpoint without a credential cannot run: every account spent (until when), or nothing connected.
-pub fn out_reason(e: &crate::plan_refresher::Endpoint, now_ms: u64) -> String {
+pub fn out_reason(e: &crate::background_call::Endpoint, now_ms: u64) -> String {
     match crate::background_gate::spent_until(e.provider, now_ms) {
         Some(u) if u != u64::MAX => {
             let at = chrono::DateTime::from_timestamp_millis(u as i64).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
@@ -1048,13 +1099,18 @@ pub fn out_reason(e: &crate::plan_refresher::Endpoint, now_ms: u64) -> String {
 
 /// One due island's call, start to finish. `Ok(None)`: skipped (off, paused, no key).
 pub async fn run_one(cfg: &Config, triggers: &mut Triggers, island: &str, reason: Reason, now: f64) -> Result<Option<bool>> {
+    // own1810: a call queued before its thread proved nested goes, unasked.
+    if !triggers.thread_of(island).is_some_and(|t| triggers.admits(island, &t)) { triggers.forget(island); return Ok(None) }
     if !(cfg.enabled)() { note_out(&cfg.root, None); triggers.defer(island, now); return Ok(None) }
     if crate::background_gate::emergency_paused().is_some() { triggers.defer(island, now); return Ok(None) }
     let endpoint = crate::background_fallback::resolve_off_runtime(cfg.endpoint.clone()).await?;
+    triggers.set_local(endpoint.provider == ui::LOCAL_ENGINE || endpoint.base.starts_with("http://127.0.0.1:") || endpoint.base.starts_with("http://localhost:"));
     if endpoint.key.is_none() { note_out(&cfg.root, Some(&out_reason(&endpoint, agent::now_ms()))); triggers.defer(island, now); return Ok(None) }
     let Some(snap) = triggers.begin(island, now) else { return Ok(None) };
     // Lane R: a job island that became its report island is no longer the agent's to draw.
     let Some(on_disk) = cfg.root.read(island).filter(|o| !crate::islands::kept_report::is_report(o)) else { triggers.forget(island); return Ok(None) };
+    // own1810: an island the binding hid as a nested worker's is not drawn.
+    if crate::islands::surface::nested(&on_disk) { triggers.forget(island); return Ok(None) }
     let mut sig = signals(&snap, &on_disk, triggers.previous(island));
     if let Some(at) = triggers.previous_at(island) { age_previous(&mut sig, now - at) }
     let msg = message(&sig);
@@ -1073,9 +1129,15 @@ pub async fn run_one(cfg: &Config, triggers: &mut Triggers, island: &str, reason
         c = check(&again, &sig, &snap);
         repaired = true;
     }
+    // own1810: the thread proved nested while the call ran: its answer is not written.
+    if !triggers.admits(island, &snap.thread) {
+        triggers.forget(island);
+        eprintln!("Island agent: '{island}' (thread {}) is not a direct worker now: answer not written", snap.thread);
+        return Ok(None);
+    }
     if c.drew.is_object() { triggers.drew(island, c.drew.clone()) }
     let shown = match snap.state.as_str() { "done" | "failed" => stages::Shown::Ended, "waiting" => stages::Shown::Asking, _ => stages::Shown::Running };
-    let changed = apply(&cfg.root, island, &snap.signals.run, binding::summary_key(shown, &snap.signals.stage), sig["task"].as_str().unwrap_or(""), &c)?;
+    let changed = apply(&cfg.root, island, &snap.signals.run, binding::summary_key(shown, &snap.signals.stage), sig["task"].as_str().unwrap_or(""), snap.signals.toby_at, &c)?;
     eprintln!("Island agent: '{island}' (thread {}) for {}: {} part(s){}{}{}{}", snap.thread, reason.says(), c.parts.len(),
         if c.summary.is_some() { ", a now line" } else { "" }, if repaired { ", after a repair turn" } else { "" },
         if c.failures.is_empty() { String::new() } else { format!(", left out: {}", c.failures.join("; ")) }, if changed { "" } else { ", unchanged" });
@@ -1085,7 +1147,7 @@ pub async fn run_one(cfg: &Config, triggers: &mut Triggers, island: &str, reason
 /// The loop: snapshots in, one call at a time out, until `stop`.
 pub fn spawn(cfg: Config, mut rx: tokio::sync::mpsc::UnboundedReceiver<Snapshot>, mut stop: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut triggers = Triggers::default();
+        let mut triggers = Triggers::new(cfg.surface.clone());
         loop {
             if *stop.borrow() { break }
             let wait = triggers.wake_at().map_or(Duration::from_secs(3600), |t| Duration::from_secs_f64((t - now_s()).clamp(0.5, 3600.0)));
@@ -1116,10 +1178,11 @@ pub fn spawn_live(gate: Arc<agent::delivery::DeliveryGate>, stop: tokio::sync::w
     host.set_island_agent(Some(tx));
     let cfg = Config {
         root: host.root.clone(),
-        // The Islands task's own model (Claude Haiku 5.5 through T3 by default), else the shared one.
+        // The Islands task's own model (Claude Haiku 5.5 through T3 by default), else the shared one (Toby 03:37).
         endpoint: Arc::new(|| crate::background_model::task_endpoint(crate::background_model::Task::Islands)),
         enabled: Arc::new(move || crate::background_model::enabled(crate::background_model::Task::Islands) && gate.check().is_ok()),
         model: Arc::new(Live),
+        surface: live_surface(),
     };
     Some(spawn(cfg, rx, stop))
 }

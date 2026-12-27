@@ -36,21 +36,23 @@ Agent and Model ▸ Custom Provider…, or Custom Provider… at the foot of Bac
    `PATH`. If OpenCode is missing, Heimdall runs OpenCode's own installer (`https://opencode.ai/install`,
    `--no-modify-path`), which installs it to `~/.opencode/bin/opencode`. `opencode --version` gives its generation.
 6. Writes the key to `~/.config/opencode/heimdall-custom-key` (mode 0600), and adds one provider, `heimdall-custom`, to
-   `~/.config/opencode/opencode.json[c]`, keeping everything else in the file. The provider's key is read from that
-   file (`{file:…}`); the settings file never holds the key. If the settings file has comments, it is backed up to
-   `<data>/harness-backups` first, then written back as plain JSON.
+   `~/.config/opencode/opencode.json[c]`. The provider's key is read from that file (`{file:…}`); the settings file
+   never holds the key. The file is edited in place, one member at a time, and backed up to `<data>/harness-backups`
+   first: its comments, its key order (a permission rule's order is its precedence) and every byte Heimdall does not own
+   stay as they are. Heimdall owns only its provider's entry and a title model of its own (`small_model`). A file it
+   cannot edit exactly, or an entry under `heimdall-custom` it did not write, stops Connect before anything is written
+   (`check_opencode`).
    - OpenCode 2: `providers.heimdall-custom` with `package: "@opencode/ai/providers/openai-compatible"` and
      `settings: {baseURL, apiKey}`.
    - OpenCode 1: `provider.heimdall-custom` with `npm: "@ai-sdk/openai-compatible"` and `options: {baseURL, apiKey}`.
      OpenCode 2 also reads this shape.
-   - If the file has an `enabled_providers` allowlist, `heimdall-custom` joins it, and it leaves `disabled_providers`.
-     Without that, OpenCode loads only the providers the allowlist names and T3 never sees the endpoint's models. No
-     allowlist is created where there was none. Disconnect takes it out of the allowlist again.
-   - It sets OpenCode's no-prompt rule, `"permission": {"*": "allow", "question": "deny"}`, the same one
-     `heimdall-emergency harness apply` writes ([harness-autonomy.md](harness-autonomy.md)), so nothing waits for an
-     approval. Inside T3 Code, a thread's runtime mode sets OpenCode's rules: full access (T3's default for new threads,
-     and the relay's) allows everything, and Heimdall's background jobs on OpenCode ask for full access too
-     (`background_t3::runtime_mode`).
+   - OpenCode's provider lists are the user's and are never widened. If an `enabled_providers` allowlist leaves
+     `heimdall-custom` out, or `disabled_providers` names it, Connect stops with nothing written and says which list to
+     change. Disconnect leaves both lists as they are.
+   - OpenCode's `permission` rules are the user's too: Connect neither adds nor changes them. Inside T3 Code, a
+     thread's runtime mode sets OpenCode's rules. The relay and the threads the user or Heimdall's agent start keep their
+     own modes. Heimdall's unattended background jobs on OpenCode ask for `approval-required`, like every other
+     background job (`background_t3::runtime_mode`); they use no tools and stop at the first tool item.
 7. Turns on T3 Code's OpenCode instance in `~/.t3/userdata/settings.json` (`providerInstances.opencode`,
    `enabled: true`, `config.binaryPath`), leaving every other instance and setting alone. T3 Code reloads that file by
    itself, and leaves OpenCode off until something turns it on.
@@ -120,8 +122,6 @@ OpenCode instance (`local_fallback.rs`).
   Setup redo.
 - OpenCode 1 has no `opencode reload`. A server T3 already runs picks up a changed model list only after T3 restarts
   that instance.
-- Background calls send T3 an effort option. OpenCode models may list no efforts, and whether T3 ignores the option
-  there is untested.
 - The relay running on a cloud model after the yes does not return to the local model by itself. The next relay
   start (Agent off and on, or a restart) tries the local model first.
 - A changed `small_model` reaches a running OpenCode server only when T3 restarts that instance (OpenCode 1 has no

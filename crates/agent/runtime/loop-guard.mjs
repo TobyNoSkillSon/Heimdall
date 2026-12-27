@@ -32,7 +32,7 @@ export function registerLoopGuard(pi) {
         tool: event.toolName, arguments_hash: argsHash, repeats: previous.repeats,
         blocked_attempts: blocked, toolCallId: event.toolCallId,
       });
-      return { block: true, reason: `You have called ${event.toolName} with the same arguments ${policy.identicalResults} times and got the same result. Repeating will not change it; use the result, try something different, or finish and tell ${process.env.HEIMDALL_EDITION === 'public' ? 'the user' : 'User'}.` };
+      return { block: true, reason: `You have called ${event.toolName} with the same arguments ${policy.identicalResults} times and got the same result. Repeating will not change it; use the result, try something different, or finish and tell the user.` };
     }
     pending = { id: event.toolCallId, tool: event.toolName, argsHash };
   });

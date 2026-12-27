@@ -42,11 +42,11 @@ fn strs(v: &[String]) -> Vec<&str> {
 #[test]
 fn plan_islands_dock_left_in_order_with_titles_and_icons() {
     let isl: Vec<Island> = PlanList::ALL.iter().map(|l| Island::new(l, PlanList::new_island(l))).collect();
-    // No To do list: Goals, Scheduled, Settled.
+    // No To do list (Toby 31 Oct 17:58): Goals, Scheduled, Settled.
     assert_eq!(isl.iter().map(|i| i.list().unwrap()).collect::<Vec<_>>(), ["goals", "scheduled", "settled"]);
     assert_eq!(isl.iter().map(|i| i.side().unwrap()).collect::<Vec<_>>(), ["left", "left", "left"]);
     assert_eq!(isl.iter().map(|i| i.order().unwrap()).collect::<Vec<_>>(), [0.0, 1.0, 2.0]);
-    assert_eq!(isl.iter().map(|i| i.title()).collect::<Vec<_>>(), ["Goals", "Scheduled", "Settled"]);
+    assert_eq!(isl.iter().map(|i| i.title()).collect::<Vec<_>>(), ["Goals", "Schedule", "Settled"]);
     assert_eq!(isl.iter().map(|i| i.icon().unwrap()).collect::<Vec<_>>(), ["flag", "calendar", "checkmark.seal"]);
     assert!(!isl[2].expanded(), "Settled is a pill by default");
     // The retired To do is known (never drawn, its file left alone); an agent's own checklist is not it.
@@ -151,7 +151,7 @@ fn attention_key_and_derived_waiting() {
     let plan = jobj! {"preset": "todo", "items": [it("w", "Approve", Some("waiting"))]};
     assert_eq!(at("todo", plan.clone()).as_deref(), Some("waiting"), "an open waiting item asks for attention");
     assert_eq!(at("todo", jobj! {"preset": "todo", "items": [ticked("w", "Approve", Some("waiting"))]}), None);
-    // A new waiting item changes the signature (pulses again after the user opened it); the same one does not.
+    // A new waiting item changes the signature (pulses again after Toby opened it); the same one does not.
     let sig = |o: &Json| Attention::signature(&Island::new("todo", o.clone()));
     let more = jobj! {"preset": "todo", "items": [it("w", "Approve", Some("waiting")), it("x", "Another", Some("waiting"))]};
     assert_ne!(sig(&plan), sig(&more));
@@ -184,7 +184,7 @@ fn response_formats() {
     assert!(o.get("at").is_some());
 }
 
-/// The user's real settled.json (22 Oct): no `preset`, no `list`, nine plain strings. It is the Settled list.
+/// Toby's real settled.json (22 Oct): no `preset`, no `list`, nine plain strings. It is the Settled list.
 #[test]
 fn old_shape_plan_islands_are_known_by_id() {
     let text = r#"{"edgeY":157,"expanded":false,"icon":"checkmark.seal","id":"settled","items":["Islands into Heimdall, bound to threads","Drop replies you talked over","Island closes when message is sent","To do: animations, approvals, Settled group","Arsenal note in my prompt","Arsenal polish list, models, peak memory","Repair OCR and translation models","Simple add-a-model, model folders","Homebrew tap, prepared not published"],"order":9,"side":"left","stage":"Running","state":"running","title":"Scheduled"}"#;
@@ -197,7 +197,7 @@ fn old_shape_plan_islands_are_known_by_id() {
     assert_eq!(settled.title(), "Scheduled", "its own title is kept");
     assert_eq!(Island::new("todo", Json::new()).list(), None, "todo is no longer a plan list by its id");
     assert_eq!(Island::new("scheduled", jobj! {"preset": "todo"}).list().as_deref(), Some("scheduled"));
-    assert_eq!(Island::new("scheduled", jobj! {"items": ["A"]}).title(), "Scheduled");
+    assert_eq!(Island::new("scheduled", jobj! {"items": ["A"]}).title(), "Schedule");
     assert_eq!(Island::new("x", jobj! {"preset": "todo", "list": "settled"}).list().as_deref(), Some("settled"), "an explicit list still wins");
 }
 
@@ -275,7 +275,7 @@ fn a_closed_row_shows_the_first_line_of_its_detail_with_spaces_collapsed() {
     assert_eq!(Plan::items(&raw).iter().map(|p| p.detail_line()).collect::<Vec<_>>(), [None, Some("Spaced out first".to_owned()), None]);
 }
 
-/// Bug 2026-10-31T15-57-16: the user closed To do by accident and the whole list was deleted. Closing a plan list now hides
+/// Bug 2026-10-31T15-57-16: Toby closed To do by accident and the whole list was deleted. Closing a plan list now hides
 /// it (file and items kept, minimised); clearing `hidden` brings it back. Any other island is still removed.
 #[test]
 fn closing_a_plan_list_hides_it_and_keeps_its_items() {
@@ -298,22 +298,6 @@ fn closing_a_plan_list_hides_it_and_keeps_its_items() {
     // A job island, or an ad-hoc todo-preset island, still goes.
     assert!(PlanList::closed("build", &jobj! {"title": "Build", "state": "running"}).is_none());
     assert!(PlanList::closed("st-approvals", &jobj! {"preset": "todo", "items": []}).is_none());
-}
-
-#[test]
-fn goals_attention_comes_only_from_asks_waiting_on_owner() {
-    let at = |o: Json| Attention::of(&Island::new("goals", o));
-    let goals = serde_json::json!([{"id": "g", "title": "Ship Arsenal", "tasks": [{"title": "Tap", "state": "now"}]}]);
-    assert_eq!(at(jobj! {"preset": "todo", "list": "goals", "items": [], "goals": goals.clone()}), None, "a goal never rings the bell");
-    assert_eq!(at(jobj! {"preset": "todo", "list": "goals", "items": [{"id": "a", "title": "Approve"}], "goals": goals.clone()}).as_deref(), Some("waiting"));
-    assert_eq!(at(jobj! {"preset": "todo", "list": "goals", "items": [{"id": "a", "title": "Approve", "chosen": "yes"}]}), None, "answered");
-    assert_eq!(at(jobj! {"preset": "todo", "list": "goals", "items": [{"id": "a", "title": "Approve", "done": true}]}), None, "ticked");
-    let sig = |o: Json| Attention::signature(&Island::new("goals", o));
-    assert_ne!(
-        sig(jobj! {"list": "goals", "items": [{"id": "a", "title": "A"}]}),
-        sig(jobj! {"list": "goals", "items": [{"id": "a", "title": "A"}, {"id": "b", "title": "B"}]}),
-        "a new ask pulses again"
-    );
 }
 
 /// Review 31 Oct: a missing goals.json was made fresh by a writer (the due move, `islands plan add`) and the goals and

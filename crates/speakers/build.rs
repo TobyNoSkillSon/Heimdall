@@ -25,7 +25,7 @@ fn main() {
         .define("GGML_BLAS", "OFF")
         .define("GGML_OPENMP", "OFF")
         .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
-        // cargo's job count (NUM_JOBS: two while the user uses the Mac), not a fixed four.
+        // cargo's job count (NUM_JOBS: two while Toby uses the Mac), not a fixed four.
         .build_arg(format!("-j{}", std::env::var("NUM_JOBS").unwrap_or_else(|_| "2".into())));
     if mac {
         cfg.define("CMAKE_C_COMPILER", "/usr/bin/clang")

@@ -5,7 +5,7 @@
 //!
 //! `publish` hands the names to every part that reads them: the UI (menu, islands, the mark), the decider and the wake
 //! spotter (`decide::names`), the agent's prompts (`agent::identity`, filled at the next Pi start) and the speech
-//! recognizer's name bias (`listen::vocabulary`, at the next model load). Everything applies live; only the agent's
+//! recognizer's name bias (`listen::vocabulary`, before the next decode). Everything applies live; only the agent's
 //! prompt needs a Pi reload, which the pipeline schedules after the running turn (the `reload_me` path), never a
 //! Heimdall restart.
 use std::path::{Path, PathBuf};
@@ -24,11 +24,12 @@ pub fn publish(identity: &Identity) {
     screen::set_name_words(identity.wake_name());
 }
 
-/// The words the recognizer leans toward: the name as written ("Ivy"). Heimdall's own name is already in the bundled
-/// list, so the default adds nothing.
+/// Setup names, excluding the anonymous public placeholder.
 pub fn asr_words(identity: &Identity) -> Vec<String> {
     let mut words = vec![identity.name.clone()];
-    words.retain(|w| !w.eq_ignore_ascii_case(ui::identity::DEFAULT_NAME));
+    if !identity.user_name.eq_ignore_ascii_case(ui::identity::PUBLIC_USER) && !identity.user_name.trim().is_empty() {
+        words.push(identity.user_name.clone());
+    }
     words
 }
 
@@ -36,7 +37,7 @@ pub fn asr_words(identity: &Identity) -> Vec<String> {
 pub struct Change {
     /// The agent's prompt says the names: reload Pi after its turn.
     pub names: bool,
-    /// The recognizer's bias list changed: reload the speech models.
+    /// The recognizer's bias list changed: update the live settings snapshot.
     pub asr: bool,
 }
 pub fn change(old: &Identity, new: &Identity) -> Change {
@@ -161,15 +162,23 @@ pub fn speech_voice_action(args: &Value, state: &ui::speech_voice::SpeechVoiceSt
             .with_context(|| format!("NOT_CHANGED: {what} has no voice {v}; its voices: {}", names(voices)))
     };
     Ok(Some(match model {
+        "jarvis_mini" => {
+            ensure!(state.mini_installed && !crate::edition::PUBLIC && voice.is_none(), "NOT_CHANGED: Jarvis Mini needs the local Mini Jarvis Engine");
+            A::SetLocal(LocalVoice::Mini)
+        }
         "drama3" => {
             ensure!(state.drama3_installed && !crate::edition::PUBLIC, "NOT_CHANGED: Drama 3 is not on this Mac");
             ensure!(voice.is_none(), "NOT_CHANGED: Drama 3 has one voice");
             A::SetLocal(LocalVoice::Drama3)
         }
-        "supertonic" => {
-            ensure!(!crate::edition::PUBLIC, "NOT_CHANGED: Supertonic is not in this edition");
-            A::SetLocal(LocalVoice::Supertonic)
-        }
+        "pokka_mini" => match voice {
+            None => A::SetLocal(LocalVoice::PokkaMini),
+            Some(v) => A::SetPokkaVoice { full: false, id: v.to_string() },
+        },
+        "pokka_full" => match voice {
+            None => A::SetLocal(LocalVoice::PokkaFull),
+            Some(v) => A::SetPokkaVoice { full: true, id: v.to_string() },
+        },
         "phonon" => match voice {
             None => A::SetLocal(LocalVoice::Phonon),
             Some(v) => {
@@ -205,8 +214,11 @@ pub fn voice_line(state: &ui::speech_voice::SpeechVoiceState) -> String {
     }
     match state.local {
         ui::speech_voice::LocalVoice::Phonon => format!("phonon · {}", state.preset),
+        ui::speech_voice::LocalVoice::PokkaMini => format!("pokka_mini · {}", state.pokka_voice),
+        ui::speech_voice::LocalVoice::PokkaFull => format!("pokka_full · {}", state.pokka_voice),
+        ui::speech_voice::LocalVoice::Mini => "jarvis_mini".into(),
         ui::speech_voice::LocalVoice::Drama3 => "drama3".into(),
-        ui::speech_voice::LocalVoice::Supertonic => "supertonic".into(),
+        ui::speech_voice::LocalVoice::None => "none".into(),
     }
 }
 
@@ -216,6 +228,7 @@ pub fn choices(state: &ui::speech_voice::SpeechVoiceState) -> String {
     let mut models = vec!["phonon (voices: ".to_string() + &ui::speech_voice::SUGGESTED_PRESETS.join(", ") + ", or any Phonon S preset)"];
     if state.drama3_installed && !crate::edition::PUBLIC {
         models.insert(0, "drama3".into());
+        if state.mini_installed { models.insert(0, "jarvis_mini".into()); }
     }
     if state.own_engine.endpoint.is_some() {
         models.push(format!("own_engine (voices: {})", names(&state.own_engine.voices)));
@@ -238,7 +251,7 @@ mod tests {
     #[test]
     fn the_default_identity_publishes_heimdalls_own_names() {
         let d = Identity::default();
-        assert!(asr_words(&d).is_empty(), "Heimdall is in the bundled vocabulary already");
+        assert_eq!(asr_words(&d).len(), if cfg!(feature = "public") { 1 } else { 2 });
         let c = change(&d, &d);
         assert!(!c.names && !c.asr);
     }
@@ -258,13 +271,13 @@ mod tests {
         assert_eq!((i.name.as_str(), i.user_name.as_str()), ("Ivy", "Evelyn"));
         assert_eq!(i.icon, Icon::Symbol { name: "leaf".into() });
         assert_eq!(i.wake_name(), ["ivy"]);
-        assert_eq!(asr_words(&i), ["Ivy"]);
+        assert_eq!(asr_words(&i), ["Ivy", "Evelyn"]);
         let c = change(&Identity::default(), &i);
         assert!(c.names && c.asr);
         // An older caller's wake words change nothing: the wake is the name.
         let before = i.clone();
         apply_args(&mut i, &json!({"wake_words":["Hey Ivy","Ivy","Ivey"]}), t.path()).unwrap();
-        assert_eq!((i.clone(), asr_words(&i)), (before, vec!["Ivy".to_string()]));
+        assert_eq!((i.clone(), asr_words(&i)), (before, vec!["Ivy".to_string(), "Evelyn".to_string()]));
         // A refused value changes nothing at all.
         let before = i.clone();
         assert!(apply_args(&mut i, &json!({"name":"Iris","user_name":""}), t.path()).is_err());

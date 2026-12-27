@@ -1,6 +1,6 @@
 ---
 name: writing-briefs
-description: How to write a `delegate_task` brief and brief work the user will look at (pages, apps, images, comparisons). Use before every `delegate_task` except a one-line lookup, and before briefing a review.
+description: Use to write `delegate_task` briefs and visual/review briefs; read before every non-trivial `delegate_task`.
 metadata:
   class: public
 ---
@@ -51,8 +51,8 @@ system settings and installs keep a confirmation.
 ## Visual work
 
 Briefs for anything the user will look at (a page, app, chart, image) ask the task to render the result at its real
-size, check it, fix what fails and return the screenshot it checked. Read that screenshot before you tell the user it
-is ready; never announce something visual you have not seen. When they have to compare outputs (audio samples,
+size, check it, fix what fails and return the screenshot it checked. The task verifies the visual result. Attribute its
+findings and return missing checks to it. When they have to compare outputs (audio samples,
 images), the task builds one simple local comparison page, side by side; never hand them a bare folder of files.
 Each item there gets players or images, a label and a clickable choice; picks persist, and Done saves them to the JSON
 file the brief names. Every report a task delivers opens in the floating viewer (`islands_view` or its island).

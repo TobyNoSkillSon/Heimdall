@@ -13,7 +13,7 @@ Code: `crates/listen/src/`.
 | File | What it holds |
 | --- | --- |
 | `src/lib.rs` | public surface: `ListenEngine`, `ListenEvent`, `AudioChunk`, `Recognizer`, `Transcript`, `Word` |
-| `src/engine.rs` | per-source VAD, ASR windows, Smart Turn checks, `ListenConfig`, `PartialPolicy`, `OWNER_TURN_CHECKS` |
+| `src/engine.rs` | per-source VAD, ASR windows, Smart Turn checks, `ListenConfig`, `PartialPolicy`, `TOBY_TURN_CHECKS` |
 | `src/worker.rs` | `ListenWorker` (`spawn`, `spawn_reloadable`, `spawn_configurable`), `QueueConfig`, `WorkerEvent`, side, correction and external lanes |
 | `src/asr.rs` | `asr::Parakeet` (`load_backend`, `set_vocabulary`), TDT decoding, word times |
 | `src/metal/` | Metal encoder, prediction and joint kernels and plans; vendored tensor GEMM (MIT, see `THIRD_PARTY.md`) |
@@ -63,9 +63,9 @@ Code: `crates/listen/src/`.
 
 - `ListenConfig::default()`: VAD start 0.4, continue 0.35, one-second preroll, Smart Turn asked after a 300 ms pause
   over 0.5, silence ceiling 1.5 s, at most 32 sources.
-- With a tuned turn policy present (`apply_owner_policy`), every source keeps the policy's one check (1.5 s, over 0.5,
+- With a tuned turn policy present (`apply_toby_policy`), every source keeps the policy's one check (1.5 s, over 0.5,
   ceiling 2.5 s), and the user's microphones (`mic*`, `phone:*`) are also asked at 300 ms and 1 s over 0.95
-  (`OWNER_TURN_CHECKS`). `SpeechEnd` comes at the first check. Resumed speech restarts the checks.
+  (`TOBY_TURN_CHECKS`). `SpeechEnd` comes at the first check. Resumed speech restarts the checks.
 - Smart Turn keeps the last 8 s of audio, independent of ASR window rolls. CPU ONNX sessions use one thread and no
   spinning.
 

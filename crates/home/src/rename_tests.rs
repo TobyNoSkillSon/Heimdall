@@ -12,7 +12,7 @@ fn env(user: &TempDir) -> Env {
 fn ino(p: &Path) -> u64 {
     fs::symlink_metadata(p).unwrap().ino()
 }
-/// A `Heimdall T3` folder with an archive file, a settings file and a pointer naming it (as on the user's Mac).
+/// A `Heimdall T3` folder with an archive file, a settings file and a pointer naming it (as on Toby's Mac).
 fn t3_folder(user: &TempDir, pointer: bool) -> (Places, Vec<u8>) {
     let p = places(&env(user));
     fs::create_dir_all(p.before.join("archive/packs")).unwrap();
@@ -200,7 +200,7 @@ fn a_link_a_waiting_move_an_unreadable_or_other_pointer_never_renames() {
     let user = TempDir::new().unwrap();
     let (p, _) = t3_folder(&user, false);
     let e = env(&user);
-    crate::write_pointer(&e, &Pointer { home: user.path().into(), data: Some(p.before.clone()), pending: Some(crate::Move { from: p.before.clone(), to_home: user.path().join("H"), leave_link: false }) }).unwrap();
+    crate::write_pointer(&e, &Pointer { home: user.path().into(), data: Some(p.before.clone()), pending: Some(crate::Move { from: p.before.clone(), to_home: user.path().join("H"), leave_link: false, source_id: None, copy_id: None, fresh: false }) }).unwrap();
     assert!(matches!(migrate(&e), Outcome::Refused(why) if why.contains("home move")));
     assert!(real_dir(&p.before));
     // A pointer that cannot be read.
@@ -215,7 +215,6 @@ fn a_link_a_waiting_move_an_unreadable_or_other_pointer_never_renames() {
 /// The rollback script undoes the rename byte for byte, the build before the rename then finds its folder by the old
 /// pointer, and a renamed build run again renames again. Runs `scripts/rename_t3_data.sh` on the same temp home.
 #[test]
-#[ignore = "runs scripts/rename_t3_data.sh, the personal edition's data-folder rename script, which is not in the public repository"]
 fn the_rollback_script_undoes_it_and_a_later_start_renames_again() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/rename_t3_data.sh");
     let user = TempDir::new().unwrap();

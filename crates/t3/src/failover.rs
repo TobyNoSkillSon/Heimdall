@@ -1,9 +1,9 @@
 //! Bug note 2026-11-06T12-26-36: a task whose turn fails on a Claude usage limit ("You've hit your weekly limit",
 //! the 5-hour or session limit) moves to another Claude account (a T3 instance: `claudeAgent`,
-//! `claudeAgent_2`) that has quota left, and resumes there with "check what's on disk, then continue".
+//! `claudeAgent_claude_code_2`) that has quota left, and resumes there with "check what's on disk, then continue".
 //! At 12:08 on 6 Nov five tasks failed one after another on the main account's weekly limit while the second account
 //! was at 0%; at 12:27 the relay moved them by hand (`t3_thread_configure` `modelSelection.instanceId`, then a send),
-//! with the user's blessing. This is that move, made by Heimdall's task follower (`Workers::failover_step`,
+//! with Toby's blessing. This is that move, made by Heimdall's task follower (`Workers::failover_step`,
 //! `Workers::failover_moves`), on by default (`Workers::set_accounts`; the app's off switch is
 //! `Settings::task_failover_off`).
 //!
@@ -52,7 +52,7 @@ pub fn usage_limit(first_line: &str) -> Option<&'static str> {
 
 /// The Claude account to move a limit-failed task to, if one has quota: not `failed`, not spent in the reading, not in
 /// `spent` (accounts whose limit Heimdall saw, with when it ends) before `now_ms`, and one `may` allows (night1130
-/// accounts-routing: on the user's allowed list and not seen dead, `agent::accounts::routable`). Known quota before
+/// accounts-routing: on Toby's allowed list and not seen dead, `agent::accounts::routable`). Known quota before
 /// unknown (an account whose read failed), then the lowest use, then the reading's order.
 pub fn choose(failed: &str, accounts: &[AccountQuota], spent: &[(String, u64)], now_ms: u64, may: &dyn Fn(&str) -> bool) -> Option<String> {
     let mut list: Vec<(usize, &AccountQuota)> = accounts
@@ -107,11 +107,11 @@ pub fn may_move(last_until: Option<u64>, now_ms: u64) -> bool {
     last_until.is_none_or(|until| now_ms >= until)
 }
 
-/// An account's name as the user says it.
+/// An account's name as Toby says it.
 pub fn account_name(instance: &str) -> String {
     match instance {
         "claudeAgent" => "the main Claude account".into(),
-        "claudeAgent_2" => "Claude code 2".into(),
+        "claudeAgent_claude_code_2" => "Claude code 2".into(),
         other => other.to_owned(),
     }
 }
@@ -176,7 +176,7 @@ mod tests {
     }
     const NOW: u64 = 1_793_964_000_000;
     const MAIN: &str = "claudeAgent";
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
 
     #[test]
     fn usage_limits_are_told_from_other_failures() {
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(back_ms(MAIN, &[], "You've hit your weekly limit · resets Nov 9 at 1pm", NOW), NOW + DEFAULT_SPENT_MS);
     }
 
-    /// night1130 accounts-routing: an account the user did not allow, or one seen dead, is never a target.
+    /// night1130 accounts-routing: an account Toby did not allow, or one seen dead, is never a target.
     #[test]
     fn a_target_must_be_allowed_and_alive() {
         let live = vec![acct(MAIN, Some(100.0), None), acct(TWO, Some(0.0), None), acct("claudeAgent_three", Some(50.0), None)];

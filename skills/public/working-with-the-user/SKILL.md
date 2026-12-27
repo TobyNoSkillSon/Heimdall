@@ -1,6 +1,6 @@
 ---
 name: working-with-the-user
-description: How the user decides and gives feedback, and how to treat your own work on their Mac. Covers thinking aloud with them, a direction they question, feedback, cleaning up what you built and they dropped, and promises about updates. Use when they think aloud, push back, judge your work, drop something you built, or ask you to keep something current.
+description: Use to handle thinking aloud, pushback, feedback, cleaning up dropped work, and update promises.
 metadata:
   class: public
 ---

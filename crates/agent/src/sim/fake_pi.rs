@@ -46,7 +46,7 @@ pub struct Effect {
 /// A scripted reply step, in virtual time.
 #[derive(Clone, Debug)]
 pub enum Step {
-    /// The model thinks for this long (nothing written yet: the user's new words may restart the turn).
+    /// The model thinks for this long (nothing written yet: Toby's new words may restart the turn).
     Think(u64),
     /// The model writes its reply or a tool call's arguments for this long: from the first token the turn has acted
     /// (night review 4), so new words steer it.
@@ -121,7 +121,7 @@ pub struct World {
     pub same_model: bool,
     /// The running compaction is Heimdall's idle one (`compact_history`).
     idle: bool,
-    /// The user's Stop came while the turn compacted: the turn stops as the compaction ends.
+    /// Toby's Stop came while the turn compacted: the turn stops as the compaction ends.
     stop_after_compaction: bool,
     /// Compactions started; each one ends in `compactions` (nothing cuts one short).
     pub compactions_started: usize,
@@ -216,7 +216,7 @@ impl World {
         self.alive = false;
         self.turn = None;
     }
-    /// The user's Stop: Pi clears its queues and aborts; every delivery of the turn ends as aborted. Like real Pi, the
+    /// Toby's Stop: Pi clears its queues and aborts; every delivery of the turn ends as aborted. Like real Pi, the
     /// aborted reply settles with whatever text it had and `stop_reason` "aborted".
     /// A compaction is never cut: a turn compacting inside its run stops as the compaction ends.
     pub fn abort(&mut self) {
@@ -228,8 +228,8 @@ impl World {
         if let Some(turn) = self.turn.take() {
             self.events.push_back(Event::Other(json!({"type":"heimdall_final_answer","text":turn.text.clone().unwrap_or_default(),"stop_reason":"aborted"})));
             for id in turn.deliveries.iter().chain(turn.steers.iter()) {
-                self.events.push_back(Event::Other(json!({"type":"heimdall_aborted","id":id,"reason":"Stopped by User"})));
-                self.events.push_back(Event::Complete { id: Some(id.clone()), query: true, error: true, text: "Stopped by User".into() });
+                self.events.push_back(Event::Other(json!({"type":"heimdall_aborted","id":id,"reason":"Stopped by Toby"})));
+                self.events.push_back(Event::Complete { id: Some(id.clone()), query: true, error: true, text: "Stopped by Toby".into() });
             }
             self.turns.last_mut().map(|t| t.2 = true);
         }
@@ -250,7 +250,7 @@ impl World {
     pub fn idle_compacting(&self) -> bool {
         self.compacting() && self.idle
     }
-    /// The running turn has neither acted (no tool, nothing written) nor taken a steer: the user's next words may
+    /// The running turn has neither acted (no tool, nothing written) nor taken a steer: Toby's next words may
     /// restart it.
     pub fn can_rejoin(&self) -> bool {
         self.turn.as_ref().is_some_and(|t| t.tools == 0 && !t.streamed && t.steers.is_empty())

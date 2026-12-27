@@ -51,7 +51,9 @@ define_class!(
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.ivars().ctl.borrow().upgrade() {
-                Ctl::close_viewer(&c);
+                if !c.clear_job_control_focus() {
+                    Ctl::close_viewer(&c);
+                }
             }
         }
     }
@@ -112,7 +114,7 @@ define_class!(
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            self.ctl().is_some_and(|c| c.is_viewer())
+            self.ctl().is_some_and(|c| c.is_viewer() || c.has_job_controls())
         }
 
         #[unsafe(method(mouseDown:))]
@@ -156,6 +158,11 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, e: &NSEvent) {
+            if let Some(c) = self.ctl() {
+                if Ctl::key_down(&c, e) {
+                    return;
+                }
+            }
             if e.keyCode() == 53 {
                 if let Some(c) = self.ctl() {
                     Ctl::close_viewer(&c);

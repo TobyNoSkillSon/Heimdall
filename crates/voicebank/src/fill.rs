@@ -1,4 +1,4 @@
-//! Background fill: generate missing takes for the current voice, only when the Mac is on AC power, the user
+//! Background fill: generate missing takes for the current voice, only when the Mac is on AC power, Toby
 //! has been away from the keyboard and quiet, and Heimdall is not speaking. Never on the live path.
 use crate::{ClipMeta, Generator, Line, Origin, Store, Stored};
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,7 +272,7 @@ pub(crate) mod tests {
     fn ack_set_fills_every_ack_twice_in_its_own_language() {
         let t = tempfile::tempdir().unwrap();
         let store = Store::open(t.path()).unwrap();
-        // The user's store already has the reply line "on_it": the ack en_on_it still gets its own takes.
+        // Toby's store already has the reply line "on_it": the ack en_on_it still gets its own takes.
         let mut reply = Stub { id: "stub-a", calls: 0 };
         let on_it = vec![Line { id: "on_it".into(), text: "On it.".into() }];
         assert!(matches!(tick(open(), &store, &on_it, "M1", &mut reply, 1, &mut BTreeSet::new(), &|| false), Tick::Filled { .. }));

@@ -62,7 +62,7 @@ fn settle(a: &Pipeline) {
     }
     // ---- night1206 silentsend ---- his turn after a send has ended (pipeline/silent_send.rs) and the wake sound it held
     // has had its moment: the next line is a new request, not a steer of this one.
-    while a.tools.owner.turn_open() || a.tools.owner.wake_sound_waiting() {
+    while a.tools.toby.turn_open() || a.tools.toby.wake_sound_waiting() {
         waited("his turn never ended");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -249,12 +249,12 @@ fn v3_name_wake_with_a_plain_send_says_nothing() {
     assert_eq!(records(&a, "agent_wake").len(), 1);
 }
 
-/// His name wakes right after Heimdall spoke; the user talks again before d1's line arrives: the line is stale, nothing
+/// His name wakes right after Heimdall spoke; Toby talks again before d1's line arrives: the line is stale, nothing
 /// plays, no sound over him, nothing told. (Until 29 Oct the follow-up window woke here; it is gone, decision 33.)
 /// The send keeps its cue (bug note 2026-12-07T15-52-56): the wake sound rings once at the gap in his speech.
 #[test]
 #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
-fn v3_early_wake_with_a_line_after_owner_talks_again_says_nothing() {
+fn v3_early_wake_with_a_line_after_toby_talks_again_says_nothing() {
     let (_t, mut a, mic, cue, log) = v3_rig(true);
     let mut rx = notes(&mut a);
     a.tools.playback_ended(40 * S);
@@ -263,13 +263,13 @@ fn v3_early_wake_with_a_line_after_owner_talks_again_says_nothing() {
     a.hooks.send_v3.push_back(Some("en_on_it".into()));
     a.hooks.talk_before_verdict = true;
     // He talks on for as long as the scenario looks: the cue never cuts in over him here.
-    a.tools.owner.set_cue_wait(std::time::Duration::from_secs(120));
+    a.tools.toby.set_cue_wait(std::time::Duration::from_secs(120));
     turn(&mut a, &mic, 42 * S, text, Detect::Final, 0, None, 0, |_| {});
     settle(&a);
     assert_eq!(records(&a, "send_decision")[0]["trigger"], "name");
     let ack = acks(&a);
     assert_eq!(ack.len(), 1, "{ack:#?}");
-    assert_eq!((ack[0]["outcome"].as_str(), ack[0]["reason"].as_str()), (Some("skipped"), Some("owner_talked_again")), "{ack:#?}");
+    assert_eq!((ack[0]["outcome"].as_str(), ack[0]["reason"].as_str()), (Some("skipped"), Some("toby_talked_again")), "{ack:#?}");
     std::thread::sleep(std::time::Duration::from_millis(1100));
     assert!(log.lock().unwrap().is_empty(), "nothing played");
     assert_eq!(cue.load(Ordering::SeqCst), 0, "no sound while he talks");

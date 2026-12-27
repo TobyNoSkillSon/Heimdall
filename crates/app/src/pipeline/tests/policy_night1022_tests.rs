@@ -1,7 +1,7 @@
 //! Night pass 1022, policy part, end to end through the real `Pipeline` with stubbed models: d1's own send never wakes
-//! the agent on a call participant's line or on the user's lines during a call unless he names Heimdall (bug note 21 Oct
+//! the agent on a call participant's line or on Toby's lines during a call unless he names Heimdall (bug note 21 Oct
 //! 15:40:05); a near-tie of send with not_for_heimdall outside a call sends (bug note 21 Oct 00:07:17); through
-//! speakers Heimdall's own voice on the microphone no longer stops it, and the user still can (bug note 21 Oct 17:44:10).
+//! speakers Heimdall's own voice on the microphone no longer stops it, and Toby still can (bug note 21 Oct 17:44:10).
 use super::plumbing_tests::{rig, turn, Detect};
 use super::*;
 
@@ -34,7 +34,11 @@ fn named_call_line(a: &mut Pipeline, source: &str, speaker: &str, text: &str, at
     a.hooks.send_choices.push_back(decide::send::Choice::Send);
     // Labelled with a person's name (sources.rs): a live call (night 1115).
     a.tools.speech_policy.call_line(end, true);
+    let pending = a.hooks.send_choices.len();
     a.give_to_agent(final_).unwrap();
+    // A disallowed line must not consume the fake prediction or leak it to the next turn.
+    assert_eq!(a.hooks.send_choices.len(), pending);
+    assert_eq!(a.hooks.send_choices.pop_back(), Some(decide::send::Choice::Send));
 }
 fn outcome(d: &serde_json::Value) -> (String, Option<String>, Option<String>) {
     (d["outcome"].as_str().unwrap_or("").into(), d["trigger"].as_str().map(str::to_string), d["d1_gate"]["gate"].as_str().map(str::to_string))
@@ -44,7 +48,7 @@ fn pending(a: &Pipeline) -> String {
 }
 
 /// Bug note 21 Oct 15:40: with d1 saying `send` every time, Atta's lines stay context and wake nothing. Night 1115
-/// ("Whenever I'm saying something, it should receive in the same way"): the user's own line gets d1's
+/// (Toby 14 Nov 19:03: "Whenever I'm saying something, it should receive in the same way"): Toby's own line gets d1's
 /// verdict as off a call, so its send wakes; his name wakes as always.
 #[test]
 fn during_a_call_other_voices_never_wake_by_d1_and_his_lines_are_judged_as_off_a_call() {
@@ -56,7 +60,7 @@ fn during_a_call_other_voices_never_wake_by_d1_and_his_lines_are_judged_as_off_a
     named_call_line(&mut a, &call, "Atta", "Oh, it's insane.", 20 * S);
     let context = pending(&a);
     assert!(context.contains("No, I don't pull bro.") && context.contains("the whole thing is automated now") && context.contains("Oh, it's insane."), "they stay in context: {context}");
-    // The user names Heimdall: it wakes at once, before d1.
+    // Toby names Heimdall: it wakes at once, before d1.
     turn(&mut a, &mic, 30 * S, "Heimdall, what did Atta just say about pulling?", Detect::Final, 0, Some(0.), 3 * S, |_| {});
     // Three minutes after the last call line: d1's send wakes again.
     a.hooks.send_choices.push_back(decide::send::Choice::Send);
@@ -88,19 +92,19 @@ fn a_near_tie_outside_a_call_sends() {
     a.hooks.send_probs.push_back((0.430, 0.130, 0.440));
     turn(&mut a, &mic, 205 * S, "Probably only math under the lecture.", Detect::Final, 0, None, 3 * S, |_| {});
     a.agent.as_ref().unwrap().barrier().unwrap();
-    let owner: Vec<_> = decisions(&a).iter().filter(|d| d["audio"]["source_id"] == mic.as_str()).map(outcome).collect();
-    assert_eq!(owner, [
+    let toby: Vec<_> = decisions(&a).iter().filter(|d| d["audio"]["source_id"] == mic.as_str()).map(outcome).collect();
+    assert_eq!(toby, [
         ("send".into(), Some("d1".into()), Some("near_tie".into())),
         ("not_for_heimdall".into(), None, None),
         ("send".into(), Some("d1".into()), Some("near_tie".into())),
-    ], "{owner:#?}");
+    ], "{toby:#?}");
 }
 
 // Barge-in through speakers (bug note 21 Oct 17:44:10) is judged by voice now: heimdall_voice_tests.rs.
 
-/// (the VM's background chat "Did you catch the game last night?" woke the agent, d1 send 0.86):
+/// Toby, 5 Nov 09:44 (the VM's background chat "Did you catch the game last night?" woke the agent, d1 send 0.86):
 /// until the user's voice is known, d1 alone never wakes the agent, only the wake name does ("Hindor" too, as the
-/// ASR hears Heimdall); once it is known (Setup's phrase, and since pub1204 the first line it verifies: the user, 4 Dec
+/// ASR hears Heimdall); once it is known (Setup's phrase, and since pub1204 the first line it verifies: Toby, 4 Dec
 /// 10:35, "yes until your voice is identified"), d1's send wakes again.
 #[test]
 fn without_a_known_user_voice_only_the_wake_name_wakes() {
@@ -159,7 +163,7 @@ fn in_a_call_his_name_mid_sentence_that_d1_sends_may_be_answered_aloud() {
     assert!(a.tools.speech_policy.addressed_now(), "his words woke it: answered aloud as off a call");
 }
 
-/// Bug note 2026-11-05T02-32-17 items 3 and 5 (night 1111): 9 Nov 14:16:14 and 14:23:36, the user pressed ⌃⌘\ in a Discord
+/// Bug note 2026-11-05T02-32-17 items 3 and 5 (night 1111): 9 Nov 14:16:14 and 14:23:36, Toby pressed ⌃⌘\ in a Discord
 /// call on a line the call gate held. Night 1115: no call gate; d1's send wakes and the answer may be said aloud.
 #[test]
 fn in_a_call_his_line_d1_sends_wakes_and_the_answer_may_be_said() {
@@ -167,7 +171,7 @@ fn in_a_call_his_line_d1_sends_wakes_and_the_answer_may_be_said() {
     let call = discord(&a);
     // Host-clock times a little in the past: the call is still live at `now`.
     let t0 = capture::host_now_ns().saturating_sub(40 * S);
-    named_call_line(&mut a, &call, "Alex", "Add Elon Musk to it.", t0 + 5 * S);
+    named_call_line(&mut a, &call, "Kanan", "Add Elon Musk to it.", t0 + 5 * S);
     a.hooks.send_probs.push_back((0.9, 0.05, 0.05));
     // The dry-run agent's run is held open until the address is read.
     a.tools.speech_policy.test_hold_settle();
@@ -182,7 +186,7 @@ fn in_a_call_his_line_d1_sends_wakes_and_the_answer_may_be_said() {
 /// Night 1115, the decider misses of 14 Nov 19:01–19:03: his friend had left at 18:44 and only a foreign-language
 /// stream played in Discord ("Speaker Sat 14 Nov 18h #1"). It kept him "in a call", so "Gangdal, hello." (model send
 /// 0.97) and his 19:03 complaint were held. Now an unnamed voice he does not talk with is not a call, his misheard
-/// name wakes, and his lines get the decider's verdict as off a call (the user 19:03).
+/// name wakes, and his lines get the decider's verdict as off a call (Toby 19:03).
 #[test]
 fn a_stream_in_discord_holds_neither_his_lines_nor_the_answers() {
     let (_t, mut a, mic) = rig(false);

@@ -57,7 +57,7 @@ impl Roots {
 }
 
 /// The engine's weights: `<data>/splash/hub`, a Hugging Face hub layout of Heimdall's own beside its models root, so
-/// the shared ~/.cache/huggingface stays clear ("the cache, it should always be clear"). Pulls, the
+/// the shared ~/.cache/huggingface stays clear (Toby, 17 Nov: "the cache, it should always be clear"). Pulls, the
 /// server and the emergency check all read and write here; HF_HUB_CACHE in Heimdall's own environment never moves it.
 pub fn engine_hub(data: &Path) -> PathBuf {
     data.join("splash/hub")
@@ -108,7 +108,7 @@ pub enum Installer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadEvent {
     Progress { id: String, quant: String, done: u64, total: Option<u64> },
-    /// The installer ended: `Ok` installed, `Err` its last words, `canceled` when the user stopped it.
+    /// The installer ended: `Ok` installed, `Err` its last words, `canceled` when Toby stopped it.
     Done { id: String, quant: String, result: std::result::Result<(), String>, canceled: bool },
 }
 
@@ -126,7 +126,7 @@ pub fn parse_progress(line: &str) -> Option<(String, String, u64, u64)> {
 }
 
 /// A running installer. Dropping it (Heimdall quitting) stops it and keeps its partial files, so the next download
-/// resumes; `cancel` (the user's Cancel) also removes them.
+/// resumes; `cancel` (Toby's Cancel) also removes them.
 pub struct Download {
     pub id: String,
     pub quant: String,
@@ -165,7 +165,7 @@ impl Download {
             .stderr(Stdio::piped());
         unsafe {
             command.pre_exec(|| {
-                // Its own group, so Cancel stops whatever it starts; the lowest CPU priority while the user works.
+                // Its own group, so Cancel stops whatever it starts; the lowest CPU priority while Toby works.
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }

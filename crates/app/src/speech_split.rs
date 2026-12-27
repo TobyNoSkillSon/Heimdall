@@ -86,6 +86,9 @@ impl Runtime {
                                 if helper.is_none() {helper=Some(Helper::start(&std::env::current_exe()?,&models)?);child_pid.store(helper.as_ref().unwrap().pid(),Ordering::Release);}
                                 anyhow::ensure!(!stopped.load(Ordering::Acquire),"correction owner stopped");
                                 let result=helper.as_mut().unwrap().run(&input)?;
+                                if input.region.speakers == heimdall_night::correction::DETECT_MIC {
+                                    return Ok(result); // No second copy of microphone audio on disk.
+                                }
                                 let mut refs=vec![];
                                 for (slot,track) in result.tracks.iter().enumerate() {
                                     heimdall_night::storage::require_at(&output,track.samples.len() as u64*4+1024,floor.load(Ordering::Acquire))?;

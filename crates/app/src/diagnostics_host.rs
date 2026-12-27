@@ -173,7 +173,7 @@ unsafe fn power() -> Value {
             fn CFStringGetCString(x: CF, b: *mut i8, n: isize, encoding: u32) -> bool;
             fn CFStringCreateWithCString(a: CF, s: *const i8, encoding: u32) -> CF;
             fn CFDictionaryGetValue(d: CF, key: CF) -> CF;
-            fn CFNumberGetValue(n: CF, t: i32, v: *mut c_void) -> bool;
+            fn CFNumberGetValue(n: CF, t: isize, v: *mut c_void) -> u8;
         }
         fn text(x: CF) -> Option<String> {
             if x.is_null() {
@@ -206,7 +206,7 @@ unsafe fn power() -> Value {
                 if !d.is_null() && !key.is_null() {
                     let n = CFDictionaryGetValue(d, key);
                     let mut value = 0i64;
-                    if !n.is_null() && CFNumberGetValue(n, 4, (&mut value as *mut i64).cast()) {
+                    if !n.is_null() && CFNumberGetValue(n, 4, (&mut value as *mut i64).cast()) != 0 {
                         capacity = Some(value);
                     }
                 }

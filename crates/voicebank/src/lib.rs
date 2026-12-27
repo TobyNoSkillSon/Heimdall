@@ -1,4 +1,4 @@
-//! Voice bank: short English lines generated ahead of time so Heimdall can answer at the end of the user's turn
+//! Voice bank: short English lines generated ahead of time so Heimdall can answer at the end of Toby's turn
 //! by playing a stored clip instead of synthesizing, plus the durable store of every voice clip Heimdall
 //! generates (bank takes, agent speech) as training data for a later small speech model.
 //!
@@ -18,7 +18,7 @@ pub use lines::{Line, LineSet, NONE};
 pub use store::{ClipMeta, Origin, Store, Stored};
 
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// The interface every speech model implements for the bank: text in a voice → audio.
 pub trait Generator: Send {
@@ -42,30 +42,15 @@ pub trait Generator: Send {
     }
 }
 
-/// The bundled placeholder model's identity in the bank.
-pub const SUPERTONIC_ID: &str = "supertonic-3";
-/// Supertonic's fixed render settings plus the backend that ran it (`auto`, `cpu`, `metal`).
-pub fn supertonic_settings(backend: &str) -> Value {
-    // f32 1.05 printed as f64 reads 1.0499999523; keep the setting as written.
-    let speed = (speak::SPEED as f64 * 1000.).round() / 1000.;
-    json!({"denoising_steps":speak::DENOISING_STEPS,"speed":speed,"language":"en","backend":backend})
-}
-
-/// Supertonic loaded directly (offline tools and the lab smoke). The app shares its already loaded model
-/// through its own adapter instead of loading a second copy.
-pub struct Supertonic {
-    pub model: speak::Supertonic,
-    pub backend: String,
-}
-impl Generator for Supertonic {
-    fn id(&self) -> String {
-        SUPERTONIC_ID.into()
-    }
-    fn settings(&self) -> Value {
-        supertonic_settings(&self.backend)
-    }
-    fn synthesize(&mut self, text: &str, voice: &str, cancel: &dyn Fn() -> bool) -> Result<speak::Audio> {
-        anyhow::ensure!(voice == speak::VOICE, "Supertonic speaks only {}", speak::VOICE);
-        speak::Synthesizer::synthesize(&mut self.model, text, "en", cancel)
-    }
+/// Export a single reported take. Never infer a source archive or choose the
+/// most recent clip on the caller's behalf.
+pub fn flag_mini_cli(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::path::PathBuf;
+    let root = PathBuf::from(args.next().context("archive root required")?);
+    let id: i64 = args.next().context("clip id required")?.parse()?;
+    let dest = PathBuf::from(args.next().context("new directory required")?);
+    anyhow::ensure!(id > 0 && args.next().is_none(), "expected ARCHIVE_ROOT CLIP_ID NEW_DIRECTORY");
+    import::ensure_lab_path(&dest)?;
+    Store::flag_mini(&root, id, &dest)
 }

@@ -10,7 +10,7 @@ pub use rsvp::DEFAULT_WPM;
 /// The red focus point alone before the first word, so the eye settles where the words will appear.
 pub const LEAD_IN_MS: f64 = 600.0;
 
-/// A message the agent asked the user to fast-read.
+/// A message the agent asked Toby to fast-read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastRead {
     pub id: String,
@@ -23,10 +23,10 @@ pub struct FastRead {
 /// crates/app → the reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FastReadUpdate {
-    /// A message is ready: the island shows the ready pill until the user clicks it. A message already showing is
+    /// A message is ready: the island shows the ready pill until Toby clicks it. A message already showing is
     /// replaced and reported dismissed.
     Show(FastRead),
-    /// A better starting speed arrived (the message's embedding) before the user started; ignored once he has.
+    /// A better starting speed arrived (the message's embedding) before Toby started; ignored once he has.
     StartWpm { id: String, wpm: u32 },
     /// The app withdrew the message; no result is reported.
     Withdraw(String),
@@ -46,7 +46,7 @@ pub struct ReadResult {
     pub id: String,
     pub outcome: ReadOutcome,
     pub start_wpm: u32,
-    /// The speed the user settled on: the dial's time-weighted mean over the last two thirds of the message, or the
+    /// The speed Toby settled on: the dial's time-weighted mean over the last two thirds of the message, or the
     /// dial when he left before reaching them.
     pub settled_wpm: u32,
     /// Back and repeat presses.

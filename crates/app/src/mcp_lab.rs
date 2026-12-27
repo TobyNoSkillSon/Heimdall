@@ -1,5 +1,5 @@
 //! `heimdall --mcp-lab --data-dir DIR [--minutes N]`: Heimdall's MCP server on an isolated lab profile, for an outside
-//! agent's end-to-end test (MCP rebuild, night 19–20 Nov; "make sure that everything works as
+//! agent's end-to-end test (MCP rebuild, night 19–20 Nov; Toby, 19 Nov 15:07: "make sure that everything works as
 //! it's supposed to").
 //!
 //! The server is the real one: the relay's scoped server (`McpServer::start_scoped`) with the main catalog, its
@@ -296,7 +296,6 @@ mod tests {
 
     /// End to end on a lab profile: islands_view through the real islands host answers from the lab viewer's report,
     /// a wake is set in the lab store, a card and a task are written down, speech goes to a file.
-    #[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_lab_host_answers_the_six_jobs_without_a_window() {
         let d = tempfile::tempdir().unwrap();
@@ -311,7 +310,7 @@ mod tests {
         let viewer = std::thread::spawn(move || for _ in 0..40 { lab_viewer_pass(&root); std::thread::sleep(Duration::from_millis(25)) });
         let shown = host.action("islands_view", json!({"path": page.to_string_lossy()}), "op-1", &p).await.unwrap();
         viewer.join().unwrap();
-        assert_eq!(shown, "'report' loaded but not visible: the lab profile draws no window. Call islands_view again, or tell User it is not on screen.");
+        assert_eq!(shown, "'report' loaded but not visible: the lab profile draws no window. Call islands_view again, or tell Toby it is not on screen.");
         let wake = host.action("schedule_wake", json!({"in_minutes": 5, "message": "check"}), "op-2", &p).await.unwrap();
         assert!(wake.starts_with("Wake wake-"), "{wake}");
         let asked = host.action("ask", json!({"questions":[{"question":"Which one?","options":["A","B"]}]}), "op-3", &p).await.unwrap();

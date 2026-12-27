@@ -17,7 +17,7 @@
 //! ` agent=relay`: its `request` is the relay's send to the thread, `done` the relay run's end, and `stream`, `think`,
 //! `text`, `toolcall` and `tool` stay `-` (the relay reports no provider events).
 //!
-//! After `total` (26 Oct 22:26, the user: end of his speech to the first audible actual answer): `ack=<ms|->` the instant
+//! After `total` (26 Oct 22:26, Toby: end of his speech to the first audible actual answer): `ack=<ms|->` the instant
 //! acknowledgement became audible (pipeline/ack.rs; before this field it was counted as `audio`: a line with `audio`
 //! before `speak` is an ack), and `voice_end=<ms|->` Silero's last voiced audio (the `SpeechEnd` time), usually 0 or
 //! negative: the speech end above is the later of it and the recognizer's last word end, so the detector's real pause
@@ -246,7 +246,7 @@ impl Tracker {
         self.current = Some(r);
         lines
     }
-    /// Relay mode handed the user's words to its T3 thread (F6, 10 Nov: since 2 Nov the agent answered in relay mode, where
+    /// Relay mode handed Toby's words to its T3 thread (F6, 10 Nov: since 2 Nov the agent answered in relay mode, where
     /// no Pi turn runs, and 911 of 912 lines were `calls=0 … settled=superseded`). The relay's send is the request;
     /// one that comes before the request's `delivered` waits for it.
     pub fn relay_sent(&mut self, now: u64) {
@@ -400,7 +400,7 @@ pub fn relay_sent() {
         vec![]
     });
 }
-/// The relay's run for the user's words ended (its reply, if any, is spoken next): the turn's `done`.
+/// The relay's run for Toby's words ended (its reply, if any, is spoken next): the turn's `done`.
 pub fn relay_completed() {
     with(|t, now| t.completed(now));
 }

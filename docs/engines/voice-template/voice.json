@@ -1,0 +1,14 @@
+{
+  "model": "fixture.wave.v1",
+  "version": "1.0.0",
+  "kind": "local",
+  "speakers": [
+    "Low",
+    "High"
+  ],
+  "cloning": false,
+  "files": {
+    "runtime": "d47a0eac709c0a8e21bb9ec1942ee59e5cda5a55dd3246b7032f8d8e43490e5c",
+    "wave.json": "2de99b86643f3f7c6b5f8a64df84b8d62d53b28e7d18c43e0feebdb9388b3e5f"
+  }
+}

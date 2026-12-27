@@ -345,7 +345,9 @@
     fn request_deadline_scales_with_bounded_input_size() {
         assert!(request_deadline(100) < request_deadline(2000));
         assert_eq!(request_deadline(2000), request_deadline(100_000));
-        assert_eq!(request_deadline(usize::MAX), Duration::from_secs(30));
+        assert_eq!(request_deadline(2000), Duration::from_secs(20));
+        assert!(request_deadline(2000) >= Duration::from_secs(15), "warm deadline must tolerate slow Metal/idle-GPU v13 calls without kill-and-reload");
+        assert_eq!(request_deadline(usize::MAX), Duration::from_secs(45));
     }
     fn cold_deadline(tokens: usize) -> Duration {
         match tokens {
@@ -412,6 +414,6 @@
         assert!(!cold.applies(t), "the same load does not rearm it");
         cold.watch(2, t);
         assert!(cold.applies(t) && cold.left == COLD_REQUESTS);
-        assert_eq!(request_deadline(COLD), Duration::from_secs(10));
+        assert_eq!(request_deadline(COLD), Duration::from_secs(30));
         assert!(request_deadline(COLD) > request_deadline(decide::send::WINDOW));
     }

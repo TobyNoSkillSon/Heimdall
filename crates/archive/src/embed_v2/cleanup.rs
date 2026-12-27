@@ -37,7 +37,7 @@ use std::{
 pub const DIMS: i64 = 768;
 /// Unit-norm tolerance (SPEC §3).
 pub const UNIT_TOLERANCE: f64 = 1e-3;
-/// The two unused search copies the user approved deleting (SPEC §0, approved deletion 2).
+/// The two unused search copies Toby approved deleting (SPEC §0, approved deletion 2).
 pub const UNUSED_COPIES: [&str; 2] = ["a24cb2e2e641d6b8.hvx", "daf818c923fede9f.hvx"];
 /// The leaked cleanup starts at least this long after the evidence scan started: a vector written just before the
 /// scan whose evidence row is still in a writer queue has landed by then (and the per-batch re-scan reads it).
@@ -1029,7 +1029,7 @@ pub struct DeleteOldStats {
 /// row) in transactions of `OLD_ROWS`, each also deleting the blobs those rows named under the full vector rule (a
 /// blob still named by `embed_vectors`, e.g. a `shared_with_old` reuse, or by evidence, stays), then the old `.hvx`
 /// copy. Refuses unless v2 is on (search answers from v2 alone whenever it is) and the evidence set is complete.
-///, after the blind 50-question comparison: "we are keeping the new way, so we can get rid of the old
+/// Toby, 9 Dec 01:18, after the blind 50-question comparison: "we are keeping the new way, so we can get rid of the old
 /// indexes"; the verify-pass gate went with that. Paused by `more` (resumable: `done` false).
 pub fn delete_old(root: &Path, db: &Connection, writer: &dyn Writer, dry_run: bool, more: &mut dyn FnMut() -> bool) -> Result<DeleteOldStats> {
     let mut st = DeleteOldStats { dry_run, ..Default::default() };

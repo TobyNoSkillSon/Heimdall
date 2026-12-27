@@ -1,7 +1,7 @@
 //! Heimdall's speech through the app's synthesizer is Jarvis at every speed and in both languages while he is loaded,
 //! and a line he cannot take reaches the island as a notice. "sometimes it's just some like random
 //! voice … I like the fact that the dynamic island showed it … make sure that the Jarvis voice is a little bit more
-//! stable". No Supertonic models exist in these tests, so any use of the lighter voice fails the call.
+//! stable". The Jarvis-only fixtures have no fallback voice, so any use of the lighter voice fails the call.
 use super::*;
 
 /// Says every sentence (4,096 samples each), checks every later one, logs each request.
@@ -33,8 +33,7 @@ fn service(dir: &Path, script: &str) -> Result<Arc<speak::drama3::Service>> {
     Ok(service)
 }
 fn agent_voice(drama3: &Arc<speak::drama3::Service>, dir: &Path, speed: u16) -> LazySynth {
-    LazySynth { drama3: Some(drama3.clone()), session: dir.join("session"), models: dir.join("no-models"), model: Default::default(),
-        backend: "auto".into(), record: None, speed: Arc::new(AtomicU16::new(speed)), sample: None, voices: None }
+    LazySynth { drama3: Some(drama3.clone()), session: dir.join("session"), record: None, speed: Arc::new(AtomicU16::new(speed)), sample: None, voices: None }
 }
 
 #[test]
@@ -45,7 +44,7 @@ fn agent_lines_are_jarvis_at_every_speed_and_in_both_languages() -> Result<()> {
     assert!(jarvis.wait_ready(std::time::Duration::from_secs(5), &|| false), "{:?}", jarvis.events());
     let lines = [
         (80, "en", "Noted. The full text stays on the island, with each sentence added."),
-        (115, "pl", "Dzień dobry, User. Wszystko gotowe."),
+        (115, "pl", "Dzień dobry, Toby. Wszystko gotowe."),
         (160, "en", "A circle around Opus 5.5 in my window."),
         (100, "en", "Worth retrying after the rebuild: a pull-down, and fast reading."),
     ];
@@ -61,7 +60,7 @@ fn agent_lines_are_jarvis_at_every_speed_and_in_both_languages() -> Result<()> {
             Ok(())
         })?;
         assert_eq!(shown, speak::drama3::display_sentences(line), "{line}");
-        // Jarvis's 4,096 samples a sentence, at the user's speed (pitch-kept stretch).
+        // Jarvis's 4,096 samples a sentence, at Toby's speed (pitch-kept stretch).
         let natural = (shown.len() * 4096) as f64;
         let expected = natural * 100. / speed as f64;
         assert!((played as f64 - expected).abs() < natural * 0.2, "{line} at {speed}%: {played} samples, about {expected} expected");
@@ -118,9 +117,8 @@ fn a_line_of_lokis_never_falls_back_to_jarvis() -> Result<()> {
 }
 
 /// Speaking ▸ the voice (night 1022 menu): with Phonon S chosen, a reply goes sentence by sentence through it (the
-/// preset, the island's sentence labels, 44.1 kHz at the user's speed) and never through Jarvis or Supertonic (neither
-/// exists here, so either would fail the call).
-#[cfg_attr(feature = "public", ignore = "personal edition: Supertonic is not in public, so the choice falls back to Phonon")]
+/// preset, the island's sentence labels, 44.1 kHz at Toby's speed) and never through Jarvis (it never
+/// loads here).
 #[test]
 fn a_phonon_choice_speaks_the_reply_through_phonon() -> Result<()> {
     let t = tempfile::tempdir()?;
@@ -129,8 +127,7 @@ fn a_phonon_choice_speaks_the_reply_through_phonon() -> Result<()> {
     let mut choice = crate::speech_voice::VoiceChoice::default();
     choice.apply(&ui::speech_voice::SpeechVoiceAction::SetPreset("Everly".into()));
     voices.set_choice(choice);
-    let mut synth = LazySynth { drama3: None, session: t.path().join("session"), models: t.path().join("no-models"), model: Default::default(),
-        backend: "auto".into(), record: None, speed: Arc::new(AtomicU16::new(160)), sample: None, voices: Some(voices) };
+    let mut synth = LazySynth { drama3: None, session: t.path().join("session"), record: None, speed: Arc::new(AtomicU16::new(160)), sample: None, voices: Some(voices) };
     let mut labels = vec![];
     let mut samples = 0;
     let audio = speak::Synthesizer::stream_packets(&mut synth, "Done. The build is green.", "en", &|| false, &mut |p| {
@@ -148,37 +145,29 @@ fn a_phonon_choice_speaks_the_reply_through_phonon() -> Result<()> {
     let seconds = samples as f64 / 44_100.;
     assert!((seconds - 2. * 0.2 / 1.6).abs() < 0.03, "{seconds}");
     assert_eq!(audio.samples.len(), samples);
-    // Supertonic chosen: the lighter voice alone, so here (no models) the call fails rather than reaching Phonon.
-    let mut choice = crate::speech_voice::VoiceChoice::default();
-    choice.apply(&ui::speech_voice::SpeechVoiceAction::SetLocal(ui::speech_voice::LocalVoice::Supertonic));
-    synth.voices.as_ref().unwrap().set_choice(choice);
-    assert!(speak::Synthesizer::stream_packets(&mut synth, "Hello.", "en", &|| false, &mut |_| Ok(())).is_err());
-    assert_eq!(said.lock().unwrap().len(), 2);
+    let legacy = serde_json::from_value(json!({"local":"supertonic","phonon_preset":"Everly"}))?;
+    synth.voices.as_ref().unwrap().set_choice(legacy);
+    let fallback = speak::Synthesizer::stream_packets(&mut synth, "Hello.", "en", &|| false, &mut |_| Ok(()))?;
+    assert!(!fallback.samples.is_empty());
+    assert_eq!(said.lock().unwrap()[2], "Edwin: Hello.");
     Ok(())
 }
 
-/// Editions (crate::edition, docs/editions.md): the public bundle has no Supertonic, so its lighter voice (a line Jarvis
-/// or ElevenLabs could not say, an ack-less fallback) is the chosen Phonon S preset; the personal one keeps Supertonic.
+/// Both editions use Phonon S when Jarvis is unavailable.
 /// Runs in both: `cargo test -p app edition` and with `--features app/public`.
 #[test]
-fn edition_lighter_voice_is_phonon_in_public_and_supertonic_in_personal() -> Result<()> {
+fn edition_lighter_voice_is_phonon_in_both_editions() -> Result<()> {
     let t = tempfile::tempdir()?;
     let said = Arc::new(Mutex::new(vec![]));
     let voices = Arc::new(crate::speech_voice::tests::fake_voices(said.clone(), Default::default()));
-    let mut synth = LazySynth { drama3: None, session: t.path().join("session"), models: t.path().join("no-models"), model: Default::default(),
-        backend: "auto".into(), record: None, speed: Arc::new(AtomicU16::new(100)), sample: None, voices: Some(voices) };
+    let mut synth = LazySynth { drama3: None, session: t.path().join("session"), record: None, speed: Arc::new(AtomicU16::new(100)), sample: None, voices: Some(voices) };
     let result = speak::Synthesizer::synthesize(&mut synth, "Hello there.", "en", &|| false);
-    if crate::edition::PUBLIC {
-        assert!(!result?.samples.is_empty());
-        assert_eq!(*said.lock().unwrap(), [format!("{}: Hello there.", speak::phonon::DEFAULT_PRESET)]);
-    } else {
-        assert!(result.is_err(), "personal: the lighter voice is Supertonic, absent here");
-        assert!(said.lock().unwrap().is_empty());
-    }
+    assert!(!result?.samples.is_empty());
+    assert_eq!(*said.lock().unwrap(), [format!("{}: Hello there.", speak::phonon::DEFAULT_PRESET)]);
     Ok(())
 }
 
-/// Drama 3's delivery tags through the app's synthesizer: Jarvis's worker gets the tagged
+/// Drama 3's delivery tags (Toby, 21 Nov 20:05) through the app's synthesizer: Jarvis's worker gets the tagged
 /// sentences (`voiced`) and the style as its cue; the island's sentences carry none, and a line queued on the Mac keeps
 /// the tags through the queue's own strip.
 #[test]

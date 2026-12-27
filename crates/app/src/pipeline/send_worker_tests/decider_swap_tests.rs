@@ -75,7 +75,7 @@
         }
     }
 
-    /// hot-swap without restarting Heimdall. A swap asked while a decision runs waits for it; sentences
+    /// Toby, 30 Oct: hot-swap without restarting Heimdall. A swap asked while a decision runs waits for it; sentences
     /// arriving during the swap stay queued (none dropped) and are answered by the new decider; the old one is gone
     /// before the new one loads.
     #[test]
@@ -156,7 +156,7 @@
         // shows as "v9", with no 16/8/4-bit rows.
         assert_eq!(swapping.state, ui::DeciderState::Swapping { to: "v9".into() });
         assert_eq!(swapping.version, "Decider V9 mmBERT");
-        assert_eq!(swapping.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["V9 mmBERT", "V8 4-bit"]);
+        assert_eq!(swapping.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), if cfg!(feature="t3native") { vec!["V11 mmBERT","V10 mmBERT INT8","V9 mmBERT","V8 4-bit"] } else { vec!["V9 mmBERT","V8 4-bit"] });
         pump_until(&mut app, |p| p.decider_swapping.is_none());
         assert_eq!(app.settings.decider_precision, Precision::Int4, "back to the previous precision");
         let failed = statuses(&app).last().cloned().unwrap();
@@ -206,6 +206,27 @@
         // Personal: V9 at 16 bits is the choice (its one folder); public: its 16-bit download, V6.
         let at_16 = if crate::edition::PUBLIC { v6(Precision::Bf16) } else { v9(Precision::Bf16) };
         assert_eq!(app.inference().unwrap().choice.chosen(), at_16, "personal: V9 at 16 bits; public: its 16-bit download, V6");
+    }
+
+    #[cfg(feature = "t3native")]
+    #[test]
+    fn v11_opt_in_persists_and_failed_live_swap_restores_v10() {
+        let (_t, mut app, _) = rig(false);
+        app.test_persist_settings();
+        let path = app.data.join("settings.json");
+        app.action(ui::UiAction::SetDeciderModel("v11".into())).unwrap();
+        assert_eq!(crate::settings::Settings::load(&path).unwrap().decider_model, DeciderModel::V11);
+        assert_eq!(app.decider_status().version, "Decider V11 mmBERT");
+        app.action(ui::UiAction::SetDeciderPrecision("v10".into())).unwrap();
+        let from = app.decider_pick();
+        assert_eq!(from.model, DeciderModel::V10);
+        owner(&mut app);
+        app.send_worker.as_ref().unwrap().choice.set_chosen(from);
+        app.action(ui::UiAction::SetDeciderModel("v11".into())).unwrap();
+        assert_eq!(app.decider_swapping, Some((from, Pick::new(DeciderModel::V11, from.precision))));
+        pump_until(&mut app, |p| p.decider_swapping.is_none());
+        assert_eq!(app.decider_pick(), from);
+        assert_eq!(crate::settings::Settings::load(&path).unwrap().decider_model, DeciderModel::V10);
     }
 
     /// The setting's rollback path (4 Nov): `decider_model: "v5"` through the settings apply (the file, the settings tool)
@@ -259,11 +280,18 @@
         let (_t, mut app, _) = rig(false);
         app.test_persist_settings();
         let d = app.decider_status();
-        assert_eq!(d.options.iter().map(|o| (o.key.as_str(), o.label.as_str())).collect::<Vec<_>>(), [("v9", "V9 mmBERT"), ("v8", "V8 4-bit")]);
-        assert_eq!(d.options[0].memory_bytes, decide::precision::PEAK_V9);
-        assert_eq!(d.options[1].memory_bytes, Precision::Int4.memory_bytes());
-        assert_ne!(d.options[0].memory_bytes, d.options[1].memory_bytes, "V9's own figure, not V8's");
-        assert_eq!(d.options[0].disk_bytes, v9(Precision::Int4).disk_bytes());
+        let options = if cfg!(feature="t3native") {
+            assert_eq!(d.options[0].key, "v11");
+            assert_eq!(d.options[1].key, "v10");
+            assert_eq!(d.options[1].label, "V10 mmBERT INT8");
+            assert_eq!(d.options[1].memory_bytes, 182_000_000);
+            &d.options[2..]
+        } else { &d.options[..] };
+        assert_eq!(options.iter().map(|o| (o.key.as_str(), o.label.as_str())).collect::<Vec<_>>(), [("v9", "V9 mmBERT"), ("v8", "V8 4-bit")]);
+        assert_eq!(options[0].memory_bytes, decide::precision::PEAK_V9);
+        assert_eq!(options[1].memory_bytes, Precision::Int4.memory_bytes());
+        assert_ne!(options[0].memory_bytes, options[1].memory_bytes, "V9's own figure, not V8's");
+        assert_eq!(options[0].disk_bytes, v9(Precision::Int4).disk_bytes());
         assert_eq!((d.chosen.as_str(), d.version.as_str()), ("v9", "Decider V9 mmBERT"));
         app.action(ui::UiAction::SetDeciderPrecision("v8".into())).unwrap();
         assert_eq!(app.decider_pick(), Pick::new(DeciderModel::V8, Precision::Int4));
@@ -278,5 +306,5 @@
         next.decider_model = DeciderModel::V7;
         app.apply_menu_settings(next).unwrap();
         let keys: Vec<String> = app.decider_status().options.iter().map(|o| o.key.clone()).collect();
-        assert_eq!(keys, ["v9", "v8", "v7"], "V7, named only in the settings file, gets a row while chosen");
+        assert_eq!(keys, if cfg!(feature="t3native") { vec!["v11","v10","v9","v8","v7"] } else { vec!["v9","v8","v7"] }, "V7, named only in the settings file, gets a row while chosen");
     }

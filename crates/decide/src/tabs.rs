@@ -1,9 +1,9 @@
-//! Tab switching by the decider (bug note 2026-11-07T04-49-37: "switch to the office hardware map", "show
+//! Tab switching by the decider (bug note 2026-11-07T04-49-37, Toby 04:49: "switch to the office hardware map", "show
 //! me the map"): the open tabs of Ego Lite's main window become the options of one more question, `tab_switch`, and a
 //! picked tab is switched to directly, with no agent turn.
 //!
-//! The question is the training rows' question byte for byte (the
-//! training scripts' `INSTR`, `NONE` and `question`): "none" plus `tab_1` … `tab_N`, each described as "<title> (<site>)",
+//! The question is the training rows' question byte for byte (Projects/Heimdall/training-material/d1/datasets/v7/
+//! scripts/tabs.py, `INSTR`, `NONE`, `question`): "none" plus `tab_1` … `tab_N`, each described as "<title> (<site>)",
 //! asked over the same conversation state as the wake question (`send::Snapshot::fit_v5`). Decider V7 and V8 learned
 //! it from synthetic rows, but only a model that declares it (`precision::DeciderModel::reads_tabs`) is ever asked:
 //! for every shipped model the wake request stays byte-identical and no tab is read.
@@ -64,7 +64,7 @@ pub fn site(url: &str) -> String {
 }
 
 /// A title as one line, cut to `MAX_TITLE_CHARS`.
-fn clean_title(title: &str) -> String {
+pub(crate) fn clean_title(title: &str) -> String {
     let one: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
     match one.char_indices().nth(MAX_TITLE_CHARS) {
         Some((cut, _)) => one[..cut].trim_end().to_owned(),
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn sites_are_hosts_without_www() {
-        assert_eq!(site("https://www.google.com/maps/@48.85,2.35,3a"), "google.com");
+        assert_eq!(site("https://www.google.com/maps/@52.4,16.9,3a"), "google.com");
         assert_eq!(site("https://discussions.apple.com/thread/1?x=1#y"), "discussions.apple.com");
         assert_eq!(site("http://localhost:8080/report/"), "localhost:8080");
         assert_eq!(site("file:///Users/ada/Reports/report/index.html"), "index.html");
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn a_handled_line_leaves_pending_speech_only() {
         let mut c = crate::send::Conversation::default();
-        let seq = c.append("Ada", "show me the map", true);
+        let seq = c.append("User", "show me the map", true);
         c.handled(seq);
         let s = c.snapshot();
         assert!(s.pending.is_empty() && !s.working);
@@ -314,11 +314,11 @@ mod tests {
     #[test]
     fn the_fit_carries_only_the_tab_question() {
         let mut c = crate::send::Conversation::default();
-        c.append("Ada", "show me the map", true);
+        c.append("User", "show me the map", true);
         let f = fit(&c.snapshot(), &list(3), |t| Ok(t.len() / 3)).unwrap();
         let qs = f.request["questions"].as_object().unwrap();
         assert_eq!(qs.keys().collect::<Vec<_>>(), [KEY]);
-        assert!(f.request["state"].as_str().unwrap().ends_with("\nAda: show me the map"));
+        assert!(f.request["state"].as_str().unwrap().ends_with("\nUser: show me the map"));
         assert!(fit(&c.snapshot(), &TabList::default(), |t| Ok(t.len())).is_err());
     }
 }

@@ -1,8 +1,8 @@
-//! Barge-in (decision 31, confirmed 20:34): while Heimdall's voice plays, speech that speaker ID
+//! Barge-in (decision 31, Toby 28 Oct 20:33, confirmed 20:34): while Heimdall's voice plays, speech that speaker ID
 //! confidently matches to the user stops it at once. Other voices and Heimdall's own echo never do. No side
 //! transcript and no decider question: "it would need a transcript; too slow". There is no "stop speaking" command.
 //!
-//! - **Arming.** the user's speech starts on the primary microphone while Heimdall is speaking (agent speech queued,
+//! - **Arming.** Toby's speech starts on the primary microphone while Heimdall is speaking (agent speech queued,
 //!   synthesizing or playing, or a voice-bank line), or Heimdall starts speaking over his speech. Heimdall's own app
 //!   audio and other microphones never arm it; neither does dictating to Vella.
 //! - **The check.** From the onset, the microphone's last `heimdall_voice::WINDOW_NS` (1.5 s, the 300 ms before the
@@ -37,7 +37,7 @@
 //!   his (another voice, Heimdall's echo, the Mac's playback) never stops the line it released. His windows in it are
 //!   journalled as `rejected_by_hold` and count in no streak; his next onset on that microphone is judged afresh.
 //!
-//! - **The phone's live microphone** (13 Nov, the user: "using an iPhone should feel exactly as using just a different
+//! - **The phone's live microphone** (13 Nov, Toby: "using an iPhone should feel exactly as using just a different
 //!   microphone on the Mac"): an open phone source arms and checks exactly as the primary microphone does
 //!   (`talk_mic`), against Heimdall's voice on the Mac or on the phone (`remote::phone_speaking`: the audio sent to
 //!   the phone, its own `playback_start`/`playback_end`). Its echo: with the phone on its speaker the bridge zeroes
@@ -99,7 +99,7 @@ struct Pending {
 }
 
 impl Pipeline {
-    /// The user's speech began: arm a barge-in if Heimdall is speaking.
+    /// Toby's speech began: arm a barge-in if Heimdall is speaking.
     pub(super) fn barge_speech_start(&mut self, source: &str, onset_ns: u64) -> Result<()> {
         // He talks again within the tail: the same barge-in goes on.
         if let Some(b) = self.barge.as_mut().filter(|b| b.source == source && b.due_ns != u64::MAX) {
@@ -121,9 +121,9 @@ impl Pipeline {
     /// speaker check, bug note 2026-11-07T04-31-47).
     pub(super) fn barge_wanted(&self, source: &str) -> bool {
         // night1130 review 1130 #5: an acknowledgement waiting for its moment waits on his unverified speech too.
-        self.speaking_for(source) || ((self.tools.agent_speech_busy() || self.tools.voice_bank.ack_waiting()) && self.tools.owner.unverified(source))
+        self.speaking_for(source) || ((self.tools.agent_speech_busy() || self.tools.voice_bank.ack_waiting()) && self.tools.toby.unverified(source))
     }
-    /// The microphones the user talks over Heimdall on: the primary Mac microphone, and the phone's live microphone while
+    /// The microphones Toby talks over Heimdall on: the primary Mac microphone, and the phone's live microphone while
     /// its source is open (13 Nov).
     pub(super) fn talk_mic(&self, source: &str) -> bool {
         self.primary_mic(source) || self.sources.get(source).is_some_and(|i| matches!(i.kind, capture::SourceKind::Phone { .. }))
@@ -138,20 +138,20 @@ impl Pipeline {
     pub(super) fn hold_verify_tick(&self) {
         let ready = self.voice_check_ready();
         for id in self.sources.keys().filter(|id| self.user_source(id)) {
-            self.tools.owner.verify(id, ready && self.primary_mic(id));
+            self.tools.toby.verify(id, ready && self.primary_mic(id));
         }
     }
     /// Tell the hold what a window said about the speech on `source`.
     fn barge_hold_verdict(&self, source: &str, who: heimdall_voice::Who) {
         use heimdall_voice::Who;
-        let (owner, why) = match who {
+        let (toby, why) = match who {
             Who::User => (Some(true), "his voice by speaker check"),
             Who::Heimdall => (Some(false), "Heimdall's own voice by speaker check"),
             Who::Other => (Some(false), "another voice by speaker check"),
             // Unsure or no profile; a quiet window (pre-roll silence before a soft first word) is never asked.
             _ => (None, ""),
         };
-        self.tools.owner.heard(source, owner, why);
+        self.tools.toby.heard(source, toby, why);
     }
     fn arm_barge(&mut self, source: &str, onset_ns: u64, armed_by: &'static str) {
         let speakers = self.output_speakers();
@@ -171,7 +171,7 @@ impl Pipeline {
             streak: 0,
             ends_ns: u64::MAX,
             // A barge-in armed as Heimdall starts over speech the hold already rejected keeps that verdict.
-            rejected: self.tools.owner.rejected(source),
+            rejected: self.tools.toby.rejected(source),
         });
     }
     /// Whether Heimdall's voice is coming out of speakers now (never in a replay: the route then is not the one
@@ -313,7 +313,7 @@ impl Pipeline {
         b.streak = 0;
         // The hold hears it is not his: the line it releases is not stopped by this speech (bug note 2026-12-03T22-40-00).
         b.rejected |= !self.speaking_for(&b.source);
-        self.tools.owner.heard(&b.source, Some(false), if e.own { "Heimdall's own output by echo check" } else { "the Mac's playback by echo check" });
+        self.tools.toby.heard(&b.source, Some(false), if e.own { "Heimdall's own output by echo check" } else { "the Mac's playback by echo check" });
         let record = json!({"check":b.checks,"outcome":"continued","reason":"playback",
             "echo":{"own":e.own,"source":e.source,"correlation":e.m.correlation,"lag_ms":e.m.lag_ms,"voiced":e.m.voiced,"explained":e.m.explained},
             "voice":{"window":{"start_ns":p.start,"end_ns":p.end}},"speech_ms":(p.end.saturating_sub(b.onset_ns)) as f64 / 1e6});
@@ -338,7 +338,7 @@ impl Pipeline {
         b.pending = None;
         b.checks += 1;
         let (who, scores, error) = match &result {
-            // A person the user listens to in the room stops it as he does (room voices, night 1128, room_voice.rs).
+            // A person Toby listens to in the room stops it as he does (room voices, night 1128, room_voice.rs).
             Ok(s) => (heimdall_voice::barge_verdict_at(s, b.user_min, self.heimdall_voice.room.lock().unwrap().min), Some(s), None),
             Err(e) => (heimdall_voice::Who::Unsure, None, Some(e.as_str())),
         };
@@ -388,7 +388,7 @@ impl Pipeline {
             }
             record["outcome"] = json!("stopped");
             record["reason"] = json!("user_voice");
-            // The user is talking to Heimdall: speech stops, and what he did not hear is kept for the agent (night pass V1).
+            // Toby is talking to Heimdall: speech stops, and what he did not hear is kept for the agent (night pass V1).
             self.tools.talked_over();
             // 13 Nov: Heimdall's voice on the phone stops too (`speak_stop`), and the rest of its line is not sent.
             if crate::remote::phone_owns_output() {

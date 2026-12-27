@@ -1,5 +1,5 @@
 //! Precision gate for the decider's ack line (acks are "too aggressive and not very precise"; he
-//! said to stop overusing Opus and heard "Stopping now." as Heimdall stopping). Decider v3 picks a line from the user's
+//! said to stop overusing Opus and heard "Stopping now." as Heimdall stopping). Decider v3 picks a line from Toby's
 //! words; these deterministic rules then check the line against the same words, so a line claiming an action plays
 //! only when he clearly asked for that action:
 //! - Stop ("Stopping now.") needs a stop or cancel order: "stop", "cancel", "abort", "kill", "halt", "pause",
@@ -132,12 +132,31 @@ const ASK: &[&str] = &[
     "could", "should", "would", "will", "was", "were", "have", "has",
 ];
 
+/// Only inspect the predicate directly attached to the worker. A later
+/// "not needed" may describe what the worker should investigate.
+fn worker_refused_after(noun_tail: &[String]) -> bool {
+    let mut negative = false;
+    for word in noun_tail {
+        match word.as_str() {
+            "is" | "are" | "be" | "been" | "being" | "should" | "must" | "will" | "would" | "can"
+            | "really" | "absolutely" | "strictly" | "explicitly" | "longer" => continue,
+            "not" | "never" | "no" | "cannot" | "isn't" | "aren't" | "shouldn't" | "won't" | "can't" => negative = true,
+            "needed" | "necessary" | "required" | "wanted" | "allowed" | "permitted" | "used"
+            | "involved" | "assigned" | "spawned" | "sent" | "hired" | "help" => return negative,
+            "forbidden" | "banned" | "prohibited" | "disallowed" | "unnecessary" | "unwanted" => return !negative,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The turn, read once.
 struct Turn {
     all: Vec<String>,
     question: bool,
     request: bool,
     stop: bool,
+    worker: bool,
 }
 impl Turn {
     fn new(text: &str) -> Self {
@@ -160,14 +179,26 @@ impl Turn {
         // "Let's see" thinks aloud; it asks for nothing.
         let lets = all.windows(2).any(|w| w[0] == "let's" && w[1] != "see") || all.last().is_some_and(|w| w == "let's");
         let request = order || lets || any(&all, REQUEST);
-        Turn { all, question, request, stop }
+        // A refusal in a clause about delegation vetoes a worker promise, even
+        // when an earlier clause mentioned a worker positively.
+        let mut worker = false;
+        for clause in &clauses {
+            const TERMS: &[&str] = &["worker", "workers", "agent", "agents", "subagent", "subagents", "delegate", "spawn"];
+            let Some(last) = clause.iter().rposition(|w| TERMS.contains(&w.as_str())) else { continue };
+            worker = !worker_refused_after(&clause[last + 1..]) && !clause[..last].iter().any(|w| {
+                matches!(w.as_str(), "no" | "not" | "never" | "without" | "avoid" | "stop" | "dont")
+                    || w.ends_with("n't")
+            });
+            if !worker { break; }
+        }
+        Turn { all, question, request, stop, worker }
     }
     fn directive(&self) -> bool {
         any(&self.all, DIRECTIVE)
     }
 }
 
-/// The gate: whether the decider's line `id` fits the user's words `text`.
+/// The gate: whether the decider's line `id` fits Toby's words `text`.
 pub fn gate(id: &str, text: &str) -> Gated {
     let t = Turn::new(text);
     if any(&t.all, &["don't talk to me", "do not talk to me", "be quiet", "shut up", "stop talking"]) {
@@ -193,7 +224,7 @@ pub fn gate(id: &str, text: &str) -> Gated {
         Claim::Course => {
             any(&t.all, &["instead", "actually", "rather", "switch", "change", "forget", "scratch that", "not that", "no no"])
         }
-        Claim::Worker => any(&t.all, &["worker", "workers", "agent", "agents", "subagent", "subagents", "delegate", "spawn"]),
+        Claim::Worker => t.worker,
         Claim::Look => {
             let himself = any(&t.all, &["myself", "i'll look", "i will look", "i'll check", "i will check", "i'm gonna take",
                 "i am gonna take", "i'm going to take", "i am going to take", "i'm gonna look", "i'm going to look"]);
@@ -287,6 +318,22 @@ mod tests {
     }
 
     #[test]
+    fn worker_promises_respect_refusals_in_the_matching_clause() {
+        let id = "en_ill_get_a_worker_on_it";
+        for text in ["Do not delegate this to an agent", "Don’t spawn a worker", "Please do this without agents",
+                     "Send a worker, actually never delegate this", "A worker is not needed",
+                     "Workers are forbidden for this task", "An agent isn’t necessary here",
+                     "Subagents must not be used", "Workers are strictly prohibited here"] {
+            assert_ne!(gate(id, text), Gated::Keep, "{text}");
+        }
+        assert_eq!(gate(id, "Send a worker to look online"), Gated::Keep);
+        assert_eq!(gate(id, "Send a worker to check why this won't build"), Gated::Keep);
+        assert_eq!(gate(id, "Send a worker to find which files are not needed"), Gated::Keep);
+        assert_eq!(gate(id, "A worker is needed for this task"), Gated::Keep);
+        assert_eq!(gate(id, "Don't change files, send a worker to review them"), Gated::Keep);
+    }
+
+    #[test]
     fn stop_needs_an_order_not_a_preference() {
         assert_eq!(gate("en_stopping_now", "Stop using Opus for everything."), Gated::Neutral(NEUTRAL));
         assert_eq!(gate("en_stopping_now__urgent", "Kill that process now."), Gated::Keep);
@@ -308,7 +355,7 @@ mod tests {
         assert_eq!(gate("en_stopping_now", "Hey, stop the download."), Gated::Keep, "an order after a greeting");
     }
 
-    /// Not in the suite: the gate over a set of real wakes kept outside the repo (the user's words stay out of git).
+    /// Not in the suite: the gate over a set of real wakes kept outside the repo (Toby's words stay out of git).
     /// `ACK_GATE_EVAL=<json [[line id, words], …]> cargo test -p voicebank ack_gate -- --ignored --nocapture`
     #[test]
     #[ignore]

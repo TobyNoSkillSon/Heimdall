@@ -69,7 +69,7 @@ fn ask(id: &str, text: &str, options: &[&str], expires_ms: u64) -> Event {
     Event::Notice { notice: n, body: None }
 }
 
-/// A voice card as `pipeline/voice_names.rs` sends it: its guessed names as chips, the name field,
+/// A voice card as `pipeline/voice_names.rs` sends it (Toby, 3 Nov 19:22): its guessed names as chips, the name field,
 /// then Not important last. The field never asks for the keyboard: every voice card comes on its own.
 fn voice_card(id: &str, text: &str, options: &[&str], expires_ms: u64) -> Event {
     let mut n = AgentNotice::line(id, text, NoticeKind::Info);
@@ -113,7 +113,7 @@ fn speak_reply(t: f64, sentences: &[(&str, f64)]) -> Vec<(f64, Step)> {
 /// The reply the speaking cards say.
 pub const REPLY: [(&str, f64); 3] = [
     ("The build is green.", 1.1),
-    ("Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.", 3.0),
+    ("Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.", 3.0),
     ("Say the word and I'll install it.", 1.4),
 ];
 
@@ -160,27 +160,27 @@ pub fn memory_note() -> AgentNotice {
 /// An evening's conversation as the app sends it (`chat_history`): ending with the last turn's own reply and table.
 pub fn chat_day() -> Vec<crate::chat::ChatEntry> {
     use crate::chat::{ActionKind, ChatEntry, ChatKind, Heard, NoteShape};
-    let owner = |s: &str| ChatKind::User(s.into());
+    let toby = |s: &str| ChatKind::User(s.into());
     let him = |s: &str, heard| ChatKind::Heimdall { text: s.into(), heard };
     let act = |kind, s: &str, a: Option<&str>| ChatKind::Action { kind, text: s.into(), answer: a.map(Into::into) };
     let rows = vec![
-        owner("Heimdall, are the English acks ready?"),
+        toby("Heimdall, are the English acks ready?"),
         him("Yes. Thirty-two plain lines and twenty scenario versions, all English. The player is open in Ego Lite.", Heard::Whole),
         ChatKind::Note { id: "notice-acks".into(), title: "English acks".into(), shape: NoteShape::Table },
-        owner("Cut the Polish ones and commit it."),
+        toby("Cut the Polish ones and commit it."),
         act(ActionKind::Started, "Ack lines: crisper set", None),
         him("On it. Every Polish line goes from the set, the decider scenarios and the player.", Heard::Cut),
         act(ActionKind::Finished, "Ack lines: crisper set", None),
         act(ActionKind::Question, "Vella 2.1.1 is signed. Publish it?", Some("Hold draft")),
         him("Holding the draft. Nothing goes out until you say so.", Heard::Never),
-        owner("How much memory are the jobs using right now?"),
+        toby("How much memory are the jobs using right now?"),
         ChatKind::Note { id: "notice-memory".into(), title: "Memory by job".into(), shape: NoteShape::Table },
         him(CHAT_REPLY, Heard::Whole),
     ];
     rows.into_iter().enumerate().map(|(k, kind)| ChatEntry { at_ms: 1_792_780_000_000 + k as u64 * 60_000, kind }).collect()
 }
 
-/// The user's 23:11 table (bug note 2026-10-20T23-12-49): four columns, the role the longest.
+/// Toby's 23:11 table (bug note 2026-10-20T23-12-49): four columns, the role the longest.
 pub fn jobs_note() -> AgentNotice {
     let mut n = AgentNotice::line("notice-jobs", "Local AI jobs Warsaw", NoticeKind::Info);
     let row = |a: &str, b: &str, c: &str, d: &str| vec![a.to_string(), b.to_string(), c.to_string(), d.to_string()];
@@ -280,7 +280,7 @@ fn hand_cards() -> Vec<Card> {
 pub fn all() -> Vec<Card> {
     let mut v = vec![];
     // Agent
-    v.push(card("sent_to_agent", "Sent to agent", "Agent", "User's words went to the agent: the lip with the arrow, then rest.", vec![ev(0.1, Event::Sent)], 2.0, vec![(0.1, "Sent")]));
+    v.push(card("sent_to_agent", "Sent to agent", "Agent", "Toby's words went to the agent: the lip with the arrow, then rest.", vec![ev(0.1, Event::Sent)], 2.0, vec![(0.1, "Sent")]));
     v.push(card(
         "agent_thinking",
         "Thinking",
@@ -329,7 +329,7 @@ pub fn all() -> Vec<Card> {
     // Voice
     v.push(card("speaking_words", "Speaking with words", "Voice", "Stop and waveform in the ears, the sentence below; the bars flatten the frame the audio ends.", speak(0.1, "The build is green.", 2.0), 3.0, vec![(0.1, "Audio starts"), (2.1, "Audio ends")]));
     // Bug notes 2026-11-05T00-10-37 / 02-32-17: Stop in the left ear while the voice plays; a press cuts it at once.
-    let mut stop: Vec<(f64, Step)> = speak(0.1, "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.", 3.0).into_iter().filter(|(t, _)| *t < 1.6).collect();
+    let mut stop: Vec<(f64, Step)> = speak(0.1, "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.", 3.0).into_iter().filter(|(t, _)| *t < 1.6).collect();
     stop.push((1.6, Step::Ev(Event::Click(Target::StopSpeech))));
     stop.push(ev(1.65, Event::SpeechCut));
     stop.push(ev(1.7, Event::Speaking(false)));
@@ -339,7 +339,7 @@ pub fn all() -> Vec<Card> {
         "Speaking, a long sentence",
         "Voice",
         "The row grows to the sentence's lines; the ears stay.",
-        speak(0.1, "Dave pushed the audio fix an hour ago, and I kept the old build as the rollback.", 3.0),
+        speak(0.1, "Kuba pushed the audio fix an hour ago, and I kept the old build as the rollback.", 3.0),
         4.0,
         vec![(0.1, "Audio starts"), (3.1, "Audio ends")],
     ));
@@ -425,7 +425,7 @@ pub fn all() -> Vec<Card> {
         "sent_pulls_up_the_turn",
         "Sent while pulled down",
         "Agent",
-        "The last turn is pulled down and User speaks: when his words reach the agent, the pull-down pulls up into the send arrow, then the thinking dots.",
+        "The last turn is pulled down and Toby speaks: when his words reach the agent, the pull-down pulls up into the send arrow, then the thinking dots.",
         vec![
             ev(0.1, Event::LastReply(PAGE_REPLY.into())),
             ev(0.4, Event::Click(Target::Token(super::Token::Reply))),
@@ -446,7 +446,7 @@ pub fn all() -> Vec<Card> {
     ));
     // Lines
     for (name, title, text, kind) in [
-        ("line_info", "Info", "Dave's fix landed", NoticeKind::Info),
+        ("line_info", "Info", "Kuba's fix landed", NoticeKind::Info),
         ("line_success", "Success", "Heimdall installed", NoticeKind::Success),
         ("line_warning", "Warning", "Disk almost full", NoticeKind::Warning),
         ("line_looking", "Looking", "Looking", NoticeKind::Looking),
@@ -463,7 +463,7 @@ pub fn all() -> Vec<Card> {
         super::read_seconds(NoticeKind::Error, "Build failed") + 1.0,
         vec![(0.1, "Error")],
     ));
-    let sentence = "The build is green. Dave pushed the audio fix an hour ago.";
+    let sentence = "The build is green. Kuba pushed the audio fix an hour ago.";
     v.push(card("line_sentence", "A line to read (voice off)", "Lines", "Up to three lines, no icon, for their read time.", vec![ev(0.1, line("s", sentence, NoticeKind::Info))], super::read_seconds(NoticeKind::Info, sentence) + 1.0, vec![]));
     v.push(card(
         "line_page",
@@ -534,11 +534,11 @@ pub fn all() -> Vec<Card> {
         "Question: who is this voice",
         "Question card",
         "A voice that keeps coming back: its best-guess name and the line it rests on; Yes, type the name, or Not important.",
-        vec![ev(0.1, voice_card("voice-name:Speaker Wed 21 Oct 20h #2", "Is this Dave? \u{201c}User: Dave, what do you think?\u{201d}", &["Yes", "Not important"], 600_000)), (2.4, Step::ClickAny(0))],
+        vec![ev(0.1, voice_card("voice-name:Speaker Wed 21 Oct 20h #2", "Is this Kuba? \u{201c}Toby: Kuba, what do you think?\u{201d}", &["Yes", "Not important"], 600_000)), (2.4, Step::ClickAny(0))],
         3.6,
         vec![(0.1, "Asks"), (2.4, "Yes")],
     ));
-    // New-voice cards ("voice card v3"): one card per new voice, silent, one at a time. The quote,
+    // New-voice cards (Toby, 3 Nov 19:22, "voice card v3"): one card per new voice, silent, one at a time. The quote,
     // up to two guessed names as chips only when there is a real guess, the name field, Not important.
     v.push(card(
         "question_new_voice",
@@ -554,9 +554,9 @@ pub fn all() -> Vec<Card> {
         "Question: a new voice, one guess",
         "Question card",
         "One real guess: one chip.",
-        vec![ev(0.1, voice_card("voice-new:Speaker Tue 3 Nov 17h #5", "New voice: \u{201c}Let's decide that on Friday then.\u{201d}", &["Alex", "Not important"], 300_000)), (2.4, Step::ClickAny(0))],
+        vec![ev(0.1, voice_card("voice-new:Speaker Tue 3 Nov 17h #5", "New voice: \u{201c}Let's decide that on Friday then.\u{201d}", &["Kanan", "Not important"], 300_000)), (2.4, Step::ClickAny(0))],
         3.6,
-        vec![(0.1, "Asks"), (2.4, "Alex")],
+        vec![(0.1, "Asks"), (2.4, "Kanan")],
     ));
     v.push(card(
         "question_new_voice_none",
@@ -608,7 +608,7 @@ pub fn all() -> Vec<Card> {
     let three = vec![
         ask_q("q1", Some("Branches"), false, &[("resampler-old", "merged in September"), ("resampler-v2", "merged in October")]),
         ask_q("q2", Some("Push"), false, &[("Yes", "push now"), ("Tomorrow", "after the call"), ("Never", "keep local")]),
-        ask_q("q3", Some("Voice"), false, &[("Dave", ""), ("Default", ""), ("None", "")]),
+        ask_q("q3", Some("Voice"), false, &[("Kuba", ""), ("Default", ""), ("None", "")]),
     ];
     v.push(card(
         "question_tabs",
@@ -628,27 +628,27 @@ pub fn all() -> Vec<Card> {
         "question_by_voice",
         "Question answered by voice",
         "Question card",
-        "User says no: it retracts at once (Heimdall's voice confirms).",
+        "Toby says no: it retracts at once (Heimdall's voice confirms).",
         vec![ev(0.1, ask("q", "Push the fix to main?", &["Yes", "No"], 600_000)), ev(1.6, Event::CloseQuestion { id: "q".into(), answer: "No.".into() })],
         3.0,
         vec![(1.6, "No")],
     ));
-    // The user types his own answer in the Other row: the field holds it, the send arrow lights up.
+    // Toby types his own answer in the Other row: the field holds it, the send arrow lights up.
     v.push(card(
         "question_typing",
-        "Question while User types",
+        "Question while Toby types",
         "Question card",
-        "User types his own answer in the last row: the arrow lights up.",
+        "Toby types his own answer in the last row: the arrow lights up.",
         vec![ev(0.1, ask("q", "Push the fix to main?", &["Yes", "No"], 600_000)), ev(0.8, Event::AskOther { id: "q".into(), question: 0, text: "Not yet, after the tests".into() })],
         3.0,
         vec![],
     ));
-    // The user talks and Heimdall thinks about it: the card stays up, the thinking dots sit above it (no close with his words).
+    // Toby talks and Heimdall thinks about it: the card stays up, the thinking dots sit above it (no close with his words).
     v.push(card(
         "question_thinking",
         "Question while Heimdall thinks",
         "Question card",
-        "User talks, not an answer: the card stays, the thinking dots sit above it.",
+        "Toby talks, not an answer: the card stays, the thinking dots sit above it.",
         vec![ev(0.1, ask("q", "Push the fix to main?", &["Yes", "No"], 600_000)), ev(0.8, Event::Activity(Some(Activity::Thinking)))],
         3.0,
         vec![],
@@ -659,7 +659,7 @@ pub fn all() -> Vec<Card> {
         "Friend pairing",
         "Friends",
         "A friend passed the proof for an invite: Allow or Deny.",
-        vec![ev(0.1, ask("friends:pair:demo", "Morgan wants to connect", &["Allow", "Deny"], 300_000))],
+        vec![ev(0.1, ask("friends:pair:demo", "Foster wants to connect", &["Allow", "Deny"], 300_000))],
         1.6,
         vec![(0.1, "Allow")],
     ));
@@ -668,7 +668,7 @@ pub fn all() -> Vec<Card> {
         "Friend asks",
         "Friends",
         "A friend's question is not on their shelf: Answer…, Share… or Deny.",
-        vec![ev(0.1, ask("friends:ask:demo", "Morgan asks: Is User free Friday?", &["Answer…", "Share…", "Deny"], 900_000))],
+        vec![ev(0.1, ask("friends:ask:demo", "Foster asks: Is Toby free Friday?", &["Answer…", "Share…", "Deny"], 900_000))],
         1.6,
         vec![(0.1, "Answer…")],
     ));
@@ -680,9 +680,9 @@ pub fn all() -> Vec<Card> {
         "Friends",
         "Share… lists the friend's newest files on the card, Back last.",
         vec![
-            ev(0.1, ask("friends:ask:demo", "Morgan asks: Is User free Friday?", &["Answer…", "Share…", "Deny"], 900_000)),
+            ev(0.1, ask("friends:ask:demo", "Foster asks: Is Toby free Friday?", &["Answer…", "Share…", "Deny"], 900_000)),
             (1.0, Step::ClickAny(1)),
-            ev(1.2, ask("friends:ask:demo", "Morgan asks: Is User free Friday?", &["Lisbon packing list and budget (final v3).pdf", "Quarterly plan 2026.pdf", "photo-1.jpg", "notes.md", "hours.txt", "Back"], 900_000)),
+            ev(1.2, ask("friends:ask:demo", "Foster asks: Is Toby free Friday?", &["Lisbon packing list and budget (final v3).pdf", "Quarterly plan 2026.pdf", "photo-1.jpg", "notes.md", "hours.txt", "Back"], 900_000)),
         ],
         2.4,
         vec![(1.0, "Share…"), (1.2, "Files")],
@@ -694,10 +694,10 @@ pub fn all() -> Vec<Card> {
         "Friends",
         "Share… finds nothing on the friend's shelf: a line says so, and the card keeps its three answers.",
         vec![
-            ev(0.1, ask("friends:ask:demo", "Morgan asks: Is User free Friday?", &["Answer…", "Share…", "Deny"], 900_000)),
+            ev(0.1, ask("friends:ask:demo", "Foster asks: Is Toby free Friday?", &["Answer…", "Share…", "Deny"], 900_000)),
             (1.0, Step::ClickAny(1)),
-            ev(1.2, line("friends-line-empty", "Morgan's shelf is empty", NoticeKind::Info)),
-            ev(1.2, ask("friends:ask:demo", "Morgan asks: Is User free Friday?", &["Answer…", "Share…", "Deny"], 900_000)),
+            ev(1.2, line("friends-line-empty", "Foster's shelf is empty", NoticeKind::Info)),
+            ev(1.2, ask("friends:ask:demo", "Foster asks: Is Toby free Friday?", &["Answer…", "Share…", "Deny"], 900_000)),
         ],
         2.4,
         vec![(1.0, "Share…"), (1.2, "Empty")],
@@ -749,7 +749,7 @@ pub fn all() -> Vec<Card> {
         "note_jobs_table",
         "Pull-down: a wide table shows its columns whole",
         "Pull-down",
-        "User's 23:11 jobs table: the reply above it, four columns sized to their content (bug note 2026-10-20T23-12-49).",
+        "Toby's 23:11 jobs table: the reply above it, four columns sized to their content (bug note 2026-10-20T23-12-49).",
         vec![
             ev(0.1, Event::Notice { notice: jobs_note(), body: Some((560.0, 100.0)) }),
             ev(0.3, Event::LastReply("Three local AI jobs in Warsaw. BlockWise pays least but is closest to what you do.".into())),
@@ -834,7 +834,7 @@ pub fn all() -> Vec<Card> {
     // ---- hands (n1122/gestures) ----
     v.extend(hand_cards());
     // ---- end hands ----
-    v.push(card("nudge_bell", "Nudge: an island waits", "Floating islands", "A floating island newly waits on User: the bell rings under the notch while the pill jiggles, then it retracts.", vec![ev(0.1, Event::Nudge { question: false })], 2.0, vec![(0.1, "Waiting")]));
+    v.push(card("nudge_bell", "Nudge: an island waits", "Floating islands", "A floating island newly waits on Toby: the bell rings under the notch while the pill jiggles, then it retracts.", vec![ev(0.1, Event::Nudge { question: false })], 2.0, vec![(0.1, "Waiting")]));
     // Switches (24 Oct): ⌃⌘. ⌃⌘/ ⌃⌘, or a tile; the glyph turns in its ear, Listening and Seeing off stay as a token.
     let sw = |switch: Switch, on: bool| Event::Switch { switch, on, moment: true };
     v.push(card("switch_listening_off", "Listening off", "Switches", "⌃⌘.: the mic shows in the left ear and the slash is drawn through it, then it rests dim beside the notch.", vec![ev(0.1, sw(Switch::Listening, false))], 2.6, vec![(0.1, "Off")]));
@@ -858,10 +858,10 @@ pub fn all() -> Vec<Card> {
         vec![(0.1, "Listening off"), (2.0, "Seeing off")],
     ));
     v.push(card("switch_islands_hidden", "Islands hidden", "Switches", "⌃⌘,: the islands glyph is slashed and a check answers, then the island rests.", vec![ev(0.1, sw(Switch::Islands, false))], 2.4, vec![(0.1, "Hidden")]));
-    v.push(card("nudge_question", "Nudge: an island asks", "Floating islands", "A floating island newly asks User something: the blue question mark, the same jiggle.", vec![ev(0.1, Event::Nudge { question: true })], 2.0, vec![(0.1, "Question")]));
+    v.push(card("nudge_question", "Nudge: an island asks", "Floating islands", "A floating island newly asks Toby something: the blue question mark, the same jiggle.", vec![ev(0.1, Event::Nudge { question: true })], 2.0, vec![(0.1, "Question")]));
     // Dictating to Vella (docs/vella.md): its mark and a few words, then the mark at rest in an ear; off, one motion.
     let vella = |on: bool| Event::Vella { on, keys: Some("⌃⌘N".into()) };
-    v.push(card("vella_dictating", "Dictating to Vella", "Vella", "⌃⌘N in Vella: its mark over \"Dictating to Vella\", then the mark rests in the left ear beside the shortcut while User's words cannot wake Heimdall.", vec![ev(0.1, vella(true))], 3.2, vec![(0.1, "Start")]));
+    v.push(card("vella_dictating", "Dictating to Vella", "Vella", "⌃⌘N in Vella: its mark over \"Dictating to Vella\", then the mark rests in the left ear beside the shortcut while Toby's words cannot wake Heimdall.", vec![ev(0.1, vella(true))], 3.2, vec![(0.1, "Start")]));
     v.push(card("vella_stopped", "Vella stops", "Vella", "Dictation ends: the token goes into the notch in one motion.", vec![ev(0.1, vella(true)), ev(2.6, vella(false))], 3.6, vec![(0.1, "Start"), (2.6, "Stop")]));
     let mut pull = vec![
         ev(0.05, Event::LastReply("**Overnight summary.** Three things landed.\n\n- The voice underrun is fixed: the first sentence is pre-buffered.\n- Floating Islands run inside Heimdall.\n- The menu revamp waits for your review.".into())),
@@ -872,13 +872,13 @@ pub fn all() -> Vec<Card> {
     }
     pull.push(ev(2.05, Event::Pull(None)));
     v.push(card("reply_pull_out", "Pull-down: pulled out", "Floating islands", "Dragged down past the threshold, the reply stretches like a rubber band; let go, it leaves as a floating document island and the panel retracts.", pull, 3.0, vec![(0.3, "Open"), (1.4, "Drag"), (2.05, "Let go")]));
-    // 23 Oct: the pull-down is the conversation, the last turn at the bottom with its table and pins.
+    // 23 Oct (Toby, 20:41): the pull-down is the conversation, the last turn at the bottom with its table and pins.
     let history = chat_day();
     v.push(card(
         "chat_history",
         "Pull-down: the conversation",
         "Pull-down",
-        "Pulled down, the last turn sits under the conversation that led to it: User's words in blue on the right, Heimdall's replies on the left, quiet action rows; scrolled up, earlier turns.",
+        "Pulled down, the last turn sits under the conversation that led to it: Toby's words in blue on the right, Heimdall's replies on the left, quiet action rows; scrolled up, earlier turns.",
         vec![
             ev(0.05, Event::Chat(history.clone())),
             // The agent attaches the table mid-turn; its reply as written ends the turn.
@@ -909,7 +909,7 @@ pub fn all() -> Vec<Card> {
         "chat_send_follows",
         "Pull-down: a send keeps it open",
         "Pull-down",
-        "User scrolls up, types and sends: the conversation stays open, scrolls to his words at the bottom, thinks, and follows the reply down as it arrives.",
+        "Toby scrolls up, types and sends: the conversation stays open, scrolls to his words at the bottom, thinks, and follows the reply down as it arrives.",
         vec![
             ev(0.05, Event::Chat(history.clone())),
             ev(0.1, Event::LastReply(CHAT_REPLY.into())),
@@ -958,7 +958,7 @@ pub fn all() -> Vec<Card> {
         "question_in_chat",
         "Question in the conversation",
         "Questions",
-        "A question arriving while User reads the conversation docks at its bottom, above the band, instead of replacing it.",
+        "A question arriving while Toby reads the conversation docks at its bottom, above the band, instead of replacing it.",
         vec![
             ev(0.05, Event::Chat(history.clone())),
             ev(0.08, Event::Notice { notice: memory_note(), body: Some((300.0, 22.0 + 4.0 * 26.0)) }),
@@ -1180,7 +1180,7 @@ pub fn all() -> Vec<Card> {
     v.push(card("no_relay_download", "No relay: download the local model", "Health", "The engine is here, the model is not: whether to download and run it, its needs under Yes.",
         vec![ev(0.1, no_relay()), ev(3.6, yes_no("emergency-local:2", "Download the local model, Qwen3.8 27B?", Some("16.8 GB download · up to 48 GB memory · 100 GB disk")))], 9.0,
         vec![(1.5, "Why"), (7.5, "Question")]));
-    v.push(card("no_relay_waiting", "No relay: waiting for the quota", "Health", "User says No: a quiet line with the reset, then the emergency token rests.",
+    v.push(card("no_relay_waiting", "No relay: waiting for the quota", "Health", "Toby says No: a quiet line with the reset, then the emergency token rests.",
         vec![ev(0.05, Event::Emergency(true)), ev(0.1, no_relay()), ev(3.6, yes_no("emergency-local:3", "Switch to the local model, Qwen3.8 27B?", None)), (7.5, Step::ClickAny(1)),
             ev(7.7, Event::NoticeClear("emergency-local:3".into())), ev(7.8, line("emergency-local:waiting", "Waiting for the quota · back at 21:15", NoticeKind::Info))], 14.0,
         vec![(8.5, "Waiting"), (13.5, "At rest")]));
@@ -1213,7 +1213,7 @@ fn gallery_personas() -> [String; 2] {
 }
 
 /// Persona mode (`island::persona`), one set per persona: at rest in the ears, heard and sent, thinking, speaking, the
-/// pulled-down panel empty, with the user's line, thinking, speaking and replied, and Back to Heimdall's conversation.
+/// pulled-down panel empty, with Toby's line, thinking, speaking and replied, and Back to Heimdall's conversation.
 fn persona_cards(v: &mut Vec<Card>) {
     use crate::island::persona::{PersonaLine, PersonaView, ACCENTS};
     const NAMES: [[&str; 11]; 2] = [
@@ -1234,19 +1234,19 @@ fn persona_cards(v: &mut Vec<Card>) {
         let replied = || { let mut l = asked(); l.push(PersonaLine::Persona(answer.into())); l };
         let long = || { let mut l = replied(); for k in 0..3 { l.push(PersonaLine::Owner(format!("And then, after that one{}?", ".".repeat(k)))); l.push(PersonaLine::Persona("Then the next hardest. Keep going until the hard books start to feel like company.".into())); } l };
         v.push(card(n[0], "Persona: at rest", "Persona", "Persona mode at rest: Heimdall's helmet and waveform in the ears, in his accent.", vec![ev(0.1, view(earlier.to_vec(), false))], 1.4, vec![(0.1, "Mode on")]));
-        v.push(card(n[1], "Persona: heard and sent", "Persona", "User's words went to the persona: the send arrow, as for Heimdall's own turns.", vec![ev(0.05, view(earlier.to_vec(), false)), ev(0.6, view(asked(), false)), ev(0.6, Event::Sent)], 1.2, vec![(0.6, "Sent")]));
+        v.push(card(n[1], "Persona: heard and sent", "Persona", "Toby's words went to the persona: the send arrow, as for Heimdall's own turns.", vec![ev(0.05, view(earlier.to_vec(), false)), ev(0.6, view(asked(), false)), ev(0.6, Event::Sent)], 1.2, vec![(0.6, "Sent")]));
         v.push(card(n[2], "Persona: thinking", "Persona", "He prepares his answer: the thinking dots beside the helmet in his accent.", vec![ev(0.05, view(asked(), true))], 1.4, vec![(0.05, "Thinking")]));
         // His own line, as the app marks it before each sentence (`UiUpdate::SpokenByPersona`).
         let mut speaking = vec![ev(0.05, view(replied(), false)), ev(0.06, Event::SpokenByPersona(true))];
         speaking.extend(speak(0.3, "Start with the book you keep avoiding.", 4.0));
         v.push(card(n[3], "Persona: speaking", "Persona", "He speaks: Heimdall's speaking row, Stop in his accent.", speaking, 1.8, vec![(0.3, "Speaking")]));
         v.push(card(n[4], "Persona: panel, empty", "Persona", "Pulled down before anything was said: his header, his tint and the composer.", vec![ev(0.05, view(vec![], false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
-        v.push(card(n[5], "Persona: panel, User's line", "Persona", "His conversation alone, User's newest line at the bottom.", vec![ev(0.05, view(asked(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+        v.push(card(n[5], "Persona: panel, Toby's line", "Persona", "His conversation alone, Toby's newest line at the bottom.", vec![ev(0.05, view(asked(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
         v.push(card(n[6], "Persona: panel, thinking", "Persona", "He prepares his answer: the dots under the conversation.", vec![ev(0.05, view(asked(), true)), open(0.3)], 1.6, vec![(0.3, "Open")]));
         let mut open_speaking = vec![ev(0.05, view(replied(), false)), ev(0.06, Event::SpokenByPersona(true)), open(0.2)];
         open_speaking.extend(speak(0.3, "Start with the book you keep avoiding.", 4.0));
         v.push(card(n[7], "Persona: panel, speaking", "Persona", "Pulled down while he speaks: Stop in the left ear, his voice in the right.", open_speaking, 1.8, vec![(0.3, "Speaking")]));
-        v.push(card(n[8], "Persona: panel, replied", "Persona", "His answer under User's question; quiet, the helmet in his accent in the left ear.", vec![ev(0.05, view(replied(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+        v.push(card(n[8], "Persona: panel, replied", "Persona", "His answer under Toby's question; quiet, the helmet in his accent in the left ear.", vec![ev(0.05, view(replied(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
         v.push(card(n[9], "Persona: Back", "Persona", "Back: the mode ends and Heimdall's own conversation returns in the same panel.", vec![ev(0.02, Event::Chat(chat_day())), ev(0.05, view(replied(), false)), open(0.3), (1.4, Step::Ev(Event::Click(Target::PersonaBack)))], 2.8, vec![(0.3, "Open"), (1.4, "Back")]));
         v.push(card(n[10], "Persona: panel, long", "Persona", "A longer conversation scrolls under his header.", vec![ev(0.05, view(long(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
     }

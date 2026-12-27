@@ -77,7 +77,7 @@ pub(crate) fn splash_catalog() -> Vec<EngineModel> {
     ]
 }
 
-/// The engine as the user would meet it: Qwen3.8 27B at UD-Q4_K_XL serving, Q8_0 also on disk, UD-Q6_K_XL downloading.
+/// The engine as Toby would meet it: Qwen3.8 27B at UD-Q4_K_XL serving, Q8_0 also on disk, UD-Q6_K_XL downloading.
 fn engine() -> EngineStatus {
     let mut models = splash_catalog();
     let qwen = &mut models[0];

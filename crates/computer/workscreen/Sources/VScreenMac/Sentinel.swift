@@ -1,9 +1,10 @@
-// The sentinel: while the helper acts, it watches what the user has every 10 ms (the front app as the window server
+// The sentinel: while the helper acts, it watches what Toby has every 10 ms (the front app as the window server
 // holds it, the Space his main display shows, the topmost window on his displays) and records every change with
 // its time. When the controlled app takes the front (AppKit activates an app that enters full screen), it gives the
-// front straight back to the user's app in the same tick, and says how long the app held it.
+// front straight back to Toby's app in the same tick, and says how long the app held it.
 import AppKit
 import CPrivate
+import VScreenCore
 
 public final class Sentinel {
     public struct Event {
@@ -13,9 +14,9 @@ public final class Sentinel {
     public struct Report {
         public var samples = 0
         public var events: [Event] = []
-        /// Milliseconds the front was not the user's app.
+        /// Milliseconds the front was not Toby's app.
         public var frontAwayMs = 0
-        /// Milliseconds a window of the controlled app was the topmost window on one of the user's own displays.
+        /// Milliseconds a window of the controlled app was the topmost window on one of Toby's own displays.
         public var targetOnTopMs = 0
         public var spaceChanged = false
         public var gaveBack = 0
@@ -42,7 +43,7 @@ public final class Sentinel {
     private let lock = NSLock()
     private let started = Date()
 
-    /// Starts watching. `front`/`space` are the user's before the step began.
+    /// Starts watching. `front`/`space` are Toby's before the step began.
     public init(target: pid_t, front: pid_t, space: UInt64, workScreen: CGRect?) {
         self.target = target; baselineFront = front; baselineSpace = space; self.workScreen = workScreen
         Thread.detachNewThread { [self] in loop() }
@@ -51,6 +52,7 @@ public final class Sentinel {
     private func loop() {
         let mainUUID = Spaces.uuid(of: CGMainDisplayID()) ?? ""
         var lastFront = baselineFront, lastSpace = baselineSpace, lastTopTarget = false
+        var focus = WindowRecovery.FocusGuard()
         var awaySince: Date?, topSince: Date?
         while true {
             lock.lock(); let go = running; lock.unlock()
@@ -60,10 +62,11 @@ public final class Sentinel {
                 note("front \(name(lastFront)) → \(name(front))")
                 lastFront = front
             }
-            // Give the front back the moment the controlled app took it from the user.
-            if front == target && baselineFront != target && baselineFront != 0 {
+            // Give the front back the moment the controlled app took it from Toby.
+            if focus.shouldRestore(front: front, target: target, baseline: baselineFront) {
                 if awaySince == nil { awaySince = now }
-                if NSRunningApplication(processIdentifier: baselineFront)?.activate(options: []) == true {
+                if go, let previous = NSRunningApplication(processIdentifier: baselineFront),
+                   vsc_front_pid() == target, previous.activate(options: []) {
                     lock.lock(); report.gaveBack += 1; lock.unlock()
                 }
             } else if front != 0 && front != baselineFront {
@@ -100,7 +103,7 @@ public final class Sentinel {
         return report
     }
 
-    /// The topmost normal window on the user's own displays belongs to the controlled app.
+    /// The topmost normal window on Toby's own displays belongs to the controlled app.
     private func topIsTarget() -> Bool {
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         for w in info where (w[kCGWindowLayer as String] as? Int) == 0 {
@@ -120,7 +123,7 @@ public final class Sentinel {
     private func add(_ k: WritableKeyPath<Report, Int>, _ v: Int) { lock.lock(); report[keyPath: k] += v; lock.unlock() }
 }
 
-/// Seconds since the user last pressed a key (or a modifier), from the HID state: what the put-back waits on.
+/// Seconds since Toby last pressed a key (or a modifier), from the HID state: what the put-back waits on.
 public func secondsSinceTyping() -> Double {
     min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
         CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .flagsChanged))

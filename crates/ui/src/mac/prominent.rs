@@ -7,7 +7,7 @@
 //!
 //! `ProminentRow::in_place` is the same row for an action that happens inside the menu (Add Provider ▸ Built-in
 //! Splash Engine, Remove, Disconnect, Refresh Voices, Revoke): no resting fill, the item's own image, and a press
-//! sends the action with the menu left open ("I don't want the menu to disappear whenever I'm
+//! sends the action with the menu left open (Toby, 30 Oct 00:31: "I don't want the menu to disappear whenever I'm
 //! clicking something inside the menu"). A native item cannot do that: AppKit closes the menu on its click. Return on
 //! the highlighted row still runs the native item action, which closes the menu, as Return does on any menu.
 //!
@@ -39,6 +39,7 @@ const RADIUS: f64 = 6.0;
 pub const RESTING_ALPHA: f64 = 0.13;
 
 pub struct ProminentIvars {
+    base_width: Cell<f64>,
     title: RefCell<String>,
     icon: RefCell<Option<String>>,
     hover: Cell<bool>,
@@ -142,13 +143,19 @@ define_class!(
         fn ax_enabled(&self) -> bool {
             self.enclosingMenuItem().is_none_or(|i| i.isEnabled())
         }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> objc2_foundation::NSSize {
+            objc2_foundation::NSSize::new(self.ivars().base_width.get(), ROW_HEIGHT)
+        }
     }
 );
 
 impl ProminentRow {
     pub fn new(title: &str, icon: Option<&str>, mtm: MainThreadMarker) -> Retained<Self> {
-        let width = TITLE_X + text_width(title, &menu_font()) + 24.0 + 16.0;
+        let width = (TITLE_X + text_width(title, &menu_font()) + 24.0 + 16.0).min(super::controls::TILE_ROW_WIDTH);
         let this = Self::alloc(mtm).set_ivars(ProminentIvars {
+            base_width: Cell::new(width),
             title: RefCell::new(title.into()),
             icon: RefCell::new(icon.map(Into::into)),
             hover: Cell::new(false),
@@ -173,7 +180,9 @@ impl ProminentRow {
         let image = item.image();
         let this = Self::new(&title, None, mtm);
         this.ivars().in_place.set(true);
-        this.setFrameSize(objc2_foundation::NSSize::new(TITLE_X + text_width(&title, &menu_font()) + 24.0 + 16.0, ROW_HEIGHT));
+        let w = (TITLE_X + text_width(&title, &menu_font()) + 24.0 + 16.0).min(super::controls::TILE_ROW_WIDTH);
+        this.ivars().base_width.set(w);
+        this.setFrameSize(objc2_foundation::NSSize::new(w, ROW_HEIGHT));
         if let Some(image) = image {
             let view = NSImageView::imageViewWithImage(&image, mtm);
             let s = image.size();
@@ -207,7 +216,8 @@ impl ProminentRow {
     /// Grey text after the title, and room for it.
     pub fn set_detail(&self, detail: Option<&str>) {
         *self.ivars().detail.borrow_mut() = detail.map(Into::into);
-        let w = TITLE_X + text_width(&self.ivars().title.borrow(), &menu_font()) + detail.map_or(0.0, |d| 6.0 + text_width(d, &menu_font())) + 24.0 + 16.0;
+        let w = (TITLE_X + text_width(&self.ivars().title.borrow(), &menu_font()) + detail.map_or(0.0, |d| 6.0 + text_width(d, &menu_font())) + 24.0 + 16.0).min(super::controls::TILE_ROW_WIDTH);
+        if self.ivars().base_width.get() < w { self.ivars().base_width.set(w.ceil()); }
         if self.frame().size.width < w { self.setFrameSize(objc2_foundation::NSSize::new(w.ceil(), ROW_HEIGHT)); }
         self.setNeedsDisplay(true);
     }
@@ -249,7 +259,7 @@ impl ProminentRow {
             let ivars = self.ivars();
             let lit = !ivars.in_place.get() || ivars.resting.get();
             let rest = if lit { label().colorWithAlphaComponent(RESTING_ALPHA) } else { NSColor::clearColor() };
-            let rest = ivars.fill.borrow().clone().filter(|_| ivars.in_place.get()).unwrap_or(rest);
+            let rest = ivars.fill.borrow().clone().filter(|_| lit).unwrap_or(rest);
             (rest, ivars.tint.borrow().clone().unwrap_or_else(label))
         }
     }

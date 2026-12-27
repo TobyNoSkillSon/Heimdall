@@ -1,5 +1,5 @@
 //! ---- pub1204 custom ---- The Custom provider in the T3 editions (docs/custom-provider.md): one OpenAI-compatible
-//! endpoint, its base URL and an optional key, for the main agent and the background tasks alike. 
+//! endpoint, its base URL and an optional key, for the main agent and the background tasks alike. Toby, 4 Dec 09:41:
 //! "there should be one custom provider and it's just literally an API endpoint"; 09:42: "the custom provider should be
 //! redirected to OpenCode in T3 Code … We just paste in the link in Heimdall and the rest is just done."
 //!
@@ -14,8 +14,9 @@
 //! 4. finds OpenCode, or installs it with OpenCode's own installer (`install_opencode`), and reads its generation;
 //! 5. writes the key to one 0600 file beside OpenCode's settings (`KEY_FILE`) and adds one provider,
 //!    `heimdall-custom`, with every listed model to `~/.config/opencode/opencode.json[c]`, its key as `{file:…}`, in
-//!    the generation's own shape (`with_provider`; OpenCode 2 also reads the 1.x shape); everything else in the file
-//!    stays;
+//!    the generation's own shape (`with_provider`; OpenCode 2 also reads the 1.x shape); every other byte of the file
+//!    stays, its comments and its permission rules' order included, and a file Heimdall cannot edit exactly, or whose
+//!    own provider lists keep the provider out, stops the connect before anything is saved (`check_opencode`);
 //! 6. turns on T3 Code's OpenCode instance in `~/.t3/userdata/settings.json` (T3 reloads the file by itself), with
 //!    the binary's path (`with_opencode_enabled`);
 //! 7. on OpenCode 2, `opencode reload` so a running server reads the new provider.
@@ -281,15 +282,6 @@ pub fn test_model(base: &str, key: Option<&str>, model: &str) -> Result<Duration
     Ok(started.elapsed())
 }
 
-/// Test with what is saved: the Keychain's URL and key, on `model` (the picker's Test row).
-#[allow(dead_code)] // the unified picker's Test row (pub1204/picker) calls it
-pub fn test_saved(model: &str) -> Result<Duration, String> {
-    let p = agent::provider::provider(agent::provider::CUSTOM).ok_or("no custom provider")?;
-    let base = agent::provider::base_url(p).ok_or("Custom provider: not connected")?;
-    let key = agent::provider::api_key(p).ok().and_then(|k| key_of(&k).ok().flatten());
-    test_model(&base, key.as_deref(), model).map_err(|f| f.words)
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // OpenCode.
 
@@ -399,6 +391,44 @@ pub fn reload_opencode(binary: &Path, generation: Generation) -> Option<String> 
     }
 }
 
+/// Whether a picker row id refers to an OpenCode T3 instance (including its `#custom` group), using the known
+/// instance driver when available and falling back to the `opencode` prefix.
+pub fn is_opencode_provider(provider: &str, instances: &[ui::T3Instance]) -> bool {
+    let raw = provider.strip_suffix("#custom").unwrap_or(provider);
+    let Some(id) = ui::t3_instance(raw) else { return false };
+    if let Some(inst) = instances.iter().find(|i| i.instance == id) {
+        return inst.driver.eq_ignore_ascii_case(T3_DRIVER);
+    }
+    id.to_ascii_lowercase().starts_with(T3_DRIVER)
+}
+
+/// Best-effort single-flight background `opencode reload` for OpenCode 2.x, then calls `done` so T3's catalog is
+/// re-queried after OpenCode reloads its config. Never blocks the caller; a no-op on OpenCode 1.x or if absent.
+pub fn reload_opencode_and_then(done: impl FnOnce() + Send + 'static) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RELOADING: AtomicBool = AtomicBool::new(false);
+    if RELOADING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+    let spawned = std::thread::Builder::new().name("opencode-reload".into()).spawn(move || {
+        struct Guard;
+        impl Drop for Guard { fn drop(&mut self) { RELOADING.store(false, Ordering::Release); } }
+        let _guard = Guard;
+        let home = Env::current().home;
+        let (t3_now, _) = read_settings(&t3_settings(&home)).unwrap_or_default();
+        let path = std::env::var("PATH").ok();
+        let Some(binary) = find_opencode(&opencode_candidates(&home, t3_opencode_binary(&t3_now).as_deref(), path.as_deref())) else { return };
+        let Ok(generation) = opencode_generation(&binary) else { return };
+        if generation != Generation::V2 { return; }
+        if let Some(line) = reload_opencode(&binary, generation) {
+            eprintln!("opencode: {line}");
+        }
+        done();
+    });
+    if let Err(e) = spawned {
+        RELOADING.store(false, Ordering::Release);
+        eprintln!("opencode: reload thread not started: {e}");
+    }
+}
+
 /// OpenCode's global settings folder.
 pub fn opencode_dir(home: &Path) -> PathBuf { home.join(".config/opencode") }
 
@@ -427,35 +457,16 @@ pub fn with_provider(config: Value, generation: Generation, base: &str, models: 
     if !config[key].is_object() { config[key] = json!({}); }
     config[key][PROVIDER_ID] = entry;
     drop_entry(&mut config, other);
-    allow_provider(&mut config, true);
-    // ---- custom1204 ---- No prompts: the harness's own no-prompt rule (`harness apply` writes the same), so OpenCode
-    // never stops for an approval outside T3 either (T3 sets a thread's rules from its runtime mode, full access by
-    // default, and Heimdall's background jobs on OpenCode ask for full access: `background_t3::runtime_mode`).
-    heimdall_emergency::harness::with_opencode_permission(config).0
-}
-
-/// ---- custom1204 ---- OpenCode's provider allowlist and blocklist: an `enabled_providers` list loads only the
-/// providers it names, and `disabled_providers` none it names, so a provider left out of one is never listed and T3
-/// never sees its models (a file that allows only `opencode-go` hid it). On connect the provider joins
-/// an allowlist that exists and leaves the blocklist; on disconnect it leaves the allowlist, which stays even when
-/// empty (removing it would widen OpenCode from those providers to every one). No allowlist is made where there was
-/// none.
-fn allow_provider(config: &mut Value, on: bool) {
-    let Some(map) = config.as_object_mut() else { return };
-    if let Some(list) = map.get_mut("enabled_providers").and_then(Value::as_array_mut) {
-        let listed = list.iter().any(|p| p == PROVIDER_ID);
-        if on && !listed { list.push(json!(PROVIDER_ID)); }
-        if !on { list.retain(|p| p != PROVIDER_ID); }
-    }
-    if on {
-        if let Some(list) = map.get_mut("disabled_providers").and_then(Value::as_array_mut) { list.retain(|p| p != PROVIDER_ID); }
-    }
+    // ---- review1214 ---- Nothing else: OpenCode's permission rules and its provider allow and block lists are the
+    // user's, never widened, reordered or overridden here (`check_opencode` refuses a file whose lists keep the
+    // provider out).
+    config
 }
 
 // ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3)
 /// `config` with OpenCode's title model (`small_model`, which also writes its session summaries) set to `model`, a T3
 /// model id such as `heimdall-custom/qwen`, so a thread's title never goes to a model OpenCode picks for itself (older
-/// OpenCode took a small model of the same provider, else its own free cloud one; morgen, 6 Dec: "its using some random
+/// OpenCode took a small model of the same provider, else its own free cloud one; fosta, 6 Dec: "its using some random
 /// models in open code"). `None` (Disconnect) removes the Custom provider's own. Only a title model that is unset or a
 /// local one (`local_fallback::is_local_model`) is changed: one the user chose on a cloud provider stays. A 1.x key;
 /// OpenCode 2 reads the 1.x shape.
@@ -475,12 +486,11 @@ pub fn with_small_model(config: Value, model: Option<&str>) -> Value {
 /// only when the value changes. True when written.
 pub fn set_title_model(env: &Env, model: &str) -> Result<bool, String> {
     let config = opencode_config(&env.home);
-    if !config.exists() { return Ok(false); }
-    let (old, commented) = read_settings(&config)?;
-    let new = with_small_model(old.clone(), Some(model));
-    if new == old { return Ok(false); }
-    if commented { backup(&config, &env.backups())?; }
-    write_settings(&config, &new)?;
+    let Some(text) = read_text(&config)? else { return Ok(false) };
+    let new = plan_title(&text, model)?;
+    if new == text { return Ok(false); }
+    backup(&config, &env.backups())?;
+    write_text(&config, Some(&text), &new)?;
     Ok(true)
 }
 /// `set_title_model` off the caller's thread, logged.
@@ -499,7 +509,6 @@ pub fn without_provider(config: Value) -> Value {
     let mut config = if config.is_object() { config } else { return config };
     drop_entry(&mut config, "provider");
     drop_entry(&mut config, "providers");
-    allow_provider(&mut config, false);
     config
 }
 
@@ -514,7 +523,7 @@ fn drop_entry(config: &mut Value, section: &str) {
 }
 
 /// JSONC as JSON: `//` and `/* */` comments and trailing commas removed, strings untouched. OpenCode's own file may
-/// be JSONC; a commented file is backed up before it is written back as plain JSON.
+/// be JSONC; Heimdall's edits keep its comments (`plan_connect`).
 pub fn strip_jsonc(text: &str) -> String {
     // Comments first.
     let chars: Vec<char> = text.chars().collect();
@@ -580,20 +589,325 @@ pub fn read_settings(file: &Path) -> Result<(Value, bool), String> {
     serde_json::from_str::<Value>(&strip_jsonc(&text)).map(|v| (v, true)).map_err(|e| format!("{} is not JSON ({e}); left alone", file.display()))
 }
 
-/// Writes `value` to `file` as pretty JSON, atomically, keeping its mode (0600 when new) and, for a symlink, writing
-/// where it points.
-pub fn write_settings(file: &Path, value: &Value) -> Result<(), String> {
+// ---------------------------------------------------------------------------------------------------------
+// ---- review1214 ---- OpenCode's settings, edited in place.
+//
+// OpenCode's file is the user's: its comments, its key order (a permission rule's order is its precedence, nested
+// rules included) and every byte Heimdall does not own stay as they are. Heimdall owns only its provider's entry, in
+// either shape, and a title model of its own (`small_model`). Each change is a text edit of one member, checked by
+// reading the edited text back; a file Heimdall cannot edit exactly is refused before anything is written.
+
+/// A member of a JSON(C) object in the text: its key, where its key and value start and end, and its comma.
+struct Member { key: String, key_start: usize, value_start: usize, value_end: usize, comma: Option<usize> }
+/// An object in the text: its braces and members.
+struct Obj { open: usize, close: usize, members: Vec<Member> }
+impl Obj {
+    fn get(&self, key: &str) -> Option<&Member> { self.members.iter().find(|m| m.key == key) }
+}
+
+/// Past whitespace and comments.
+fn skip_ws(t: &[u8], mut i: usize) -> Result<usize, String> {
+    loop {
+        while i < t.len() && matches!(t[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+        if t.get(i) == Some(&b'/') && t.get(i + 1) == Some(&b'/') {
+            while i < t.len() && t[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if t.get(i) == Some(&b'/') && t.get(i + 1) == Some(&b'*') {
+            let end = t[i + 2..].windows(2).position(|w| w == b"*/").ok_or("it has an unclosed /* comment")?;
+            i += 2 + end + 2;
+            continue;
+        }
+        return Ok(i);
+    }
+}
+/// Past the string that starts at `i`.
+fn skip_string(t: &[u8], i: usize) -> Result<usize, String> {
+    let mut j = i + 1;
+    while j < t.len() {
+        match t[j] {
+            b'\\' => j += 2,
+            b'"' => return Ok(j + 1),
+            _ => j += 1,
+        }
+    }
+    Err("it has an unclosed string".into())
+}
+/// Past the value that starts at `i`.
+fn skip_value(t: &[u8], i: usize) -> Result<usize, String> {
+    match t.get(i) {
+        Some(b'"') => skip_string(t, i),
+        Some(b'{') => Ok(parse_obj(t, i)?.close + 1),
+        Some(b'[') => {
+            let mut j = skip_ws(t, i + 1)?;
+            loop {
+                if t.get(j) == Some(&b']') { return Ok(j + 1); }
+                j = skip_ws(t, skip_value(t, j)?)?;
+                match t.get(j) {
+                    Some(b',') => j = skip_ws(t, j + 1)?,
+                    Some(b']') => return Ok(j + 1),
+                    _ => return Err("it has a list that is not JSON".into()),
+                }
+            }
+        }
+        _ => {
+            let end = t[i..].iter().position(|&c| !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))).map_or(t.len(), |n| i + n);
+            if end == i { Err("it has a value that is not JSON".into()) } else { Ok(end) }
+        }
+    }
+}
+/// The object whose `{` is at `open`. A key twice in one object is refused: which one OpenCode obeys is ambiguous.
+fn parse_obj(t: &[u8], open: usize) -> Result<Obj, String> {
+    let mut members: Vec<Member> = Vec::new();
+    let mut j = skip_ws(t, open + 1)?;
+    loop {
+        match t.get(j) {
+            Some(b'}') => return Ok(Obj { open, close: j, members }),
+            Some(b'"') if members.last().is_none_or(|m| m.comma.is_some()) => {}
+            _ => return Err("it has an object that is not JSON".into()),
+        }
+        let key_start = j;
+        let key_end = skip_string(t, j)?;
+        let key: String = serde_json::from_slice(&t[key_start..key_end]).map_err(|_| "it has a key that is not JSON".to_string())?;
+        if members.iter().any(|m| m.key == key) { return Err(format!("the key \"{key}\" is in it twice")); }
+        j = skip_ws(t, key_end)?;
+        if t.get(j) != Some(&b':') { return Err("it has an object that is not JSON".into()); }
+        let value_start = skip_ws(t, j + 1)?;
+        let value_end = skip_value(t, value_start)?;
+        j = skip_ws(t, value_end)?;
+        let comma = (t.get(j) == Some(&b',')).then_some(j);
+        if comma.is_some() { j = skip_ws(t, j + 1)?; }
+        members.push(Member { key, key_start, value_start, value_end, comma });
+    }
+}
+
+/// A settings text as a value and its top object; blank is `{}`. Refused: text that is not JSON(C), a top value that
+/// is not an object, a key twice in any object, or text after the object.
+fn parse_doc(text: &str) -> Result<(Value, Obj), String> {
+    let value = serde_json::from_str::<Value>(text).or_else(|_| serde_json::from_str::<Value>(&strip_jsonc(text)))
+        .map_err(|e| format!("it is not JSON ({e})"))?;
+    if !value.is_object() { return Err("its settings are not an object".into()); }
+    let t = text.as_bytes();
+    let open = skip_ws(t, 0)?;
+    if t.get(open) != Some(&b'{') { return Err("its settings are not an object".into()); }
+    let top = parse_obj(t, open)?;
+    if skip_ws(t, top.close + 1)? != t.len() { return Err("it has text after its settings".into()); }
+    Ok((value, top))
+}
+
+/// Where the line holding `pos` starts.
+fn line_start(t: &str, pos: usize) -> usize { t[..pos].rfind('\n').map_or(0, |n| n + 1) }
+/// The line's leading spaces and tabs.
+fn line_indent(t: &str, pos: usize) -> String {
+    let s = line_start(t, pos);
+    t[s..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+}
+/// Whether only spaces and tabs come before `pos` on its line.
+fn alone(t: &str, pos: usize) -> bool { t[line_start(t, pos)..pos].chars().all(|c| c == ' ' || c == '\t') }
+/// `value` as text at `indent` (`None`: on one line).
+fn render(value: &Value, indent: Option<&str>) -> String {
+    match indent {
+        None => value.to_string(),
+        Some(ind) => serde_json::to_string_pretty(value).unwrap_or_default().replace('\n', &format!("\n{ind}")),
+    }
+}
+
+/// `t` with `obj`'s member `key` set to `value`: its value replaced where it is, else a new last member.
+fn set_member(t: &str, obj: &Obj, key: &str, value: &Value) -> String {
+    let splice = |a: usize, b: usize, s: &str| format!("{}{s}{}", &t[..a], &t[b..]);
+    if let Some(m) = obj.get(key) {
+        let ind = alone(t, m.key_start).then(|| line_indent(t, m.key_start));
+        return splice(m.value_start, m.value_end, &render(value, ind.as_deref()));
+    }
+    let ind = match obj.members.first() {
+        Some(f) => alone(t, f.key_start).then(|| line_indent(t, f.key_start)),
+        None => Some(format!("{}  ", line_indent(t, obj.open))),
+    };
+    let entry = format!("{}: {}", Value::from(key), render(value, ind.as_deref()));
+    let sep = |ind: &Option<String>| ind.as_ref().map_or(" ".to_string(), |i| format!("\n{i}"));
+    match obj.members.last() {
+        None if t[obj.open + 1..obj.close].trim().is_empty() => {
+            let close = ind.as_ref().map_or(String::new(), |_| format!("\n{}", line_indent(t, obj.open)));
+            splice(obj.open + 1, obj.close, &format!("{}{entry}{close}", sep(&ind)))
+        }
+        None => splice(obj.open + 1, obj.open + 1, &format!("{}{entry},", sep(&ind))),
+        Some(last) => match last.comma {
+            Some(c) => splice(c + 1, c + 1, &format!("{}{entry},", sep(&ind))),
+            None => splice(last.value_end, last.value_end, &format!(",{}{entry}", sep(&ind))),
+        },
+    }
+}
+
+/// `t` without `obj`'s member `key` (unchanged when it has none), its comma and its own line with it.
+fn remove_member(t: &str, obj: &Obj, key: &str) -> String {
+    let Some(at) = obj.members.iter().position(|m| m.key == key) else { return t.to_owned() };
+    let m = &obj.members[at];
+    let mut start = if alone(t, m.key_start) { line_start(t, m.key_start) } else { m.key_start };
+    let mut end = match m.comma { Some(c) => c + 1, None => m.value_end };
+    if m.comma.is_none() && at > 0 {
+        // The last member: the comma before it goes too, when only whitespace is around it.
+        let p = &obj.members[at - 1];
+        let c = p.comma.expect("a member follows");
+        if t[p.value_end..c].trim().is_empty() && t[c + 1..m.key_start].trim().is_empty() { start = p.value_end; }
+    }
+    let rest = t[end..].find(|c: char| c != ' ' && c != '\t').map_or(t.len(), |n| end + n);
+    if start == line_start(t, start) && t[rest..].starts_with('\n') { end = rest + 1; } else if start != line_start(t, start) && m.comma.is_some() { end = rest; }
+    format!("{}{}", &t[..start], &t[end..])
+}
+
+/// One edit of OpenCode's file: `path` (one or two keys) set to a value, or removed (`None`; a section left with no
+/// member goes too, as `drop_entry`).
+fn edit(text: &str, path: &[&str], value: Option<&Value>) -> Result<String, String> {
+    let (_, top) = parse_doc(text)?;
+    let t = text.as_bytes();
+    match (path, value) {
+        ([key], Some(v)) => Ok(set_member(text, &top, key, v)),
+        ([key], None) => Ok(remove_member(text, &top, key)),
+        ([section, key], v) => {
+            let Some(s) = top.get(section) else {
+                let Some(v) = v else { return Ok(text.to_owned()) };
+                let mut fresh = serde_json::Map::new();
+                fresh.insert((*key).to_owned(), v.clone());
+                return Ok(set_member(text, &top, section, &Value::Object(fresh)));
+            };
+            if t[s.value_start] != b'{' { return Err(format!("its \"{section}\" is not an object")); }
+            let inner = parse_obj(t, s.value_start)?;
+            match v {
+                Some(v) => Ok(set_member(text, &inner, key, v)),
+                None => {
+                    let out = remove_member(text, &inner, key);
+                    let (_, top) = parse_doc(&out)?;
+                    let s = top.get(section).expect("the section stays");
+                    let inner = parse_obj(out.as_bytes(), s.value_start)?;
+                    Ok(if inner.members.is_empty() { remove_member(&out, &top, section) } else { out })
+                }
+            }
+        }
+        _ => Err("an edit Heimdall does not make".into()),
+    }
+}
+
+/// The `{file:…}` reference to the key file Heimdall writes for OpenCode.
+pub fn key_ref(home: &Path) -> String { format!("{{file:{}}}", opencode_dir(home).join(KEY_FILE).display()) }
+
+/// Whether `entry` is the Custom provider entry Heimdall writes (`with_provider`, either shape, its key nowhere but
+/// `key_ref`). Anything else under its id is the user's and is never replaced or removed.
+fn owned_entry(entry: &Value, key_ref: &str) -> bool {
+    let Some(o) = entry.as_object() else { return false };
+    let (fields, package, options): (&[&str], _, _) = if o.contains_key("npm") {
+        (&["npm", "name", "options", "models"][..], o["npm"] == "@ai-sdk/openai-compatible", "options")
+    } else {
+        (&["name", "package", "settings", "models"][..], o.get("package").is_some_and(|p| p == "@opencode/ai/providers/openai-compatible"), "settings")
+    };
+    let options_ok = o.get(options).and_then(Value::as_object).is_some_and(|s| {
+        s.keys().all(|k| k == "baseURL" || k == "apiKey") && s.get("baseURL").is_some_and(Value::is_string) && s.get("apiKey").is_none_or(|k| k == key_ref)
+    });
+    let models_ok = o.get("models").is_none_or(|m| m.as_object().is_some_and(|m| m.iter().all(|(id, v)| *v == json!({"name": id}))));
+    package && options_ok && models_ok && o.keys().all(|k| fields.contains(&k.as_str()))
+        && o.get("name").and_then(Value::as_str).is_some_and(|n| n.starts_with("Custom ("))
+}
+
+/// OpenCode's settings text checked before Heimdall changes anything (`connecting`: a connect, which also needs
+/// OpenCode to let the provider in). Refused, with the words to show: a file that is not exactly editable
+/// (`parse_doc`), a provider section that is not an object, an entry under the provider's id that Heimdall did not
+/// write, and, on connect, an allow list (`enabled_providers`) that leaves the provider out or a block list
+/// (`disabled_providers`) that names it: those lists are the user's and are never widened or overridden here.
+pub fn check_opencode(text: &str, key_ref: &str, connecting: bool) -> Result<Value, String> {
+    let text = if text.trim().is_empty() { "{}" } else { text };
+    let (value, _) = parse_doc(text).map_err(|e| format!("OpenCode\u{2019}s settings were left alone: {e}"))?;
+    for section in ["provider", "providers"] {
+        match value.get(section) {
+            None => {}
+            Some(s) if !s.is_object() => return Err(format!("OpenCode\u{2019}s \"{section}\" is not an object; its settings were left alone")),
+            Some(s) => if s.get(PROVIDER_ID).is_some_and(|e| !owned_entry(e, key_ref)) {
+                return Err(format!("OpenCode already has a provider \"{PROVIDER_ID}\" that Heimdall did not write; it was left alone"));
+            },
+        }
+    }
+    if connecting {
+        let listed = |k: &str| value.get(k).map(|l| l.as_array().map(|l| l.iter().any(|p| p == PROVIDER_ID)).ok_or(format!("OpenCode\u{2019}s \"{k}\" is not a list; its settings were left alone")));
+        if listed("disabled_providers").transpose()? == Some(true) {
+            return Err(format!("OpenCode\u{2019}s disabled_providers blocks \"{PROVIDER_ID}\": take it out there to connect"));
+        }
+        if listed("enabled_providers").transpose()? == Some(false) {
+            return Err(format!("OpenCode\u{2019}s enabled_providers leaves \"{PROVIDER_ID}\" out: add it there to connect"));
+        }
+    }
+    Ok(value)
+}
+
+/// The edits made, read back: the edited text must hold exactly `expected`, else nothing is written.
+fn verified(text: String, expected: &Value) -> Result<String, String> {
+    match parse_doc(&text) {
+        Ok((v, _)) if v == *expected => Ok(text),
+        _ => Err("OpenCode\u{2019}s settings could not be edited exactly; they were left alone".into()),
+    }
+}
+
+/// Connect's new OpenCode settings text: the provider set in `generation`'s shape, the other shape's entry gone, and
+/// the title model set to `title` when none is set. Every other byte stays. Refused as `check_opencode`.
+pub fn plan_connect(text: &str, generation: Generation, base: &str, models: &[String], key: Option<&str>, owned_key: &str, title: Option<&str>) -> Result<String, String> {
+    let old = check_opencode(text, owned_key, true)?;
+    let mut text = if text.trim().is_empty() { "{}\n".to_owned() } else { text.to_owned() };
+    let mut expected = with_provider(old.clone(), generation, base, models, key);
+    let (section, other) = match generation { Generation::V1 => ("provider", "providers"), Generation::V2 => ("providers", "provider") };
+    if old.get(other).and_then(|s| s.get(PROVIDER_ID)).is_some() { text = edit(&text, &[other, PROVIDER_ID], None)?; }
+    if old.get(section).and_then(|s| s.get(PROVIDER_ID)) != expected[section].get(PROVIDER_ID) {
+        text = edit(&text, &[section, PROVIDER_ID], expected[section].get(PROVIDER_ID))?;
+    }
+    if let Some(m) = title.filter(|_| expected.get("small_model").is_none()) {
+        expected = with_small_model(expected, Some(m));
+        text = edit(&text, &["small_model"], Some(&json!(m)))?;
+    }
+    verified(text, &expected)
+}
+
+/// Disconnect's new text: Heimdall's provider entries and its title model gone. Refused as `check_opencode`.
+pub fn plan_disconnect(text: &str, owned_key: &str) -> Result<String, String> {
+    let old = check_opencode(text, owned_key, false)?;
+    let expected = with_small_model(without_provider(old.clone()), None);
+    let mut text = text.to_owned();
+    for section in ["provider", "providers"] {
+        if old.get(section).and_then(|s| s.get(PROVIDER_ID)).is_some() { text = edit(&text, &[section, PROVIDER_ID], None)?; }
+    }
+    if expected.get("small_model").is_none() && old.get("small_model").is_some() { text = edit(&text, &["small_model"], None)?; }
+    verified(text, &expected)
+}
+
+/// The relay's title model: `small_model` set as `with_small_model` says, nothing else touched.
+pub fn plan_title(text: &str, model: &str) -> Result<String, String> {
+    let text = if text.trim().is_empty() { "{}\n" } else { text };
+    let (old, _) = parse_doc(text).map_err(|e| format!("OpenCode\u{2019}s settings were left alone: {e}"))?;
+    let expected = with_small_model(old.clone(), Some(model));
+    if expected == old { return Ok(text.to_owned()); }
+    verified(edit(text, &["small_model"], Some(&json!(model)))?, &expected)
+}
+
+/// The settings file's text; `None` when it does not exist.
+fn read_text(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// Writes `text` to `file` atomically, keeping its mode (0600 when new) and, for a symlink, writing where it points;
+/// only when the file still holds `was` (`None`: still missing). A file changed on disk since it was read is refused.
+pub fn write_text(file: &Path, was: Option<&str>, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = std::fs::canonicalize(file).ok().filter(|_| file.is_symlink()).unwrap_or_else(|| file.to_path_buf());
     let dir = file.parent().ok_or("the settings file has no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let changed = || Err::<(), String>(format!("{} changed while Heimdall was editing it; nothing was written, try again", file.display()));
+    if read_text(&file)?.as_deref() != was { return changed(); }
     let mode = std::fs::metadata(&file).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
     let tmp = dir.join(format!(".heimdall-custom.{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+    if read_text(&file)?.as_deref() != was { let _ = std::fs::remove_file(&tmp); return changed(); }
     std::fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -802,6 +1116,10 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
     let key = key_of(key)?;
     let key = key.as_deref();
     let t3_file = t3_settings(&env.home);
+    let owned_key = key_ref(&env.home);
+    // ---- review1214 ---- OpenCode's file is checked before anything happens: one Heimdall cannot edit exactly, or
+    // whose own lists keep the provider out, stops the connect with nothing saved, installed or written.
+    check_opencode(&read_text(&opencode_config(&env.home))?.unwrap_or_default(), &owned_key, true)?;
     let mut lines = vec![];
     let models = list_models(&base, key).map_err(|f| f.words)?;
     lines.push(format!("custom provider: {} model{} at {base}", models.len(), if models.len() == 1 { "" } else { "s" }));
@@ -822,17 +1140,19 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
     let (t3_now, _) = read_settings(&t3_file)?;
     let (binary, generation) = host.opencode(env, t3_opencode_binary(&t3_now).as_deref())?;
     lines.push(format!("custom provider: OpenCode {} at {}", match generation { Generation::V1 => "1.x", Generation::V2 => "2.x" }, binary.display()));
-    let key_ref = write_key_file(&env.home, key)?;
+    // The file read again (the install may have taken minutes) and edited in place; the key file follows only an edit
+    // that can be made. ---- night1206 fallback ---- The title model is the tested model when none is set.
     let config = opencode_config(&env.home);
-    let (old, commented) = read_settings(&config)?;
-    if commented || config.exists() { backup(&config, &env.backups())?; }
-    let new = with_provider(old.clone(), generation, &base, &models, key_ref.as_deref());
-    // ---- night1206 fallback ---- OpenCode's titles on the endpoint, never a model OpenCode picks for itself; a title
-    // model already set stays (the relay's start names the model it runs, `set_title_model`).
-    let new = match test_pick(&models) { Some(m) if new.get("small_model").is_none() => with_small_model(new, Some(&Connected::slug(m))), _ => new };
-    if new != old { write_settings(&config, &new)?; }
-    lines.push(format!("custom provider: OpenCode settings {} ({}){}", if new != old { "written" } else { "unchanged" }, config.display(),
-        if commented { ", its comments kept only in the backup" } else { "" }));
+    let was = read_text(&config)?;
+    let title = test_pick(&models).map(Connected::slug);
+    let new = plan_connect(was.as_deref().unwrap_or_default(), generation, &base, &models, key.map(|_| owned_key.as_str()), &owned_key, title.as_deref())?;
+    write_key_file(&env.home, key)?;
+    let changed = was.as_deref() != Some(new.as_str());
+    if changed {
+        backup(&config, &env.backups())?;
+        write_text(&config, was.as_deref(), &new)?;
+    }
+    lines.push(format!("custom provider: OpenCode settings {} ({})", if changed { "written" } else { "unchanged" }, config.display()));
     let mut instance = String::new();
     heimdall_emergency::approvals::rewrite_json(&t3_file, |v| { let (v, id) = with_opencode_enabled(v, &binary); instance = id; v })?;
     lines.push(format!("custom provider: T3 Code\u{2019}s OpenCode instance `{instance}` on"));
@@ -843,16 +1163,17 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
 }
 
 /// Disconnect: the provider leaves OpenCode's settings, its key file goes, and the Keychain forgets the URL and key.
-/// T3's OpenCode instance stays on (other OpenCode providers may use it).
+/// T3's OpenCode instance stays on (other OpenCode providers may use it). OpenCode's allow and block lists stay as
+/// they are. A file Heimdall cannot edit exactly stops it before anything changes (review1214).
 pub fn disconnect(env: &Env, host: &dyn Host) -> Result<Vec<String>, String> {
     let mut lines = vec![];
     let config = opencode_config(&env.home);
-    if config.exists() {
-        let (old, commented) = read_settings(&config)?;
-        let new = with_small_model(without_provider(old.clone()), None); // ---- night1206 fallback ----
-        if new != old {
-            if commented { backup(&config, &env.backups())?; }
-            write_settings(&config, &new)?;
+    let was = read_text(&config)?;
+    let new = match &was { Some(text) => Some(plan_disconnect(text, &key_ref(&env.home))?), None => None };
+    if let (Some(was), Some(new)) = (&was, &new) {
+        if new != was {
+            backup(&config, &env.backups())?;
+            write_text(&config, Some(was.as_str()), new)?;
             lines.push(format!("custom provider: removed from {}", config.display()));
         }
     }

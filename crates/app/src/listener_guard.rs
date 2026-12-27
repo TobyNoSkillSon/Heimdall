@@ -91,7 +91,7 @@ pub fn set(ui: Option<&ui::Ui>, other: Option<&'static str>) -> bool {
 
 /// Heimdall T3 stays quiet while another edition listens, whether or not its own Listening is on (integration review
 /// 21 Nov, F07: quiet followed only its own microphone's wait, and held back only T3's approval wakes): no wake reaches
-/// its agent but the user's own input (`emergency::Running::deliver`), nothing is spoken aloud (`McpActions::say`, shown on
+/// its agent but Toby's own input (`emergency::Running::deliver`), nothing is spoken aloud (`McpActions::say`, shown on
 /// the island instead), and the T3 observer raises no wait (`t3::quiet`). Returns whether it changed.
 pub fn follow_quiet(other: Option<&'static str>) -> bool {
     let quiet = other.is_some();
@@ -101,7 +101,7 @@ pub fn follow_quiet(other: Option<&'static str>) -> bool {
     true
 }
 
-/// Whether input of `kind` reaches Heimdall T3's agent now: the user's own (his typing, his click, his Stop, his words)
+/// Whether input of `kind` reaches Heimdall T3's agent now: Toby's own (his typing, his click, his Stop, his words)
 /// always; any other wake (a notice, a task's result, a schedule, a T3 wait) waits while Heimdall T3 stays quiet.
 pub fn wakes_now(kind: &str) -> bool {
     // Review 1201 #2: "held" is the one message that carries his words kept while the network was down
@@ -292,7 +292,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quiet_holds_every_wake_but_owners_own_input_while_another_edition_listens() {
+    fn quiet_holds_every_wake_but_tobys_own_input_while_another_edition_listens() {
         // Integration review 21 Nov (F07).
         follow_quiet(Some("Heimdall"));
         // Review 1201 #2: "held" carries his words kept while the network was down.

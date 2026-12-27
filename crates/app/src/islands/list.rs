@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 pub enum Kind {
     /// Bound to a T3 thread: one task's job island.
     Job,
-    /// A file the user or the agent opened (`islands_view`).
+    /// A file Toby or the agent opened (`islands_view`).
     Viewer,
     /// A finished job's report, kept after its job island left (`kept_report`).
     Report,
@@ -104,8 +104,9 @@ pub fn text_seen(root: &Root, bindings: &Bindings, hidden: bool, dark: Option<&s
                     bits.push("stays until removed".into());
                 }
             }
-            Kind::Viewer => bits.push(format!("stays until {} closes it", super::user())),
-            Kind::Report => bits.push(format!("stays until {} opens or closes it", super::user())),
+            // `linger` (bug note 2026-12-11T15-30-29).
+            Kind::Viewer => bits.push(format!("leaves after an hour closed and untouched while {} is at the Mac", super::user())),
+            Kind::Report => bits.push("leaves a minute after its result is told, else after ten minutes closed on screen".into()),
             _ => {}
         }
         line.push_str(&bits.join(", "));
@@ -165,8 +166,8 @@ mod tests {
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines[0], "3 islands up:");
         assert!(lines.contains(&"job 'App build' (id task-build, task mcp:def): running, up 5 min, not drawn yet."), "{t}");
-        assert!(lines.contains(&"job 'Voice isolation' (id task-voice-isolation, task mcp:abc): done 23 min ago, up 41 min, closed on screen, result told 22 min ago; leaves 1 min after that unless the user has it open."), "{t}");
-        assert!(lines.contains(&"viewer 'Report' (id view-report.html): up 1 min, open on screen, stays until the user closes it."), "{t}");
+        assert!(lines.contains(&"job 'Voice isolation' (id task-voice-isolation, task mcp:abc): done 23 min ago, up 41 min, closed on screen, result told 22 min ago; leaves 1 min after that unless Toby has it open."), "{t}");
+        assert!(lines.contains(&"viewer 'Report' (id view-report.html): up 1 min, open on screen, leaves after an hour closed and untouched while Toby is at the Mac."), "{t}");
         assert_eq!(*lines.last().unwrap(), "Plan lists shown: Goals.");
         assert_eq!(lines.len(), 5);
         let hidden = text(&root, &b, true, now);
@@ -193,7 +194,6 @@ mod tests {
 
     /// Bug note 2026-11-30T23-00-00: with Show Islands off the list began "Every island is hidden now" and still said
     /// the viewer 'Applications' was "open on screen". Hidden, nothing is on screen.
-    #[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
     #[test]
     fn with_every_island_hidden_nothing_is_on_screen() {
         let d = tempfile::tempdir().unwrap();
@@ -204,7 +204,7 @@ mod tests {
         let t = text(&root, &b, true, 60.0);
         assert!(t.starts_with("1 island up: Every island is hidden now"), "{t}");
         assert!(!t.contains("on screen"), "{t}");
-        assert!(t.contains("viewer 'Applications' (id view-applications): up 1 min, open, hidden with every island, stays until the user closes it."), "{t}");
+        assert!(t.contains("viewer 'Applications' (id view-applications): up 1 min, open, hidden with every island, leaves after an hour closed and untouched while Toby is at the Mac."), "{t}");
         assert!(text(&root, &b, false, 60.0).contains("open on screen"), "shown again, the helper's word counts");
     }
 
@@ -220,7 +220,7 @@ mod tests {
         super::super::files::write_atomic(&root.state(), &json!({"islands": {"view-round6.html": {"open": true, "visible": true}}})).unwrap();
         let t = text_seen(&root, &b, false, Some("the display is asleep or dark"), 60.0);
         assert!(!t.contains("open on screen"), "{t}");
-        assert!(t.contains("viewer 'Round 6 data' (id view-round6.html): up 1 min, open but not on screen: the display is asleep or dark, stays until the user closes it."), "{t}");
+        assert!(t.contains("viewer 'Round 6 data' (id view-round6.html): up 1 min, open but not on screen: the display is asleep or dark, leaves after an hour closed and untouched while Toby is at the Mac."), "{t}");
         assert!(text_seen(&root, &b, false, None, 60.0).contains("open on screen"), "awake, the helper's word counts");
     }
     // ---- end night1203 islands ----

@@ -8,7 +8,7 @@ const USAGE: &str = "usage: heimdall-clip --from TIME --to TIME [--out FILE.mp4|
                      [--hevc] [--no-subtitles] [--include-silent] [--force] [--json] [--archive DIR]
 TIME: \"2026-10-24 00:40\", \"00:47\" (the --from day; a clock --from later than now is yesterday),
       \"2026-10-24T00:40:00+02:00\", now, -10m, +90s (after --from).
-Default output: clips/heimdall-DATE-HHMM-HHMM.mp4 in Heimdall's data folder (<home>/.heimdall).
+Default output: clips/heimdall-DATE-HHMM-HHMM.mov in Heimdall's data folder (<home>/.heimdall). MOV keeps Float32 audio. Explicit MP4 produces an AAC playback copy.
 Each archived audio source gets its own track; the transcript is a soft subtitle track and FILE.srt.";
 
 fn main() {

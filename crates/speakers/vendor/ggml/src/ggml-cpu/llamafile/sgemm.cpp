@@ -1708,7 +1708,7 @@ class tinyBLAS_Q0_AVX {
     }
 
     inline __m256i load(const block_q5_0 *b) {
-        return _mm256_or_si256(denibble(b->qs), bitownerte(b->qh));
+        return _mm256_or_si256(denibble(b->qs), bittobyte(b->qh));
     }
 
     inline __m128i load0(const block_q5_0* b) {
@@ -1770,7 +1770,7 @@ class tinyBLAS_Q0_AVX {
                                                         _mm_srli_epi16(x, 4), 1));
     }
 
-    static inline __m256i bitownerte(const uint8_t *p) {
+    static inline __m256i bittobyte(const uint8_t *p) {
         uint32_t x32;
         memcpy(&x32, p, sizeof(uint32_t));
         __m256i bytes = _mm256_cmpeq_epi8(_mm256_set1_epi64x(-1),

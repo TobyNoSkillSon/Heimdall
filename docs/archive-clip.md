@@ -16,7 +16,7 @@ Native only: AVAssetWriter, VideoToolbox and CoreMedia. No ffmpeg, no Python.
   Each archived frame sits at its own capture time, re-encoded with the hardware H.264 encoder (HEVC with `--hevc`).
   Where nothing was recorded the picture is black; a frame is never held across a hole longer than `VIDEO_GAP_NS`
   (250 ms).
-- Audio: every archived source with sound in the window gets its own AAC track named after the source (`Mic: <device>`,
+- Audio: every archived source with sound in the window gets its own Float32 MOV track by default, named after the source (`Mic: <device>`,
   `Call: <app>`, `App: <app>`, `Heimdall`), ordered mic, calls, apps, other, Heimdall (`describe_source`). A call is
   an app whose bundle id is in `CALL_APPS`. A source that was exact digital silence for the whole window gets no
   track and is listed as left out (`--include-silent` keeps it). All tracks are enabled, so QuickTime plays them
@@ -33,7 +33,7 @@ Call `archive_clip` ([mcp.md](mcp.md) lists every tool):
 - `start`, `end`: RFC 3339 with an offset; `end` after `start`, at most `CLIP_MAX_NS` (two hours) apart.
 - `display_id` (numeric string), `width` (64..4096; height keeps the aspect), `fps` (1..60, a constant rate instead
   of capture times).
-- `path`: absolute, ending `.mp4`, `.mov` or `.m4v`. Default: `<home>/.heimdall/clips/heimdall-YYYY-MM-DD-HHMM-HHMM.mp4`
+- `path`: absolute, ending `.mp4`, `.mov` or `.m4v`. Default: `<home>/.heimdall/clips/heimdall-YYYY-MM-DD-HHMM-HHMM.mov`
   in local time, with `-2`, `-3` … when taken ([home.md](home.md)).
 
 Behaviour:
@@ -51,13 +51,13 @@ Behaviour:
 1. Run the command inside the installed app:
 
    ```sh
-   "$HOME/Applications/Heimdall.app/Contents/MacOS/heimdall-clip" --from "2026-10-24 00:40" --to "00:47" --out "$PWD/clip.mp4"
+   "$HOME/Applications/Heimdall.app/Contents/MacOS/heimdall-clip" --from "2026-10-24 00:40" --to "00:47" --out "$PWD/clip.mov"
    ```
 
 2. Times are local: `"2026-10-24 00:40"`, `"00:47"`, RFC 3339 with an offset, `now`, or relative `-10m`, `+90s`, `-2h`
    (`s`, `m`, `h`). A clock-only `--from` later than now means yesterday. A clock-only `--to` is on the `--from` day,
    or the next day when that would not be after `--from` (`23:50` to `00:10`). A relative `--to` counts from `--from`.
-3. The options: `--display N`, `--width PX`, `--fps N`, `--hevc`, `--no-subtitles`, `--include-silent`, `--force`
+3. Options: `--display N`, `--width PX`, `--fps N`, `--hevc`, `--no-subtitles`, `--include-silent`, `--force`
    (replace an existing movie and its `.srt`), `--json` (the report as JSON), `--archive DIR` (default
    `<home>/.heimdall/archive`). Without `--out` the file goes to the clips folder as above.
 4. Check: the command prints the report and exits 0; the movie and its `.srt` exist at the printed path.
@@ -93,7 +93,10 @@ beside the archive, and re-reads it every ten seconds of clip, so a build stops 
 - Consecutive audio callbacks within `SNAP_NS` (4 ms) are joined sample for sample, so host-clock jitter never clicks;
   a larger difference re-anchors the callback at its own timestamp. The report gives each track's largest placement
   offset.
-- Each track keeps its source's most common capture rate when AAC takes it (8 to 48 kHz), else 48 kHz, and up to
+- MOV gives each source a separate Float32 track per rate and channel count. New lossless blocks
+  at unit gain copy directly into their track. Historical gain and missing data still affect playback.
+- An explicit MP4 or M4V destination requests an AAC playback copy. It leaves the archive intact.
+  Each such track uses the most common supported capture rate or 48 kHz and up to
   two channels; other rates are linearly interpolated. AAC runs at 192 kb/s mono or 256 kb/s stereo at 44.1 kHz and
   above; below that the encoder picks.
 

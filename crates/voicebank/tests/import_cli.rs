@@ -77,7 +77,7 @@ fn fill_refuses_a_symlink_alias_to_the_installed_profile_before_opening_a_store(
     std::os::unix::fs::symlink(&profile, &alias).unwrap();
     let output = command()
         .env("HOME", &home)
-        .args(["fill", "--bank"])
+        .args(["fill", "--backend", "drama3", "--bank"])
         .arg(&alias)
         .args(["--models", "missing"])
         .output()
@@ -90,7 +90,7 @@ fn fill_refuses_a_symlink_alias_to_the_installed_profile_before_opening_a_store(
     let unresolved = temp.path().join("missing/../alias/archive");
     let output = command()
         .env("HOME", &home)
-        .args(["fill", "--bank"])
+        .args(["fill", "--backend", "drama3", "--bank"])
         .arg(&unresolved)
         .args(["--models", "missing"])
         .output()

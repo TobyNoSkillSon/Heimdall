@@ -53,12 +53,166 @@ pub const COLLECT_WAIT: Duration = Duration::from_secs(60);
 /// A screen state is at most this long (`timeline::SCREEN_MAX_NS`), plus slack: how far before the range one may begin.
 const CHUNK_REACH_NS: u64 = timeline::SCREEN_MAX_NS + 1_000_000_000;
 
+#[path = "forget/audio.rs"]
+mod audio_cut;
+
 pub(crate) fn schema() -> &'static str {
     "
 CREATE TABLE IF NOT EXISTS forgotten_ranges(id INTEGER PRIMARY KEY, start_wall_ns INTEGER NOT NULL, end_wall_ns INTEGER NOT NULL, kinds TEXT NOT NULL, asked_by TEXT NOT NULL, asked_wall_ns INTEGER NOT NULL, done_wall_ns INTEGER, counts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cold_wall(chunk_id INTEGER PRIMARY KEY,digest TEXT NOT NULL,start_ns INTEGER NOT NULL,end_ns INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cold_payload_refs(payload_id TEXT NOT NULL,chunk_id INTEGER NOT NULL,PRIMARY KEY(payload_id,chunk_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cold_payload_chunk ON cold_payload_refs(chunk_id);
+CREATE TABLE IF NOT EXISTS cold_lines(session INTEGER NOT NULL,line TEXT NOT NULL,chunk_id INTEGER NOT NULL,PRIMARY KEY(session,line,chunk_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cold_lines_chunk ON cold_lines(chunk_id);
+CREATE TABLE IF NOT EXISTS cold_objects(object_id TEXT NOT NULL,chunk_id INTEGER NOT NULL,PRIMARY KEY(object_id,chunk_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cold_objects_chunk ON cold_objects(chunk_id);
+CREATE TABLE IF NOT EXISTS agent_clip_spans(clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,start_ns INTEGER NOT NULL,end_ns INTEGER NOT NULL,PRIMARY KEY(clip_id,start_ns,end_ns)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS forgotten_commands(session INTEGER NOT NULL,evidence_id INTEGER NOT NULL,PRIMARY KEY(session,evidence_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS forgotten_lines(session INTEGER NOT NULL,id TEXT NOT NULL,PRIMARY KEY(session,id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS forgotten_images(id TEXT PRIMARY KEY, range_id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS image_first_stored(id TEXT PRIMARY KEY, wall_ns INTEGER NOT NULL) WITHOUT ROWID;
 "
+}
+
+// Use the same typed anchors for existing projections and queued writes.
+// Unknown formats and contradictory session labels are not provenance.
+fn forgotten_anchor(row: &str) -> String {
+    format!("CASE WHEN json_valid({row}.anchor) THEN
+        (json_type({row}.anchor,'$.session') IS NULL OR
+            (json_type({row}.anchor,'$.session')='integer' AND json_extract({row}.anchor,'$.session')={row}.session))
+        AND (({row}.kind='line_text' AND json_type({row}.anchor,'$.utterance')='text' AND EXISTS(
+            SELECT 1 FROM forgotten_lines f WHERE f.session={row}.session AND f.id=json_extract({row}.anchor,'$.utterance')))
+        OR ({row}.kind='command_text' AND json_type({row}.anchor,'$.evidence_id')='integer' AND EXISTS(
+            SELECT 1 FROM forgotten_commands f WHERE f.session={row}.session AND f.evidence_id=json_extract({row}.anchor,'$.evidence_id'))))
+        ELSE 0 END")
+}
+
+/// Delayed ASR and index jobs can be delivered after a forget committed.
+/// Install after all capture and embedding tables exist, including on reopen.
+pub(crate) fn guard_inputs(db:&Connection) -> Result<()> {
+    // A replay can change the timestamp. Identity survives that change. Separate
+    // trigger names also install these guards on indexes with the old time guards.
+    for op in ["INSERT", "UPDATE"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS guard_line_identity_{op} BEFORE {op} ON utterances
+             WHEN EXISTS(SELECT 1 FROM forgotten_lines WHERE session=NEW.session AND id=NEW.id)
+             BEGIN SELECT RAISE(IGNORE); END;
+             CREATE TRIGGER IF NOT EXISTS guard_embed_source_{op} BEFORE {op} ON embed_items
+             WHEN {}
+             BEGIN SELECT RAISE(IGNORE); END;",
+            forgotten_anchor("NEW")
+        ))?;
+    }
+    for (table,start,end) in [
+        ("utterances","NEW.wall_ms*1000000-max(0,coalesce(NEW.end_ns-NEW.start_ns,0))","NEW.wall_ms*1000000+CASE WHEN NEW.end_ns>NEW.start_ns THEN 0 ELSE 1 END"),
+        ("vad_blocks","NEW.wall_start_ns","NEW.wall_end_ns"),
+        ("embed_items","NEW.start_wall_ns","coalesce(NEW.end_wall_ns,NEW.start_wall_ns+1)"),
+        ("timeline_chunks","NEW.start_wall_ns","NEW.end_wall_ns"),
+    ] {
+        let filter=match table {
+            "timeline_chunks"=>"NEW.kind IN ('speech_audio','other_audio','text') AND ",
+            "embed_items"=>"NEW.kind!='screen_span' AND ",
+            _=>"",
+        };
+        for op in ["INSERT","UPDATE"] {
+            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS guard_{table}_{op} BEFORE {op} ON {table}
+                WHEN {filter} EXISTS(SELECT 1 FROM forgotten_ranges WHERE instr(kinds,'\"all\"')>0 AND start_wall_ns<({end}) AND end_wall_ns>({start}))
+                BEGIN SELECT RAISE(IGNORE); END;"))?;
+        }
+    }
+    for (table,clock,last) in [("transcript_events","host_ns",None),("timeline_finals","end_ns",None),
+        ("audio_activity","start_ns",Some("end_ns")),("audio_activity_levels","start_ns",None),("gaps","host_ns",None)] {
+        let anchor=if table=="gaps" {"s.id=NEW.segment".to_string()} else {
+            format!("s.id=(SELECT id FROM segments WHERE session=NEW.session AND host_origin_ns<=NEW.{clock} ORDER BY host_origin_ns DESC,id DESC LIMIT 1)")
+        };
+        let end=last.map_or_else(||format!("NEW.{clock}+1"),|c|format!("NEW.{c}"));
+        for op in ["INSERT","UPDATE"] {
+            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS guard_{table}_{op} BEFORE {op} ON {table}
+                WHEN EXISTS(SELECT 1 FROM forgotten_ranges f JOIN segments s ON {anchor}
+                    WHERE instr(f.kinds,'\"all\"')>0 AND s.wall_unix_ns+NEW.{clock}-s.host_origin_ns<f.end_wall_ns
+                    AND s.wall_unix_ns+{end}-s.host_origin_ns>f.start_wall_ns)
+                BEGIN SELECT RAISE(IGNORE); END;"))?;
+        }
+    }
+    Ok(())
+}
+pub fn input_overlap(db:&Connection,start:u64,end:u64)->Result<bool> {
+    Ok(db.prepare_cached("SELECT EXISTS(SELECT 1 FROM forgotten_ranges WHERE start_wall_ns<?2 AND end_wall_ns>?1 AND instr(kinds,'\"all\"')>0)")?
+        .query_row(params![start as i64,end as i64],|r|r.get(0))?)
+}
+// A command can quote words preceding the trigger. Keep gaps between
+// separately timed words out of the erasure decision.
+fn command_words(db: &Connection, session: i64, kind: &str, payload: &serde_json::Value,
+                 mut overlaps: impl FnMut(u64,u64) -> Result<bool>) -> Result<bool> {
+    if kind != "command_decision" { return Ok(false); }
+    if let Some(words) = payload["decider_text"]["words"].as_array() {
+        for word in words {
+            let Some((lo, hi)) = word["start_ns"].as_u64().zip(word["end_ns"].as_u64()) else { continue };
+            if hi < lo { continue }
+            if let Some(start) = timeline::wall_at(db, session, lo)? {
+                if overlaps(start, start.saturating_add((hi - lo).max(1)))? { return Ok(true); }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn callback_span(db: &Connection, session: i64, kind: &str, host_ns: u64,
+                 p: &serde_json::Value) -> Result<Option<(u64, u64)>> {
+    // These callbacks can arrive with no active utterance id. Only use
+    // recognized speech payloads and their source clock, never delivery time.
+    let span = match kind {
+        "speech_line" if matches!(p["outcome"].as_str(),Some("played"|"stopped")) => {
+            return Ok(p["output_end_wall_ns"].as_u64().map(|end|(end,end.saturating_add(1))));
+        }
+        "listen_event" | "obsolete_worker_event" => {
+            let event = if kind == "listen_event" { p } else { &p["event"] };
+            match event["event"].as_str() {
+                Some("final_utterance" | "transcript_segment") =>
+                    event["start_ns"].as_u64().zip(event["end_ns"].as_u64()),
+                Some("partial_transcript") => event["words"].as_array().and_then(|words| {
+                    Some((words.first()?["start_ns"].as_u64()?, words.last()?["end_ns"].as_u64()?))
+                }),
+                _ => None,
+            }
+        }
+        "deferred_final_cancelled" => p["start_ns"].as_u64().map(|start| (start, host_ns)),
+        "command_decision" => p["phrase_start_ns"].as_u64().map(|start| {
+            (start, p["decider_text"]["end_ns"].as_u64().unwrap_or(host_ns))
+        }),
+        _ => None,
+    };
+    if let Some((start, end)) = span.filter(|(start, end)| end >= start) {
+        if let Some(wall) = timeline::wall_at(db, session, start)? {
+            return Ok(Some((wall, wall.saturating_add((end - start).max(1)))));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn forgotten_event(db:&Connection,session:i64,r:&crate::Record)->Result<bool> {
+    for id in &r.utterance_ids {
+        if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM forgotten_lines WHERE session=? AND id=?)")?.query_row(params![session,id],|row|row.get::<_,bool>(0))? { return Ok(true) }
+    }
+    if command_words(db, session, &r.kind, &r.payload, |lo,hi| input_overlap(db,lo,hi))? { return Ok(true); }
+    if let Some((start, end)) = callback_span(db, session, &r.kind, r.host_ns, &r.payload)? {
+        return input_overlap(db, start, end);
+    }
+    if !matches!(r.kind.as_str(),"tts_model_output"|"tts_error"|"heard"|"said"|"transcript"|"utterance"|"utterance_binding"|"transcript_segment"|"vad"|"send_context"|"agent_send"|"speak_back"|"silero"|"listen"|"asr"|"final_utterance") { return Ok(false) }
+    if input_overlap(db,r.wall_ns,r.wall_ns.saturating_add(1))? {return Ok(true)}
+    if r.host_ns==0 {return Ok(false)}
+    let end=r.payload["end_ns"].as_u64().unwrap_or(r.host_ns).max(r.host_ns);
+    let Some(start)=timeline::wall_at(db,session,r.host_ns)? else {return Ok(false)};
+    input_overlap(db,start,start.saturating_add(end.saturating_sub(r.host_ns).max(1)))
+}
+
+/// Cut a batch which was still in memory when the writer recorded a forget.
+/// Called before the batch transaction commits, after object publication.
+pub fn pending_audio(db:&Connection,root:&Path,start:u64,end:u64)->Result<()> {
+    let ranges=db.prepare_cached("SELECT start_wall_ns,end_wall_ns FROM forgotten_ranges WHERE start_wall_ns<?2 AND end_wall_ns>?1 AND instr(kinds,'\"all\"')>0")?
+        .query_map(params![start as i64,end as i64],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (a,b) in ranges { audio_cut::cut(db,root,a,b,true,&mut Report::default())?; }
+    Ok(())
 }
 
 /// True when `id` names an image a forget removed (and nothing stored it again since).
@@ -66,19 +220,21 @@ pub(crate) fn image_forgotten(db: &Connection, id: &str) -> bool {
     db.query_row("SELECT EXISTS(SELECT 1 FROM main.forgotten_images WHERE id=?1)", [id], |r| r.get(0)).unwrap_or(false)
 }
 
-/// What a forget takes. Only the screen today; audio and the transcript are refused, never half done.
+/// Keep old screen-only requests narrow. All includes continuous recordings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// The screen recording, screen states, screenshots, and what search derived from them.
     Screen,
+    All,
 }
 impl Kind {
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim() {
             "screen" => Ok(Kind::Screen),
-            "audio" | "transcript" => bail!("forgetting {} is not built yet; only screen can be forgotten", s.trim()),
-            other => bail!("unknown kind {other:?}; use screen"),
+            "all" => Ok(Kind::All),
+            "audio" | "transcript" => bail!("forgetting {} alone is unsupported; use screen or all", s.trim()),
+            other => bail!("unknown kind {other:?}; use screen or all"),
         }
     }
     /// A comma-separated list ("screen"); empty means screen.
@@ -87,6 +243,7 @@ impl Kind {
         if kinds.is_empty() {
             kinds.push(Kind::Screen);
         }
+        if kinds.contains(&Kind::All) { kinds.push(Kind::Screen); }
         kinds.sort();
         kinds.dedup();
         Ok(kinds)
@@ -94,6 +251,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Screen => "screen",
+            Kind::All => "all",
         }
     }
 }
@@ -115,6 +273,7 @@ impl Request {
         if kinds.is_empty() {
             kinds.push(Kind::Screen);
         }
+        if kinds.contains(&Kind::All) { kinds.push(Kind::Screen); }
         kinds.sort();
         kinds.dedup();
         let asked_by = asked_by.trim().to_owned();
@@ -150,6 +309,8 @@ pub struct Count {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Report {
     pub dry_run: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub limitation: Option<String>,
     /// The `forgotten_ranges` row (a forget only).
     pub range_id: Option<i64>,
     pub start_wall_ns: u64,
@@ -174,6 +335,39 @@ pub struct Report {
     packs: BTreeSet<String>,
 }
 impl Report {
+    // Each store validates its own metadata before changing anything. A blocked
+    // store must not strand unrelated files or prevent the journal from running.
+    fn gaze_files(&mut self, root: &Path, apply: bool) -> bool {
+        let (from, to) = (self.start_wall_ns, self.end_wall_ns);
+        let mut gaps = Vec::new();
+        match crate::gaze::forget_calibrations(root, from, to, apply) {
+            Ok((removed, undated)) => {
+                self.count("gaze_calibrations", removed, 0);
+                if undated != 0 {
+                    gaps.push(format!("Kept {undated} gaze calibration records or backups without capture dates."));
+                }
+            }
+            Err(_) => gaps.push("Could not verify or clean the gaze calibration file.".to_owned()),
+        }
+        match crate::gaze::clean_training(root, from, to, apply, false) {
+            Ok((runs, bytes, unknown)) => {
+                self.count("gaze_training", runs, bytes);
+                if unknown > 0 {
+                    gaps.push(format!("Kept {unknown} gaze training records without verified timing."));
+                }
+            }
+            Err(_) => gaps.push("Could not verify or clean the gaze training files.".to_owned()),
+        }
+        if gaps.is_empty() {
+            return true;
+        }
+        if let Some(previous) = self.limitation.take() {
+            gaps.push(previous);
+        }
+        self.limitation = Some(format!("Partial erasure. {}", gaps.join(" ")));
+        false
+    }
+
     pub(crate) fn count(&mut self, table: &str, rows: u64, bytes: u64) {
         if rows > 0 || bytes > 0 {
             let c = self.tables.entry(table.to_owned()).or_default();
@@ -208,6 +402,12 @@ impl Report {
         ));
         parts.push(format!("{} screen states removed and {} shortened", self.rows("timeline_chunks"), self.rows("timeline_chunks_trimmed")));
         parts.push(format!("{} moments without their screen part ({} emptied)", self.rows("moments"), self.rows("moments_removed")));
+        if let Some(reason) = &self.limitation {
+            parts.push(reason.clone());
+        }
+        if self.kinds.contains(&Kind::All) {
+            parts.push(format!("{} audio blocks, {} lines, {} evidence records. External conversations, Library, Vault and exports are untouched",self.rows("blocks"),self.rows("utterances"),self.rows("evidence")));
+        }
         parts.push(format!("{} screenshots ({})", self.rows("images"), mb(self.bytes("images"))));
         parts.push(format!("{} search entries and {} vectors", self.rows("chunk_embeddings"), self.rows("vectors")));
         parts.push(format!("{} pointer, click, scroll and active-window records", self.rows("input_events")));
@@ -228,8 +428,13 @@ impl Report {
         if self.dry_run {
             format!("In the range now: {what}; {} blobs waiting for collection store-wide. Nothing was changed.", self.blobs_waiting)
         } else {
+            let status = if self.limitation.is_some() || self.blobs_waiting > 0 {
+                "Partly forgotten"
+            } else {
+                "Forgotten"
+            };
             format!(
-                "Forgotten: {what}; {} blobs removed from disk, {} still waiting for collection.",
+                "{status}: {what}; {} blobs removed from disk, {} still waiting for collection.",
                 self.blobs_collected, self.blobs_waiting
             )
         }
@@ -247,19 +452,18 @@ pub fn dry_run(root: &Path, request: &Request) -> Result<Report> {
     crate::video::visible(root);
     let queue = crate::live::Queue::shared(root)?;
     let clear = legacy_clear(&store::read_index(root)?, root, from, to)?;
+    let cold=audio_cut::plan(root,request,from,to)?;
     let (r, req) = (root.to_path_buf(), request.clone());
     let mut report = background(&queue, move |db| {
         db.execute_batch("SAVEPOINT forget_dry_run")?;
-        let counted = catalogue(db, &r, &req, from, to, false, &clear);
+        let counted = catalogue(db, &r, &req, from, to, false, &clear, &cold);
         db.execute_batch("ROLLBACK TO forget_dry_run; RELEASE forget_dry_run")?;
         let mut report = counted?;
         report.blobs_waiting = db.query_row("SELECT count(*) FROM gc_blobs", [], |r| r.get::<_, i64>(0))? as u64;
         Ok(report)
     })?;
     if request.kinds.contains(&Kind::Screen) {
-        report.count("gaze_calibrations", crate::gaze::forget_calibrations(root, from, to, false)?, 0);
-        let (runs, bytes) = crate::gaze::forget_training(root, from, to, false)?;
-        report.count("gaze_training", runs, bytes);
+        report.gaze_files(root, false);
     }
     report.dry_run = true;
     report.range_id = None;
@@ -278,19 +482,14 @@ pub fn run(root: &Path, request: &Request, collect: bool) -> Result<Report> {
     let (from, to) = request.clamped(wall_ns())?;
     let queue = crate::live::Queue::shared(root)?;
     let clear = legacy_clear(&store::read_index(root)?, root, from, to)?;
+    let cold=audio_cut::plan(root,request,from,to)?;
     let mut report = {
         let (r, req) = (root.to_path_buf(), request.clone());
-        background(&queue, move |db| secure(db, |db| catalogue(db, &r, &req, from, to, true, &clear)))?
+        background(&queue, move |db| secure(db, |db| catalogue(db, &r, &req, from, to, true, &clear, &cold)))?
     };
-    // The guided gaze calibrations taken in the range (a file, after the catalogue committed its `forgotten_ranges` row,
-    // which tells a running gaze worker to drop them from memory too).
-    if request.kinds.contains(&Kind::Screen) {
-        report.count("gaze_calibrations", crate::gaze::forget_calibrations(root, from, to, true)?, 0);
-        // The guided runs kept whole for training (bug note 2026-12-01T10-26-07): his face, the same rule.
-        let (runs, bytes) = crate::gaze::forget_training(root, from, to, true)?;
-        report.count("gaze_training", runs, bytes);
-    }
-    report.vector_copies_dropped = drop_vector_copies(root)? as u64;
+    let finish=|| -> Result<Report> {
+    let gaze_complete = !request.kinds.contains(&Kind::Screen) || report.gaze_files(root, true);
+    let vectors = drop_vector_copies(root);
     if collect {
         let (collected, waiting) = collect_blobs(root, &queue)?;
         report.blobs_collected = collected;
@@ -303,15 +502,54 @@ pub fn run(root: &Path, request: &Request, collect: bool) -> Result<Report> {
     } else {
         report.blobs_waiting = background(&queue, |db| Ok(db.query_row("SELECT count(*) FROM gc_blobs", [], |r| r.get::<_, i64>(0))? as u64))?;
     }
+    report.vector_copies_dropped = vectors? as u64;
     if let Some(id) = report.range_id {
         let counts = serde_json::to_string(&report)?;
-        let done = collect.then(|| wall_ns() as i64);
+        let done = (collect && report.blobs_waiting == 0 && gaze_complete).then(|| wall_ns() as i64);
         background(&queue, move |db| {
             db.execute("UPDATE forgotten_ranges SET counts=?2,done_wall_ns=coalesce(?3,done_wall_ns) WHERE id=?1", params![id, counts, done])?;
             Ok(())
         })?;
     }
     Ok(report)
+    };
+    finish().map_err(|e|anyhow::anyhow!("PARTLY_FORGOTTEN: catalogue committed, cleanup incomplete. Retry cleanup before claiming erasure. {e:#}"))
+}
+
+/// Recover only ranges whose catalogue commit outlived file cleanup. Snapshot
+/// their IDs first so a concurrent Forget can never be marked done by this pass.
+pub fn resume_cleanup(root:&Path)->Result<usize> {
+    if !store::exists(root) {return Ok(0)}
+    let db=store::read_index(root)?;
+    let todo=db.prepare("SELECT id,start_wall_ns,end_wall_ns,kinds FROM forgotten_ranges WHERE done_wall_ns IS NULL")?
+        .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)? as u64,r.get::<_,i64>(2)? as u64,r.get::<_,String>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(db);
+    if todo.is_empty() {return Ok(0)}
+    let queue = crate::live::Queue::shared(root)?;
+    let (_, waiting) = collect_blobs(root, &queue)?;
+    drop_vector_copies(root)?;
+    let mut complete = Vec::new();
+    let mut gaps = BTreeSet::new();
+    for (id, start_wall_ns, end_wall_ns, kinds) in todo {
+        let kinds: Vec<Kind> = serde_json::from_str(&kinds)?;
+        let mut report = Report { start_wall_ns, end_wall_ns, ..Default::default() };
+        if kinds.contains(&Kind::Screen) && !report.gaze_files(root, true) {
+            gaps.extend(report.limitation);
+        } else {
+            complete.push(id);
+        }
+    }
+    ensure!(waiting == 0, "PARTLY_FORGOTTEN: {waiting} blobs still queued. {}", gaps.into_iter().collect::<Vec<_>>().join(" "));
+    let count = complete.len();
+    background(&queue, move |db| {
+        for id in complete {
+            db.execute("UPDATE forgotten_ranges SET done_wall_ns=? WHERE id=? AND done_wall_ns IS NULL",params![wall_ns() as i64,id])?;
+        }
+        Ok(())
+    })?;
+    ensure!(gaps.is_empty(), "PARTLY_FORGOTTEN: {}", gaps.into_iter().collect::<Vec<_>>().join(" "));
+    Ok(count)
 }
 
 /// Collects every queued blob now, zeroing the pages it frees (a forget's, and whatever else was queued). For a forget
@@ -612,8 +850,26 @@ fn legacy_clear(db: &Connection, root: &Path, from: u64, to: u64) -> Result<BTre
 
 /// The forget's catalogue step, one writer transaction: every row of the range goes and its blobs are queued. `forget`
 /// false: a dry run, which its caller rolls back; the recorder is not told to start a new epoch.
-fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64, forget: bool, clear: &BTreeSet<String>) -> Result<Report> {
+fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64, forget: bool, clear: &BTreeSet<String>,cold:&audio_cut::ColdPlan) -> Result<Report> {
     let mut report = Report { start_wall_ns: from, end_wall_ns: to, kinds: request.kinds.clone(), ..Default::default() };
+    if request.kinds.contains(&Kind::All) {
+        report.limitation=Some("Partial only. Legacy or mixed deliveries, private journals, unlinked logs and vectors, untimed clips, speaker profiles and external copies cannot be verified.".into());
+        // Toby's chat-change counters over the cut go with it, its own deletes included (`store::CHAT_CHANGES`).
+        store::forget_chat_changes(db, from, to, || audio_cut::continuous(db, root, from, to, forget, cold, &mut report))?;
+        let logs = db.prepare("SELECT l.id,l.sha256,l.pack,l.raw_bytes FROM observation_logs o JOIN logs l ON l.id=o.log_id WHERE o.capture_ns>=? AND o.capture_ns<?")?
+            .query_map(params![from as i64,to as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)? as u64)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id,sha,pack,bytes) in logs {
+            db.execute("DELETE FROM observation_logs WHERE log_id=?", [id])?;
+            db.execute("DELETE FROM logs WHERE id=?", [id])?;
+            let key=store::log_key(&sha);
+            if !store::referenced(db,&pack,&key)? {
+                store::queue_gc(db,&pack,&key)?;
+                report.packs.insert(pack);
+            }
+            report.count("observation_logs",1,bytes);
+        }
+    }
     let kinds = serde_json::to_string(&request.kinds)?;
     db.execute(
         "INSERT INTO forgotten_ranges(start_wall_ns,end_wall_ns,kinds,asked_by,asked_wall_ns,counts) VALUES(?1,?2,?3,?4,?5,'{}')",
@@ -731,7 +987,23 @@ fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64
     }
     // Screen states, and the moments and embeddings built from them.
     let ids: Vec<String> = images.iter().map(|i| i.0.clone()).collect();
-    let candidates = screen_candidates(db, from, to, &epochs, &ids)?;
+    let mut candidates = screen_candidates(db, from, to, &epochs, &ids)?;
+    if request.kinds.contains(&Kind::All) {
+        // A command copies the transcript and its full decision payload.
+        // Its own timestamp can be much later than the linked speech.
+        candidates.extend(db.prepare(
+            "SELECT c.id FROM forgotten_commands f JOIN timeline_chunks c
+             ON c.id=f.session||':text:command:'||f.evidence_id
+             WHERE c.session=f.session AND c.kind='text' AND c.role='command'"
+        )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+        let derived = db.prepare(&format!(
+            "SELECT i.id FROM embed_items i WHERE i.kind IN ('line_text','command_text') AND ({})",
+            forgotten_anchor("i")
+        ))?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        crate::embed_v2::forget::forget_items(db, &derived, &mut report)?;
+        candidates.extend(db.prepare("SELECT id FROM timeline_chunks WHERE kind IN ('speech_audio','other_audio','text') AND start_wall_ns<?2 AND (end_wall_ns>?1 OR start_wall_ns>=?1)")?
+            .query_map(params![from as i64,to as i64], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
     let mut moments: BTreeSet<String> = db
         .prepare("SELECT id FROM timeline_chunks WHERE kind='moment' AND start_wall_ns<?2 AND end_wall_ns>?1")?
         .query_map(params![from.saturating_sub(timeline::MOMENT_NS) as i64, to.saturating_add(timeline::MOMENT_NS) as i64], |r| r.get(0))?
@@ -748,6 +1020,11 @@ fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64
     for id in &candidates {
         let Some(c) = timeline::find(db, id)? else { continue };
         if c.kind != "screen" {
+            if request.kinds.contains(&Kind::All) && matches!(c.kind.as_str(),"speech_audio"|"other_audio"|"text") {
+                timeline::forget_chunk(db,id)?;
+                timeline::retain_sound_edges(db,&c,from,to)?;
+                report.count("sound_text_chunks",1,0);
+            }
             continue;
         }
         let over = overlaps(&c, from, to);
@@ -759,6 +1036,12 @@ fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64
             timeline::forget_chunk(db, id)?;
             report.count("timeline_chunks", 1, 0);
         }
+    }
+    if request.kinds.contains(&Kind::All) {
+        let lines=db.prepare("SELECT session,id FROM temp.retained_lines")?
+            .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (session,id) in lines {timeline::utterance(db,session,&id)?;}
+        db.execute_batch("DROP TABLE temp.retained_lines")?;
     }
     for (id, hash) in &hashes {
         match timeline::find(db, id)? {
@@ -921,7 +1204,8 @@ pub fn forget_images(root: &Path, ids: &[String], from: u64, to: u64, range_id: 
 
 /// Every forgotten range of the screen, `(start_wall_ns, end_wall_ns)`, oldest first: Heimdall T3's journal follows the
 /// archive's forgets it has not applied yet (a crash between the two stores, a journal step that failed).
-pub fn screen_ranges(root: &Path) -> Result<Vec<(u64, u64)>> {
+pub fn screen_ranges(root: &Path) -> Result<Vec<(u64, u64)>> { ranges_of(root, Kind::Screen) }
+pub fn ranges_of(root: &Path, kind: Kind) -> Result<Vec<(u64,u64)>> {
     if !store::exists(root) {
         return Ok(vec![]);
     }
@@ -932,7 +1216,7 @@ pub fn screen_ranges(root: &Path) -> Result<Vec<(u64, u64)>> {
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows
         .into_iter()
-        .filter(|(_, _, k)| serde_json::from_str::<Vec<Kind>>(k).is_ok_and(|k| k.contains(&Kind::Screen)))
+        .filter(|(_, _, k)| serde_json::from_str::<Vec<Kind>>(k).is_ok_and(|k| k.contains(&kind)))
         .map(|(a, b, _)| (a as u64, b as u64))
         .collect())
 }
@@ -942,10 +1226,40 @@ pub fn screen_ranges(root: &Path) -> Result<Vec<(u64, u64)>> {
 mod tests {
     use super::*;
     #[test]
+    fn retired_observation_log_respects_capture_reopen_and_late_retry() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        let session=root.join("session-lab");
+        drop(store::open(root)?);
+        let marker=b"remove-only-this";
+        store::archive_observation(&session,"cut",marker,200)?;
+        store::archive_observation(&session,"shared",b"shared",200)?;
+        store::archive_log(&session,"ordinary",b"shared")?;
+        store::archive_observation(&session,"keep",b"kept",201)?;
+        let request=|k| Request::new(200_000_000,201_000_000,&[k],"fixture");
+        assert_eq!(run(root,&request(Kind::Screen)?,true)?.rows("observation_logs"),0);
+        let all=request(Kind::All)?;
+        assert_eq!(dry_run(root,&all)?.rows("observation_logs"),2);
+        assert_eq!(store::read_log(&session,"cut")?,marker);
+        assert_eq!(run(root,&all,true)?.rows("observation_logs"),2);
+        store::archive_observation(&session,"late",b"late-marker",200)?;
+        let db=store::open(root)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM logs",[],|r|r.get::<_,i64>(0))?,2);
+        assert_eq!(store::read_log(&session,"ordinary")?,b"shared");
+        assert_eq!(store::read_log(&session,"keep")?,b"kept");
+        for pack in store::packs(root)? {
+            for bytes in [marker.as_slice(),b"late-marker"] {
+                assert!(!store::has(root,&pack,&store::log_key(&crate::hash(bytes)))?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kinds_parse_and_refuse_what_is_not_built() {
         assert_eq!(Kind::parse_list("").unwrap(), vec![Kind::Screen]);
         assert_eq!(Kind::parse_list("screen, screen").unwrap(), vec![Kind::Screen]);
-        assert!(Kind::parse_list("screen,audio").unwrap_err().to_string().contains("not built yet"));
+        assert!(Kind::parse_list("screen,audio").unwrap_err().to_string().contains("screen or all"));
         assert!(Kind::parse("video").is_err());
     }
     #[test]

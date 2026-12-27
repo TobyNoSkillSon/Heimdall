@@ -18,7 +18,7 @@ def store(name,array):
  if array.size<16:
   constants[name]={'dtype':'fp16','shape':shape,'values':array.reshape(-1).tolist()}
  else:
-  offset=len(blob);blob.extend(array.astype('<f2').ownertes());constants[name]={'dtype':'fp16','shape':shape,'offset':offset,'raw':True}
+  offset=len(blob);blob.extend(array.astype('<f2').tobytes());constants[name]={'dtype':'fp16','shape':shape,'offset':offset,'raw':True}
 for name,array in arrays.items():store(name,array)
 def cfg(key,value):
  name=f'__cfg_{len(constants)}_{key}';store(name,np.asarray(value));return name

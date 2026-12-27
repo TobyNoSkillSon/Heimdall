@@ -36,21 +36,61 @@ pub struct D1 {
 /// Whether a decider folder holds Decider V9 mmBERT (config.json `model_type` "modernbert"): the engine runs it as an
 /// encoder with heads, and the app fits its requests in `send::Window::ENCODER`.
 pub fn is_encoder_folder(model: &Path) -> bool {
+    if is_v11(model) || is_v13(model) {
+        return true;
+    }
     std::fs::read_to_string(model.join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .is_some_and(|v| v["model_type"] == "modernbert")
 }
+fn is_v11(model: &Path) -> bool {
+    cfg!(feature = "t3native") && model.file_name().is_some_and(|s| s == "mmbert-heimdall-v11")
+}
+fn is_v13(model: &Path) -> bool {
+    model.file_name().is_some_and(|s| s == "mmbert-heimdall-v13")
+}
+
+fn engine_path(library: &Path, model: &Path) -> Result<std::path::PathBuf> {
+    let relative = if is_v13(model) {
+        "runtime-v13/libd1v13_engine.dylib"
+    } else if is_v11(model) {
+        "runtime-v11/libd1v11_engine.dylib"
+    } else if model.file_name().is_some_and(|s| s == "mmbert-heimdall-v10") {
+        "runtime-v10/libd1v10_engine.dylib"
+    } else {
+        return Ok(library.into());
+    };
+    Ok(library.parent().and_then(Path::parent).context("missing NAX runtime root")?.join(relative))
+}
+
+#[cfg(feature = "t3native")]
+#[test]
+fn v11_runtime_selection() {
+    let library = Path::new(DEFAULT_LIBRARY);
+    let model = Path::new("d1/mmbert-heimdall-v11");
+    assert!(is_encoder_folder(model));
+    assert_eq!(engine_path(library, model).unwrap(), Path::new("runtime-v11/libd1v11_engine.dylib"));
+    assert_eq!(engine_path(library, Path::new("d1/mmbert-heimdall-v13")).unwrap(), Path::new("runtime-v13/libd1v13_engine.dylib"));
+    assert_eq!(engine_path(library, Path::new("d1/mmbert-heimdall-v10")).unwrap(), Path::new("runtime-v10/libd1v10_engine.dylib"));
+    assert_eq!(engine_path(library, Path::new(DEFAULT_MODEL)).unwrap(), library);
+}
+
 impl D1 {
     /// The window this decider's requests are fitted in.
     pub fn window(&self) -> crate::send::Window {
-        if self.encoder { crate::send::Window::ENCODER } else { crate::send::Window::D1 }
+        if is_v11(&self.paths[1]) || is_v13(&self.paths[1]) {
+            crate::send::Window { tokens: crate::send::MAX_WINDOW, ..crate::send::Window::ENCODER }
+        } else if self.encoder { crate::send::Window::ENCODER } else { crate::send::Window::D1 }
     }
     fn command_window(&self) -> crate::send::Window {
-        if self.encoder { crate::send::Window::ENCODER_COMMAND } else { crate::send::Window::D1 }
+        if is_v11(&self.paths[1]) || is_v13(&self.paths[1]) { crate::send::Window { reserve: 16, ..self.window() } } else if self.encoder { crate::send::Window::ENCODER_COMMAND } else { crate::send::Window::D1 }
     }
     pub fn is_encoder(&self) -> bool {
         self.encoder
+    }
+    pub fn on_gpu(&self) -> bool {
+        self.state.model.as_ref().is_some_and(|m| m.gpu)
     }
     pub fn load_default(library: impl AsRef<Path>, models: impl AsRef<Path>) -> Result<Self> {
         Self::load(library, models.as_ref().join(DEFAULT_MODEL))
@@ -61,16 +101,23 @@ impl D1 {
         model: impl AsRef<Path>,
     ) -> Result<Self> {
         let paths: [std::path::PathBuf; 2] = [
-            library.as_ref().into(),
+            engine_path(library.as_ref(), model.as_ref())?,
             model.as_ref().into(),
         ];
         let runtime = unsafe { Library::new(&paths[0])? };
-        let native = NativeD1::load(&paths[0], &paths[1], true)?;
-        let version = native.version.clone();
+        let state = crate::gpu_recovery::Recovery::load(true, |gpu| {
+            NativeD1::load(&paths[0], &paths[1], gpu)
+        })?;
+        let version = state
+            .model
+            .as_ref()
+            .context("native d1 missing after load")?
+            .version
+            .clone();
         let encoder = is_encoder_folder(&paths[1]);
         Ok(Self {
             encoder,
-            state: crate::gpu_recovery::Recovery::new(native, true),
+            state,
             paths,
             version,
             last_output: None,
@@ -119,7 +166,8 @@ impl D1 {
                     "send preempted; transcript retained"
                 );
                 let value = model.raw_request_interruptible(&fitted.request, Some(urgent))?;
-                Ok((fitted, crate::send_v3::parse_v5(value)?))
+                let prediction = crate::send_v3::parse_native(&model.version, value)?;
+                Ok((fitted, prediction))
             },
         )
     }
@@ -221,10 +269,14 @@ impl D1 {
         result
     }
 }
+type TokensFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> i32;
+
 struct NativeD1 {
     handle: NonNull<c_void>,
     gpu: bool,
     decide: Decide,
+    tokens_fn: TokensFn,
+    tokens_cache: std::cell::RefCell<std::collections::HashMap<String, usize>>,
     free: Free,
     destroy: Destroy,
     version: String,
@@ -256,12 +308,21 @@ impl NativeD1 {
                 *mut *mut c_char,
             ) -> *mut c_void>(b"heimdall_d1_create_text_backend\0")?;
             let decide = *lib.get::<Decide>(b"heimdall_d1_decide\0")?;
+            let tokens_fn = *lib.get::<TokensFn>(b"heimdall_d1_tokens\0")?;
             let free = *lib.get::<Free>(b"heimdall_d1_free\0")?;
             let destroy = *lib.get::<Destroy>(b"heimdall_d1_destroy\0")?;
             let version_fn =
                 *lib.get::<unsafe extern "C" fn() -> *const c_char>(b"heimdall_d1_version\0")?;
             let version = CStr::from_ptr(version_fn()).to_string_lossy().into_owned();
             check_version(&version)?;
+            ensure!(
+                is_v11(model_path) == version.split(';').any(|v| v == "nax-v11-W8A8-hybrid3"),
+                "V11 model and native engine mismatch"
+            );
+            ensure!(
+                is_v13(model_path) == version.split(';').any(|v| v == "nax-v13-W8A8-hybrid3"),
+                "V13 model and native engine mismatch"
+            );
             // A V9 encoder folder needs an engine that knows ModernBERT; an older dylib would try it as a d1-2B and
             // fail confusingly, so refuse here and let the precision fallback load V8.
             ensure!(
@@ -273,12 +334,17 @@ impl NativeD1 {
             if !error.is_null() {
                 let text = CStr::from_ptr(error).to_string_lossy().into_owned();
                 free(error);
+                if text.contains("HEIMDALL_GPU_UNSUPPORTED") {
+                    return Err(crate::gpu_recovery::GpuUnsupported(text).into());
+                }
                 return Err(anyhow!(text));
             }
             Ok(Self {
                 gpu,
                 handle: NonNull::new(ptr).context("native d1 returned null")?,
                 decide,
+                tokens_fn,
+                tokens_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
                 free,
                 destroy,
                 version,
@@ -287,12 +353,20 @@ impl NativeD1 {
             })
         }
     }
-    fn tokens(&self,text:&str)->Result<usize> {
-        let text=CString::new(text)?;
-        unsafe {
-            let f=self._library.get::<unsafe extern "C" fn(*mut c_void,*const c_char)->i32>(b"heimdall_d1_tokens\0")?;
-            let n=f(self.handle.as_ptr(),text.as_ptr());ensure!(n>=0,"tokenizer failed");Ok(n as usize)
+    fn tokens(&self, text: &str) -> Result<usize> {
+        if let Some(&cached) = self.tokens_cache.borrow().get(text) {
+            return Ok(cached);
         }
+        let c_text = CString::new(text)?;
+        let n = unsafe { (self.tokens_fn)(self.handle.as_ptr(), c_text.as_ptr()) };
+        ensure!(n >= 0, "tokenizer failed");
+        let count = n as usize;
+        let mut cache = self.tokens_cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(text.to_owned(), count);
+        Ok(count)
     }
     fn raw_request_interruptible(&mut self,request:&Value,urgent:Option<&std::sync::atomic::AtomicUsize>)->Result<Value> {
         let body=CString::new(serde_json::to_string(request)?)?;
@@ -318,8 +392,9 @@ impl NativeD1 {
         for q in &input.questions {
             let v = match q {
                 Question::CommandCheck(command) => {
+                    // Keep training order even when serde_json enables preserve_order.
                     // The original criteria: "Cannot tell." pulled clear commands to unsure (training split, 13 Oct).
-                    json!({"type":"choice","instructions":command.check_question(),"criteria":{"yes":"A spoken instruction to the assistant.", "false_alarm":"Only discussion, quotation or narration.", "unsure":"An ambiguous utterance."}})
+                    json!({"type":"choice","instructions":command.check_question(),"criteria":{"false_alarm":"Only discussion, quotation or narration.", "unsure":"An ambiguous utterance.", "yes":"A spoken instruction to the assistant."}})
                 }
                 Question::Legacy => continue,
             };
@@ -424,15 +499,15 @@ mod fault_model_tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/decide");
         let archive = tempfile::tempdir()?;
         let mut decider = crate::LocalDecider::load(&root, archive.path())?;
-        assert_eq!(decider.d1.paths[1], root.join(DEFAULT_MODEL));
+        assert_eq!(decider.native().unwrap().paths[1], root.join(DEFAULT_MODEL));
         let input = crate::check_input("tuned-default", "Heimdall, look at this, the build failed again.", "idle");
         let decision = decider.decide(&input)?;
         assert_eq!(decision.answers.len(), 1);
         assert!(matches!(decision.answers[0], Answer::CommandIntent { .. }));
         assert!(decision.input_tokens > 0);
         // The V5 MLX engine on its default fast path (it names the path that ran).
-        assert!(decider.d1.version().starts_with("d1v5-engine@"), "{}", decider.d1.version());
-        assert!(decider.d1.last_output.as_ref().unwrap()["backend"].as_str().is_some_and(|b| b.starts_with("mlx")));
+        assert!(decider.native().unwrap().version().starts_with("d1v5-engine@"), "{}", decider.native().unwrap().version());
+        assert!(decider.native().unwrap().last_output.as_ref().unwrap()["backend"].as_str().is_some_and(|b| b.starts_with("mlx")));
         Ok(())
     }
     #[test]
@@ -585,7 +660,7 @@ mod bounded_text_tests {
         input.context = vec![
             crate::Turn {
                 id: "old".into(),
-                role: crate::Role::Owner,
+                role: crate::Role::Toby,
                 transcript: "obsolete ".repeat(3000),
                 audio: crate::AudioClip::default(),
             },
@@ -618,4 +693,21 @@ mod bounded_text_tests {
             .contains("decision refused"));
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires a signed V10 model bundle and exclusive Metal access"]
+fn v10_bundle_smoke() -> anyhow::Result<()> {
+    let root=std::path::PathBuf::from(std::env::var_os("V10_SMOKE_ROOT").unwrap());
+    let mut model=D1::load(root.join(DEFAULT_LIBRARY),root.join("d1/mmbert-heimdall-v10"))?;
+    assert!(model.is_encoder() && model.version().contains("nax-v10-W8A8-hybrid3"));
+    let snap=crate::warm_up_conversation().snapshot();
+    for _ in 0..3 {
+        let start=std::time::Instant::now();
+        let (_,p)=model.send_decision(&snap)?;
+        assert_eq!(p.output["precision"],"W8A8-hybrid3");
+        assert_eq!(p.choice==crate::send::Choice::Send,p.probabilities["send"]>=0.2);
+        eprintln!("V10 fitted decision {} tokens in {:?}",p.input_tokens,start.elapsed());
+    }
+    Ok(())
 }

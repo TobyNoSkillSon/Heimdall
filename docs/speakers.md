@@ -4,8 +4,8 @@ Who is speaking: live diarization of call audio, voice identity, quiet naming of
 to, Heimdall's own voice, and whose line a microphone utterance is. Everything runs locally; the speakers SDK
 captures no audio, draws no UI and requests no permissions.
 
-Read this when: you want to change how call voices are named, you want to know why a line is labelled "Unknown" or
-a coded voice, you are changing `name_voice` or `listen_to`, you are changing who may interrupt Heimdall, or you are
+Read this when: you want to change how call voices are named, you want to know why a line is labelled "Unknown",
+"Unverified" or a coded voice, you are changing `name_voice` or `listen_to`, you are changing who may interrupt Heimdall, or you are
 tuning a voice threshold.
 Code: `crates/speakers` (SDK, code map in [its README](../crates/speakers/README.md)), `crates/app/src/speakers_runtime.rs`,
 `crates/app/src/voice_namer.rs`, `crates/app/src/voice_suggest.rs`, `crates/app/src/pipeline/` (`voice_names.rs`,
@@ -141,7 +141,7 @@ Rename by voice or by hand:
 - The transcript's double-click, the Speakers window's rename, the cards and `name_voice` share
   `Pipeline::rename_voice`: every archived line in every session first (`Index::relabel_speaker`, chunk speaker tags
   included), then `speakers.json`, then the open calls' labels. A rename cut short can be repeated.
-- Anonymous labels ("Speaker 2", "Unknown") are never renamed everywhere; a "Speaker N" double-click names only the
+- Anonymous labels ("Speaker 2", "Unknown", "Unverified") are never renamed everywhere; a "Speaker N" double-click names only the
   coded voice behind that track. The user's label and `Heimdall` are not names for another voice.
 
 ## Listen to a guest
@@ -246,7 +246,16 @@ the user's voice print (`UserVoice`, `user-voice.json`) and Heimdall's voices.
 | Heimdall | Heimdall score ≥ `MIC_HEIMDALL_MIN` (0.50) and above the user's | archived as Heimdall (`archive_only`, reason `heimdalls_voice`), never sent to the decider or agent |
 | User | user score ≥ `MIC_USER_MIN` (0.55) and ≥ 0.10 above Heimdall's | the user's line |
 | Unknown | not the user while Heimdall was audible through speakers, or a reliable utterance (≥ 1.5 s of speech at `SPEECH_RMS` or louder) scoring under `MIC_OTHER_MAX` (0.40) | labelled "Unknown": context only, never wakes, sends early, answers a card or authorises `listen_to` (decider outcome `held_not_user`) |
-| Unverified | anything else: short or unclear, encoder down, never judged (a secondary microphone) | once the user's print exists, not the user's (night 1130): in the transcript and the decider's context under the user's label, never a wake, early send, card answer, `listen_to` authority, cancel or barge-in. Persona mode still hears it, but it never ends the mode. With no print yet: stays the user's |
+| Unverified | anything else: short or unclear, encoder down, never judged (a secondary microphone) | once the user's print has identified them, not the user's (night 1130): in the transcript and the decider's context, labelled "Unverified" on a judged microphone (live bug 14 Dec, `mic_label.rs`; the user's wake key still claims it), never a wake, early send, card answer, `listen_to` authority, cancel or barge-in. Persona mode still hears it, but it never ends the mode. With no print yet: stays the user's |
+
+- Microphone labels (`mic_label.rs`, review 14 Dec): "Unknown" only for a voice a check called someone else's
+  (Unknown verdict, playback, a phone line whose Mac copy was) with no name; a listened guest keeps their name and
+  Heimdall's own voice and echo stay "Heimdall". A final with no verdict, once the print has identified the user, is
+  "Unverified", never "Unknown": no verdict is not another person. A partial no check has verified yet shows its
+  microphone ("Mic", or "Phone" for the phone's live microphone), never a verdict; with no identified print it shows
+  the user's label as before. At admission the label follows the verdict the line has then (a phone line settles by
+  its Mac copy), and "Unknown" is never turned back into the user's. Only lines archived under the user's label reach
+  the user's chat (`chat_history.rs`, `chat_sync`); an Unverified line stays out of it unless the wake key claims it.
 
 - Yes until the voice is identified (pub1204; "brand new user, first of all it should be yes until
   your voice is identified"). A print has authority only once it has verified one of the user's lines (`User` verdict;

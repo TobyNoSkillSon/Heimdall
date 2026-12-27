@@ -47,6 +47,13 @@
         ListenEngine::new(Empty, Empty, Empty, Default::default())
     }
     #[test]
+fn continuous_change_needs_a_stable_clean_boundary() {
+    let clean=[seg(1,0.,1.),seg(2,1.,2.)];
+    assert_eq!(stable_switch(&clean,0,0,1_000_000_000),Some(1_000_000_000));
+    assert_eq!(stable_switch(&clean,0,1_000_000_000,2_000_000_000),None);
+    assert_eq!(stable_switch(&[seg(1,0.,1.1),seg(2,1.,2.)],0,0,2_000_000_000),None);
+}
+#[test]
     fn hung_worker_requeues_corrections_and_drains_retained_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let mut p = Pipeline::new(
@@ -267,6 +274,7 @@
         assert_eq!(rows[1]["speaker"], "Bob");
         p.hooks.send_choices.push_back(decide::send::Choice::Wait);
         p.admit_agent_final(AgentFinal {
+            mic_decision: None,
             audio_error: None,
             observation: observation.clone(),
             source: source.into(),
@@ -451,8 +459,58 @@
         );
     }
     #[test]
-    fn ambiguous_words_attach_by_gap_then_preceding_unless_sentence_ends() {
-        let segments = vec![seg(1, 0., 5.), seg(2, 4., 9.)];
+    fn no_inherited_guest_authority_or_long_distance_glue() {
+        let segments=[seg(1,0.,1.)];
+        let mut words=timed(&["hello","Heimdall"]);
+        let strict=attributed_runs(&words,"call",0,&segments,&BTreeMap::new(),false);
+        assert_eq!(tracks(&strict),[Some(1),None]);
+        words[1].start_ns+=300_000_000;
+        assert_eq!(tracks(&word_runs(&words,"call",0,&segments,&BTreeMap::new())),[Some(1),None]);
+    }
+    #[test]
+    fn discord_partials_follow_the_capture_owner() {
+        let mut info = crate::fake_source("discord", 0, 1);
+        assert!(discord_audio(&info));
+        assert!(!discord_audio(&crate::fake_source("mic", 0, 1)));
+        assert!(!discord_audio(&crate::fake_source("app", 0, 1)));
+        for (bundle, expected) in [("com.hnc.DiscordCanary", true), ("com.hnc.DiscordPTB", true), ("other", false)] {
+            if let capture::SourceKind::Process { owner, .. } = &mut info.kind {
+                *owner = Some(capture::AppOwner {
+                    name: "Discord".into(), bundle_id: Some(bundle.into()), path: String::new(),
+                });
+            }
+            assert_eq!(discord_audio(&info), expected);
+        }
+    }
+    #[test]
+    fn discord_overlap_and_tied_turns_stay_unknown_in_display_and_strict_runs() {
+        let words = timed(&["before", "both", "after"]);
+        for (segments, last) in [
+            ([seg(1, 0., 2.), seg(2, 1., 3.)], 2),
+            ([seg(1, 0., 1.5), seg(2, 1.5, 3.)], 2),
+            ([seg(1, 0., 3.), seg(2, 1., 2.)], 1),
+        ] {
+            for display in [false, true] {
+                let runs = attributed_runs(&words, "call", 0, &segments, &BTreeMap::new(), display);
+                assert_eq!(tracks(&runs), [Some(1), None, Some(last)]);
+                assert_eq!(runs[1].speaker, "Unknown");
+                assert_eq!(runs[1].text(), "both");
+            }
+        }
+    }
+    #[test]
+    fn discord_restart_does_not_assign_a_pre_gap_word_to_the_new_session() {
+        let words = timed(&["old", "new"]);
+        let origin = 3 * S / 4;
+        let segments = [seg(1, 0., 2.)];
+        assert_eq!(owner(&segments, origin, &words[0]), None);
+        let runs = word_runs(&words, "call", origin, &segments, &BTreeMap::new());
+        assert_eq!(tracks(&runs), [None, Some(1)]);
+        assert_eq!(runs[1].track.as_ref().unwrap().session, origin);
+    }
+    #[test]
+    fn missing_words_attach_by_gap_then_preceding_unless_sentence_ends() {
+        let segments = vec![seg(1, 0., 4.), seg(2, 5., 9.)];
         let mut words = timed(&[
             "one",
             "two",
@@ -484,7 +542,7 @@
         assert_eq!(runs[0].text(), "leading one two three four trailing");
     }
     #[test]
-    fn short_changes_merge_and_ambiguity_does_not_inflate_support() {
+    fn short_replies_keep_their_exclusive_speaker() {
         let words = timed(&[
             "one", "two", "three", "four", "tiny", "turn", "five", "six", "seven", "eight",
         ]);
@@ -495,9 +553,9 @@
             &[seg(1, 0., 4.), seg(2, 4., 6.), seg(1, 6., 10.)],
             &BTreeMap::new(),
         );
-        assert_eq!(tracks(&runs), [Some(1)]);
-        assert_eq!(runs[0].words.len(), words.len());
-        // Four words alone cannot qualify; only 0.6 seconds are exclusive.
+        assert_eq!(tracks(&runs), [Some(1), Some(2), Some(1)]);
+        assert_eq!(runs.iter().map(|r| r.words.len()).sum::<usize>(), words.len());
+        // Only 0.6 seconds are exclusive.
         let mut fast = timed(&[
             "one", "two", "three", "four", "five", "six", "seven", "eight",
         ]);
@@ -512,8 +570,8 @@
             &[seg(1, 0., 4.), seg(2, 4., 4.6)],
             &BTreeMap::new(),
         );
-        assert_eq!(tracks(&runs), [Some(1)]);
-        // An ambiguous prefix does not turn one owned word into a turn.
+        assert_eq!(tracks(&runs), [Some(1), Some(2)]);
+        // A leading gap leaves the first owned word intact.
         let runs = word_runs(
             &words[..7],
             "call",
@@ -521,8 +579,8 @@
             &[seg(2, 2., 3.), seg(1, 3., 7.)],
             &BTreeMap::new(),
         );
-        assert_eq!(tracks(&runs), [Some(1)]);
-        // A three-word run is suppressed even with three seconds of support.
+        assert_eq!(tracks(&runs), [Some(2), Some(1)]);
+        // A three-word run survives with three seconds of support.
         let runs = word_runs(
             &words[..7],
             "call",
@@ -530,10 +588,10 @@
             &[seg(1, 0., 4.), seg(2, 4., 7.)],
             &BTreeMap::new(),
         );
-        assert_eq!(tracks(&runs), [Some(1)]);
+        assert_eq!(tracks(&runs), [Some(1), Some(2)]);
     }
     #[test]
-    fn substantial_threshold_is_inclusive_and_short_run_prefers_nearest_anchor() {
+    fn a_single_word_between_two_other_speakers_is_preserved() {
         let mut words = timed(&[
             "one", "two", "three", "four", "five", "six", "seven", "eight",
         ]);
@@ -553,7 +611,7 @@
         words[7].end_ns -= 1_000;
         assert_eq!(
             word_runs(&words, "call", 0, &segments, &BTreeMap::new()).len(),
-            1
+            2
         );
         let mut words = timed(&[
             "one", "two", "three", "four", "tiny", "five", "six", "seven", "eight",
@@ -566,8 +624,8 @@
             &[seg(1, 0., 4.), seg(3, 4., 5.), seg(2, 5., 9.)],
             &BTreeMap::new(),
         );
-        assert_eq!(tracks(&runs), [Some(1), Some(2)]);
-        assert_eq!(runs[1].text(), "tiny five six seven eight");
+        assert_eq!(tracks(&runs), [Some(1), Some(3), Some(2)]);
+        assert_eq!(runs[1].text(), "tiny");
     }
     #[test]
     fn exclusive_support_excludes_overlap_silence_and_duplicate_word_time() {
@@ -592,7 +650,7 @@
         assert!((exclusive_seconds(&refs, 1, 0, &[seg(1, 0., 21.)]) - 0.3).abs() < 1e-9);
     }
     #[test]
-    fn absent_or_fragmented_evidence_keeps_one_line_without_losing_words() {
+    fn absent_or_fragmented_evidence_loses_no_words() {
         let words = timed(&["one", "two", "three", "four"]);
         let absent = word_runs(&words, "call", 0, &[], &BTreeMap::new());
         assert_eq!(tracks(&absent), [None]);
@@ -611,8 +669,8 @@
         );
         assert_eq!(
             tracks(&fragmented),
-            [Some(2)],
-            "exact support tie uses first occurrence"
+            [Some(2), Some(1), Some(2), Some(1)],
+            "each owned word survives"
         );
         let empty = word_runs(&[], "call", 0, &[], &BTreeMap::new());
         assert!(empty.is_empty());
@@ -705,7 +763,7 @@
         assert_eq!(p.speech_split.pending.len(), 1);
         assert!(!pop());
     }
-    /// Bug note 2026-11-08T11-30-09: the speech-split helper ran at 127% CPU during the user's Discord call (8 Nov
+    /// Bug note 2026-11-08T11-30-09: the speech-split helper ran at 127% CPU during Toby's Discord call (8 Nov
     /// 11:29) and his call audio glitched. While a call is live nothing new separates and no separated track goes to
     /// side ASR; both resume on the tick after the call ends, and a new call pauses them again.
     #[test]
@@ -838,6 +896,15 @@
     }
     #[test]
     fn archive_and_context_revision_are_idempotent_and_non_actionable() {
+        // Keep both the clean two-run case and the overlapping revision.
+        // The disputed word must survive as a separate unowned run.
+        check_archive_revision(false);
+        check_archive_revision(true);
+    }
+
+    fn check_archive_revision(overlap: bool) {
+        let count = if overlap { 3 } else { 2 };
+        let prefix = if overlap { "one two three four" } else { "one two three four bridge" };
         let temp = tempfile::tempdir().unwrap();
         let mut p = Pipeline::new(
             temp.path().join("data"),
@@ -905,14 +972,17 @@
             (source.into(), 0),
             Timeline {
                 scanned: 0,
-                segments: vec![seg(1, 0., 1.2), seg(2, 1., 3.)],
+                segments: vec![seg(1, 0., 1.2), seg(2, if overlap { 1. } else { 1.2 }, 3.)],
                 finalized: vec![],
             },
         );
         p.project_call(source).unwrap();
         p.project_call(source).unwrap();
         let rows = p.index.utterances_between(0, 3_000_000_000).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), count);
+        if overlap {
+            assert!(rows.iter().any(|r| r["text"] == "bridge" && r["speaker"] == "Unknown"));
+        }
         let events = p.index.evidence.records().unwrap();
         let revisions: Vec<_> = events
             .iter()
@@ -932,12 +1002,15 @@
                 _ => None,
             })
             .unwrap();
-        assert_eq!(last.len(), 2);
+        assert_eq!(last.len(), count);
+        if overlap {
+            assert!(matches!(&last[1].segments[0], ui::Segment::Words(text) if text == "bridge"));
+        }
         assert!(
-            matches!(&last[0].segments[0], ui::Segment::Words(text) if text == "one two three four bridge")
+            matches!(&last[0].segments[0], ui::Segment::Words(text) if text == prefix)
         );
         assert!(
-            matches!(&last[1].segments[0], ui::Segment::Words(text) if text == "five six seven eight")
+            matches!(&last[count-1].segments[0], ui::Segment::Words(text) if text == "five six seven eight")
         );
         drop(updates);
         let snapshot = p.tools.send_context.lock().unwrap().snapshot();
@@ -1022,10 +1095,13 @@
         )
         .unwrap();
         let rows = p.index.utterances_between(0, 3_000_000_000).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), count);
+        if overlap {
+            assert!(rows.iter().any(|r| r["text"] == "bridge" && r["speaker"] == "Unknown"));
+        }
         assert!(rows
             .iter()
-            .any(|r| r["text"] == "one two three four bridge"));
+            .any(|r| r["text"] == prefix));
         assert!(rows.iter().any(|r| r["text"] == "five six seven eight"));
         assert!(!rows
             .iter()
@@ -1053,7 +1129,7 @@
             .unwrap();
         assert_eq!(
             p.index.utterances_between(0, 3_000_000_000).unwrap().len(),
-            2,
+            count,
             "late decisions cannot erase attribution text"
         );
         p.rename_recovered("Bob", "Robert").unwrap();
@@ -1064,7 +1140,7 @@
             .iter()
             .any(|r| r["speaker"] == "Robert"));
         let languages: Vec<String> = p.index.languages_for_test();
-        assert_eq!(languages, ["en", "en"]);
+        assert_eq!(languages, vec!["en"; count]);
         let context = p.tools.send_context.lock().unwrap().snapshot();
         assert_eq!(context.through, seq);
         assert_eq!(

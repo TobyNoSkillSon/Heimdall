@@ -1,4 +1,4 @@
-//! Offscreen checks of a page's own pinch (`model::page_pinch`; and 17:03: "it should be the
+//! Offscreen checks of a page's own pinch (`model::page_pinch`; Toby, 13 Nov 16:55 and 17:03: "it should be the
 //! same as the browser if its the same its perfect"), in the viewer's real web view, in an island panel that is
 //! never ordered in:
 //!   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --viewer-pinch-shots <out-dir> <page.html> <sequences.json>

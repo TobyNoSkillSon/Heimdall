@@ -1,10 +1,10 @@
-//! Bug note 30 Oct 03:00 (the user): "In relay mode the island pull-down shows nothing while the relay agent is working:
+//! Bug note 30 Oct 03:00 (Toby): "In relay mode the island pull-down shows nothing while the relay agent is working:
 //! no thinking/working indicator and none of its activity (tool calls, speak lines) the way Pi turns show."
 //!
 //! One scenario, a Pi turn and a relay turn side by side through the real pieces: the agent's window state (what the
 //! supervisor publishes), the island's activity it maps to (`ui::Activity::of`), the pull-down's conversation rows
 //! (`chat_history::History`: Pi's from its session file, the relay's from `emergency::Own`'s live calls), and the
-//! island model the user pulls down.
+//! island model Toby pulls down.
 use super::*;
 use crate::chat_history::{day_start, History};
 use serde_json::json;
@@ -20,7 +20,7 @@ fn calls() -> Vec<(&'static str, Value, &'static str)> {
         ("speak", json!({"text":"On it, checking the build."}), "Speech queued: 1."),
         ("island_notice", json!({"text":"Build","detail":{"type":"text","text":"cargo test: 412 passed"}}), "Notice shown: notice-build."),
         ("delegate_task", json!({"title":"Fix the slow test","target":{"model":"claude-opus-5-5"}}), "Started task 'Fix the slow test' (task-7)."),
-        ("ask", json!({"question":"Push it to main?"}), "Asked: ask-42. User's answer arrives as a notice."),
+        ("ask", json!({"question":"Push it to main?"}), "Asked: ask-42. Toby's answer arrives as a notice."),
     ]
 }
 const TYPED: &str = "Is the build green?";
@@ -44,7 +44,7 @@ fn custom(ms: u64, text: &str) -> Value {
     json!({"type":"custom_message","timestamp":iso,"content":text})
 }
 
-/// The relay's turn: the user's words held in Pi's session, each Heimdall tool call live from `Own::record`, then (later,
+/// The relay's turn: Toby's words held in Pi's session, each Heimdall tool call live from `Own::record`, then (later,
 /// through the outbox) the `said to` record of its speak line, and the mirrored final reply at the run's end.
 fn relay_rows() -> Vec<ChatEntry> {
     let mut h = History::default();
@@ -52,7 +52,7 @@ fn relay_rows() -> Vec<ChatEntry> {
     for (k, (name, args, result)) in calls().into_iter().enumerate() {
         h.relay_call(name, &args, &Ok(result.to_string()), at(1 + k as u64));
     }
-    let record = format!("[Heimdall notice: {}rec-1]\n[Relay agent] said to User: \"On it, checking the build.\" → Speech queued: 1.", agent::notice::EMERGENCY_COVER);
+    let record = format!("[Heimdall notice: {}rec-1]\n[Relay agent] said to Toby: \"On it, checking the build.\" → Speech queued: 1.", agent::notice::EMERGENCY_COVER);
     h.entry(&custom(at(8), &record), day_start(DAY));
     let mirror = format!("[Heimdall notice: {}mirror:thread-1:5:0]\n[Relay agent] {REPLY}", agent::notice::EMERGENCY_COVER);
     h.entry(&custom(at(9), &mirror), day_start(DAY));
@@ -65,9 +65,9 @@ fn relay_rows() -> Vec<ChatEntry> {
 fn relay_tool_calls_make_the_same_rows_as_pi() {
     let pi = pi_rows();
     let kinds: Vec<&str> = pi.iter().map(|e| match &e.kind {
-        ChatKind::User(_) => "owner", ChatKind::Heimdall { .. } => "heimdall", ChatKind::Action { .. } => "action", ChatKind::Note { .. } => "note",
+        ChatKind::User(_) => "toby", ChatKind::Heimdall { .. } => "heimdall", ChatKind::Action { .. } => "action", ChatKind::Note { .. } => "note",
     }).collect();
-    assert_eq!(kinds, ["owner", "heimdall", "note", "action", "action", "heimdall"], "Pi's turn: {pi:#?}");
+    assert_eq!(kinds, ["toby", "heimdall", "note", "action", "action", "heimdall"], "Pi's turn: {pi:#?}");
     assert_eq!(relay_rows(), pi);
 }
 
@@ -77,7 +77,7 @@ fn a_relay_line_said_again_later_still_shows() {
     let mut h = History::default();
     let said = |h: &mut History, ms: u64| {
         h.relay_call("speak", &json!({"text":"Done."}), &Ok("Speech queued: 1.".into()), ms);
-        h.entry(&custom(ms + 20_000, &format!("[Heimdall notice: {}r{ms}]\n[Relay agent] said to User: \"Done.\" → Speech queued: 1.", agent::notice::EMERGENCY_COVER)), day_start(DAY));
+        h.entry(&custom(ms + 20_000, &format!("[Heimdall notice: {}r{ms}]\n[Relay agent] said to Toby: \"Done.\" → Speech queued: 1.", agent::notice::EMERGENCY_COVER)), day_start(DAY));
     };
     said(&mut h, at(0));
     h.entry(&custom(at(60), &format!("{}\n[Heimdall typed message]\nAgain?", agent::emergency::HELD)), day_start(DAY));
@@ -97,8 +97,8 @@ fn dots(i: &Island, t: f64) -> bool {
 fn pull_down(window: &[ui::AgentRunState], rows: Vec<ChatEntry>) -> Vec<(bool, bool, Scene)> {
     let mut i = Island::new(Display::MBP16, Box::new(Approx));
     let mut seen = vec![];
-    let owner = rows[..1].to_vec();
-    i.apply(IslandEvent::Chat(owner), 0.0);
+    let toby = rows[..1].to_vec();
+    i.apply(IslandEvent::Chat(toby), 0.0);
     i.apply(IslandEvent::OpenChat, 0.1);
     i.apply(IslandEvent::Sent, 0.2);
     let mut t = 0.3;
@@ -150,7 +150,8 @@ async fn a_relay_run_shows_working_and_its_rows_in_the_pull_down_then_ready() ->
     let shown: Vec<&ChatKind> = chat.before.iter().chain(chat.after.iter()).collect();
     assert!(shown.iter().any(|k| matches!(k, ChatKind::Heimdall { text, .. } if text == "On it, checking the build.")), "the speak line: {shown:?}");
     assert!(shown.iter().any(|k| matches!(k, ChatKind::Note { id, .. } if id == "notice-build")), "the note: {shown:?}");
-    assert!(shown.iter().any(|k| matches!(k, ChatKind::Action { text, .. } if text == "Fix the slow test")), "the task: {shown:?}");
+    // names1215: an unverified worker (no T3 record in the lab) is shown under the fallback name.
+    assert!(shown.iter().any(|k| matches!(k, ChatKind::Action { text, .. } if text == "A worker")), "the task: {shown:?}");
     assert!(!relay[1].0 && !relay[1].1, "ended, the dots go: {:?}", relay[1].2);
     assert!(matches!(&relay[1].2, Scene::Reply { paragraphs, .. } if paragraphs.join(" ") == REPLY), "the reply shows: {:?}", relay[1].2);
     for (r, p) in relay.iter().zip(&pi) {
@@ -168,11 +169,11 @@ fn a_record_read_before_its_live_call_and_a_failed_speak_add_no_rows() {
     for (k, words) in ["Done.", long.as_str()].into_iter().enumerate() {
         let bounded = if words.chars().count() > 300 { format!("{}…", &words[..300]) } else { words.to_string() };
         let ms = at(10 * k as u64);
-        h.entry(&custom(ms + 500, &format!("[Heimdall notice: {}r{k}]\n[Relay agent] said to User: \"{bounded}\" → Speech queued: 1.", agent::notice::EMERGENCY_COVER)), day_start(DAY));
+        h.entry(&custom(ms + 500, &format!("[Heimdall notice: {}r{k}]\n[Relay agent] said to Toby: \"{bounded}\" → Speech queued: 1.", agent::notice::EMERGENCY_COVER)), day_start(DAY));
         h.relay_call("speak", &json!({"text":words}), &Ok("Speech queued: 1.".into()), ms);
     }
     h.relay_call("speak", &json!({"text":"Lost."}), &Err("speech unavailable".into()), at(30));
-    h.entry(&custom(at(31), &format!("[Heimdall notice: {}r9]\n[Relay agent] said to User: \"Lost.\" → failed: speech unavailable", agent::notice::EMERGENCY_COVER)), day_start(DAY));
+    h.entry(&custom(at(31), &format!("[Heimdall notice: {}r9]\n[Relay agent] said to Toby: \"Lost.\" → failed: speech unavailable", agent::notice::EMERGENCY_COVER)), day_start(DAY));
     let lines: Vec<String> = h.rows(day_start(DAY)).into_iter().filter_map(|e| match e.kind { ChatKind::Heimdall { text, .. } => Some(text), _ => None }).collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0], "Done.");

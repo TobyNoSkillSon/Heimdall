@@ -1,6 +1,6 @@
-//! The user's clicked yes for one thing the deny list refuses (bug notes 2026-11-03T23-04-19 and 2026-11-03T18-04-11:
+//! Toby's clicked yes for one thing the deny list refuses (bug notes 2026-11-03T23-04-19 and 2026-11-03T18-04-11:
 //! he clicked "Delete nightly" and approved removing a login item, and the hook still refused both, because his yes had
-//! no way to reach it). docs/harness-autonomy.md, "the user's yes".
+//! no way to reach it). docs/harness-autonomy.md, "Toby's yes".
 //!
 //! - An `ask` option may carry a grant: exact paths to delete, or login items to remove, each named on the card
 //!   (`agent::actions::parse_ask` checks that). Only the app writes one, from his real click on that option
@@ -14,11 +14,11 @@
 //!   time or longer-lived than `LIFETIME_MS` is ignored. Like the rest of the deny list this is a guard against an
 //!   agent's mistake, not a security boundary: the agent runs as the same user as the app.
 //!
-//! On in the personal edition (`ENABLED`, 4 Nov evening: the user turned them on) now that both review blockers have
+//! On in the personal edition (`ENABLED`, 4 Nov evening: Toby turned them on) now that both review blockers have
 //! landed: the island draws each grant's paths and login items in full under its option (`ui::island::object::layout`,
 //! the ask card), and only a real pointer click counts (`ui::island::click_source`: a mouse-down and mouse-up from the
 //! HID system, never an accessibility press, a key, his voice, typed Other or an event another process posted). Since
-//! 4 Dec the public edition has them too (the public code "really similar… but without the data"):
+//! 4 Dec the public edition has them too (Toby, 4 Dec 09:41: the public code "really similar… but without the data"):
 //! the feature holds no one's data. Only the transcript prune's grant stays personal (it checks copies in one user's
 //! own archive): the public `ask` schema does not offer it (`agent::mcp_contract`) and the public app never starts
 //! its watcher.
@@ -80,7 +80,7 @@ pub enum Scope {
     /// One run of `heimdall-emergency prune-transcripts` (bug note 2026-11-30T13-19-30, `prune.rs`): only transcripts
     /// whose archive copy is byte-exact at run time.
     PruneTranscripts,
-    /// Turning on the daily prune (`prune::schedule_on`), the user's to give.
+    /// Turning on the daily prune (`prune::schedule_on`), Toby's to give.
     PruneSchedule,
     // ---- end night1201 system ----
     // ---- night1206 secret ----
@@ -89,6 +89,13 @@ pub enum Scope {
     /// named and the card showed. Only for the relay thread it was issued to (`Ledger::sudo_only_for`).
     SudoSecret { file: PathBuf, command: String },
     // ---- end night1206 secret ----
+    // ---- night1213 grant-tcc ----
+    /// One `tccutil reset <service> <bundle id>` (bug note 2026-12-12T19-52-07: Toby clicked "Yes, clear it" to reset
+    /// Vella's broken Accessibility entry and the hook still refused it): exactly that service for exactly that one
+    /// app, once. Never `All`, never a reset with no bundle id (`TccReset::new`). Only for the session the card was for,
+    /// as a launch agent's (review of fa3ed5fb3, `Ledger::launch_agents_only_for`).
+    TccReset { service: String, bundle: String },
+    // ---- end night1213 grant-tcc ----
 }
 impl Scope {
     fn key(&self) -> String {
@@ -102,10 +109,11 @@ impl Scope {
             Scope::PruneTranscripts => "prune-transcripts".into(),
             Scope::PruneSchedule => "prune-schedule".into(),
             Scope::SudoSecret { file, command } => format!("sudo-secret\n{}\n{command}", file.display()), // night1206 secret
+            Scope::TccReset { service, bundle } => format!("tcc-reset\n{service}\n{bundle}"), // night1213 grant-tcc
         }
     }
-    /// A launch agent's scopes, which hold only for the grant's session.
-    fn launch_agent(&self) -> bool { matches!(self, Scope::Bootout(_) | Scope::LaunchAgentPlist(_)) }
+    /// A launch agent's scopes and a privacy reset's (review of fa3ed5fb3), which hold only for the grant's session.
+    fn bound_to_thread(&self) -> bool { matches!(self, Scope::Bootout(_) | Scope::LaunchAgentPlist(_) | Scope::TccReset { .. }) }
 }
 
 /// Home folders a grant never deletes whole (their contents, by exact path, it may).
@@ -117,7 +125,7 @@ const SHALLOW: [&str; 3] = ["/users", "/volumes", "/library"];
 
 /// A character the card could not show for what it is (review 4 Nov evening): a control character, any space but the
 /// plain one (tab, no-break, thin), a zero-width or joining mark, a direction override, a soft hyphen or a byte-order
-/// mark. A path or login item holding one is refused, so every character the user reads is the one the hook matches.
+/// mark. A path or login item holding one is refused, so every character Toby reads is the one the hook matches.
 pub fn hidden_char(c: char) -> bool {
     (c.is_control()) || (c.is_whitespace() && c != ' ')
         || matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
@@ -130,10 +138,10 @@ fn folded(p: &Path) -> String { p.to_string_lossy().to_lowercase() }
 /// Whether `a` is `b` or inside it (folded strings).
 fn within(a: &str, b: &str) -> bool { a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/')) || b == "/" }
 
-/// A path the user may approve deleting, as the grant keeps it: absolute (`~/` is the user's home), exact (no wildcard,
+/// A path Toby may approve deleting, as the grant keeps it: absolute (`~/` is the user's home), exact (no wildcard,
 /// variable, `.` or `..`) and narrow. Never the root or a top-level folder, the first two levels of `/Users`,
 /// `/Volumes` or `/Library`, another user's home or `/Users/Shared`, his home, one of its main folders or a
-/// `~/Library` folder itself, the Work or a folder right inside it, the Keychains or the system. Compared without case,
+/// `~/Library` folder itself, the Vault or a folder right inside it, the Keychains or the system. Compared without case,
 /// as APFS does.
 pub fn grant_path(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, String> {
     let raw = raw.trim();
@@ -173,7 +181,7 @@ pub fn grant_path(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, Strin
 /// The folders whose files no click can grant deleting: the deny list refuses every change in ~/Library/LaunchAgents,
 /// /Library/LaunchAgents and /Library/LaunchDaemons as a system change (`deny.rs`, `system_path`), and a grant covers only deletes, so a card
 /// offering one asked for a click that could not be honoured (10 Nov: two plists in ~/Library/LaunchAgents refused
-/// after the user clicked "Delete them"). Refused up front instead, in plain words. No deletion rule is loosened.
+/// after Toby clicked "Delete them"). Refused up front instead, in plain words. No deletion rule is loosened.
 const LAUNCH_FOLDERS: [&str; 2] = ["/library/launchagents", "/library/launchdaemons"];
 pub const LAUNCH_AGENT: &str = "is a launch agent's plist (a program macOS starts at login), and deleting it cannot be granted through grant.delete. To remove one of the user's own launch agents, use grant.launchAgent {label, plist} instead: their click then allows exactly launchctl bootout gui/<uid>/<label> and rm of that plist, once each (night1201, bug note 2026-11-30T15-01-46). Launch daemons and /Library/LaunchAgents are never granted";
 fn launch_agent(raw: &str, path: &Path, user: &Path) -> Option<String> {
@@ -185,7 +193,7 @@ fn launch_agent(raw: &str, path: &Path, user: &Path) -> Option<String> {
 // ---- end launch agents ----
 
 // ---- night1201 system: a launch agent's grant (bug note 2026-11-30T15-01-46) ----
-/// The user clicked "Remove it" on a card about Agon's idle Ghidra launch agent (30 Nov 15:03), and the deny list still
+/// Toby clicked "Remove it" on a card about Agon's idle Ghidra launch agent (30 Nov 15:03), and the deny list still
 /// refused the `launchctl bootout`: no grant could name a launch agent. Now one can, exactly: one of the user's own
 /// launch agents, by its label and its plist right inside `~/Library/LaunchAgents`. His click allows `launchctl bootout
 /// gui/<uid>/<label>` and `rm` of that plist, once each, for the session the card was for. Never `/Library/LaunchAgents`
@@ -225,6 +233,33 @@ pub fn grant_launch_plist(raw: &str, user: &Path) -> Result<PathBuf, String> {
     if std::fs::canonicalize(&parent).is_ok_and(|real| folded(&real) != folded(&parent)) { return bad("has a symlinked folder on the way"); }
     Ok(path)
 }
+// ---- night1213 grant-tcc ----
+/// One app's entry under one privacy service, as a grant names it (bug note 2026-12-12T19-52-07). His click allows
+/// exactly `tccutil reset <service> <bundle>`, once, within `LIFETIME_MS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TccReset { pub service: String, pub bundle: String }
+impl TccReset {
+    /// The service is one TCC service name as `tccutil` takes it (`Accessibility`, `Microphone`, `ScreenCapture`):
+    /// letters only, never `All`. The bundle id is one app's (`dev.vella.dictation`): letters, digits, `.` and `-`,
+    /// at least two parts, no empty part. A reset with no bundle id would clear the service for every app.
+    pub fn new(service: &str, bundle: &str) -> Result<TccReset, String> {
+        let (service, bundle) = (service.trim(), bundle.trim());
+        if service.is_empty() || service.len() > 64 || !service.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(format!("grant.tccReset.service: {service:?} must be one privacy service as tccutil names it, such as Accessibility, Microphone or ScreenCapture"));
+        }
+        if service.eq_ignore_ascii_case("all") {
+            return Err("grant.tccReset.service: never All; name the one service to reset".into());
+        }
+        let parts: Vec<&str> = bundle.split('.').collect();
+        if bundle.len() > 255 || parts.len() < 2 || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+            return Err(format!("grant.tccReset.bundle: {bundle:?} must be one app's bundle id, such as dev.vella.dictation (a reset with no bundle id clears every app's entry and is never granted)"));
+        }
+        Ok(TccReset { service: service.to_owned(), bundle: bundle.to_owned() })
+    }
+    pub fn scope(&self) -> Scope { Scope::TccReset { service: self.service.clone(), bundle: self.bundle.clone() } }
+}
+// ---- end night1213 grant-tcc ----
+
 /// One launch agent a grant removes: its bootout target `gui/<uid>/<label>` and its plist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchAgent { pub label: String, pub plist: PathBuf }
@@ -244,8 +279,8 @@ pub fn user_uid(user: &Path) -> Option<u32> {
 
 /// A folder whose children one grant may delete as a batch, shown once on the card above their names: exact, as
 /// `grant_path` reads a path, and narrow. Never the root, a top-level folder or the first two levels of `/Users`,
-/// `/Volumes` or `/Library`, the user's home or a folder above it, the Work, a folder above it or right inside it
-/// (`~/Work/Projects`), nor a folder whose
+/// `/Volumes` or `/Library`, the user's home or a folder above it, the Vault, a folder above it or right inside it
+/// (`~/Workspace/Projects`), nor a folder whose
 /// children a grant may not delete (`~/Library`, the Keychains, the system): every child must pass `grant_path`.
 pub fn batch_folder(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, String> {
     let shown = raw.trim();
@@ -256,7 +291,7 @@ pub fn batch_folder(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, Str
     let folder = child.parent().map(Path::to_path_buf).unwrap_or_default();
     let (f, home, v) = (folded(&folder), folded(user), folded(vault));
     let depth = folder.components().count().saturating_sub(1);
-    // Never the Work nor a folder right inside it (`~/Work/Projects`): one click would delete many projects (review
+    // Never the Vault nor a folder right inside it (`~/Workspace/Projects`): one click would delete many projects (review
     // 18 Nov). A project's own folders may still hold a batch.
     let in_vault_top = within(&f, &v) && depth <= v.matches('/').count() + 1;
     if depth < 2 || within(&home, &f) || within(&v, &f) || in_vault_top || SHALLOW.iter().any(|s| within(&f, s) && depth <= 2) { return broad(); }
@@ -335,9 +370,9 @@ pub fn grant_login_item(raw: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-/// A new keychain file the user may approve making (bug note 2026-11-04T23-01-22), as the grant keeps it: absolute (`~/`
+/// A new keychain file Toby may approve making (bug note 2026-11-04T23-01-22), as the grant keeps it: absolute (`~/`
 /// is the user's home), exact, a plain file name of letters, digits, `.`, `_` or `-` ending in `.keychain-db`, right
-/// inside `~/Library/Keychains` or inside a project of Heimdall's home (two folders deep), with no symlinked folder on the way.
+/// inside `~/Library/Keychains` or inside a Vault project (two folders deep), with no symlinked folder on the way.
 /// Never the login keychain, the System or metadata ones, and never a file that already exists (`exists` says
 /// whether one does; the app checks at the click, the hook again at each use through the file's birth time).
 pub fn grant_keychain(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, String> {
@@ -367,7 +402,7 @@ pub fn grant_keychain(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, S
     let (fp, fv) = (folded(&parent), folded(vault));
     let in_keychains = fp == folded(&user.join("Library/Keychains"));
     let in_project = fp.strip_prefix(&fv).is_some_and(|r| r.starts_with("/projects/") && r.matches('/').count() >= 2);
-    if !in_keychains && !in_project { return bad("must be right inside ~/Library/Keychains or inside a Work project"); }
+    if !in_keychains && !in_project { return bad("must be right inside ~/Library/Keychains or inside a Vault project"); }
     if !in_keychains && within(&fp, &folded(&user.join("Library/Keychains"))) { return bad("must be right inside ~/Library/Keychains"); }
     if std::fs::canonicalize(&parent).is_ok_and(|real| real != parent) { return bad("has a symlinked folder on the way"); }
     Ok(path)
@@ -473,7 +508,7 @@ fn signed_text_for(card: &str, option: &str, clicked_ms: u64, expires_ms: u64, s
     text
 }
 
-/// Writes the grant for the user's click on option `label` of question `question` on ask card `card` (the app only).
+/// Writes the grant for Toby's click on option `label` of question `question` on ask card `card` (the app only).
 /// Returns the grant's file. Paths and names are checked again here. Old grants and marks are pruned. Refused while
 /// grants are switched off (`ENABLED`).
 #[allow(clippy::too_many_arguments)]
@@ -482,7 +517,7 @@ pub fn write(data: &Path, user: &Path, vault: &Path, card: &str, question: &str,
 }
 
 /// `write`, with one new keychain file as well (bug note 2026-11-04T23-01-22, `Scope::Keychain`). A keychain file
-/// that already exists is refused: the grant is only for one the user's click lets an agent make.
+/// that already exists is refused: the grant is only for one Toby's click lets an agent make.
 #[allow(clippy::too_many_arguments)]
 pub fn write_with(data: &Path, user: &Path, vault: &Path, card: &str, question: &str, label: &str, delete: &[String], login_items: &[String], keychain: Option<&str>, now_ms: u64) -> Result<PathBuf, String> {
     write_grant(data, user, vault, card, question, label, &Extra { delete, login_items, keychain, ..Default::default() }, now_ms)
@@ -497,26 +532,28 @@ pub struct Extra<'a> {
     pub keychain: Option<&'a str>,
     /// One launch agent of the user's own, as (label, plist) (bug note 2026-11-30T15-01-46).
     pub launch_agent: Option<(&'a str, &'a str)>,
-    /// The T3 thread the card was for: a launch agent's scopes hold only there and in its `delegate_task` children
-    /// (`Ledger::launch_agents_only_for`). Required with a launch agent.
+    /// The T3 thread the card was for: a launch agent's scopes and a privacy reset's hold only there and in its
+    /// `delegate_task` children (`Ledger::launch_agents_only_for`). Required with either.
     pub thread: Option<&'a str>,
     /// The user id whose GUI domain the bootout names (`user_uid`).
     pub uid: Option<u32>,
     /// One prune of archived transcripts (`prune.rs`), and whether the click also turns on the daily prune.
     pub prune: bool,
     pub prune_daily: bool,
+    /// One app's entry under one privacy service to reset, as (service, bundle id) (night1213 grant-tcc).
+    pub tcc_reset: Option<(&'a str, &'a str)>,
 }
 // ---- end night1201 system ----
 
-/// Writes the grant for the user's click (the app only): every scope `extra` names, checked again here.
+/// Writes the grant for Toby's click (the app only): every scope `extra` names, checked again here.
 #[allow(clippy::too_many_arguments)]
 pub fn write_grant(data: &Path, user: &Path, vault: &Path, card: &str, question: &str, label: &str, extra: &Extra, now_ms: u64) -> Result<PathBuf, String> {
-    let Extra { delete, login_items, keychain, launch_agent, thread, uid, prune, prune_daily } = *extra;
+    let Extra { delete, login_items, keychain, launch_agent, thread, uid, prune, prune_daily, tcc_reset } = *extra;
     if !on() { return Err("grants are switched off in this build (heimdall_emergency::grants::ENABLED)".into()); }
     let option = format!("{question}\n{label}");
     let option = option.as_str();
-    if delete.is_empty() && login_items.is_empty() && keychain.is_none() && launch_agent.is_none() && !prune && !prune_daily {
-        return Err("a grant names a path, a login item, a new keychain, a launch agent or the transcript prune".into());
+    if delete.is_empty() && login_items.is_empty() && keychain.is_none() && launch_agent.is_none() && !prune && !prune_daily && tcc_reset.is_none() {
+        return Err("a grant names a path, a login item, a new keychain, a launch agent, the transcript prune or one app's privacy reset".into());
     }
     if delete.len() > MAX_PATHS || login_items.len() > MAX_LOGIN_ITEMS { return Err(format!("a grant names at most {MAX_PATHS} paths and {MAX_LOGIN_ITEMS} login items")); }
     let mut scopes = Vec::new();
@@ -541,7 +578,12 @@ pub fn write_grant(data: &Path, user: &Path, vault: &Path, card: &str, question:
     }
     if prune || prune_daily { scopes.push(Scope::PruneTranscripts); }
     if prune_daily { scopes.push(Scope::PruneSchedule); }
-    let bound = launch_agent.and(thread.clone());
+    // night1213 grant-tcc: signed after the prune, as `read` rebuilds them.
+    let tcc = tcc_reset.map(|(s, b)| TccReset::new(s, b)).transpose()?;
+    if let Some(t) = &tcc { scopes.push(t.scope()); }
+    // Review of fa3ed5fb3: a privacy reset holds only for the session the card was for, as a launch agent's.
+    if tcc.is_some() && thread.is_none() { return Err("grant.tccReset: the card names no session it is for".into()); }
+    let bound = if launch_agent.is_some() || tcc.is_some() { thread.clone() } else { None };
     // ---- end night1201 system ----
     let dir = data.join(DIR);
     private_dir(&dir)?;
@@ -561,6 +603,7 @@ pub fn write_grant(data: &Path, user: &Path, vault: &Path, card: &str, question:
     if !agent_json.is_null() { body["launchAgent"] = agent_json; }
     if prune || prune_daily { body["pruneTranscripts"] = json!(if prune_daily { "daily" } else { "once" }); }
     // ---- end night1201 system ----
+    if let Some(t) = &tcc { body["tccReset"] = json!({"service": t.service, "bundle": t.bundle, "thread": bound}); } // night1213 grant-tcc
     let path = dir.join(format!("{id}.json"));
     write_private(&dir, &path, (serde_json::to_string_pretty(&body).map_err(|e| e.to_string())? + "\n").as_bytes())?;
     Ok(path)
@@ -647,7 +690,8 @@ impl Ledger {
     }
     // ---- end night1206 secret ----
     // ---- night1201 system ----
-    /// Keeps a launch agent's scopes only for the session its card was for (bug note 2026-11-30T15-01-46): the caller's
+    /// Keeps a launch agent's scopes, and a privacy reset's (review of fa3ed5fb3: any session could run Toby's granted
+    /// `tccutil reset`), only for the session its card was for (bug note 2026-11-30T15-01-46): the caller's
     /// T3 thread (`T3CODE_THREAD_ID`) is the grant's, or a `delegate_task` child of it at any depth
     /// (`approvals::delegate_parent`). A caller with no thread id, or any other thread, finds none.
     pub fn launch_agents_only_for(&mut self, caller: Option<&str>) {
@@ -666,7 +710,7 @@ impl Ledger {
                 }
                 _ => false,
             };
-            if !ours { g.scopes.retain(|s| !s.launch_agent()); }
+            if !ours { g.scopes.retain(|s| !s.bound_to_thread()); }
         }
         self.grants.retain(|g| !g.scopes.is_empty());
     }
@@ -715,6 +759,20 @@ fn read(dir: &Path, key: &[u8], now_ms: u64) -> Vec<Grant> {
             _ => {}
         }
         // ---- end night1201 system ----
+        // night1213 grant-tcc: checked again as written, so a hand-made file never names All or no app.
+        let tcc = &v["tccReset"];
+        if !tcc.is_null() {
+            match TccReset::new(tcc["service"].as_str().unwrap_or(""), tcc["bundle"].as_str().unwrap_or("")) {
+                Ok(t) => scopes.push(t.scope()),
+                Err(_) => continue,
+            }
+            // Review of fa3ed5fb3: its session, signed; beside a launch agent, the same one.
+            match (tcc["thread"].as_str(), &thread) {
+                (Some(t), Some(agent)) if t != agent => continue,
+                (Some(t), _) => thread = Some(t.to_owned()),
+                (None, _) => {}
+            }
+        }
         // ---- night1206 secret ----
         let sudo = &v["sudoSecret"];
         let is_sudo = sudo.is_object();
@@ -760,7 +818,7 @@ fn prune_old(dir: &Path, now_ms: u64) {
     }
 }
 
-/// Whether an agent's tool call reaches into the grant folder (only while grants are on; review 4 Nov: the user's data
+/// Whether an agent's tool call reaches into the grant folder (only while grants are on; review 4 Nov: Toby's data
 /// folder is `~/Library/Application Support/Heimdall`, so nothing may match on a word like "heimdall" alone). A file
 /// tool: its path, through its folders' symlinks, inside `<data>/approvals`. A Bash command: one whose text names
 /// `<data>/approvals` (as an absolute path or from `~/`, without case, `\ ` read as a space) or a wildcard right after
@@ -881,7 +939,7 @@ mod tests {
     use super::*;
 
     fn user() -> PathBuf { PathBuf::from("/Users/t") }
-    fn vault() -> PathBuf { PathBuf::from("/Users/t/Work") }
+    fn vault() -> PathBuf { PathBuf::from("/Users/t/Workspace") }
     fn put(data: &Path, card: &str, q: &str, delete: &[&str], items: &[&str], now: u64) -> PathBuf {
         let d: Vec<String> = delete.iter().map(|s| s.to_string()).collect();
         let i: Vec<String> = items.iter().map(|s| s.to_string()).collect();
@@ -901,13 +959,13 @@ mod tests {
     #[test]
     fn only_exact_narrow_paths_can_be_granted() {
         for ok in ["~/Backups/T3 Code (Nightly).app", "/Applications/T3 Code (Alpha).app", "~/.t3-backup-before-nightly-20261005", "~/Library/Application Support/t3code",
-            "~/Downloads/T3-Code-0.1.6.dmg", "/Users/t/x/", "/Library/Application Support/OldApp", "/Volumes/Disk/old", "/Users/t/Work/Projects/X"] {
+            "~/Downloads/T3-Code-0.1.6.dmg", "/Users/t/x/", "/Library/Application Support/OldApp", "/Volumes/Disk/old", "/Users/t/Workspace/Projects/X"] {
             assert!(grant_path(ok, &user(), &vault()).is_ok(), "{ok}");
         }
         assert_eq!(grant_path("/Users/t/x/", &user(), &vault()).unwrap(), PathBuf::from("/Users/t/x"));
         for bad in ["/", "/Users", "/Applications", "~", "/Users/t", "~/Library", "~/Documents", "~/documents", "/USERS/T/Documents", "~/Downloads", "~/Library/Application Support",
             "~/library/application support", "~/Library/Keychains/login.keychain-db", "/System/Library/x", "/usr/local/bin", "/opt/homebrew/Cellar/x", "/Volumes/Disk",
-            "/Users/Shared", "/Users/Shared/x", "/Users/other/x", "/Library/Application Support", "/Users/t/Work", "/Users/t/work/projects",
+            "/Users/Shared", "/Users/Shared/x", "/Users/other/x", "/Library/Application Support", "/Users/t/Workspace", "/Users/t/workspace/projects",
             "~/Backups/*", "~/Backups/T3*", "~/$X", "~/Backups/../Documents", "~/a\\ b", "relative/path", "", "/private/var/folders/x"] {
             assert!(grant_path(bad, &user(), &vault()).is_err(), "{bad}");
         }
@@ -927,7 +985,7 @@ mod tests {
     /// since the deny list would refuse its delete after the click anyway.
     #[test]
     fn launch_agents_cannot_be_granted() {
-        for bad in ["/Users/t/Library/LaunchAgents/com.owner.friend-gateway.caddy.plist", "~/Library/LaunchAgents/com.owner.friend-gateway.tailscaled.plist",
+        for bad in ["/Users/t/Library/LaunchAgents/com.toby.friend-gateway.caddy.plist", "~/Library/LaunchAgents/com.toby.friend-gateway.tailscaled.plist",
             "~/library/launchagents/x.plist", "/Library/LaunchAgents/com.example.agent.plist", "/Library/LaunchDaemons/com.example.daemon.plist"] {
             let e = grant_path(bad, &user(), &vault()).unwrap_err();
             assert!(e.starts_with("grant.delete:") && e.contains("is a launch agent") && e.contains("cannot be granted"), "{bad}: {e}");
@@ -940,37 +998,81 @@ mod tests {
         assert!(grant_path("~/Library/Application Support/LaunchAgentsHelper", &user(), &vault()).is_ok(), "a name merely containing it");
         // Review 19 Nov: only the roots the deny list protects; a project's or an app bundle's own LaunchAgents folder
         // is an ordinary delete.
-        assert!(grant_path("/Users/t/Work/Projects/X/lab/LaunchAgents/x.plist", &user(), &vault()).is_ok());
+        assert!(grant_path("/Users/t/Workspace/Projects/X/lab/LaunchAgents/x.plist", &user(), &vault()).is_ok());
         assert!(grant_path("/Applications/Old.app/Contents/Library/LaunchAgents/x.plist", &user(), &vault()).is_ok());
     }
 
     /// Bug note 2026-11-30T15-01-46: a launch agent's grant names one of the user's own agents, by label and its plist
+    /// night1213 grant-tcc (bug note 2026-12-12T19-52-07): one service and one app's bundle id, never All or no app.
+    #[test]
+    fn a_privacy_reset_names_one_service_and_one_app() {
+        let t = TccReset::new(" Accessibility ", "dev.vella.dictation").unwrap();
+        assert_eq!((t.service.as_str(), t.bundle.as_str()), ("Accessibility", "dev.vella.dictation"));
+        assert!(TccReset::new("ScreenCapture", "com.tobynoskillson.heimdall-2").is_ok());
+        for (s, b) in [("All", "dev.x.y"), ("ALL", "dev.x.y"), ("", "dev.x.y"), ("Accessibility", ""), ("Accessibility", "x"), ("Accessibility", ".x.y"),
+            ("Accessibility", "x.y."), ("Accessibility", "x y.z"), ("Accessibility", "x.*"), ("Accessibility", "$X.y"), ("Access-ibility", "x.y"), ("kTCCServiceAccessibility2", "x.y")] {
+            assert!(TccReset::new(s, b).is_err(), "{s:?} {b:?}");
+        }
+    }
+
+    /// Review of fa3ed5fb3: a privacy reset's grant holds only for the session the card was for and its delegate_task
+    /// children, as a launch agent's; the session is signed, so a grant moved to another by hand no longer reads back,
+    /// and a grant written before (with no session) holds for none.
+    #[test]
+    fn a_privacy_reset_holds_only_for_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000_000_000;
+        let mut extra = Extra { tcc_reset: Some(("Accessibility", "dev.vella.dictation")), ..Default::default() };
+        assert!(write_grant(dir.path(), &user(), &vault(), "ask-t", "q1", "Yes, clear it", &extra, now).is_err(), "no session named");
+        extra.thread = Some("thread-relay");
+        let file = write_grant(dir.path(), &user(), &vault(), "ask-t", "q1", "Yes, clear it", &extra, now).unwrap();
+        let reset = TccReset::new("Accessibility", "dev.vella.dictation").unwrap().scope();
+        let load = |caller: Option<&str>| { let mut l = Ledger::load(dir.path(), "x", now + 1); l.launch_agents_only_for(caller); l };
+        assert!(load(Some("thread-relay")).covers(&reset));
+        assert!(load(Some("thread:delegated-task:command%3Athread-relay%3Adelegate-task%3At1")).covers(&reset), "a delegate_task child");
+        assert!(load(Some("thread-other")).is_empty() && load(None).is_empty(), "any other session, or none, finds nothing");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("thread-relay", "thread-other")).unwrap();
+        assert!(load(Some("thread-other")).is_empty() && load(Some("thread-relay")).is_empty(), "moved by hand: unsigned");
+        // As an earlier build wrote it, with no session: signed, but for no session.
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let key = key(&dir.path().join(DIR), false).unwrap();
+        let mut old = v.clone();
+        old["tccReset"].as_object_mut().unwrap().remove("thread");
+        let option = old["option"].as_str().unwrap().to_owned();
+        let signed = signed_text(old["card"].as_str().unwrap(), &option, now, old["expiresMs"].as_u64().unwrap(), std::slice::from_ref(&reset));
+        old["mac"] = json!(hex(&hmac(&key, signed.as_bytes())));
+        std::fs::write(&file, serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(Ledger::load(dir.path(), "x", now + 1).grants.len(), 1, "it reads back");
+        assert!(load(Some("thread-relay")).is_empty(), "but holds for no session");
+    }
+
     /// right inside ~/Library/LaunchAgents; never a daemon, /Library, another folder or anything vague.
     #[test]
     fn only_the_users_own_launch_agent_can_be_granted() {
-        let a = LaunchAgent::new("local.gamerust.ghidra-mcp", "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist", &user()).unwrap();
-        assert_eq!(a.plist, PathBuf::from("/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"));
-        assert_eq!(a.target(501), "gui/501/local.gamerust.ghidra-mcp");
-        assert!(LaunchAgent::new("com.owner.friend-gateway.caddy", "/Users/t/library/launchagents/com.owner.friend-gateway.caddy.plist", &user()).is_ok(), "case folded");
+        let a = LaunchAgent::new("local.eu4rust.ghidra-mcp", "~/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist", &user()).unwrap();
+        assert_eq!(a.plist, PathBuf::from("/Users/t/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist"));
+        assert_eq!(a.target(501), "gui/501/local.eu4rust.ghidra-mcp");
+        assert!(LaunchAgent::new("com.toby.friend-gateway.caddy", "/Users/t/library/launchagents/com.toby.friend-gateway.caddy.plist", &user()).is_ok(), "case folded");
         for bad in ["", "-x", ".x", "a b", "a/b", "a;b", "$X", "a*", "gui/501/x", &"a".repeat(256)] {
             assert!(grant_label(bad).is_err(), "{bad:?}");
         }
         for bad in ["/Library/LaunchAgents/x.plist", "/Library/LaunchDaemons/x.plist", "/System/Library/LaunchDaemons/x.plist", "~/Library/LaunchAgents",
             "~/Library/LaunchAgents/", "~/Library/LaunchAgents/sub/x.plist", "~/Library/LaunchAgents/x.txt", "~/Library/LaunchAgents/.plist",
             "~/Library/LaunchAgents/*.plist", "~/Library/LaunchAgents/../LaunchAgents/x.plist", "~/Library/LaunchAgents/$X.plist", "Library/LaunchAgents/x.plist",
-            "/Users/other/Library/LaunchAgents/x.plist", "~/Work/Projects/X/lab/LaunchAgents/x.plist", "~/Library/LaunchAgents//x.plist"] {
+            "/Users/other/Library/LaunchAgents/x.plist", "~/Workspace/Projects/X/lab/LaunchAgents/x.plist", "~/Library/LaunchAgents//x.plist"] {
             assert!(grant_launch_plist(bad, &user()).is_err(), "{bad:?}");
         }
         // Written only with the session it is for; read back with its bootout and plist, for that session only.
         let dir = tempfile::tempdir().unwrap();
         let now = 1_000_000_000_000;
-        let la = ("local.gamerust.ghidra-mcp", "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist");
+        let la = ("local.eu4rust.ghidra-mcp", "~/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist");
         let mut extra = Extra { launch_agent: Some(la), uid: Some(501), ..Default::default() };
         assert!(write_grant(dir.path(), &user(), &vault(), "ask-la", "q1", "Remove it", &extra, now).is_err(), "no session named");
         extra.thread = Some("thread-relay");
         let file = write_grant(dir.path(), &user(), &vault(), "ask-la", "q1", "Remove it", &extra, now).unwrap();
-        let bootout = Scope::Bootout("gui/501/local.gamerust.ghidra-mcp".into());
-        let plist = Scope::LaunchAgentPlist(PathBuf::from("/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"));
+        let bootout = Scope::Bootout("gui/501/local.eu4rust.ghidra-mcp".into());
+        let plist = Scope::LaunchAgentPlist(PathBuf::from("/Users/t/Library/LaunchAgents/local.eu4rust.ghidra-mcp.plist"));
         let load = |caller: Option<&str>| { let mut l = Ledger::load(dir.path(), "x", now + 1); l.launch_agents_only_for(caller); l };
         let mine = load(Some("thread-relay"));
         assert!(mine.covers(&bootout) && mine.covers(&plist));
@@ -987,11 +1089,11 @@ mod tests {
     #[test]
     fn a_batch_is_one_narrow_folders_children() {
         for ok in ["~/.cache/huggingface/hub", "/Users/t/.cache/huggingface/hub/", "~/Library/Caches", "~/Downloads", "/Applications/Old Tools",
-            "/Users/t/Work/Projects/P/build", "~/Work/Assistant/Temp/x", "/Volumes/Disk/old"] {
+            "/Users/t/Workspace/Projects/P/build", "~/Workspace/Assistant/Temp/x", "/Volumes/Disk/old"] {
             assert!(batch_folder(ok, &user(), &vault()).is_ok(), "{ok}");
         }
         for bad in ["/", "~", "~/", "/Users", "/Users/t", "/USERS/T", "/Applications", "/Volumes/Disk", "/Library/Caches", "~/Library",
-            "~/Library/Keychains", "/Users/t/Work", "/Users/t/Work/Projects", "~/Work/Projects/", "/USERS/T/WORK/PROJECTS", "~/Work/Assistant",
+            "~/Library/Keychains", "/Users/t/Workspace", "/Users/t/Workspace/Projects", "~/Workspace/Projects/", "/USERS/T/WORKSPACE/PROJECTS", "~/Workspace/Assistant",
             "/Users/other/x", "/System/Library", "/private/tmp", "~/.cache/*", "~/$X", "~/a/../b", "relative"] {
             assert!(batch_folder(bad, &user(), &vault()).is_err(), "{bad}");
         }
@@ -1019,14 +1121,14 @@ mod tests {
             (Some(hub), vec!["a", "A"], "the same name twice, in another case"),
             (Some("~"), vec!["a", "b"], "the home folder"),
             (Some("/Applications"), vec!["A.app", "B.app"], "a top-level folder"),
-            (Some("~/Work/Projects"), vec!["A", "B"], "the Work's projects folder"),
+            (Some("~/Workspace/Projects"), vec!["A", "B"], "the Vault's projects folder"),
             (None, vec!["~/.cache/*"], "a wildcard path"),
         ] {
             let d: Vec<String> = delete.iter().map(|s| s.to_string()).collect();
             assert!(grant_batch(folder, &d, &user(), &vault()).is_err(), "{why}");
         }
-        // Projects named in full are never a batch under ~/Work/Projects: each is drawn whole, at most `MAX_LOOSE`.
-        let projects: Vec<String> = ["~/Work/Projects/A", "~/Work/Projects/B"].iter().map(|s| s.to_string()).collect();
+        // Projects named in full are never a batch under ~/Workspace/Projects: each is drawn whole, at most `MAX_LOOSE`.
+        let projects: Vec<String> = ["~/Workspace/Projects/A", "~/Workspace/Projects/B"].iter().map(|s| s.to_string()).collect();
         let p = grant_batch(None, &projects, &user(), &vault()).unwrap();
         assert!(p.folders.is_empty() && p.loose.len() == 2, "{p:?}");
         let many: Vec<String> = (0..65).map(|k| format!("m{k}")).collect();
@@ -1096,18 +1198,18 @@ mod tests {
     }
 
     /// Bug note 2026-11-04T23-01-22: a keychain grant names one new file, right inside ~/Library/Keychains or inside a
-    /// project of Heimdall's home, never one of macOS's own keychains, an existing file or anything vague.
+    /// Vault project, never one of macOS's own keychains, an existing file or anything vague.
     #[test]
     fn only_one_new_named_keychain_file_can_be_granted() {
         for ok in ["~/Library/Keychains/heimdall-release-signing.keychain-db", "/Users/t/Library/Keychains/ci_2026.keychain-db",
-            "/Users/t/Work/Projects/Heimdall/keys/release.keychain-db", "~/Work/Projects/P/signing.keychain-db"] {
+            "/Users/t/Workspace/Projects/Heimdall-public-alpha-work/keys/release.keychain-db", "~/Workspace/Projects/P/signing.keychain-db"] {
             assert!(grant_keychain(ok, &user(), &vault()).is_ok(), "{ok}");
         }
         assert_eq!(grant_keychain("~/Library/Keychains/a.keychain-db", &user(), &vault()).unwrap(), PathBuf::from("/Users/t/Library/Keychains/a.keychain-db"));
         for bad in ["~/Library/Keychains/login.keychain-db", "~/Library/Keychains/login.keychain", "~/Library/Keychains/LOGIN.keychain-db",
             "~/Library/Keychains/login-copy.keychain-db", "~/Library/Keychains/System.keychain-db", "~/Library/Keychains/metadata.keychain-db",
             "/Library/Keychains/x.keychain-db", "/Library/Keychains/System.keychain", "~/Library/Keychains/sub/x.keychain-db", "~/x.keychain-db",
-            "/Users/t/Work/x.keychain-db", "/Users/t/Work/Projects/x.keychain-db", "/Users/t/Work/Assistant/Temp/x.keychain-db", "/tmp/x.keychain-db", "/Users/other/Work/Projects/P/x.keychain-db",
+            "/Users/t/Workspace/x.keychain-db", "/Users/t/Workspace/Projects/x.keychain-db", "/Users/t/Workspace/Assistant/Temp/x.keychain-db", "/tmp/x.keychain-db", "/Users/other/Workspace/Projects/P/x.keychain-db",
             "~/Library/Keychains/$X.keychain-db", "~/Library/Keychains/*.keychain-db", "~/Library/Keychains/../x.keychain-db", "~/Library/Keychains/x.keychain",
             "~/Library/Keychains/.keychain-db", "~/Library/Keychains/.hidden.keychain-db", "~/Library/Keychains/a b.keychain-db", "relative.keychain-db",
             "~/Library/Keychains//x.keychain-db", "~/Library/Keychains/./x.keychain-db", "~/Library/Keychains/x\u{200B}.keychain-db", "~/Library/Keychains",
@@ -1120,7 +1222,7 @@ mod tests {
     fn a_keychain_grant_holds_while_its_file_is_new_and_never_for_an_older_file() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let (home, vault) = (root.join("home"), root.join("home/Work"));
+        let (home, vault) = (root.join("home"), root.join("home/Vault"));
         let keys = vault.join("Projects/P/keys");
         std::fs::create_dir_all(&keys).unwrap();
         let data = root.join("data");
@@ -1160,7 +1262,7 @@ mod tests {
     #[test]
     fn agent_calls_into_the_grant_folder_are_caught() {
         let dir = tempfile::tempdir().unwrap();
-        // The user's data folder is ~/Library/Application Support/Heimdall (review 4 Nov).
+        // Toby's data folder is ~/Library/Application Support/Heimdall (review 4 Nov).
         let data = dir.path().join("Library/Application Support/Heimdall");
         std::fs::create_dir_all(data.join(DIR)).unwrap();
         let g = data.join(DIR);
@@ -1173,10 +1275,10 @@ mod tests {
         assert!(bash(&format!("cat '{d}'/\"approvals\"/grants/key"), None), "quotes split the path");
         assert!(bash(&format!("python3 -c \"open('{d}/approvals/'+'grants/x.json','w')\""), None));
         assert!(bash("cp /tmp/x.json grants/", Some(&data.join("approvals"))));
-        for ok in ["cargo test -p heimdall-emergency grants", "rm -rf /tmp/heimdall-*", "ls ~/Work/Projects/Heimdall/crates/*/Cargo.toml",
-            "tail -5 ~/Library/Application\\ Support/Heimdall/logs/approvals.log", "cd /Users/t/Work/Projects/Heimdall/.claude/worktrees/approvals && git status",
+        for ok in ["cargo test -p heimdall-emergency grants", "rm -rf /tmp/heimdall-*", "ls ~/Workspace/Projects/Heimdall/crates/*/Cargo.toml",
+            "tail -5 ~/Library/Application\\ Support/Heimdall/logs/approvals.log", "cd /Users/t/Workspace/Projects/Heimdall/.claude/worktrees/approvals && git status",
             "rg grants ~/Library/Application\\ Support/Heimdall/logs"] {
-            assert!(!bash(ok, Some(Path::new("/Users/t/Work/Projects/Heimdall"))), "{ok}");
+            assert!(!bash(ok, Some(Path::new("/Users/t/Workspace/Projects/Heimdall"))), "{ok}");
         }
         assert!(!bash(&format!("tail -5 '{d}/logs/approvals.log'"), None));
         for tool in ["Write", "Edit", "Read"] {

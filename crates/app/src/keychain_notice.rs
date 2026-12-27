@@ -1,4 +1,4 @@
-//! The app's side of `crates/keychain` (cleanup night 14 Nov): which store a run gets, and what the user sees when the
+//! The app's side of `crates/keychain` (cleanup night 14 Nov): which store a run gets, and what Toby sees when the
 //! Keychain stops answering.
 //!
 //! Every offline mode (replay, night diagnostics, lab scenario, remote lab, idle, settings) and any run with an explicit
@@ -23,7 +23,7 @@ fn isolation(live_app: bool, data: Option<&Path>) -> Option<keychain::Isolation>
     }
 }
 
-/// What a Keychain service is for, in the user's words.
+/// What a Keychain service is for, in Toby's words.
 pub fn feature(service: &str) -> String {
     let named = |prefix: &str| service.strip_prefix(prefix).map(str::to_owned);
     if service == t3::client::KEYCHAIN_SERVICE {

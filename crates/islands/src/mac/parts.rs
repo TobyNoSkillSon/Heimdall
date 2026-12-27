@@ -158,14 +158,13 @@ pub fn body_parts(i: &Island) -> Vec<Json> {
     let job = is_job(i);
     // One system (`docs/one-system.md`): a job island sent to do something says so once, names its goal, keeps its
     // stage band (its helpers as a count on the fact line) and ends with that line. No status line older than its stage.
-    // No line under the title (the user's rules; 3 Nov): the errand stays in the file, the island shows the work.
+    // No line under the title (Toby's rules; 3 Nov): the errand stays in the file, the island shows the work.
     if job && crate::model::onesys::sent(i).is_some() {
         if crate::model::onesys::job_goal(i).is_some() {
             p.push(part("goalchip"));
         }
-        // The one telling graphic leads (4 Nov: job islands should look better than a bare stage bar); the run's steps
-        // follow it, done or not (islands redesign, 22 Nov: the steps are the card, so the bottom row's show/hide of 4 Nov
-        // is gone).
+        // The one telling graphic leads (Toby, 4 Nov: "a little bit prettier"); the run's steps follow it, done or
+        // not (islands redesign, 22 Nov: the steps are the card, so the bottom row's show/hide of 4 Nov is gone).
         let band = has_band(i);
         for mut q in i.parts() {
             if j::str(q.get("type")) == Some("band") {
@@ -435,8 +434,10 @@ pub fn build_body(
     let parts = resolve_html(body_parts(island), width, scale, &mut body.pending_html);
     let w = width;
     let quiet = crate::model::onesys::silent_since(island, time::now()).filter(|_| crate::model::onesys::sent(island).is_some());
-    // The run's step list keeps five rows, three under the island agent's graphic (islands redesign, 22 Nov).
-    let max_rows = super::steps::max_rows(parts.iter().any(|q| !matches!(j::str(q.get("type")), Some("band" | "jobfact" | "goalchip"))));
+    // When the island agent drew a graphic (`has_graphic`), the band renders a single quiet footer instead of a
+    // second competing progress list (beauty climb, 23 Dec 2026).
+    let has_graphic = parts.iter().any(|q| !matches!(j::str(q.get("type")), Some("band" | "jobfact" | "goalchip")));
+    let max_rows = super::steps::max_rows(has_graphic);
     let mut i = 0;
     while i < parts.len() {
         if y > 0.0 {
@@ -701,9 +702,9 @@ pub fn build_body(
                     holder.setFrame(cgr(Rect::new(0.0, 0.0, w, 1.0)));
                     holder.setOpacity(0.55);
                     root.addSublayer(&holder);
-                    y = super::steps::build(island, p, &holder, y - 2.0, w, scale, born, max_rows, &mut body);
+                    y = super::steps::build(island, p, &holder, y - 2.0, w, scale, born, max_rows, has_graphic, &mut body);
                 } else {
-                    y = super::steps::build(island, p, &root, y, w, scale, born, max_rows, &mut body);
+                    y = super::steps::build(island, p, &root, y, w, scale, born, max_rows, has_graphic, &mut body);
                 }
             }
             "sent" => {
@@ -774,11 +775,6 @@ pub fn build_body(
             "todo" => {
                 y = super::lists::build_plan(island, &root, y, w, scale, open_items, &mut body, cal);
             }
-            "crew" => match crate::model::crew::Crew::parse(p) {
-                Some(c) => y = super::crew::build(&c, crate::model::time::now(), cal, &root, y, w, scale, open_items, &mut body),
-                None if y > 0.0 => y -= PART_GAP,
-                None => {}
-            },
             "timeline" => match crate::model::timeline::Timeline::parse(p) {
                 Some(t) => y = build_timeline(&t, &root, y, w, scale, cal, open_items, &mut body),
                 None if y > 0.0 => y -= PART_GAP,
@@ -933,24 +929,23 @@ fn job_fact(island: &Island, p: &Json, root: &CALayer, y: f64, w: f64, scale: f6
 const CLOCK_W: f64 = 64.0;
 const CLOCK_MIN: f64 = 40.0;
 
-/// A day timeline's colour per kind: Apple's dark-mode system colours.
+/// A day timeline's colour per kind: Apple's dark-mode system colours with warm-vs-cool contrast
+/// (blue Build, sky Heimdall, warm amber People; emerald is reserved exclusively for Shipped Today).
 pub fn timeline_color(kind: &str) -> Retained<NSColor> {
     match kind {
         "build" => rgb(0x0A84FF, 1.0),
-        // Neutral greys apart by lightness (3 Nov: no purple or light blue): only build and people keep an accent.
-        "talk" => rgb(0xAEAEB2, 1.0),
-        "people" => rgb(0x30D158, 1.0),
-        "web" => rgb(0x8E8E93, 1.0),
-        "play" => rgb(0x636366, 1.0),
+        "talk" => rgb(0x64D2FF, 1.0),
+        "people" => rgb(0xFF9F0A, 1.0),
+        "web" => rgb(0xAEAEB2, 1.0),
+        "play" => rgb(0x30D158, 1.0),
         _ => rgb(0x8E8E93, 1.0),
     }
 }
 
-/// The `timeline` part: the day ribbon (blocks in their colours on a dim track, a white tick at now, hours under
-/// it), a tiny legend naming the colours on it, then a row per block: its start time, a rail in its colour that grows
-/// with its length, the title with the length on the right and the line under it. A click on a row with details
-/// opens it: the explanation, its tags as capsules, then people, threads, tasks, files and decisions, each behind its
-/// symbol. Rows are keyed layers (`row:tl:<start>`), so opening one slides the rest. Nothing moves at rest.
+/// The `timeline` part (Today pill — 3-layer OLED hierarchy):
+/// 1. Focal Summary Hero + Day Ribbon (when shipped or blocks exist), with manual Refresh button.
+/// 2. Zero-token Shipped Today feed (instant completed T3 workers, shown even before lazy Day Timeline finishes).
+/// 3. Structured Day Timeline blocks OR clean on-open loading band (`status == "loading"`), or calm early-morning well.
 #[allow(clippy::too_many_arguments)]
 pub fn build_timeline(t: &crate::model::timeline::Timeline, root: &CALayer, y0: f64, w: f64, scale: f64, cal: &Cal, open_items: &HashSet<String>, body: &mut Body) -> f64 {
     use crate::model::timeline::{kind_name, length, rail_extra};
@@ -958,67 +953,273 @@ pub fn build_timeline(t: &crate::model::timeline::Timeline, root: &CALayer, y0: 
         let (h, m) = cal.hour_minute(s);
         format!("{h:02}:{m:02}")
     };
+    let green = rgb(0x30D158, 1.0);
+    let blue = rgb(0x0A84FF, 1.0);
     let mut y = y0;
-    let (track_h, gap) = (10.0, 2.0);
-    let track = boxed(0.0, y, w, track_h, &white(0.09), track_h / 2.0);
-    track.setMasksToBounds(true);
-    let spans = t.spans(w, 3.0);
-    for (k, &(x, bw)) in spans.iter().enumerate() {
-        // A hair of track between neighbours keeps them apart.
-        let next_gap = spans.get(k + 1).is_some_and(|n| n.0 - (x + bw) < gap);
-        let seg = boxed(x, 0.0, (bw - if next_gap { gap } else { 0.0 }).max(2.0), track_h, &timeline_color(&t.blocks[k].kind), 0.0);
-        track.addSublayer(&seg);
-    }
-    root.addSublayer(&track);
-    let nx = t.x(t.now, w).clamp(1.0, w - 1.0);
-    root.addSublayer(&boxed(nx - 1.0, y - 3.0, 2.0, track_h + 6.0, &white(1.0), 1.0));
-    y += track_h + 5.0;
-    let hour_font = digits(11.0, Weight::Medium);
-    let mut label_h: f64 = 0.0;
-    let ticks = t.ticks();
-    for (k, s) in ticks.iter().enumerate() {
-        let l = text1(&format!("{:02}", cal.hour_minute(*s).0), &hour_font, &ink3(), 40.0, scale);
-        let lw = l.bounds().size.width;
-        let x = t.x(*s, w);
-        let x = if k == 0 { 0.0 } else if k + 1 == ticks.len() { w - lw } else { x - lw / 2.0 };
-        l.setPosition(pt(x.clamp(0.0, w - lw), y));
-        root.addSublayer(&l);
-        label_h = label_h.max(l.bounds().size.height);
-    }
-    y += label_h;
 
-    // The legend: a dot and a name per colour on the ribbon, quieter than the hours, wrapping on a narrow island.
-    let kinds = t.kinds();
-    if !kinds.is_empty() {
-        y += 7.0;
-        let legend_font = system(10.0, Weight::Medium);
-        let (dot, dot_gap, item_gap) = (6.0, 5.0, 12.0);
-        let mut x = 0.0;
-        let mut line_h: f64 = 0.0;
-        for k in kinds {
-            let l = text1(kind_name(k), &legend_font, &ink3(), w, scale);
-            let (lw, lh) = (l.bounds().size.width, l.bounds().size.height);
-            if x > 0.0 && x + dot + dot_gap + lw > w {
-                x = 0.0;
-                y += line_h + 3.0;
-            }
-            root.addSublayer(&boxed(x, y + (lh - dot) / 2.0, dot, dot, &timeline_color(k), dot / 2.0));
-            l.setPosition(pt(x + dot + dot_gap, y));
-            root.addSublayer(&l);
-            x += dot + dot_gap + lw + item_gap;
-            line_h = line_h.max(lh);
+    // Calm empty state (no shipped work, no blocks, not loading).
+    if t.shipped.is_empty() && t.blocks.is_empty() && t.status != "loading" {
+        let h = 114.0;
+        let card = keyed(y, w, h);
+        let bg = boxed(0.0, 0.0, w, h, &rgb(0x0A84FF, 0.09), 14.0);
+        bg.setBorderColor(Some(&cg(&rgb(0x0A84FF, 0.24))));
+        bg.setBorderWidth(1.0);
+        card.addSublayer(&bg);
+        card.addSublayer(&boxed(8.0, 14.0, 3.5, h - 28.0, &blue, 2.0));
+        let ico = symbol_layer("sun.horizon.fill", 23.0, &[blue.clone()], Weight::Semibold, scale);
+        ico.setPosition(pt(38.0, 37.0));
+        card.addSublayer(&ico);
+        let t1 = text1("Quiet day so far", &system(16.0, Weight::Semibold), &ink(), w - 76.0, scale);
+        t1.setPosition(pt(64.0, 16.0));
+        card.addSublayer(&t1);
+        let t2 = super::lists::lines_layer(
+            "Shipped work and timeline blocks appear here as the day unfolds.",
+            &system(12.5, Weight::Regular),
+            &rgb(0xC7C7CC, 1.0),
+            w - 76.0,
+            2,
+            scale,
+        );
+        t2.setPosition(pt(64.0, 38.0));
+        card.addSublayer(&t2);
+        // Centered horizontal padding on Build timeline trigger
+        let bf = system(12.0, Weight::Semibold);
+        let bt = text1("Build timeline", &bf, &ink(), 130.0, scale);
+        let tw = bt.bounds().size.width;
+        let bw = tw + 24.0;
+        let bh = 25.0;
+        let by = h - bh - 12.0;
+        let pill = boxed(64.0, by, bw, bh, &white(0.13), bh / 2.0);
+        pill.setBorderColor(Some(&cg(&white(0.18))));
+        pill.setBorderWidth(1.0);
+        card.addSublayer(&pill);
+        bt.setPosition(pt(64.0 + (bw - tw) / 2.0, by + (bh - bt.bounds().size.height) / 2.0));
+        card.addSublayer(&bt);
+        body.regions.push(HitRegion {
+            rect: Rect::new(64.0, y + by, bw, bh),
+            control: Control::Button { id: "refresh".into(), label: "Build timeline".into() },
+        });
+        root.addSublayer(&card);
+        body.rows.insert("empty".into(), (card, "empty:today".into()));
+        return y + h;
+    }
+
+    // 1. Layer 1 — Focal Summary Hero + Day Ribbon well.
+    let pad_x = 14.0;
+    let inner_x = pad_x + 10.0;
+    let inner_w = w - inner_x - pad_x;
+    let total_secs: f64 = t.blocks.iter().map(|b| (b.end - b.start).max(0.0)).sum();
+    let hero = keyed(y, w, 0.0);
+    let mut hy = 12.0;
+
+    // Focal tabular headline: "<N> shipped · <H h M> active" + right refresh pill
+    let mut hx = inner_x;
+    if !t.shipped.is_empty() {
+        let num = text1(&t.shipped.len().to_string(), &digits(24.0, Weight::Bold), &green, 56.0, scale);
+        let nh = num.bounds().size.height;
+        num.setPosition(pt(hx, hy));
+        hero.addSublayer(&num);
+        hx += num.bounds().size.width + 6.0;
+        let lbl = text1("shipped", &system(14.0, Weight::Semibold), &ink(), 90.0, scale);
+        lbl.setPosition(pt(hx, hy + nh - lbl.bounds().size.height - 3.0));
+        hero.addSublayer(&lbl);
+        hx += lbl.bounds().size.width + 10.0;
+        if total_secs >= 60.0 {
+            let active = text1(&format!("·  {} active", length(total_secs)), &digits(13.5, Weight::Medium), &ink2(), w - pad_x - hx - 34.0, scale);
+            active.setPosition(pt(hx, hy + nh - active.bounds().size.height - 3.0));
+            hero.addSublayer(&active);
+        } else if t.status == "loading" {
+            let pending = text1("·  Timeline updating", &system(13.0, Weight::Medium), &blue, w - pad_x - hx - 34.0, scale);
+            pending.setPosition(pt(hx, hy + nh - pending.bounds().size.height - 3.0));
+            hero.addSublayer(&pending);
         }
-        y += line_h;
+        hy += nh + if t.blocks.is_empty() { 2.0 } else { 8.0 };
+    } else if total_secs >= 60.0 {
+        let num = text1(&length(total_secs), &digits(24.0, Weight::Bold), &blue, 140.0, scale);
+        let nh = num.bounds().size.height;
+        num.setPosition(pt(hx, hy));
+        hero.addSublayer(&num);
+        hx += num.bounds().size.width + 8.0;
+        let lbl = text1("active today", &system(13.5, Weight::Medium), &ink2(), 110.0, scale);
+        lbl.setPosition(pt(hx, hy + nh - lbl.bounds().size.height - 3.0));
+        hero.addSublayer(&lbl);
+        hy += nh + 8.0;
     }
-    if t.blocks.is_empty() {
-        // Empty as the other lists are: the graphic, then the list's own symbol, large and dim.
-        return super::lists::empty_sign(crate::model::timeline::EMPTY_SYMBOL, root, y + 8.0, w, scale, body);
-    }
-    y += 14.0;
+    // Compact manual refresh button on top-right
+    let rb = 24.0;
+    let rx = w - pad_x - rb;
+    let ry = 13.0;
+    hero.addSublayer(&boxed(rx, ry, rb, rb, &white(0.09), rb / 2.0));
+    let rico = symbol_layer("arrow.clockwise", 11.5, &[ink2()], Weight::Semibold, scale);
+    rico.setPosition(pt(rx + rb / 2.0, ry + rb / 2.0));
+    hero.addSublayer(&rico);
+    body.regions.push(HitRegion {
+        rect: Rect::new(rx, y + ry, rb, rb),
+        control: Control::Button { id: "refresh".into(), label: "Refresh".into() },
+    });
 
-    // The lists' shared grid (`lists::LEAD_W`, `MARK_CX`, `TEXT_X`): the rail centred on the mark column.
+    // Day ribbon (shown whenever blocks exist)
+    if !t.blocks.is_empty() {
+        let (track_h, gap) = (10.0, 2.0);
+        let track = boxed(inner_x, hy, inner_w, track_h, &white(0.10), track_h / 2.0);
+        track.setMasksToBounds(true);
+        let spans = t.spans(inner_w, 3.0);
+        for (k, &(x, bw)) in spans.iter().enumerate() {
+            let next_gap = spans.get(k + 1).is_some_and(|n| n.0 - (x + bw) < gap);
+            let seg = boxed(x, 0.0, (bw - if next_gap { gap } else { 0.0 }).max(2.0), track_h, &timeline_color(&t.blocks[k].kind), 0.0);
+            track.addSublayer(&seg);
+        }
+        hero.addSublayer(&track);
+        let nx = t.x(t.now, inner_w).clamp(1.0, inner_w - 1.0);
+        hero.addSublayer(&boxed(inner_x + nx - 1.0, hy - 3.0, 2.0, track_h + 6.0, &white(1.0), 1.0));
+        hy += track_h + 5.0;
+
+        let hour_font = digits(11.0, Weight::Medium);
+        let mut label_h: f64 = 0.0;
+        let ticks = t.ticks();
+        for (k, s) in ticks.iter().enumerate() {
+            let l = text1(&format!("{:02}", cal.hour_minute(*s).0), &hour_font, &ink3(), 40.0, scale);
+            let lw = l.bounds().size.width;
+            let tx = t.x(*s, inner_w);
+            // Position every hour tick at its true proportional coordinate so the playhead never disagrees with the axis.
+            let x_pos = if k == 0 { 0.0 } else { (tx - lw / 2.0).clamp(0.0, inner_w - lw) };
+            l.setPosition(pt(inner_x + x_pos, hy));
+            hero.addSublayer(&l);
+            label_h = label_h.max(l.bounds().size.height);
+        }
+        hy += label_h;
+
+        let kinds = t.kinds();
+        if !kinds.is_empty() {
+            hy += 7.0;
+            let legend_font = system(11.0, Weight::Medium);
+            let (dot, dot_gap, item_gap) = (7.0, 5.0, 12.0);
+            let mut lx = inner_x;
+            let mut line_h: f64 = 0.0;
+            for k in kinds {
+                let l = text1(kind_name(k), &legend_font, &ink2(), inner_w, scale);
+                let (lw, lh) = (l.bounds().size.width, l.bounds().size.height);
+                if lx > inner_x && lx + dot + dot_gap + lw > w - pad_x {
+                    lx = inner_x;
+                    hy += line_h + 3.0;
+                }
+                hero.addSublayer(&boxed(lx, hy + (lh - dot) / 2.0, dot, dot, &timeline_color(k), dot / 2.0));
+                l.setPosition(pt(lx + dot + dot_gap, hy));
+                hero.addSublayer(&l);
+                lx += dot + dot_gap + lw + item_gap;
+                line_h = line_h.max(lh);
+            }
+            hy += line_h;
+        }
+    }
+    hy += 12.0;
+    let hero_accent = if !t.shipped.is_empty() { green.clone() } else { blue.clone() };
+    let hero_bg = boxed(0.0, 0.0, w, hy, &white(0.08), 14.0);
+    hero_bg.setBorderColor(Some(&cg(&white(0.13))));
+    hero_bg.setBorderWidth(1.0);
+    let hero_rail = boxed(8.0, 12.0, 3.5, (hy - 24.0).max(16.0), &hero_accent, 2.0);
+    hero.insertSublayer_atIndex(&hero_bg, 0);
+    hero.addSublayer(&hero_rail);
+    hero.setBounds(cgr(Rect::new(0.0, 0.0, w, hy)));
+    root.addSublayer(&hero);
+    body.rows.insert("today_hero".into(), (hero, format!("hero:{}:{}:{}", t.shipped.len(), t.blocks.len(), t.status)));
+    y += hy + 14.0;
+
+    // 2. Layer 2 — Zero-token Shipped Today feed (instant, even while Day Timeline loads).
     let (time_w, rail_x, text_x) = (super::lists::LEAD_W, super::lists::MARK_CX - 2.0, super::lists::TEXT_X);
     let text_w = w - text_x;
+    if !t.shipped.is_empty() {
+        let sh = keyed(y, w, 20.0);
+        let st = text1("Shipped today", &system(12.0, Weight::Semibold), &green, 140.0, scale);
+        st.setPosition(pt(0.0, 2.0));
+        sh.addSublayer(&st);
+        root.addSublayer(&sh);
+        body.rows.insert("hdr:shipped".into(), (sh, format!("shipped:{}", t.shipped.len())));
+        y += 24.0;
+
+        for (k, s) in t.shipped.iter().take(6).enumerate() {
+            if k > 0 {
+                y += 10.0;
+            }
+            let row = keyed(y, w, 0.0);
+            let mut ry = 0.0;
+            let title = text1(&s.title, &body_strong(), &ink(), text_w, scale);
+            title.setPosition(pt(text_x, ry));
+            row.addSublayer(&title);
+            let th = title.bounds().size.height;
+            if let Some(at) = s.at {
+                let ts = text1(&hhmm(at), &small_mono(), &ink3(), time_w, scale);
+                ts.setPosition(pt(0.0, ry + (th - ts.bounds().size.height) / 2.0 + 0.5));
+                row.addSublayer(&ts);
+            }
+            let ck = sym("checkmark.circle.fill", 15.0, &[white(1.0), green.clone()], scale);
+            ck.setPosition(pt(rail_x + 2.0, ry + th / 2.0));
+            row.addSublayer(&ck);
+            ry += th;
+            if let Some(out) = &s.outcome {
+                ry += 2.0;
+                let ol = super::lists::lines_layer(out, &note_font(), &ink2(), text_w, 2, scale);
+                ol.setPosition(pt(text_x, ry));
+                row.addSublayer(&ol);
+                ry += ol.bounds().size.height;
+            }
+            let h = ry.max(22.0);
+            row.setBounds(cgr(Rect::new(0.0, 0.0, w, h)));
+            root.addSublayer(&row);
+            if let Some(open) = &s.open {
+                body.regions.push(HitRegion {
+                    rect: Rect::new(0.0, y, w, h),
+                    control: Control::Open { target: open.clone(), from: Some(Rect::new(0.0, y, w, h)), image: None },
+                });
+            }
+            body.rows.insert(format!("row:ship:{}", s.id), (row, format!("{}|{:?}", s.title, s.outcome)));
+            y += h;
+        }
+        y += 14.0;
+    }
+
+    // 3a. Lazy on-open Day Timeline loading state (before LLM pass finishes).
+    if t.status == "loading" && t.blocks.is_empty() {
+        let lh = 86.0;
+        let card = keyed(y, w, lh);
+        let bg = boxed(0.0, 0.0, w, lh, &rgb(0x0A84FF, 0.12), 14.0);
+        bg.setBorderColor(Some(&cg(&rgb(0x0A84FF, 0.26))));
+        bg.setBorderWidth(1.0);
+        card.addSublayer(&bg);
+        card.addSublayer(&boxed(8.0, 12.0, 3.5, lh - 24.0, &blue, 2.0));
+        let ico = symbol_layer("sparkles", 14.0, &[blue.clone()], Weight::Semibold, scale);
+        ico.setPosition(pt(inner_x + 7.0, 20.0));
+        card.addSublayer(&ico);
+        let t1 = text1("Building today's timeline…", &system(13.5, Weight::Semibold), &ink(), inner_w - 24.0, scale);
+        t1.setPosition(pt(inner_x + 20.0, 12.0));
+        card.addSublayer(&t1);
+        let t2 = text1("Summarizing screen & voice activity on open", &system(12.0, Weight::Regular), &ink2(), inner_w, scale);
+        t2.setPosition(pt(inner_x, 32.0));
+        card.addSublayer(&t2);
+        // Subtle skeleton progress bars
+        card.addSublayer(&boxed(inner_x, 54.0, inner_w * 0.72, 7.0, &white(0.11), 3.5));
+        card.addSublayer(&boxed(inner_x, 67.0, inner_w * 0.46, 7.0, &white(0.07), 3.5));
+        root.addSublayer(&card);
+        body.rows.insert("timeline_loading".into(), (card, "loading".into()));
+        return y + lh;
+    }
+
+    if t.blocks.is_empty() {
+        return y;
+    }
+
+    // 3b. Structured Day Timeline blocks.
+    if !t.shipped.is_empty() {
+        let div = keyed(y, w, 22.0);
+        div.addSublayer(&boxed(0.0, 0.0, w, 1.0, &white(0.09), 0.0));
+        let dt = text1("Timeline", &system(12.0, Weight::Semibold), &ink3(), 120.0, scale);
+        dt.setPosition(pt(0.0, 7.0));
+        div.addSublayer(&dt);
+        root.addSublayer(&div);
+        body.rows.insert("hdr:timeline".into(), (div, "timeline".into()));
+        y += 26.0;
+    }
+
     let current = t.current();
     let rows = t.rows();
     let first = t.blocks.len() - rows.len();
@@ -1044,18 +1245,17 @@ pub fn build_timeline(t: &crate::model::timeline::Timeline, root: &CALayer, y0: 
         row.addSublayer(&start);
         ry += th;
         if let Some(line) = &b.line {
-            ry += 1.0;
-            let l = text1(line, &note_font(), &ink2(), text_w, scale);
+            ry += 2.0;
+            let l = super::lists::lines_layer(line, &note_font(), &ink2(), text_w, 2, scale);
             l.setPosition(pt(text_x, ry));
             row.addSublayer(&l);
             ry += l.bounds().size.height;
         }
-        let rail_h = (ry - 4.0 + rail_extra((b.end - b.start) / 60.0)).max(14.0);
+        let rail_h = (ry - 4.0 + rail_extra((b.end - b.start) / 60.0)).max(16.0);
         let color = timeline_color(&b.kind);
         row.addSublayer(&boxed(rail_x, 2.0, 4.0, rail_h, &color, 2.0));
         let live = current == Some(first + k);
         if live {
-            // Still going: the rail ends in a white dot.
             row.addSublayer(&boxed(rail_x - 1.0, 2.0 + rail_h - 6.0, 6.0, 6.0, &white(1.0), 3.0));
         }
         if open {
@@ -1378,7 +1578,7 @@ pub fn band_named(segs: &[(String, f64)]) -> Vec<bool> {
     (0..segs.len()).map(|i| i + 1 == segs.len() || !segs[i + 1..].iter().any(|s| s.0 == segs[i].0)).collect()
 }
 
-/// A stage's colour on the band: every working stage the label white, drawn bright while in hand and dim
+/// A stage's colour on the band (Toby, 3 Nov): every working stage the label white, drawn bright while in hand and dim
 /// behind it; a wait orange, a pause grey, a failure red.
 pub fn stage_colour(name: &str) -> Retained<NSColor> {
     match name {

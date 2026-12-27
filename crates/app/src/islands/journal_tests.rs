@@ -156,3 +156,56 @@ fn the_open_states_are_read_through_their_index_even_in_an_old_journal() {
     let open: i64 = db.query_row(&format!("SELECT COUNT(*) FROM ({OPEN})"), [], |r| r.get(0)).unwrap();
     assert_eq!(open, 1, "one open state per island");
 }
+
+/// Guarantee and assistant_work heartbeats (`guarantee.checked` every 5 min, `assistant_work_until` every 2.5 min)
+/// move only with the clock: unchanged Scheduled content must not insert redundant journal rows.
+#[test]
+fn guarantee_checked_and_assistant_work_until_heartbeats_do_not_add_journal_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let j = Journal::open(&d.path().join(FILE)).unwrap();
+    let sched = |checked: i64, until: i64, waiting: Value, work: Value| obj(json!({
+        "id": "scheduled", "list": "scheduled", "title": "Scheduled", "items": [],
+        "guarantee": {"checked": checked, "waiting": waiting, "unsure": []},
+        "assistant_work": work, "assistant_work_until": until
+    }));
+    let w0 = json!([{"id": "aw-1", "title": "Health check", "due": 5000, "owner": "heimdall", "kind": "work"}]);
+    assert_eq!(j.observe(&[("scheduled".into(), sched(100, 400, json!([]), w0.clone()))], 100.0).unwrap(), 1);
+    // Five minutes later: only `guarantee.checked` and `assistant_work_until` moved -> zero new rows.
+    assert_eq!(j.observe(&[("scheduled".into(), sched(400, 700, json!([]), w0.clone()))], 400.0).unwrap(), 0);
+    assert_eq!(j.observe(&[("scheduled".into(), sched(700, 1000, json!([]), w0.clone()))], 700.0).unwrap(), 0);
+    // Real content change in `guarantee.waiting` or `assistant_work` still records a new state.
+    let ask = json!([{"id": "ask:a-1", "title": "Approve download"}]);
+    assert_eq!(j.observe(&[("scheduled".into(), sched(760, 1060, ask.clone(), w0.clone()))], 760.0).unwrap(), 1);
+    let w1 = json!([{"id": "aw-1", "title": "Health check", "due": 8600, "owner": "heimdall", "kind": "work"}]);
+    assert_eq!(j.observe(&[("scheduled".into(), sched(820, 1120, ask, w1))], 820.0).unwrap(), 1);
+    assert_eq!(j.counts().unwrap(), (3, 0));
+    // Stored payloads keep the original `guarantee.checked` and `assistant_work_until` intact.
+    let mut out = Vec::new();
+    assert_eq!(j.export(None, &mut out).unwrap(), 3);
+    let first: Value = serde_json::from_str(String::from_utf8(out).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(first["payload"]["guarantee"]["checked"], 100);
+    assert_eq!(first["payload"]["assistant_work_until"], 400);
+}
+
+#[test]
+fn training_history_requires_a_continuous_visible_same_run_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::in_data(dir.path()).unwrap();
+    let add = |t:f64, summary:&str, hidden:bool, run:&str| {
+        let o=obj(json!({"thread":{"id":"fixture"},"jobThread":"fixture","state":"running",
+            "boundRun":run,"summaryRun":run,"summary":summary,"hidden":hidden,"progress":t,
+            "helper":"private","question":"never return this"}));
+        j.observe(&[("job".to_owned(),o)], t).unwrap();
+    };
+    add(1.,"Earlier run",false,"old");
+    add(2.,"Before hide",false,"new");
+    add(3.,"Hidden",true,"new");
+    add(4.,"Preparing",false,"new");
+    add(5.,"Preparing",false,"new");
+    add(6.,"Checking export",false,"new");
+    assert_eq!(j.phone_updates("job","fixture","new").unwrap(),vec![(4000,"Preparing".into()),(6000,"Checking export".into())]);
+    assert!(j.phone_updates("job","other","new").unwrap().is_empty());
+    assert!(j.phone_updates("job","fixture","old").unwrap().is_empty());
+    j.observe(&[],7.).unwrap();
+    assert!(j.phone_updates("job","fixture","new").unwrap().is_empty());
+}

@@ -74,6 +74,117 @@ fn hot_bits_exact_silence_and_identical_paths() {
     assert_only_store(t.path());
 }
 #[test]
+fn rolling_cutoff_batches_a_minute_of_callbacks_and_restores_every_row() {
+    let t = tempfile::tempdir().unwrap();
+    let (db, seg) = segment(t.path());
+    store::set_reclaim_below_for_tests(Some(0));
+    // Three distinct callbacks in one hot object. Cycle the offsets so a shifted
+    // slice or a lost callback is visible after conversion and packing.
+    let pcm: Vec<f32> = (0..1536).map(|i| (i - 768) as f32 / 2048.).collect();
+    let object = audio::put_hot(&db, 48_000, 1, &pcm).unwrap();
+    db.execute(
+        "WITH RECURSIVE ticks(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ticks WHERE i<5624)
+         INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,object_id,offset_frames,wall_ns)
+         SELECT ?1,'mic',i*512*1000000000/48000,48000,1,512,'f32-zstd',0,?2,(i%3)*512,
+                60000000000+i*512*1000000000/48000 FROM ticks ORDER BY i",
+        params![seg, object],
+    ).unwrap();
+    let first = count(&db, "SELECT min(id) FROM blocks");
+    let start = DAY_NS + 60_000_000_000;
+    for tick in 1..=120 {
+        let r = compact::compact_pass(t.path(), start + tick * 500_000_000, &mut || true).unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        let expected = if tick == 120 { (7, 6) } else { (0, 0) };
+        assert_eq!((r.audio_groups, r.chunks), expected, "tick {tick}");
+    }
+    store::set_reclaim_below_for_tests(None);
+    assert_eq!(count(&db, "SELECT count(*) FROM blocks"), 0);
+    let view = View::session(&session(t.path())).unwrap();
+    view.capture().unwrap();
+    assert_eq!(count(&view.db, "SELECT count(*) FROM blocks"), 5625);
+    let mut cache = audio::ObjectCache::default();
+    let mut query = view.db.prepare("SELECT id,host_ns,wall_ns,offset_frames FROM blocks ORDER BY id").unwrap();
+    let mut rows = query.query([]).unwrap();
+    for i in 0..5625i64 {
+        let row = rows.next().unwrap().unwrap();
+        let host = i * 512 * 1_000_000_000 / 48_000;
+        assert_eq!(row.get::<_, i64>(0).unwrap(), first + i);
+        assert_eq!(row.get::<_, i64>(1).unwrap(), host);
+        assert_eq!(row.get::<_, i64>(2).unwrap(), 60_000_000_000 + host);
+        assert_eq!(row.get::<_, i64>(3).unwrap(), (i % 937) * 512);
+        let got = audio::read_block_cached(&view.db, first + i, &mut cache).unwrap();
+        let offset = (i as usize % 3) * 512;
+        assert_eq!(audio::pcm_bytes(&got.samples), audio::pcm_bytes(&pcm[offset..offset + 512]));
+    }
+}
+
+#[test]
+fn interrupted_minute_resumes_packing_and_drains_backlog_without_waiting_another_minute() {
+    let t = tempfile::tempdir().unwrap();
+    let (db, seg) = segment(t.path());
+    let object = audio::put_hot(&db, 16_000, 1, &[0.125; 160]).unwrap();
+    // A discontinuity per callback forces more groups than a single pass admits.
+    for i in 0..compact::PASS_AUDIO_GROUPS as i64 + 2 {
+        db.execute(
+            "INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,object_id,offset_frames,wall_ns)
+             VALUES(?1,'mic',?2,16000,1,160,'f32-zstd',1,?3,0,1000000000+?2)",
+            params![seg, i * 10_000_000, object],
+        ).unwrap();
+    }
+    store::set_reclaim_below_for_tests(Some(0));
+    let now = DAY_NS + 60_000_000_000;
+    let interrupted = compact::compact_pass(t.path(), now, &mut || {
+        count(&db, "SELECT count(*) FROM blocks WHERE codec='cold-ref'") == 0
+    }).unwrap();
+    assert!(interrupted.errors.is_empty(), "{interrupted:?}");
+    assert_eq!((interrupted.audio_groups, interrupted.chunks), (1, 0));
+    let next = compact::compact_pass(t.path(), now, &mut || true).unwrap();
+    assert!(next.errors.is_empty(), "{next:?}");
+    assert_eq!((next.audio_groups, next.chunks), (compact::PASS_AUDIO_GROUPS, 1));
+    let last = compact::compact_pass(t.path(), now, &mut || true).unwrap();
+    store::set_reclaim_below_for_tests(None);
+    assert!(last.errors.is_empty(), "{last:?}");
+    assert_eq!((last.audio_groups, last.chunks), (1, 1));
+    assert_eq!(count(&db, "SELECT count(*) FROM blocks"), 0);
+    let view = View::session(&session(t.path())).unwrap();
+    view.capture().unwrap();
+    assert_eq!(count(&view.db, "SELECT count(*) FROM blocks WHERE discontinuity=1 AND offset_frames=0"),
+               compact::PASS_AUDIO_GROUPS as i64 + 2);
+}
+
+#[test]
+fn only_audio_waits_for_the_minute_and_low_space_drains_it_immediately() {
+    let t = tempfile::tempdir().unwrap();
+    let (db, seg) = segment(t.path());
+    let id = block(&db, seg, "mic", 0, &speech());
+    db.execute("INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,wall_ns)
+                VALUES(?1,'process',0,16000,1,32000,'zero',1,1000000000)", [seg]).unwrap();
+    let zero = db.last_insert_rowid();
+    let journal = Journal::open(&session(t.path())).unwrap();
+    journal.append(&Record {
+        kind: "model_output".into(), source: "mic".into(), utterance_ids: vec![],
+        host_ns: 0, wall_ns: 3_000_000_000, payload: json!({"value":1}),
+    }).unwrap();
+    let now = DAY_NS + 3_000_000_000;
+    store::set_reclaim_below_for_tests(Some(0));
+    let r = compact::compact_pass(t.path(), now, &mut || true).unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!((r.audio_groups, r.chunks), (0, 1));
+    assert_eq!(count(&db, "SELECT count(*) FROM blocks"), 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM evidence"), 0);
+    store::set_reclaim_below_for_tests(Some(u64::MAX));
+    let early = compact::compact_pass(t.path(), now - 1, &mut || true).unwrap();
+    assert_eq!((early.audio_groups, early.chunks), (0, 0));
+    let r = compact::compact_pass(t.path(), now, &mut || true).unwrap();
+    store::set_reclaim_below_for_tests(None);
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!((r.audio_groups, r.chunks), (1, 1));
+    assert_eq!(count(&db, "SELECT count(*) FROM blocks"), 0);
+    assert_eq!(audio::read_block(&db, id).unwrap().samples, speech());
+    assert_eq!(audio::read_block(&db, zero).unwrap().samples, vec![0.; 32000]);
+}
+
+#[test]
 fn tier_boundary_and_cold_decode_preserve_timing() {
     let t = tempfile::tempdir().unwrap();
     let (db, seg) = segment(t.path());
@@ -89,20 +200,25 @@ fn tier_boundary_and_cold_decode_preserve_timing() {
     assert_eq!(all_blobs(t.path(), "a/"), 1);
 }
 #[test]
-fn cold_cross_source_correlation_prefers_digital_and_keeps_gain() {
+fn cold_dedup_shares_only_identical_native_audio() {
+    // 15 Dec 22:18 lossless policy: scaled signals are never approximately merged into one gain-adjusted
+    // object (both keep bit-exact native samples), while bit-identical native signals still deduplicate.
     let t = tempfile::tempdir().unwrap();
     let (db, seg) = segment(t.path());
     let pcm = speech();
     let low: Vec<_> = pcm.iter().map(|x| x / 2.).collect();
     let a = block(&db, seg, "mic", 0, &low);
     let b = block(&db, seg, "process", 0, &pcm);
+    let c = block(&db, seg, "process-dup", 0, &pcm);
     compact::compact_audio(t.path(), DAY_NS + 10_000_000_000, 32000, 10).unwrap();
-    assert_eq!(count(&db, "SELECT count(*) FROM audio_objects"), 1);
-    let ra = audio::read_block(&db, a).unwrap().samples;
-    let rb = audio::read_block(&db, b).unwrap().samples;
-    assert!(ra.iter().zip(&low).all(|(a, b)| (a - b).abs() <= 1. / 32768.));
-    assert_eq!(rb, pcm);
-    assert_eq!(all_blobs(t.path(), "a/"), 1, "one stored signal");
+    assert_eq!(count(&db, "SELECT count(*) FROM audio_objects"), 2, "distinct native signals stay distinct; identical deduplicate");
+    assert_eq!(all_blobs(t.path(), "a/"), 2);
+    let obj_b: String = db.query_row("SELECT object_id FROM blocks WHERE id=?1", [b], |r| r.get(0)).unwrap();
+    let obj_c: String = db.query_row("SELECT object_id FROM blocks WHERE id=?1", [c], |r| r.get(0)).unwrap();
+    assert_eq!(obj_b, obj_c, "bit-identical native signals share one cold object");
+    assert_eq!(audio::pcm_bytes(&audio::read_block(&db, a).unwrap().samples), audio::pcm_bytes(&low));
+    assert_eq!(audio::pcm_bytes(&audio::read_block(&db, b).unwrap().samples), audio::pcm_bytes(&pcm));
+    assert_eq!(audio::pcm_bytes(&audio::read_block(&db, c).unwrap().samples), audio::pcm_bytes(&pcm));
 }
 #[test]
 fn unrelated_audio_and_time_offsets_are_not_merged() {
@@ -173,7 +289,7 @@ fn dictionary_records_images_and_export() {
     let (db, seg) = segment(&root);
     block(&db, seg, "mic", 0, &speech());
     let journal = Journal::open(&session(&root)).unwrap();
-    utterance(&db, journal.session_id(), "u1", "mic", "User", 0, 2_000_000_000, "hello", "[{\"text\":\"hello\",\"start_ns\":0,\"end_ns\":1000000000}]", "{\"send\":true}");
+    utterance(&db, journal.session_id(), "u1", "mic", "Toby", 0, 2_000_000_000, "hello", "[{\"text\":\"hello\",\"start_ns\":0,\"end_ns\":1000000000}]", "{\"send\":true}");
     let record = Record {
         kind: "decision".into(),
         source: "mic".into(),
@@ -200,7 +316,7 @@ fn dictionary_records_images_and_export() {
     assert_eq!(export::export(&root, &output).unwrap(), 1);
     let manifest: serde_json::Value = serde_json::from_str(std::fs::read_to_string(output.join("manifest.jsonl")).unwrap().trim()).unwrap();
     assert_eq!(manifest["utterance_id"], "u1");
-    assert_eq!(manifest["speaker"], "User");
+    assert_eq!(manifest["speaker"], "Toby");
     assert!(!manifest["audio_missing"].as_bool().unwrap());
     assert_eq!(manifest["audio_segments"].as_array().unwrap().len(), 1);
     let wav = output.join(manifest["audio_segments"][0]["audio"].as_str().unwrap());
@@ -257,7 +373,7 @@ fn cold_export_keeps_utterance_offsets_into_shared_objects() {
     let (db, seg) = segment(&root);
     block(&db, seg, "mic", 0, &speech());
     let sid = store::ensure_session(&db, SESSION).unwrap();
-    utterance(&db, sid, "u1", "mic", "User", 500_000_000, 1_500_000_000, "hello", "[]", "{}");
+    utterance(&db, sid, "u1", "mic", "Toby", 500_000_000, 1_500_000_000, "hello", "[]", "{}");
     store::mark_complete(&session(&root)).unwrap();
     compact::compact_once(&root, DAY_NS + 10_000_000_000).unwrap();
     assert_eq!(count(&db, "SELECT count(*) FROM cold_chunks WHERE kind='blocks'"), 1, "the cold row is packed");
@@ -305,8 +421,8 @@ fn cold_evidence_vectors_are_exact_and_new_image_reuse_restores_hot_bytes() {
 }
 #[test]
 fn native_48k_fractional_callback_boundaries_export_every_cold_sample() {
-    // An app goes cold at 16 kHz; the mic, a voice source, at its 48 kHz capture rate (13 Nov).
-    for (source, cold_rate) in [("process", 16_000usize), ("mic", 48_000)] {
+    // 15 Dec 22:18 lossless policy: both app and voice sources stay at their native 48 kHz capture rate bit-exact.
+    for source in ["process", "mic"] {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("archive");
         let (db, seg) = segment(&root);
@@ -320,15 +436,14 @@ fn native_48k_fractional_callback_boundaries_export_every_cold_sample() {
         for id in &ids {
             decoded.extend(audio::read_block(&db, *id).unwrap().samples);
         }
-        assert_eq!(decoded.len(), cold_rate, "{source}");
-        let expected = if cold_rate == 48_000 { pcm.clone() } else { audio::mono_16k(&pcm, 48000, 1).unwrap() };
-        assert!(decoded.iter().zip(&expected).all(|(a, b)| (a - b).abs() <= 1. / 32768.), "{source}");
+        assert_eq!(decoded.len(), 48_000, "{source}");
+        assert_eq!(audio::pcm_bytes(&decoded), audio::pcm_bytes(&pcm), "{source}");
         drop(db);
         let out = t.path().join("training");
         export::export(&root, &out).unwrap();
         assert_eq!(std::fs::read_dir(out.join("audio")).unwrap().count(), 1);
         let timeline: Vec<serde_json::Value> = std::fs::read_to_string(out.join("audio.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(timeline.iter().map(|r| r["data"]["samples"].as_u64().unwrap()).sum::<u64>(), cold_rate as u64, "{source}");
+        assert_eq!(timeline.iter().map(|r| r["data"]["samples"].as_u64().unwrap()).sum::<u64>(), 48_000, "{source}");
     }
 }
 #[test]
@@ -446,7 +561,8 @@ fn a_vad_body_held_live_by_one_session_survives_being_packed_after_another_sessi
     assert_eq!(a.records().unwrap()[0].payload, vad);
 }
 #[test]
-fn non_speech_opus_keeps_missed_audio_and_missing_vad_defaults_to_flac() {
+fn non_speech_and_unlabelled_audio_both_stay_lossless() {
+    // 15 Dec 22:18 lossless policy: VAD-marked non-speech and unlabelled audio both stay bit-exact lossless native.
     let t = tempfile::tempdir().unwrap();
     let (db, seg) = segment(t.path());
     let signal = speech();
@@ -457,37 +573,40 @@ fn non_speech_opus_keeps_missed_audio_and_missing_vad_defaults_to_flac() {
         journal.append(&Record{kind:"model_output".into(),source:"mic".into(),utterance_ids:vec![],host_ns:i*32_000_000,wall_ns:1,payload:json!({"model":"silero","input":{"source":"mic","start_ns":i*32_000_000,"end_ns":(i+1)*32_000_000},"probability":0.01})}).unwrap();
     }
     compact::compact_audio(t.path(), DAY_NS + 10_000_000_000, 32000, 10).unwrap();
-    let read = audio::read_block(&db, a).unwrap();
-    assert_eq!(read.samples.len(), signal.len());
-    assert!(read.samples.iter().any(|x| x.abs() > 0.01));
+    let read_a = audio::read_block(&db, a).unwrap();
+    let read_b = audio::read_block(&db, b).unwrap();
+    assert_eq!(audio::pcm_bytes(&read_a.samples), audio::pcm_bytes(&signal));
+    assert_eq!(audio::pcm_bytes(&read_b.samples), audio::pcm_bytes(&signal));
     let codec = |id: i64| db.query_row("SELECT o.codec FROM blocks b JOIN audio_objects o ON o.id=b.object_id WHERE b.id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
-    // The mic is a voice source: its non-speech is fullband Opus at its own rate (13 Nov); the app keeps FLAC 16 kHz.
-    assert_eq!(codec(a), audio::OPUS_NATIVE);
-    assert_eq!(codec(b), "flac16");
+    assert_eq!(codec(a), compact::COLD_CODEC);
+    assert_eq!(codec(b), compact::COLD_CODEC);
 }
-/// Bug note 2026-11-12T13-49-07: the user cut clips of his own voice from the archive and heard 16 kHz audio ("I never said
-/// to store low quality audio"). A voice source's speech goes cold as FLAC at its capture rate (a mono microphone
-/// presented as two equal channels is stored mono), its non-speech as Opus at the capture rate; an app keeps 16 kHz
-/// mono; old 16 kHz objects stay readable beside the new ones.
+/// 15 Dec 22:18 lossless policy: all sources (voice and app) go cold at their native capture rate,
+/// channel count, and bit-exact float32 samples, while legacy 16 kHz FLAC objects remain readable beside them.
 #[test]
 fn voice_sources_go_cold_at_their_capture_rate_and_old_16k_objects_stay_readable() {
     let t = tempfile::tempdir().unwrap();
     let (db, seg) = segment(t.path());
-    // An old cold 16 kHz FLAC object, as compaction stored speech before 13 Nov.
+    // A pre-existing legacy cold 16 kHz FLAC object in the archive (must stay readable without rewriting).
     let old_signal = speech();
-    let old = block(&db, seg, "process", 0, &old_signal);
-    compact::compact_audio(t.path(), DAY_NS + 3_000_000_000, 32000, 10).unwrap();
-    // Two seconds of 48 kHz speech with energy above 8 kHz (lost at 16 kHz), as two equal channels, on the mic.
-    let mono48: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.079).sin() * 0.25 + (i as f32 * 1.4).sin() * 0.1).collect();
-    let stereo: Vec<f32> = mono48.iter().flat_map(|x| [*x, *x]).collect();
-    let mic = {
-        let id = audio::put_hot(&db, 48_000, 2, &stereo).unwrap();
+    let old = {
+        let flac_bytes = audio::encode_flac_as(&old_signal, 16_000, 1).unwrap();
+        let legacy_id = format!("legacy-flac16-{}", heimdall_archive::hash(&flac_bytes));
+        let legacy_pack = store::month(1_000_000_000);
+        store::put(t.path(), &legacy_pack, &[(store::audio_key(&legacy_id), flac_bytes.as_slice())]).unwrap();
         db.execute(
-            "INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,object_id,offset_frames,wall_ns) VALUES(?1,'mic',?2,48000,2,96000,'f32-zstd',0,?3,0,?4)",
-            params![seg, 10_000_000_000i64, id, 11_000_000_000i64],
+            "INSERT INTO audio_objects(id,rate,channels,frames,codec,pack,stored_sha256) VALUES(?1,16000,1,?2,'flac16',?3,?4)",
+            params![legacy_id, old_signal.len() as i64, legacy_pack, heimdall_archive::hash(&flac_bytes)],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,object_id,offset_frames,wall_ns) VALUES(?1,'process',0,16000,1,?2,'cold-ref',0,?3,0,1000000000)",
+            params![seg, old_signal.len() as i64, legacy_id],
         ).unwrap();
         db.last_insert_rowid()
     };
+    // Two seconds of 48 kHz stereo audio with energy above 8 kHz (even when L == R, stereo channel count stays 2).
+    let mono48: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.079).sin() * 0.25 + (i as f32 * 1.4).sin() * 0.1).collect();
+    let stereo: Vec<f32> = mono48.iter().flat_map(|x| [*x, *x]).collect();
     let other: Vec<f32> = (0..96_000).flat_map(|i| { let x = (i as f32 * 0.05).sin() * 0.2; [x, -x] }).collect();
     let hot = |source: &str, pcm: &[f32]| {
         let id = audio::put_hot(&db, 48_000, 2, pcm).unwrap();
@@ -497,79 +616,77 @@ fn voice_sources_go_cold_at_their_capture_rate_and_old_16k_objects_stay_readable
         ).unwrap();
         db.last_insert_rowid()
     };
+    let mic = hot("mic", &stereo);
     let app = hot("process", &other);
-    // An app that played the mic's exact signal at the same time (a monitor): it shares the mic's 48 kHz object
-    // rather than replacing it with a 16 kHz copy.
     let echo = hot("process-monitor", &stereo);
     compact::compact_audio(t.path(), DAY_NS + 20_000_000_000, 32000, 10).unwrap();
     let object = |id: i64| db.query_row("SELECT o.codec,o.rate,o.channels FROM blocks b JOIN audio_objects o ON o.id=b.object_id WHERE b.id=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u16>(2)?))).unwrap();
-    assert_eq!(object(mic), ("flac16".into(), 48_000, 1), "voice speech: FLAC at the capture rate, equal channels stored once");
-    assert_eq!(object(app), ("flac16".into(), 16_000, 1), "apps keep the 11 Oct policy");
-    assert_eq!(object(echo), object(mic), "an equal app copy never downgrades the voice object");
-    assert_eq!(object(old), ("flac16".into(), 16_000, 1));
-    let read = audio::read_block(&db, mic).unwrap();
-    assert_eq!((read.rate, read.channels, read.samples.len()), (48_000, 1, 96_000));
-    let worst = read.samples.iter().zip(&mono48).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    assert!(worst <= 1.0 / 32768.0 + 1e-7, "16-bit FLAC at 48 kHz is the capture to one quantization step: {worst}");
-    assert_eq!(audio::read_block(&db, old).unwrap().samples.len(), old_signal.len(), "old 16 kHz objects stay readable");
+    assert_eq!(object(mic), ("f32-zstd-planar-v1".into(), 48_000, 2), "voice stays lossless native stereo");
+    assert_eq!(object(app), ("f32-zstd-planar-v1".into(), 48_000, 2), "apps stay lossless native stereo");
+    assert_eq!(object(echo), object(mic), "identical native signal shares one lossless object");
+    assert_eq!(object(old), ("flac16".into(), 16_000, 1), "legacy 16 kHz FLAC stays untouched");
+    let read_mic = audio::read_block(&db, mic).unwrap();
+    assert_eq!((read_mic.rate, read_mic.channels, read_mic.samples.len()), (48_000, 2, stereo.len()));
+    assert_eq!(audio::pcm_bytes(&read_mic.samples), audio::pcm_bytes(&stereo));
+    let read_app = audio::read_block(&db, app).unwrap();
+    assert_eq!((read_app.rate, read_app.channels), (48_000, 2));
+    assert_eq!(audio::pcm_bytes(&read_app.samples), audio::pcm_bytes(&other));
+    assert_eq!(audio::read_block(&db, old).unwrap().samples, old_signal, "legacy 16 kHz FLAC objects stay readable");
 }
-/// Audio past ±1 is never clipped: an app's goes cold as 16 kHz mono float, a voice source's as float at its capture
-/// rate (13 Nov, found on a real day: an app group with a sample at 1.02 failed its verification every pass).
+/// Audio past ±1 is never clipped and stays native lossless float32 at its original capture rate and channels.
 #[test]
 fn samples_outside_unity_stay_float_in_the_policy_geometry() {
     let t = tempfile::tempdir().unwrap();
     let (db, seg) = segment(t.path());
     let loud: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.03).sin() * 1.2).collect();
+    let mic_pcm: Vec<f32> = loud.iter().map(|x| x * 0.9).collect();
     let app = block_at(&db, seg, "process", 0, 48_000, &loud);
-    let mic = block_at(&db, seg, "mic", 0, 48_000, &loud.iter().map(|x| x * 0.9).collect::<Vec<_>>());
+    let mic = block_at(&db, seg, "mic", 0, 48_000, &mic_pcm);
     let receipt = compact::compact_audio(t.path(), DAY_NS + 10_000_000_000, 32000, 10).unwrap();
     assert!(receipt.errors.is_empty(), "{:?}", receipt.errors);
     let object = |id: i64| db.query_row("SELECT o.codec,o.rate FROM blocks b JOIN audio_objects o ON o.id=b.object_id WHERE b.id=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))).unwrap();
-    assert_eq!(object(app), ("f32-zstd".into(), 16_000));
-    assert_eq!(object(mic), ("f32-zstd".into(), 48_000));
-    let read = audio::read_block(&db, app).unwrap();
-    assert!(read.samples.iter().any(|x| *x > 1.0), "not clipped");
-    assert_eq!(audio::read_block(&db, mic).unwrap().samples.len(), 48_000);
+    assert_eq!(object(app), ("f32-zstd-planar-v1".into(), 48_000));
+    assert_eq!(object(mic), ("f32-zstd-planar-v1".into(), 48_000));
+    let read_app = audio::read_block(&db, app).unwrap();
+    assert!(read_app.samples.iter().any(|x| *x > 1.0), "not clipped");
+    assert_eq!(audio::pcm_bytes(&read_app.samples), audio::pcm_bytes(&loud));
+    assert_eq!(audio::pcm_bytes(&audio::read_block(&db, mic).unwrap().samples), audio::pcm_bytes(&mic_pcm));
 }
-/// A resampled cold object holds the rounded-up length, so the last callback of a group fits when a reader rounds its
-/// end up (clips of 10 Nov lost up to 0.3 s per 5 minutes to "callback exceeds its audio object").
+/// Cold audio encoding keeps native frame count, rate, channels, and float bits across all tiers.
 #[test]
-fn resampled_cold_objects_cover_the_rounded_up_end() {
-    for (rate, voice, low, out) in [(48_000u32, false, false, 16_000u64), (48_000, false, true, 16_000), (44_100, true, true, 48_000)] {
-        let frames = 48_001u64;
+fn cold_objects_keep_the_final_partial_second_in_both_channels() {
+    for (rate, voice, low) in [(48_000u32, false, false), (48_000, false, true), (44_100, true, true)] {
+        let frames = 48_001usize;
         let pcm: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.01).sin() * 0.3).collect();
-        let mono = audio::mono_16k(&pcm, rate, 1).unwrap();
-        let cold = compact::encode_cold(&pcm, rate, 1, &mono, voice, low).unwrap();
-        assert_eq!(cold.samples as u64, (frames * out).div_ceil(rate as u64), "{rate} voice={voice} low={low}");
-        let back = audio::decode_object(cold.rate, cold.channels, cold.samples, cold.codec, &cold.bytes).unwrap();
-        assert_eq!(back.samples.len(), cold.samples);
+        let cold = compact::encode_cold(&pcm, rate, 1, &[], voice, low).unwrap();
+        assert_eq!((cold.codec, cold.rate, cold.channels, cold.samples), (compact::COLD_CODEC, rate, 1, frames));
+        let back = audio::decode_object(cold.rate, cold.channels, frames, cold.codec, &cold.bytes).unwrap();
+        assert_eq!(audio::pcm_bytes(&back.samples), audio::pcm_bytes(&pcm));
     }
-    // Stereo native audio going cold as mono keeps its real length (review B1, 13 Nov: the frame count used the cold
-    // channel count, so apps and voice non-speech went cold at twice their length).
-    for (rate, voice, low, out) in [(48_000u32, false, false, 16_000u64), (48_000, false, true, 16_000), (44_100, true, true, 48_000), (48_000, true, true, 48_000)] {
-        let frames = 96_001u64;
+    for (rate, voice, low) in [(48_000u32, false, false), (48_000, false, true), (44_100, true, true), (48_000, true, true)] {
+        let frames = 96_001usize;
         let pcm: Vec<f32> = (0..frames).flat_map(|i| [(i as f32 * 0.01).sin() * 0.3, (i as f32 * 0.013).cos() * 0.2]).collect();
-        let mono = audio::mono_16k(&pcm, rate, 2).unwrap();
-        let cold = compact::encode_cold(&pcm, rate, 2, &mono, voice, low).unwrap();
-        assert_eq!(cold.channels, 1);
-        let want = (frames * out).div_ceil(rate as u64);
-        assert!(cold.samples as u64 >= want - 1 && cold.samples as u64 <= want, "stereo {rate} voice={voice} low={low}: {} frames, want {want}", cold.samples);
+        let cold = compact::encode_cold(&pcm, rate, 2, &[], voice, low).unwrap();
+        assert_eq!((cold.codec, cold.rate, cold.channels, cold.samples), (compact::COLD_CODEC, rate, 2, frames * 2));
+        let back = audio::decode_object(cold.rate, cold.channels, frames, cold.codec, &cold.bytes).unwrap();
+        assert_eq!(audio::pcm_bytes(&back.samples), audio::pcm_bytes(&pcm));
     }
 }
-/// Non-speech of a voice source: mono Opus at the capture rate keeps the band above 8 kHz that 16 kHz Opus dropped.
+/// Non-speech compaction preserves native lossless audio bit-exact; legacy Opus native decoding stays verified.
 #[test]
-fn voice_non_speech_opus_runs_at_the_capture_rate() {
+fn non_speech_stays_native_and_legacy_opus_still_decodes() {
     let pcm: Vec<f32> = (0..48_000).map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 10_000.0 / 48_000.0).sin() * 0.2).collect();
-    let mono = audio::mono_16k(&pcm, 48_000, 1).unwrap();
-    let cold = compact::encode_cold(&pcm, 48_000, 1, &mono, true, true).unwrap();
-    assert_eq!((cold.codec, cold.rate, cold.channels), (audio::OPUS_NATIVE, 48_000, 1));
-    let back = audio::decode_object(cold.rate, cold.channels, cold.samples, cold.codec, &cold.bytes).unwrap();
-    let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32;
-    assert!(energy(&back.samples) > energy(&pcm) * 0.5, "a 10 kHz tone survives at 48 kHz");
-    let old = compact::encode_cold(&pcm, 48_000, 1, &mono, false, true).unwrap();
-    let old_back = audio::decode_object(old.rate, old.channels, old.samples, old.codec, &old.bytes).unwrap();
-    assert!(energy(&old_back.samples) < energy(&pcm) * 0.05, "16 kHz loses it");
-    assert!(audio::decode_opus_native(&cold.bytes, 24_000).is_err(), "rate is checked against the catalogue");
+    for voice in [true, false] {
+        let cold = compact::encode_cold(&pcm, 48_000, 1, &[], voice, true).unwrap();
+        assert_eq!((cold.codec, cold.rate, cold.channels), (compact::COLD_CODEC, 48_000, 1));
+        let back = audio::decode_object(cold.rate, cold.channels, cold.samples, cold.codec, &cold.bytes).unwrap();
+        assert_eq!(audio::pcm_bytes(&back.samples), audio::pcm_bytes(&pcm), "voice={voice} non-speech is bit-exact");
+    }
+    // Legacy opus-har2 decoding and rate checking remain intact for old archives.
+    let legacy = audio::encode_opus_native(&pcm, 48_000, compact::VOICE_NON_SPEECH_BITRATE).unwrap();
+    let legacy_back = audio::decode_object(48_000, 1, pcm.len(), audio::OPUS_NATIVE, &legacy).unwrap();
+    assert_eq!(legacy_back.samples.len(), pcm.len());
+    assert!(audio::decode_opus_native(&legacy, 24_000).is_err(), "rate is checked against the catalogue");
 }
 #[test]
 fn real_sigkill_metadata_publication_preserves_audio_and_outputs() {
@@ -690,12 +807,12 @@ fn mixed_speech_non_speech_chunks_cover_every_original_frame() {
         journal.append(&Record{kind:"model_output".into(),source:"mic".into(),utterance_ids:vec![],host_ns:i*32_000_000,wall_ns:1,payload:json!({"model":"silero","input":{"source":"mic","start_ns":i*32_000_000,"end_ns":(i+1)*32_000_000},"probability":if i<187 {0.01}else{0.99}})}).unwrap();
     }
     compact::compact_audio(t.path(), DAY_NS + 30_000_000_000, 32000, 32).unwrap();
-    assert_eq!(count(&db, "SELECT count(DISTINCT o.codec) FROM blocks b JOIN audio_objects o ON o.id=b.object_id"), 2);
+    assert_eq!(count(&db, "SELECT count(DISTINCT o.codec) FROM blocks b JOIN audio_objects o ON o.id=b.object_id"), 1);
     let mut n = 0;
     for id in &ids {
         let block = audio::read_block(&db, *id).unwrap();
         n += block.samples.len();
-        assert!(block.samples.iter().any(|x| x.abs() > 0.01));
+        assert_eq!(audio::pcm_bytes(&block.samples), audio::pcm_bytes(&pcm));
     }
     assert_eq!(n, 192000);
     compact::compact_metadata(t.path(), DAY_NS + 30_000_000_000, true).unwrap();
@@ -987,7 +1104,29 @@ fn conflicting_voice_bank_lines_preserve_both_lists_and_retry() {
     assert!(reports[0].verified && reports[0].removed, "{reports:?}");
 }
 #[test]
-#[ignore = "needs the private legacy-archive fixture that is not in the public repository"]
+fn fresh_index_import_uses_the_legacy_role_and_excludes_a_guest_named_user() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let dir = root.join(A);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("COMPLETE"), b"").unwrap();
+    let source = Connection::open(dir.join("transcript.sqlite")).unwrap();
+    source.execute_batch("CREATE TABLE utterances(id TEXT PRIMARY KEY,wall_ms INTEGER,source_id TEXT,source TEXT,speaker TEXT,start_ns INTEGER,end_ns INTEGER,text TEXT,words TEXT,notes TEXT,decision TEXT);
+        INSERT INTO utterances VALUES ('old',1000,'mic:old','Mic','Toby',0,1,'original','[]','[]','{}'),
+                                      ('guest',2000,'phone:x','Phone','User',0,1,'guest','[]','[]','{}');").unwrap();
+    drop(source);
+    assert!(!root.join(store::INDEX).exists());
+    let reports = migrate::migrate_all(&root, &migrate::Options::default()).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].verified, "{reports:?}");
+    let db = store::open(&root).unwrap();
+    let (predicate, label) = store::chat_predicate(&db).unwrap();
+    let visible: String = db.query_row(&format!("SELECT group_concat(id) FROM utterances WHERE {predicate}"), [label], |r| r.get(0)).unwrap();
+    assert_eq!(visible, "old");
+    assert_eq!(count(&db, "SELECT n FROM chat_day_changes WHERE bucket=0"), 1);
+}
+
+#[test]
 fn legacy_folders_migrate_verified_and_every_reader_sees_them() {
     let t = tempfile::tempdir().unwrap();
     let root = legacy_copy(&t);
@@ -1036,7 +1175,6 @@ fn legacy_folders_migrate_verified_and_every_reader_sees_them() {
     assert_eq!(Journal::open_read_only(&store::session_path(&root, A)).unwrap().records().unwrap().len(), 133);
 }
 #[test]
-#[ignore = "needs the private legacy-archive fixture that is not in the public repository"]
 fn a_failed_legacy_session_stays_untouched_and_retries_cleanly() {
     let t = tempfile::tempdir().unwrap();
     let root = legacy_copy(&t);
@@ -1059,7 +1197,6 @@ fn a_failed_legacy_session_stays_untouched_and_retries_cleanly() {
     assert_eq!(Journal::open_read_only(&store::session_path(&root, A)).unwrap().records().unwrap().len(), 133);
 }
 #[test]
-#[ignore = "needs the private legacy-archive fixture that is not in the public repository"]
 fn real_sigkill_during_migration_recovers_without_loss() {
     use std::os::unix::process::ExitStatusExt;
     for stage in ["migrate_copied", "migrate_verified"] {
@@ -1080,7 +1217,6 @@ fn real_sigkill_during_migration_recovers_without_loss() {
     }
 }
 #[test]
-#[ignore = "needs the private legacy-archive fixture that is not in the public repository"]
 fn the_compactor_migrates_one_legacy_folder_per_pass() {
     let t = tempfile::tempdir().unwrap();
     let root = legacy_copy(&t);
@@ -1093,4 +1229,145 @@ fn the_compactor_migrates_one_legacy_folder_per_pass() {
     }
     assert!(!migrate::pending(&root).unwrap());
     assert_only_store(&root);
+}
+/// Isolated 15 Dec 22:18 lossless policy regression:
+/// - Native bit-exact audio round-trips through hot storage, cold compaction, and chunk packing across
+///   both voice and app sources and both speech and non-speech age tiers, including quiet samples,
+///   `-0.0`, stereo, 24-bit values, and above-full-scale peaks.
+/// - Legacy cold formats (`flac16`, `opus-har1`, `opus-har2`, flat `f32-zstd`) remain readable.
+#[test]
+fn lossless_policy_preserves_native_audio_bits_and_legacy_decoding() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let (db, seg) = segment(&root);
+    let mut stereo: Vec<f32> = (0..48_000 * 2)
+        .map(|i| {
+            let phase = (i / 2) as f32 * 0.023;
+            if i % 2 == 0 {
+                phase.sin() * 0.4 + 1.0 / 16_777_216.0
+            } else {
+                phase.cos() * 0.35 - 1.0 / 16_777_216.0
+            }
+        })
+        .collect();
+    let probes: [f32; 12] = [
+        1e-9,
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        3e-5,
+        -3e-5,
+        1.0 / 16_777_216.0,
+        -1.0 / 16_777_216.0,
+        ((1u32 << 23) - 1) as f32 / (1u32 << 23) as f32,
+        -(((1u32 << 23) - 1) as f32) / (1u32 << 23) as f32,
+        1.5,
+        -2.25,
+    ];
+    stereo[..probes.len()].copy_from_slice(&probes);
+    let mut blocks = vec![];
+    for (idx, source) in ["mic", "process"].into_iter().enumerate() {
+        let host = idx as u64 * 5_000_000_000;
+        let hot = audio::encode_hot(48_000, 2, &stereo).unwrap();
+        assert_eq!(hot.codec, "f32-zstd-planar-v1");
+        audio::publish(&db, &root, store::HOT, std::slice::from_ref(&hot)).unwrap();
+        db.execute(
+            "INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,object_id,offset_frames,wall_ns)
+             VALUES(?1,?2,?3,48000,2,48000,'f32-zstd',0,?4,0,?5)",
+            params![seg, source, host as i64, hot.id, 1_000_000_000 + host as i64],
+        ).unwrap();
+        blocks.push((source, db.last_insert_rowid()));
+    }
+    let verify_export = |stage: &str| {
+        let out = t.path().join(stage);
+        export::export(&root, &out).unwrap();
+        let mut sources = std::collections::BTreeSet::new();
+        for line in std::fs::read_to_string(out.join("audio.jsonl")).unwrap().lines() {
+            let item: serde_json::Value = serde_json::from_str(line).unwrap();
+            let row = &item["data"];
+            let source = row["source"].as_str().unwrap();
+            if !matches!(source, "mic" | "process") { continue; }
+            sources.insert(source.to_owned());
+            let mut reader = hound::WavReader::open(out.join(row["audio"].as_str().unwrap())).unwrap();
+            let spec = reader.spec();
+            assert_eq!((spec.sample_rate, spec.channels, spec.bits_per_sample, spec.sample_format),
+                (48000, 2, 32, hound::SampleFormat::Float));
+            let got = reader.samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap();
+            assert!(got.iter().map(|x| x.to_bits()).eq(stereo.iter().map(|x| x.to_bits())), "{stage} {source}");
+        }
+        assert_eq!(sources.len(), 2);
+    };
+    verify_export("hot-export");
+    let journal = Journal::open(&session(&root)).unwrap();
+    // Mark first half non-speech, second half speech for both sources so both age tiers are exercised.
+    for (idx, source) in ["mic", "process"].into_iter().enumerate() {
+        let base = idx as u64 * 5_000_000_000;
+        for step in 0..32u64 {
+            journal
+                .append(&Record {
+                    kind: "model_output".into(),
+                    source: source.into(),
+                    utterance_ids: vec![],
+                    host_ns: base + step * 32_000_000,
+                    wall_ns: 1,
+                    payload: json!({
+                        "model": "silero",
+                        "input": {"source": source, "start_ns": base + step * 32_000_000, "end_ns": base + (step + 1) * 32_000_000},
+                        "probability": if step < 16 { 0.01 } else { 0.99 }
+                    }),
+                })
+                .unwrap();
+        }
+    }
+    // Seed legacy cold archive objects (`flac16`, `opus-har1`, `opus-har2`, flat `f32-zstd`)
+    // directly into the store and confirm they stay readable after compaction without being rewritten.
+    let legacy_pcm = speech()[..16_000].to_vec();
+    let legacy_pack = store::month(1_000_000_000);
+    let legacy_cases: [(&str, u32, Vec<u8>); 4] = [
+        ("flac16", 16_000, audio::encode_flac_as(&legacy_pcm, 16_000, 1).unwrap()),
+        ("opus-har1", 16_000, audio::encode_opus(&legacy_pcm, 12_000).unwrap()),
+        (audio::OPUS_NATIVE, 16_000, audio::encode_opus_native(&legacy_pcm, 16_000, 32_000).unwrap()),
+        ("f32-zstd", 16_000, zstd::bulk::compress(&audio::pcm_bytes(&legacy_pcm), 1).unwrap()),
+    ];
+    let mut legacy_blocks = vec![];
+    for (idx, (codec, rate, bytes)) in legacy_cases.into_iter().enumerate() {
+        let oid = format!("legacy-{codec}-{}", heimdall_archive::hash(&bytes));
+        store::put(&root, &legacy_pack, &[(store::audio_key(&oid), bytes.as_slice())]).unwrap();
+        db.execute(
+            "INSERT INTO audio_objects(id,rate,channels,frames,codec,pack,stored_sha256) VALUES(?1,?2,1,16000,?3,?4,?5)",
+            params![oid, rate, codec, legacy_pack, heimdall_archive::hash(&bytes)],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO blocks(segment,source_id,host_ns,rate,channels,frames,codec,discontinuity,object_id,offset_frames,wall_ns)
+             VALUES(?1,'legacy',?2,?3,1,16000,'cold-ref',0,?4,0,?5)",
+            params![seg, (idx as i64) * 1_000_000_000, rate, oid, 1_000_000_000 + (idx as i64) * 1_000_000_000],
+        ).unwrap();
+        legacy_blocks.push((codec, db.last_insert_rowid(), oid, bytes));
+    }
+    // Compact everything past DAY_NS.
+    let now = DAY_NS + 60_000_000_000;
+    let audio_receipt = compact::compact_audio(&root, now, 32000, 16).unwrap();
+    assert!(audio_receipt.errors.is_empty(), "{audio_receipt:?}");
+    let rec_receipt = compact::compact_records(&root, now).unwrap();
+    assert!(rec_receipt.errors.is_empty(), "{rec_receipt:?}");
+    assert_eq!(compact::compact_metadata(&root, now, true).unwrap(), 1);
+
+    verify_export("packed-export");
+    // Verify native audio blocks are bit-exact through packed cold chunks.
+    let view = View::session(&session(&root)).unwrap();
+    view.capture().unwrap();
+    for (source, id) in blocks {
+        let got = audio::read_block(&view.db, id).unwrap();
+        assert_eq!((got.rate, got.channels), (48_000, 2), "{source}");
+        assert_eq!(audio::pcm_bytes(&got.samples), audio::pcm_bytes(&stereo), "{source}: bit-exact native");
+    }
+    // Verify legacy audio blocks stay readable without rewriting.
+    for (codec, id, oid, original) in legacy_blocks {
+        assert_eq!(store::get(&root, &legacy_pack, &store::audio_key(&oid)).unwrap().unwrap(), original);
+        let got = audio::read_block(&view.db, id).unwrap();
+        assert_eq!((got.rate, got.channels, got.samples.len()), (16_000, 1, 16_000), "legacy {codec}");
+        if codec == "f32-zstd" {
+            assert_eq!(audio::pcm_bytes(&got.samples), audio::pcm_bytes(&legacy_pcm));
+        }
+    }
 }

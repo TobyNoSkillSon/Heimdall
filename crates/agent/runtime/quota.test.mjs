@@ -1,4 +1,4 @@
-// Local times are the user's (Poland; 26 Oct is after the switch to CET, UTC+1).
+// Local times are Toby's (Poland; 26 Oct is after the switch to CET, UTC+1).
 process.env.TZ = 'Europe/Warsaw';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

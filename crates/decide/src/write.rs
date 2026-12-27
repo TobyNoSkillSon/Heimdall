@@ -1,4 +1,4 @@
-//! "write …" (12:44-12:47): a spoken line that opens with the command word puts the rest of the line at the
+//! "write …" (Toby, 16 Nov 12:44-12:47): a spoken line that opens with the command word puts the rest of the line at the
 //! caret of whatever has focus, at once, with no agent turn and no target chosen or inspected ("I select the field and
 //! you just blindly paste in… One quick command, just send it."). This module only reads the line; the app pastes
 //! (`heimdall_computer::caret`).

@@ -34,6 +34,9 @@ struct Sink {
     fail_restart: std::sync::atomic::AtomicBool,
     /// A notice the agent cannot take (every attempt fails, nothing delivered).
     refuse: Mutex<Option<String>>,
+    /// Runs with each delivery the agent took, while it is still being delivered (a reply that comes back at once).
+    #[allow(clippy::type_complexity)]
+    on_deliver: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
 }
 impl ActionSink for Sink {
     fn notice(&self, _: &Notice, p: &DeliveryPermit) -> Result<()> {
@@ -54,6 +57,9 @@ impl ActionSink for Sink {
             anyhow::bail!("the agent cannot take {id}");
         }
         self.deliveries.lock().unwrap().push((id.into(), text.into()));
+        if let Some(hook) = self.on_deliver.lock().unwrap().as_ref() {
+            hook(id);
+        }
         if self.lose_ack.swap(false, std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("Heimdall quit before the delivery was acknowledged");
         }
@@ -81,6 +87,7 @@ fn iso(offset_s: i64) -> String {
 }
 #[derive(Default)]
 struct Fake {
+    without_queue: std::sync::atomic::AtomicBool,
     threads: Mutex<Vec<Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     root: Mutex<String>,
@@ -89,7 +96,7 @@ struct Fake {
     idempotent_send: std::sync::atomic::AtomicBool,
     /// T3's pending-request listing fails (as the renamed tool did from 1 Nov until 0.1.6's name was used).
     fail_requests: std::sync::atomic::AtomicBool,
-    /// T3 lists the user's second Claude account (`claudeAgent_2`) beside the main one.
+    /// T3 lists Toby's second Claude account (`claudeAgent_claude_code_2`) beside the main one.
     second_account: std::sync::atomic::AtomicBool,
     /// night1202 persona-crew: T3 lists Antigravity, another harness that offers Claude Opus too (and gpt-6-luna).
     antigravity: std::sync::atomic::AtomicBool,
@@ -106,13 +113,17 @@ fn catalog(s: &Fake) -> Value {
     if s.idempotent_send.load(std::sync::atomic::Ordering::Relaxed) {
         send["annotations"] = json!({"readOnlyHint":false,"idempotentHint":true,"destructiveHint":false});
     }
-    json!({"tools":[
+    let mut catalog = json!({"tools":[
         tool("orchestrator_capabilities",true,false), tool("t3_project_list",true,false), tool("t3_thread_list",true,false),
         tool("t3_thread_read",false,false), tool("t3_thread_wait",true,false), tool("t3_thread_launch",false,true),
         send, tool("t3_thread_interrupt",false,true), tool("t3_thread_organize",false,true),
         // T3 0.1.6's action tools (bug note 2026-11-02T14-56-51-3): one tool, an `action`.
         tool("t3_pending_request",false,true), tool("t3_queue",false,true), tool("t3_thread_configure",false,true),
-    ]})
+    ]});
+    if s.without_queue.load(std::sync::atomic::Ordering::Relaxed) {
+        catalog["tools"].as_array_mut().unwrap().retain(|t| t["name"] != "t3_queue");
+    }
+    catalog
 }
 /// Opus as the installed T3 lists it since its 23 Oct update (`values` and `default`; bug note 2026-10-23T01-29-13).
 fn live_options() -> Value {
@@ -123,13 +134,14 @@ fn capabilities(s: &Fake) -> Value {
     let mut c = capabilities_one();
     if s.second_account.load(std::sync::atomic::Ordering::Acquire) {
         let mut two = c["providers"][0].clone();
-        two["providerInstanceId"] = json!("claudeAgent_2");
+        two["providerInstanceId"] = json!("claudeAgent_claude_code_2");
         c["providers"].as_array_mut().unwrap().insert(1, two);
     }
     if s.antigravity.load(std::sync::atomic::Ordering::Acquire) {
         let effort = json!([{"id":"effort","type":"select","options":[{"id":"medium","isDefault":true},{"id":"high"}]}]);
+        let thought = json!([{"id":"thought_level","type":"select","options":[{"id":"low"},{"id":"medium"},{"id":"high","isDefault":true},{"id":"xhigh"}]}]);
         c["providers"].as_array_mut().unwrap().push(json!({"providerInstanceId":"antigravity","driverKind":"antigravity","runtimeModes":null,"constraints":[],
-            "models":[{"id":"claude-opus-5-5","options":live_options()},{"id":"gpt-6-luna","options":effort}]}));
+            "models":[{"id":"claude-opus-5-5","options":live_options()},{"id":"gpt-6-luna","options":effort},{"id":"gemini-4-neon","options":thought}]}));
     }
     c
 }
@@ -192,7 +204,7 @@ async fn mcp(State(s): State<Arc<Fake>>, _h: HeaderMap, Json(v): Json<Value>) ->
     let fail = |text: &str| Json(json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}})).into_response();
     let result = match name.as_str() {
         "orchestrator_capabilities" => capabilities(&s),
-        "t3_project_list" => json!({"projects":[{"id":"p-vault","title":"Work","workspaceRoot":*s.root.lock().unwrap()},{"id":"p-scratch","title":"No project","workspaceRoot":"/nonexistent-scratch"}],"nextCursor":null}),
+        "t3_project_list" => json!({"projects":[{"id":"p-vault","title":"Vault","workspaceRoot":*s.root.lock().unwrap()},{"id":"p-scratch","title":"No project","workspaceRoot":"/nonexistent-scratch"}],"nextCursor":null}),
         "t3_thread_list" => {
             let statuses: Vec<Value> = a["statuses"].as_array().cloned().unwrap_or_default();
             let mut rows: Vec<Value> = s.threads.lock().unwrap().iter()
@@ -279,6 +291,19 @@ async fn mcp(State(s): State<Arc<Fake>>, _h: HeaderMap, Json(v): Json<Value>) ->
                     (r, "queued")
                 }
                 Some(r) => (r, "steered"),
+                // Bug note 2026-12-12T19-53-52: T3 fails a new turn at once when its settings changed while the session
+                // still runs background work (`refusesTurns`): the message, then its error item.
+                // `refusesHidden`: it refuses for work its listing does not show (review of fa3ed5fb3).
+                None if t["refusesTurns"] == true && (t["holds"].as_array().is_some_and(|h| !h.is_empty()) || t["refusesHidden"] == true) => {
+                    let n = t["runs"].as_array().unwrap().len() + 1;
+                    let r = json!(format!("run:{}:{n}", t["threadId"].as_str().unwrap()));
+                    let model = t["model"].clone();
+                    t["runs"].as_array_mut().unwrap().push(json!({"runId":r,"ordinal":n,"status":"failed","model":model,"requestedAt":iso(0),"startedAt":iso(0),"completedAt":iso(0)}));
+                    let pos = t["items"].as_array().unwrap().len();
+                    t["items"].as_array_mut().unwrap().push(json!({"position":pos,"itemId":format!("sent-{pos}"),"runId":r,"type":"user_message","status":"completed","text":a["message"],"createdBy":"agent","creationSource":"mcp","visibility":"local","updatedAt":iso(0)}));
+                    t["items"].as_array_mut().unwrap().push(json!({"position":pos + 1,"itemId":format!("failure-{pos}"),"runId":r,"type":"error","status":"failed","title":"Provider error","text":"Claude is still running background agents or commands, and this model or setting change would end them. Wait for them to finish, or press Stop, then send the message again.","visibility":"local","updatedAt":iso(0)}));
+                    return Json(json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":{"threadId":a["threadId"],"messageId":"m","runId":r,"status":"running","delivery":"started"},"content":[{"type":"text","text":json!({"threadId":a["threadId"],"runId":r,"status":"running","delivery":"started"}).to_string()}]}})).into_response();
+                }
                 None => {
                     let n = t["runs"].as_array().unwrap().len() + 1;
                     let r = json!(format!("run:{}:{n}", t["threadId"].as_str().unwrap()));
@@ -395,7 +420,11 @@ async fn mcp(State(s): State<Arc<Fake>>, _h: HeaderMap, Json(v): Json<Value>) ->
             if s.fail_requests.load(std::sync::atomic::Ordering::Acquire) { return fail("T3_CAPABILITY_MISSING") }
             json!({"requestIds":s.threads.lock().unwrap().iter().find(|t| t["threadId"] == a["threadId"]).unwrap()["pending"]})
         }
-        "t3_pending_request" if a["action"] == "read" => json!({"requestId":a["requestId"],"questions":[{"id":"q","question":"Which engine first?","options":[]}]}),
+        // The relay's direct job (req-3) asks its own question, so a nested sub-agent's text can never pass for it.
+        "t3_pending_request" if a["action"] == "read" => {
+            let question = if a["requestId"] == "req-3" { "Which relay step first?" } else { "Which engine first?" };
+            json!({"requestId":a["requestId"],"questions":[{"id":"q","question":question,"options":[]}]})
+        }
         other => panic!("unexpected T3 call {other}"),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":result,"content":[{"type":"text","text":result.to_string()}]}})).into_response()
@@ -573,9 +602,9 @@ impl Lab {
             t["runs"].as_array_mut().unwrap().push(json!({"runId":run,"ordinal":n,"status":"running","model":model,"requestedAt":iso(0),"startedAt":iso(0),"completedAt":null}));
         })
     }
-    /// One of the user's own threads with `runs` finished runs and a long history: per run a user message, ten
+    /// One of Toby's own threads with `runs` finished runs and a long history: per run a user message, ten
     /// activity items and an assistant reply.
-    fn owner_thread(&self, id: &str, title: &str, runs: usize) {
+    fn toby_thread(&self, id: &str, title: &str, runs: usize) {
         let mut items = vec![];
         let mut run_rows = vec![];
         for r in 1..=runs {
@@ -585,7 +614,7 @@ impl Lab {
                 let pos = items.len();
                 items.push(json!({"position":pos,"itemId":format!("{id}:i{pos}"),"runId":run,"type":kind,"status":"completed","text":text,"visibility":"local","createdBy":by,"updatedAt":iso(-300)}));
             };
-            push("user_message", format!("Question {r} from User."), json!("user"));
+            push("user_message", format!("Question {r} from Toby."), json!("user"));
             for k in 0..10 {
                 push("command_execution", format!("$ step {k} of run {r}\nok"), Value::Null);
             }
@@ -654,14 +683,14 @@ async fn delegate_task_starts_a_thread_in_one_call() {
     assert_eq!(l.calls("t3_thread_launch")[3]["message"], format!("Rules every task follows.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
     l.call("delegate_task", json!({"task":"Fix it.","title":"Ruled tree","target":{"model":"claude-opus-5-5"},"path":l.dir.path(),"isolation":"worktree"})).await.unwrap();
     assert_eq!(l.calls("t3_thread_launch")[4]["message"], format!("Rules every task follows.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
-    // Review 1111: outside the Work (no Work CLAUDE.md loads there) the preamble keeps the two rules the Work's
+    // Review 1111: outside the Vault (no Vault CLAUDE.md loads there) the preamble keeps the two rules the Vault's
     // contract carries; inside it, it stays trimmed.
     let vault = l.dir.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
-    std::fs::write(vault.join("CLAUDE.md"), "# Work Agent Contract\n").unwrap();
-    l.w.set_outside_vault_rules("- Done means checked the way User will meet it.\n", &vault);
+    std::fs::write(vault.join("CLAUDE.md"), "# Vault Agent Contract\n").unwrap();
+    l.w.set_outside_vault_rules("- Done means checked the way Toby will meet it.\n", &vault);
     l.call("delegate_task", json!({"task":"Fix it.","title":"Outside","target":{"model":"claude-opus-5-5"},"path":l.dir.path()})).await.unwrap();
-    assert_eq!(l.calls("t3_thread_launch")[5]["message"], format!("Rules every task follows.\n- Done means checked the way User will meet it.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
+    assert_eq!(l.calls("t3_thread_launch")[5]["message"], format!("Rules every task follows.\n- Done means checked the way Toby will meet it.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
     l.call("delegate_task", json!({"task":"Fix it.","title":"Inside","target":{"model":"claude-opus-5-5"},"path":vault})).await.unwrap();
     let inside = l.calls("t3_thread_launch")[6]["message"].as_str().unwrap().to_owned();
     assert!(inside.starts_with("Rules every task follows.\n\n") && !inside.contains("Done means") && inside.ends_with("Fix it."), "{inside}");
@@ -683,7 +712,7 @@ async fn a_turn_that_waits_on_its_sub_agents_or_background_work_wakes_nothing() 
         .map(|t| l.item(&task, "subagent", "running", "", json!({"title":t,"subagentId":format!("node:{t}")})))
         .collect();
     l.item(&task, "command_execution", "failed", "$ ps -o pid -p 38738\nNo such process", json!({}));
-    l.item(&task, "assistant_message", "completed", "Atlas is cleaned and archived. Three research workers are now checking. I'll pick this up when they report.", json!({}));
+    l.item(&task, "assistant_message", "completed", "AllForOne is cleaned and archived. Three research workers are now checking. I'll pick this up when they report.", json!({}));
     l.end_run(&task, "completed");
     l.pass().await;
     l.pass().await;
@@ -720,7 +749,7 @@ async fn a_turn_that_waits_on_its_sub_agents_or_background_work_wakes_nothing() 
     // The held turns' replies ride before the result, in order (review 21 Oct: no reply is lost).
     assert!(
         got[0].1.starts_with(&format!(
-            "Task 'Qwen 27B engine benchmark' ({task}) completed. Final reply:\n\nEarlier turn:\nAtlas is cleaned and archived. Three research workers are now checking. I'll pick this up when they report.\n\nEarlier turn:\nWaiting on the vllm-metal install and the oMLX research.\n\nLast turn:\nSplash 94.5 tok/s"
+            "Task 'Qwen 27B engine benchmark' ({task}) completed. Final reply:\n\nEarlier turn:\nAllForOne is cleaned and archived. Three research workers are now checking. I'll pick this up when they report.\n\nEarlier turn:\nWaiting on the vllm-metal install and the oMLX research.\n\nLast turn:\nSplash 94.5 tok/s"
         )),
         "{}",
         got[0].1
@@ -800,9 +829,9 @@ async fn own_stops_wake_nothing() {
     let l = Lab::new().await;
     let a = l.delegate("Widget prototype").await;
     l.item(&a, "assistant_message", "completed", "Rewriting the data model, glass panel and widget now…", json!({}));
-    let out = l.call("task_cancel", json!({"taskId":a,"reason":"User scrapped the widget project."})).await.unwrap();
+    let out = l.call("task_cancel", json!({"taskId":a,"reason":"Toby scrapped the widget project."})).await.unwrap();
     assert_eq!(out, "Stopped and archived 'Widget prototype'.");
-    assert_eq!(l.calls("t3_thread_interrupt")[0]["reason"], "User scrapped the widget project.");
+    assert_eq!(l.calls("t3_thread_interrupt")[0]["reason"], "Toby scrapped the widget project.");
     assert_eq!(l.calls("t3_thread_organize").last().unwrap(), &json!({"threadId":a,"action":"archive"}));
     let b = l.delegate("Widget research").await;
     l.call("t3_call", json!({"tool":"t3_thread_interrupt","args":{"threadId":b}})).await.unwrap();
@@ -814,13 +843,13 @@ async fn own_stops_wake_nothing() {
     l.end_run(&b, "interrupted");
     assert_eq!(l.call("task_cancel", json!({"taskId":b})).await.unwrap(), "Archived 'Widget research'.");
     assert_eq!(l.call("task_status", json!({})).await.unwrap(), "No open tasks.");
-    l.owner_thread("owner", "User's research", 1);
-    assert!(l.call("task_cancel", json!({"taskId":"owner"})).await.unwrap_err().to_string().starts_with("TASK_NOT_OWNED"));
+    l.toby_thread("toby", "Toby's research", 1);
+    assert!(l.call("task_cancel", json!({"taskId":"toby"})).await.unwrap_err().to_string().starts_with("TASK_NOT_OWNED"));
 }
 
-/// Night 8 Nov log sweep, finding 1: the relay archived a finished task with task_cancel and the user's click for it
+/// Night 8 Nov log sweep, finding 1: the relay archived a finished task with task_cancel and Toby's click for it
 /// ("Try int8 once", 02:08:50) went to the archived thread, which T3 refuses (`thread_not_sendable`). A message for
-/// Heimdall's own archived task unarchives it and is delivered; the user's own archived thread keeps T3's refusal.
+/// Heimdall's own archived task unarchives it and is delivered; Toby's own archived thread keeps T3's refusal.
 #[tokio::test]
 async fn a_message_for_an_archived_task_unarchives_it_and_is_delivered() {
     let l = Lab::new().await;
@@ -828,7 +857,7 @@ async fn a_message_for_an_archived_task_unarchives_it_and_is_delivered() {
     l.item(&task, "assistant_message", "completed", "Done: WER 0.31 forced Turkish.", json!({}));
     l.end_run(&task, "completed");
     assert_eq!(l.call("task_cancel", json!({"taskId":task,"reason":"Relayed and shown."})).await.unwrap(), "Archived 'Rerun Nemotron on the Turkish clip'.");
-    let sent = l.call("t3_thread_send", json!({"threadId":task,"message":"The user clicked \"Try int8 once\"."})).await.unwrap();
+    let sent = l.call("t3_thread_send", json!({"threadId":task,"message":"Toby clicked \"Try int8 once\"."})).await.unwrap();
     assert!(sent.starts_with(&format!("Sent to thread {task} (started")), "{sent}");
     assert_eq!(l.calls("t3_thread_organize").last().unwrap(), &json!({"threadId":task,"action":"unarchive"}));
     let sends = l.calls("t3_thread_send");
@@ -840,22 +869,22 @@ async fn a_message_for_an_archived_task_unarchives_it_and_is_delivered() {
     l.end_run(&task, "completed");
     l.pass().await;
     assert!(l.deliveries().iter().any(|d| d.1.contains("int8: WER 0.33.")), "{:?}", l.deliveries());
-    // The user's own archived thread is not Heimdall's to unarchive.
-    l.owner_thread("owner", "User's research", 1);
-    l.with("owner", |t| t["archived"] = json!(true));
-    let e = l.call("t3_thread_send", json!({"threadId":"owner","message":"Carry on."})).await.unwrap_err().to_string();
+    // Toby's own archived thread is not Heimdall's to unarchive.
+    l.toby_thread("toby", "Toby's research", 1);
+    l.with("toby", |t| t["archived"] = json!(true));
+    let e = l.call("t3_thread_send", json!({"threadId":"toby","message":"Carry on."})).await.unwrap_err().to_string();
     assert!(e.contains("thread_not_sendable"), "{e}");
     assert_eq!(l.calls("t3_thread_organize").iter().filter(|c| c["action"] == "unarchive").count(), 1);
 }
 
 /// Day review T1 ("if I have to wake you up and then tell you to read it and then tell you to
-/// answer it like that's just stupid"): a message Heimdall sends into one of the user's threads wakes it when that run
-/// ends, with the reply; the thread stays the user's (his later runs wake nothing, destructive calls still ask).
+/// answer it like that's just stupid"): a message Heimdall sends into one of Toby's threads wakes it when that run
+/// ends, with the reply; the thread stays Toby's (his later runs wake nothing, destructive calls still ask).
 #[tokio::test]
-async fn a_message_into_owners_thread_wakes_when_that_run_ends() {
+async fn a_message_into_tobys_thread_wakes_when_that_run_ends() {
     let l = Lab::new().await;
-    l.owner_thread("t-qwen", "Compare Qwen 27B Inference Performance", 14);
-    let sent = l.call("t3_thread_send", json!({"threadId":"t-qwen","message":"From User: check DFlash2 on every engine. Keep it short."})).await.unwrap();
+    l.toby_thread("t-qwen", "Compare Qwen 27B Inference Performance", 14);
+    let sent = l.call("t3_thread_send", json!({"threadId":"t-qwen","message":"From Toby: check DFlash2 on every engine. Keep it short."})).await.unwrap();
     assert_eq!(sent, "Sent to thread t-qwen (started, running). Its reply arrives as a notice when this run ends.");
     // The old background command in the history is not this run's work; a sub-agent of this run is.
     let agent = l.item("t-qwen", "subagent", "running", "", json!({"title":"Check oMLX"}));
@@ -871,9 +900,9 @@ async fn a_message_into_owners_thread_wakes_when_that_run_ends() {
     let got = l.deliveries();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.starts_with("Thread 'Compare Qwen 27B Inference Performance' (t-qwen), which you sent a message, completed. Final reply:\n\nEarlier turn:\nChecking oMLX with a helper; back when it reports.\n\nLast turn:\nDFlash2 is fastest"), "{}", got[0].1);
-    // The user's next run there is his own business.
+    // Toby's next run there is his own business.
     l.new_run("t-qwen");
-    l.item("t-qwen", "assistant_message", "completed", "Answer to User himself.", json!({}));
+    l.item("t-qwen", "assistant_message", "completed", "Answer to Toby himself.", json!({}));
     l.end_run("t-qwen", "completed");
     l.pass().await;
     l.pass().await;
@@ -892,14 +921,14 @@ async fn a_message_into_owners_thread_wakes_when_that_run_ends() {
     assert!(l.deliveries()[1].1.contains("Final reply:\n\nCache noted."));
 }
 
-/// Bug notes 18-17-04 and 18-29-07: checking three of the user's threads took seven calls (project list, thread list,
+/// Bug notes 18-17-04 and 18-29-07: checking three of Toby's threads took seven calls (project list, thread list,
 /// tool detail, three reads guessing afterPosition from itemCount), each read carrying ten runs and eighteen thread
 /// fields. Now one call returns each thread's state line and its latest messages, whole.
 #[tokio::test]
 async fn reading_three_threads_is_one_compact_call() {
     let l = Lab::new().await;
     for (id, title, runs) in [("t-heim", "Resume Heimdall Project Work", 40), ("t-mob", "Mobius", 25), ("t-qwen", "Compare Qwen 27B", 14)] {
-        l.owner_thread(id, title, runs);
+        l.toby_thread(id, title, runs);
     }
     // MCP audit (i): the latest message of each by default.
     let short = l.call("t3_thread_read", json!({"threadIds":["t-heim","t-mob","t-qwen"]})).await.unwrap();
@@ -911,10 +940,10 @@ async fn reading_three_threads_is_one_compact_call() {
     // The last three messages, oldest first: the 40th question, the 39th and 40th answers.
     let heim = sections[0];
     let a39 = heim.find("Answer 39: done.").unwrap();
-    let q40 = heim.find("Question 40 from User.").unwrap();
+    let q40 = heim.find("Question 40 from Toby.").unwrap();
     let a40 = heim.find("Answer 40: done.").unwrap();
     assert!(a39 < q40 && q40 < a40, "{heim}");
-    assert!(heim.contains("\nThe user, "), "{heim}");
+    assert!(heim.contains("\nToby, "), "{heim}");
     for noise in ["recentRuns", "runId", "providerInstanceId", "creationSource", "sourceThreadId", "visibility", "itemCount", "\"", "{"] {
         assert!(!out.contains(noise), "{noise} reached the agent: {out}");
     }
@@ -942,7 +971,7 @@ async fn reading_three_threads_is_one_compact_call() {
 #[tokio::test]
 async fn a_huge_latest_message_continues_exactly() {
     let l = Lab::new().await;
-    l.owner_thread("t-big", "Big report", 2);
+    l.toby_thread("t-big", "Big report", 2);
     let report = format!("Raport: zażółć gęślą jaźń 😀.\n\n{}\n\nKoniec.", "Akapit z emoji 🧪 i łódź. ".repeat(4000));
     l.with("t-big", |t| {
         let pos = t["items"].as_array().unwrap().len();
@@ -970,10 +999,10 @@ async fn a_huge_latest_message_continues_exactly() {
 #[tokio::test]
 async fn thread_list_is_one_line_per_thread_active_first() {
     let l = Lab::new().await;
-    l.owner_thread("t-old", "Old finished thread", 1);
-    l.owner_thread("t-run", "Mobius", 2);
+    l.toby_thread("t-old", "Old finished thread", 1);
+    l.toby_thread("t-run", "Mobius", 2);
     l.new_run("t-run");
-    l.owner_thread("t-sub", "Port Vella ASR into Mobius", 1);
+    l.toby_thread("t-sub", "Port Vella ASR into Mobius", 1);
     l.with("t-sub", |t| t["relationshipToParent"] = json!("subagent"));
     let mine = l.delegate("Live dashboard").await;
     let out = l.call("t3_thread_list", json!({})).await.unwrap();
@@ -1006,7 +1035,10 @@ async fn a_stuck_sub_agent_holds_a_result_only_until_the_hold_limit() {
     l.pass().await;
     let got = l.deliveries();
     assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, format!("terminal:{task}:run:{task}:1:completed"));
+    // Integrated review, 15 Dec: a turn still waiting on its own sub-agent is progress, an event for the agent: never a
+    // result to say, never a told-once milestone.
+    assert_eq!(got[0].0, format!("progress:{task}:run:{task}:1:completed"));
+    assert_eq!(l.w.told_state(&format!("terminal:{task}:run:{task}:1:completed")).unwrap(), None, "no milestone for progress");
     assert!(
         got[0].1.starts_with(&format!("Task 'Research' ({task}) completed. It is still waiting on sub-agent 'Reader'; a later result may follow. Final reply:\n\nTwo findings so far")),
         "{}",
@@ -1024,9 +1056,11 @@ async fn a_stuck_sub_agent_holds_a_result_only_until_the_hold_limit() {
     l.pass().await;
     assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
     assert!(l.deliveries()[1].1.contains(" completed. Final reply:\n\nAll five findings, final."), "{}", l.deliveries()[1].1);
+    assert!(l.deliveries()[1].0.starts_with(&format!("terminal:{task}:")), "the real result is a result: {:?}", l.deliveries()[1]);
+    assert_eq!(l.w.told_state(&l.deliveries()[1].0).unwrap().as_deref(), Some("pending"), "told once, as its own milestone");
 
-    // A watched thread of the user's: delivered at the limit, still followed for the turn that reads the sub-agent.
-    l.owner_thread("t-w", "User's research", 2);
+    // A watched thread of Toby's: delivered at the limit, still followed for the turn that reads the sub-agent.
+    l.toby_thread("t-w", "Toby's research", 2);
     l.call("t3_thread_send", json!({"threadId":"t-w","message":"Check the cache too."})).await.unwrap();
     let helper = l.item("t-w", "subagent", "running", "", json!({"title":"Cache check"}));
     l.item("t-w", "assistant_message", "completed", "Started a cache check.", json!({}));
@@ -1043,14 +1077,14 @@ async fn a_stuck_sub_agent_holds_a_result_only_until_the_hold_limit() {
     assert_eq!(l.deliveries().len(), 4, "{:?}", l.deliveries());
     assert!(l.deliveries()[3].1.contains("Final reply:\n\nCache is cold on first run."));
     l.new_run("t-w");
-    l.item("t-w", "assistant_message", "completed", "the user's own next answer.", json!({}));
+    l.item("t-w", "assistant_message", "completed", "Toby's own next answer.", json!({}));
     l.end_run("t-w", "completed");
     l.pass().await;
     l.pass().await;
-    assert_eq!(l.deliveries().len(), 4, "User's later runs are his own: {:?}", l.deliveries());
+    assert_eq!(l.deliveries().len(), 4, "Toby's later runs are his own: {:?}", l.deliveries());
 
     // Worst case: the sub-agent closes after the limit and T3 starts no turn: no second notice, and the watch ends.
-    l.owner_thread("t-q", "Quiet one", 1);
+    l.toby_thread("t-q", "Quiet one", 1);
     l.call("t3_thread_send", json!({"threadId":"t-q","message":"One more check."})).await.unwrap();
     let quiet = l.item("t-q", "subagent", "running", "", json!({"title":"Check"}));
     l.item("t-q", "assistant_message", "completed", "Checking.", json!({}));
@@ -1058,13 +1092,15 @@ async fn a_stuck_sub_agent_holds_a_result_only_until_the_hold_limit() {
     l.pass().await;
     l.pass().await;
     assert_eq!(l.deliveries().len(), 5);
+    assert!(l.deliveries()[4].0.starts_with("progress:t-q:"), "released as progress: {:?}", l.deliveries()[4]);
     l.set_item("t-q", &quiet, "completed");
     for _ in 0..3 {
         l.pass().await;
     }
     assert_eq!(l.deliveries().len(), 5, "{:?}", l.deliveries());
+    assert!(!l.deliveries().iter().any(|(id, _)| id.starts_with("terminal:t-q:")), "never repeated as a result: {:?}", l.deliveries());
     l.new_run("t-q");
-    l.item("t-q", "assistant_message", "completed", "The user asked something else.", json!({}));
+    l.item("t-q", "assistant_message", "completed", "Toby asked something else.", json!({}));
     l.end_run("t-q", "completed");
     l.pass().await;
     assert_eq!(l.deliveries().len(), 5, "no longer watched: {:?}", l.deliveries());
@@ -1120,11 +1156,14 @@ async fn a_completed_run_with_a_leftover_approval_still_wakes_with_its_reply() {
     assert!(status.contains("· done ·") && !status.contains("waits on"), "{status}");
 }
 
-/// Review 20 Oct (item 5): a sub-agent thread's question or approval was never heard (T3 counts it only on the
-/// child, and sub-agent threads are left to their parent). It is reported as its task's, once, with the child thread
-/// an answer needs; a sub-agent's own sub-agent reports to the same task; sub-agents of the user's threads are his.
+/// Review 20 Oct (item 5) reported a sub-agent thread's question or approval as its task's. Toby, 14 Dec 18:10
+/// ("Workers manage their own T3 subagents ... Keep child execution and results with parent."): a task's sub-agent,
+/// and that sub-agent's own, keep their questions and approvals with the task. Nothing of them reaches the relay, not
+/// the request, its text or the task's name, and no question card of theirs is read. Sub-agents of Toby's threads
+/// are his. The relay's own `delegate_task` job is a job Heimdall manages directly, and its question still
+/// reaches the relay when its island is bound. The task's own result still comes once its sub-agent is done.
 #[tokio::test]
-async fn a_sub_agents_question_or_approval_is_reported_as_its_tasks() {
+async fn a_sub_agents_question_or_approval_stays_with_its_task() {
     let l = Lab::new().await;
     let task = l.delegate("Engine research").await;
     let check = l.item(&task, "subagent", "running", "", json!({"title":"Check oMLX"}));
@@ -1133,30 +1172,32 @@ async fn a_sub_agents_question_or_approval_is_reported_as_its_tasks() {
     l.pass().await;
     assert!(l.deliveries().is_empty());
     l.sub_thread("c-omlx", "Check oMLX", &task, "waiting", json!(["req-1"]));
+    l.with("c-omlx", |t| t["creationSource"] = json!("mcp"));
     // A running intermediate sub-agent (not in the waiting list) whose own sub-agent waits on an approval.
     l.sub_thread("c-mid", "Survey", &task, "running", json!([]));
     l.sub_thread("c-deep", "Install probe", "c-mid", "waiting", json!([]));
-    l.item("c-deep", "approval_request", "waiting", "", json!({}));
-    // A sub-agent of one of the user's own threads is their business.
-    l.owner_thread("t-own", "User's thread", 1);
-    l.sub_thread("c-owner", "Their helper", "t-own", "waiting", json!(["req-9"]));
+    l.item("c-deep", "approval_request", "waiting", "rm -rf $VM/disk.img\nDangerous rm operation", json!({}));
+    // A third level, asking a question of its own.
+    l.sub_thread("c-deeper", "Disk check", "c-deep", "waiting", json!(["req-7"]));
+    l.with("c-deeper", |t| t["creationSource"] = json!("mcp"));
+    // A sub-agent of one of Toby's own threads is his business.
+    l.toby_thread("t-own", "Toby's thread", 1);
+    l.sub_thread("c-toby", "His helper", "t-own", "waiting", json!(["req-9"]));
+    let pending_reads = |l: &Lab| l.calls("t3_pending_request").iter().chain(l.calls("t3_call").iter()).filter(|a| a.to_string().contains("c-omlx") || a.to_string().contains("c-deep")).count();
     l.pass().await;
     l.pass().await;
     let got = l.deliveries();
-    assert_eq!(got.len(), 2, "{got:?}");
-    let question = got.iter().find(|(id, _)| id == "question:c-omlx:req-1").expect("the sub-agent's question");
-    assert_eq!(
-        question.1,
-        format!("Task 'Engine research' ({task}) asks through its sub-agent 'Check oMLX' [thread c-omlx, request req-1]:\nWhich engine first? [question q]")
-    );
-    let approval = got.iter().find(|(id, _)| id == "approval:c-deep:run:c-deep:1").expect("the nested sub-agent's approval");
-    assert_eq!(approval.1, format!("Task 'Engine research' ({task}): its sub-agent 'Install probe' waits for an approval in T3; only the user can give it there [thread c-deep]."));
-    assert!(!got.iter().any(|(id, _)| id.contains("c-owner")), "{got:?}");
-    // The question waits for the user after a start (the harness classifies notices by id).
-    assert_eq!(agent::notice::NoticeKind::classify(&question.0, &question.1), agent::notice::NoticeKind::Question);
+    assert!(got.is_empty(), "nested and deeper sub-agents wake nothing: {got:?}");
+    assert_eq!(pending_reads(&l), 0, "no question card of a nested sub-agent is read");
+    assert_eq!(l.w.worker_surface("c-omlx").unwrap(), Some(false));
+    assert_eq!(l.w.worker_surface("c-deeper").unwrap(), Some(false));
     // Nothing in flight, nothing listed: a settled task costs no sweep.
     let lists = l.calls("t3_thread_list").len();
+    // The delegated sub-agent's own thread ends with its item. While it waited, its task was rightly kept open for it
+    // (`live_delegated`), and that keep lists threads every pass.
     l.set_item(&task, &check, "completed");
+    l.with("c-omlx", |t| t["pending"] = json!([]));
+    l.set_run("c-omlx", "run:c-omlx:1", "completed");
     l.item(&task, "notification", "completed", "Subagent \"Check oMLX\" finished", json!({}));
     l.new_run(&task);
     l.item(&task, "assistant_message", "completed", "oMLX wins.", json!({}));
@@ -1168,29 +1209,51 @@ async fn a_sub_agents_question_or_approval_is_reported_as_its_tasks() {
     let before = l.calls("t3_thread_list").len();
     l.pass().await;
     assert_eq!(l.calls("t3_thread_list").len(), before, "no sweep once the task is settled");
+    // It asks again after its task closed: still the task's, never the relay's.
+    l.with("c-omlx", |t| t["pending"] = json!(["req-1"]));
+    l.set_run("c-omlx", "run:c-omlx:1", "waiting");
+    // The observer's first pass in a process is its silent baseline (E7.4): it records every wait it sees as told.
+    // Taken here, before the relay's job asks, so the request below is news (the worker passes above never observe).
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    // The relay's own job, bound to an island, asks: that question is the relay's (a job it manages directly).
+    l.toby_thread("relay", t3::observer::RELAY_TITLES[1], 1);
+    let job = "thread:delegated-task:relay-job";
+    l.sub_thread(job, "Relay's own job", "relay", "waiting", json!(["req-3"]));
+    l.with(job, |t| t["creationSource"] = json!("mcp"));
+    l.w.set_island_threads(&[job.into(), "c-omlx".into(), "c-deeper".into()]).unwrap();
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute("UPDATE observer_meta SET value=value-60000 WHERE key='last_wake'", []).unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(got.iter().any(|(_, t)| t.contains(&format!("[thread {job}, request req-3]")) && t.contains("Which relay step first?")), "the relay's direct job, with its own question: {got:?}");
+    for private in ["c-omlx", "c-deep", "c-toby", "req-1", "req-7", "req-9", "Which engine first", "Install probe", "Disk check", "rm -rf"] {
+        assert!(!got.iter().any(|(id, t)| id.contains(private) || t.contains(private)), "{private} leaked: {got:?}");
+    }
+    assert_eq!(l.w.worker_surface(job).unwrap(), Some(true));
 }
 
 /// Review 20 Oct (t3_thread_send): a queued message runs after the thread's current turn, whose ending is not its
 /// reply. Installed T3: the send returns the queued run; a run held in the queue does not count for the thread's
-/// status, so the current turn's end showed as "completed". The reply is that run's own; a message the user queues
+/// status, so the current turn's end showed as "completed". The reply is that run's own; a message Toby queues
 /// behind it does not delay or replace it. The promise says what happens.
 #[tokio::test]
 async fn a_queued_message_is_answered_by_its_own_turn() {
     let l = Lab::new().await;
-    l.owner_thread("t-busy", "Busy thread", 2);
+    l.toby_thread("t-busy", "Busy thread", 2);
     l.new_run("t-busy");
-    l.item("t-busy", "assistant_message", "completed", "User's turn, half way.", json!({}));
+    l.item("t-busy", "assistant_message", "completed", "Toby's turn, half way.", json!({}));
     let sent = l.call("t3_thread_send", json!({"threadId":"t-busy","message":"After this, summarize.","mode":"queue"})).await.unwrap();
     assert_eq!(sent, "Sent to thread t-busy (queued, queued). It waits behind the thread's current turn; its reply arrives as a notice when that queued turn ends. Queued run run:t-busy:4: t3_call with t3_queue (action edit or cancel) and this queuedRunId changes or takes it back.");
     let mine = "run:t-busy:4";
-    // The queue is held: the user's turn ends, and the thread shows "completed" from it.
+    // The queue is held: Toby's turn ends, and the thread shows "completed" from it.
     l.with("t-busy", |t| t["runs"][3]["queueHeld"] = json!(true));
-    l.item_in("t-busy", "run:t-busy:3", "assistant_message", "completed", "User's turn, done.", json!({}));
+    l.item_in("t-busy", "run:t-busy:3", "assistant_message", "completed", "Toby's turn, done.", json!({}));
     l.set_run("t-busy", "run:t-busy:3", "completed");
     l.pass().await;
     l.pass().await;
-    assert!(l.deliveries().is_empty(), "User's turn is not the reply: {:?}", l.deliveries());
-    // The queue resumes; the user queues another message behind Heimdall's while it runs.
+    assert!(l.deliveries().is_empty(), "Toby's turn is not the reply: {:?}", l.deliveries());
+    // The queue resumes; Toby queues another message behind Heimdall's while it runs.
     l.with("t-busy", |t| t["runs"][3]["queueHeld"] = json!(false));
     l.set_run("t-busy", mine, "running");
     l.pass().await;
@@ -1203,7 +1266,7 @@ async fn a_queued_message_is_answered_by_its_own_turn() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, format!("terminal:t-busy:{mine}:completed"));
     assert!(got[0].1.contains("which you sent a message, completed. Final reply:\n\nSummary: three engines, DFlash2 fastest."), "{}", got[0].1);
-    l.item_in("t-busy", "run:t-busy:5", "assistant_message", "completed", "User's queued answer.", json!({}));
+    l.item_in("t-busy", "run:t-busy:5", "assistant_message", "completed", "Toby's queued answer.", json!({}));
     l.set_run("t-busy", "run:t-busy:5", "completed");
     l.pass().await;
     l.pass().await;
@@ -1247,7 +1310,7 @@ async fn a_message_queued_into_a_task_keeps_the_current_result() {
 async fn a_send_is_followed_whatever_its_annotations_say() {
     let l = Lab::new().await;
     l.s.idempotent_send.store(true, std::sync::atomic::Ordering::Relaxed);
-    l.owner_thread("t-x", "User's thread", 1);
+    l.toby_thread("t-x", "Toby's thread", 1);
     let sent = l.call("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":"t-x","message":"Status?"}})).await.unwrap();
     assert!(sent.ends_with("Its reply arrives as a notice when this run ends."), "{sent}");
     l.item("t-x", "assistant_message", "completed", "All green.", json!({}));
@@ -1359,7 +1422,7 @@ async fn sub_agents_a_turn_waited_for_or_read_itself_delay_nothing_for_long() {
     assert!(l.deliveries()[1].1.contains("Final reply:\n\nHelper's answer folded in: done."));
 }
 
-/// Replayed from "Heimdall launch: competitors, pricing, name ideas" (20 Oct 19:13–19:34): Heimdall sends the user's new
+/// Replayed from "Heimdall launch: competitors, pricing, name ideas" (20 Oct 19:13–19:34): Heimdall sends Toby's new
 /// direction into its task, and the task resumes its finished pricing worker with SendMessage. Claude re-opens the
 /// same sub-agent item at its old position, so following the activity from the cursor never sees it open again; the
 /// turn that ends "it's revising pricing.md now" is not the result. The turn after the worker finishes is.
@@ -1386,11 +1449,11 @@ async fn a_resumed_sub_agent_holds_its_task_again() {
     l.end_run(&task, "completed");
     l.pass().await;
     assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
-    // The user's new direction; the task resumes the pricing worker.
-    l.call("t3_thread_send", json!({"threadId":task,"message":"More from User (19:19), use it in pricing.md."})).await.unwrap();
+    // Toby's new direction; the task resumes the pricing worker.
+    l.call("t3_thread_send", json!({"threadId":task,"message":"More from Toby (19:19), use it in pricing.md."})).await.unwrap();
     l.item(&task, "dynamic_tool", "completed", "{\n  \"toolName\": \"SendMessage\",\n  \"input\": {\"to\": \"a3eb6be0adc11a3b7\"},\n  \"output\": {\"success\": true, \"message\": \"Resuming agent a3eb6be\", \"resumedAgentId\": \"a3eb6be0adc11a3b7\"}\n}", json!({}));
     l.reopen(&task, &pricing);
-    l.item(&task, "assistant_message", "completed", "I've sent User's new direction to the pricing worker, and it's revising pricing.md now.", json!({}));
+    l.item(&task, "assistant_message", "completed", "I've sent Toby's new direction to the pricing worker, and it's revising pricing.md now.", json!({}));
     l.end_run(&task, "completed");
     for _ in 0..3 {
         l.pass().await;
@@ -1400,7 +1463,7 @@ async fn a_resumed_sub_agent_holds_its_task_again() {
     l.set_item(&task, &pricing, "completed");
     l.new_run(&task);
     l.item(&task, "notification", "completed", "Subagent \"Pricing research\" finished", json!({}));
-    l.item(&task, "assistant_message", "completed", "Pricing is done with User's direction.", json!({}));
+    l.item(&task, "assistant_message", "completed", "Pricing is done with Toby's direction.", json!({}));
     l.end_run(&task, "completed");
     l.pass().await;
     l.pass().await;
@@ -1413,7 +1476,7 @@ async fn a_resumed_sub_agent_holds_its_task_again() {
     );
     // Delivered turns never ride again: only the turn held for the resumed worker comes before this one.
     assert!(
-        got[1].1.contains("Final reply:\n\nEarlier turn:\nI've sent User's new direction to the pricing worker, and it's revising pricing.md now.\n\nLast turn:\nPricing is done with User's direction."),
+        got[1].1.contains("Final reply:\n\nEarlier turn:\nI've sent Toby's new direction to the pricing worker, and it's revising pricing.md now.\n\nLast turn:\nPricing is done with Toby's direction."),
         "{}",
         got[1].1
     );
@@ -1626,7 +1689,7 @@ async fn a_cleared_task_with_live_background_work_or_a_monitor_is_never_archived
     }
     l.pass().await;
     l.pass().await;
-    // Each result went out (the hold is over), and the user cleared each island.
+    // Each result went out (the hold is over), and Toby cleared each island.
     assert_eq!(l.deliveries().len(), 3, "{:?}", l.deliveries());
     for t in [&live, &unchecked, &watched] {
         assert!(l.w.clear_task(t).unwrap());
@@ -1662,6 +1725,8 @@ async fn a_long_output_quoting_the_background_line_is_no_background_command() {
     l.w.set_self_close(false); // lane S: this rule is about a finished task that stays open (task_status, a later turn, a cleared island)
     l.w.set_hold_timing(0, 0);
     let task = l.delegate("Transcript search").await;
+    l.item(&task, "command_execution", "completed", "$ grep logs\nold: Command running in background with ID: stale1. Output is being written to: /tmp/stale1.output.", json!({}));
+    l.item(&task, "assistant_message", "completed", "Quoted result\nCommand running in background with ID: stale2. Output …", json!({}));
     let text = format!(
         "$ grep -rn 'running in background' transcripts/\n{}transcripts/old.jsonl:12: Command running in background with ID: bfake1. Output is being written to: /tmp/old/bfake1.output.\n{}",
         "transcripts/a.jsonl:1: nothing here\n".repeat(60),
@@ -1714,6 +1779,123 @@ impl Drop for Background {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The Library embed batch's command line as Claude ran it in the background (14 Dec), as literal data: never run.
+/// Measurements before the supervisor, its exit echo, a report after.
+const SUPERVISED_SHAPE: &str = r##"cd /tmp/Library; date; V0=$(du -sk content/index/lance/vectors.lance | cut -f1); D0=$(df -k / | tail -1 | awk '{print $4}'); S=$(sed -n '$=' lab/out/embed-batch.log); lab/supervise.sh embed-batch lab/out/embed-batch.log .venv/bin/python lab/embed_filler.py --max-seconds 5400; echo "exit=$?"; sed -n "$((S+1)),\$p" lab/out/embed-batch.log | grep -vE "^\s|Traceback|File " | tail -6; echo "batches: $(sed -n "$((S+1)),\$p" lab/out/embed-batch.log | grep -c 'embedded +')"; echo "pauses: $(sed -n "$((S+1)),\$p" lab/out/embed-batch.log | grep -c 'memory guard')"; cat content/index/state/filler.json; echo; V1=$(du -sk content/index/lance/vectors.lance | cut -f1); D1=$(df -k / | tail -1 | awk '{print $4}'); echo "vectors.lance grew $(( (V1-V0)/1024 )) MB; free disk changed $(( (D1-D0)/1024 )) MB"; sysctl vm.swapusage"##;
+
+/// The Library embed batch (14 Dec) as Claude ran it under `lab/supervise.sh`, with its exit line and cwd footer: its
+/// run reads running while the supervisor's shell writes Claude's output file, across a restart; a reader of the
+/// file alone is no running job, and its end without an exit line proves no failure; failed once `exit=1` came,
+/// kept across a restart and after the file is gone. A quoted copy of the line is no job, a replay of the item in a
+/// later run adds nothing, and only the run whose own terminal notice went out reads reported.
+#[tokio::test]
+async fn a_supervised_job_reads_running_then_failed_for_its_own_run() {
+    let mut l = Lab::new().await;
+    l.w.set_self_close(false);
+    let task = l.delegate("Library embed batch").await;
+    let run1 = format!("run:{task}:1");
+    let run2 = format!("run:{task}:2");
+    let tasks = l.dir.path().join("tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let mut job = Background::start(&tasks, "bemb1");
+    let root = l.dir.path().to_string_lossy().into_owned();
+    let command = SUPERVISED_SHAPE.replace("/tmp/Library", &root);
+    let footer = |id: &str, path: &str| {
+        format!("Command running in background with ID: {id}. Output is being written to: {path}. You will be notified when it completes.\nSession cwd remains {root}; directory changes made by the backgrounded command do not apply to subsequent commands.")
+    };
+    let text = format!("$ {command}\n{}", footer("bemb1", &job.path));
+    // The same line only quoted, by a search or by a backgrounded echo that still runs, is no job.
+    l.item(&task, "command_execution", "completed", &format!("$ grep -n \"lab/supervise.sh\" notes.md\n{command}"), json!({}));
+    let mut quote = Background::start(&tasks, "bquote");
+    let quoted = format!("echo 'lab/supervise.sh embed-batch lab/out/embed-batch.log .venv/bin/python lab/embed_filler.py; echo \"exit=$?\"'; sleep 120");
+    l.item(&task, "command_execution", "completed", &format!("$ {quoted}\n{}", footer("bquote", &quote.path)), json!({}));
+    l.item(&task, "command_execution", "completed", &text, json!({}));
+    l.item(&task, "assistant_message", "completed", "The embed batch runs under the supervisor.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("running"));
+    assert_eq!(l.w.supervised_state(&task, &run2).unwrap(), None, "another run");
+    assert_eq!(l.w.supervised_state("other", &run1).unwrap(), None, "another thread");
+    assert!(!l.w.terminal_reported(&task, &run1).unwrap(), "held for its background work: {:?}", l.deliveries());
+    l.restart_process();
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("running"), "after a restart, by the last probe");
+    l.pass().await;
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("running"), "after a restart, probed again");
+    // The supervisor's shell closes while something only reads the file: no writer, no exit line yet, no end proved.
+    let mut reader = std::process::Command::new("/bin/sh").arg("-c").arg(format!("exec sleep 120 < '{}'", job.path)).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    job.finish();
+    l.pass().await;
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), None, "a reader is no writer, and a missing exit line is no failure");
+    // Its echo's exit=1, as the shell writes it.
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&job.path).unwrap().write_all(b"exit=1\n").unwrap();
+    }
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("failed"), "the quoted echo still runs and is not counted");
+    let _ = reader.kill();
+    let _ = reader.wait();
+    quote.finish();
+    l.restart_process();
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("failed"), "after a restart");
+    // T3 hands the command's end to the next run, whose own result is reported; a replay of the job's item there
+    // adds no job to it.
+    l.new_run(&task);
+    l.item(&task, "command_execution", "completed", &text, json!({}));
+    l.item(&task, "notification", "completed", "Command \"Library embed batch\" finished", json!({}));
+    l.item(&task, "assistant_message", "completed", "The embed batch failed: exit 1.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(got.iter().any(|(id, _)| *id == format!("terminal:{task}:{run2}:completed")), "{got:?}");
+    assert!(l.w.terminal_reported(&task, &run2).unwrap());
+    assert_eq!(l.w.supervised_state(&task, &run2).unwrap(), None, "the reporting run started no job");
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("failed"), "the replay reset nothing");
+    std::fs::remove_file(&job.path).unwrap();
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("failed"), "kept once proved, with the file gone");
+}
+
+/// Review: the passes never settle an archived thread's record, so its old output files would count as running for
+/// good by existing. Its job island's count probes them instead: only a process writing an output file counts (a
+/// reader is no job), its supervised job is probed in the same call, and nothing in the record is closed by it.
+#[tokio::test]
+async fn an_archived_threads_work_counts_only_what_still_writes() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let task = l.delegate("Library embed batch").await;
+    let run1 = format!("run:{task}:1");
+    let tasks = l.dir.path().join("tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let mut job = Background::start(&tasks, "barc1");
+    let mut plain = Background::start(&tasks, "barc2");
+    let root = l.dir.path().to_string_lossy().into_owned();
+    let command = SUPERVISED_SHAPE.replace("/tmp/Library", &root);
+    l.item(&task, "command_execution", "completed", &format!("$ {command}\nCommand running in background with ID: barc1. Output is being written to: {}. You will be notified when it completes.\nSession cwd remains {root}; directory changes made by the backgrounded command do not apply to subsequent commands.", job.path), json!({}));
+    l.item(&task, "command_execution", "completed", &plain.item("sleep 120", "barc2"), json!({}));
+    l.item(&task, "assistant_message", "completed", "Both run in the background.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    assert_eq!(l.w.archived_background_work(&task).await.unwrap(), 2, "both written");
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("running"));
+    // The plain command ends while something only reads its file: no writer, no job, though the file is there.
+    let mut reader = std::process::Command::new("/bin/sh").arg("-c").arg(format!("exec sleep 120 < '{}'", plain.path)).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    plain.finish();
+    assert_eq!(l.w.archived_background_work(&task).await.unwrap(), 1, "a reader is no writer");
+    assert!(l.w.background_work(&task).unwrap() >= 2, "the record itself is left as it was");
+    // The supervised job prints its exit line and ends: nothing of the thread runs, and its end is read.
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&job.path).unwrap().write_all(b"exit=0\n").unwrap();
+    }
+    job.finish();
+    assert_eq!(l.w.archived_background_work(&task).await.unwrap(), 0);
+    assert_eq!(l.w.supervised_state(&task, &run1).unwrap(), Some("done"));
+    let _ = reader.kill();
+    let _ = reader.wait();
 }
 
 /// Bug note 2026-10-21T01-28-46, replayed from the TTS research task (mcp:3b0e9161): its final reply came at 01:07
@@ -2154,7 +2336,7 @@ async fn a_task_turn_failing_on_its_sign_in_is_retried_once_and_not_re_steered()
     assert!(l.deliveries().last().is_some_and(|(_, text)| text.contains("Labelling finished")), "{:?}", l.deliveries());
     let delivered = l.deliveries().len();
 
-    // night1114 relay (bug note 2026-11-13T10-54-06): while the retry is still due, a send (the user's restart, 10:48)
+    // night1114 relay (bug note 2026-11-13T10-54-06): while the retry is still due, a send (Toby's restart, 10:48)
     // goes through and is that retry: no second, automatic one follows, and the answer says so.
     l.w.set_auth_retry(60 * 60 * 1000);
     let other = l.delegate("Drama 3 BF16 download").await;
@@ -2183,7 +2365,7 @@ async fn a_task_turn_failing_on_its_sign_in_is_retried_once_and_not_re_steered()
     assert!(!sent.contains("NOT_SENT"), "{sent}");
 }
 
-/// Bug note 2026-10-24T23-42-04 (the user stopped a worker with about seven of Heimdall's messages piled on it): a send to
+/// Bug note 2026-10-24T23-42-04 (Toby stopped a worker with about seven of Heimdall's messages piled on it): a send to
 /// a thread where Heimdall's own earlier message still waits in T3's queue joins that message; one turn reads both.
 #[tokio::test]
 async fn heimdalls_sends_join_its_own_message_still_queued() {
@@ -2197,17 +2379,18 @@ async fn heimdalls_sends_join_its_own_message_still_queued() {
     let queue = l.with(&task, |t| t["runs"].as_array().unwrap().iter().filter(|r| r["status"] == "queued").count());
     assert_eq!(queue, 1);
     let text = l.with(&task, |t| t["items"].as_array().unwrap().iter().rev().find(|i| i["type"] == "user_message").unwrap()["text"].clone());
-    // One mark from Heimdall at the top (bug note 2026-11-08T06-13-58), not one per joined message.
-    assert_eq!(text, format!("{} Switch the runners to effort high.\n\nAnd stop reporting progress.", t3::workers::steer_mark()));
+    // One mark from Heimdall (bug note 2026-11-08T06-13-58), at the end after the words (14 Dec), not one per message.
+    assert_eq!(text, format!("Switch the runners to effort high.\n\nAnd stop reporting progress.\n\n{}", t3::workers::steer_mark()));
     // The same operation replayed (a lost answer) joins nothing twice.
     let args = json!({"threadId":task,"message":"And keep the logs."});
     let once = l.w.execute("t3_thread_send", args.clone(), "op-join", &l.p()).await.unwrap();
     let again = l.w.execute("t3_thread_send", args, "op-join", &l.p()).await.unwrap();
     assert_eq!(once, again);
     let text = l.with(&task, |t| t["items"].as_array().unwrap().iter().rev().find(|i| i["type"] == "user_message").unwrap()["text"].clone());
-    assert_eq!(text, format!("{} Switch the runners to effort high.\n\nAnd stop reporting progress.\n\nAnd keep the logs.", t3::workers::steer_mark()));
+    assert_eq!(text, format!("Switch the runners to effort high.\n\nAnd stop reporting progress.\n\nAnd keep the logs.\n\n{}", t3::workers::steer_mark()));
     // Heimdall stopped between T3's edit and recording it: the same message again finds itself joined already.
-    let crashed = "Switch the runners to effort high.\n\nAnd stop reporting progress.\n\nAnd keep the logs.\n\nAnd tidy up.";
+    let crashed = format!("Switch the runners to effort high.\n\nAnd stop reporting progress.\n\nAnd keep the logs.\n\nAnd tidy up.\n\n{}", t3::workers::steer_mark());
+    let crashed = crashed.as_str();
     l.with(&task, |t| {
         let i = t["items"].as_array_mut().unwrap().iter_mut().rev().find(|i| i["type"] == "user_message").unwrap();
         i["text"] = json!(crashed);
@@ -2242,7 +2425,7 @@ async fn followed_tasks_survive_a_restart_and_each_result_arrives_once() {
     let remote = l.delegate("Heimdall iPhone remote prototype").await;
     let tts = l.delegate("Research: what Reddit recommends for local TTS voices").await;
     let arsenal = l.delegate("Arsenal website (ex-Mobius) with cannon hero").await;
-    l.owner_thread("mcp:mobius", "Mobius", 3);
+    l.toby_thread("mcp:mobius", "Mobius", 3);
     l.call("t3_thread_send", json!({"threadId":"mcp:mobius","message":"Finish the MCP work overnight, then the rename."})).await.unwrap();
     l.pass().await;
     // Before the quit: one result delivered, one taken by the agent with the acknowledgement lost at the quit.
@@ -2531,13 +2714,13 @@ async fn live_store_copy_reloads_its_followed_work() {
 /// run 825, which resumed a sub-agent an earlier run had started (above the watch cursor) and ended 30 s later. Runs
 /// 826–828 were started by T3 itself (`Subagent … finished`, `Command … finished`); 828 had the 3 images (19:53).
 /// Before: the watch ended with 825's notice and 828 woke nothing. Now each of T3's own follow-up runs is reported
-/// (a held one rides in the next), the user's own next run ends the following, and nothing repeats after a restart.
+/// (a held one rides in the next), Toby's own next run ends the following, and nothing repeats after a restart.
 #[tokio::test]
 async fn a_watched_threads_own_follow_up_runs_still_wake_it() {
     let mut l = Lab::new().await;
-    l.owner_thread("mobius", "Mobius", 3);
+    l.toby_thread("mobius", "Mobius", 3);
     let worker = l.item("mobius", "subagent", "completed", "", json!({"title":"Fix Qwen int8 orphan-affine load"}));
-    l.call("t3_thread_send", json!({"threadId":"mobius","message":"User (19:34): ship 16-bit only; stop the 8-bit fix."})).await.unwrap();
+    l.call("t3_thread_send", json!({"threadId":"mobius","message":"Toby (19:34): ship 16-bit only; stop the 8-bit fix."})).await.unwrap();
     l.reopen("mobius", &worker);
     l.item("mobius", "dynamic_tool", "completed", "{\"toolName\": \"SendMessage\", \"input\": {\"to\": \"abd6a31b\"}}", json!({}));
     l.item("mobius", "assistant_message", "completed", "I've told the worker to stop the 8-bit fix. Next: 3.7.1.", json!({}));
@@ -2577,23 +2760,23 @@ async fn a_watched_threads_own_follow_up_runs_still_wake_it() {
     l.pass().await;
     l.pass().await;
     assert_eq!(l.deliveries().iter().filter(|(id, _)| id.starts_with("terminal:")).count(), 3, "{:?}", l.deliveries());
-    // The user's own next run there: his business, and the thread is no longer followed.
+    // Toby's own next run there: his business, and the thread is no longer followed.
     l.new_run("mobius");
-    l.item("mobius", "user_message", "completed", "User: what about the hero image?", json!({"createdBy":"user","creationSource":"web"}));
-    l.item("mobius", "assistant_message", "completed", "Answer to User himself.", json!({}));
+    l.item("mobius", "user_message", "completed", "Toby: what about the hero image?", json!({"createdBy":"user","creationSource":"web"}));
+    l.item("mobius", "assistant_message", "completed", "Answer to Toby himself.", json!({}));
     l.end_run("mobius", "completed");
     l.pass().await;
     l.pass().await;
     assert_eq!(l.deliveries().iter().filter(|(id, _)| id.starts_with("terminal:")).count(), 3, "{:?}", l.deliveries());
-    assert!(l.w.restart_notice(true).unwrap().is_none(), "nothing followed after the user's own turn");
+    assert!(l.w.restart_notice(true).unwrap().is_none(), "nothing followed after Toby's own turn");
 }
 
-/// The follow-up following has an end: quiet for `TRAIL_MS` after its last notice, the thread is the user's again; and
-/// a continuation that ended just before the user's own turn started is still reported, once.
+/// The follow-up following has an end: quiet for `TRAIL_MS` after its last notice, the thread is Toby's again; and
+/// a continuation that ended just before Toby's own turn started is still reported, once.
 #[tokio::test]
-async fn following_a_watched_thread_ends_after_quiet_or_at_owners_turn() {
+async fn following_a_watched_thread_ends_after_quiet_or_at_tobys_turn() {
     let l = Lab::new().await;
-    l.owner_thread("quiet", "Quiet thread", 2);
+    l.toby_thread("quiet", "Quiet thread", 2);
     l.call("t3_thread_send", json!({"threadId":"quiet","message":"Check the cache."})).await.unwrap();
     l.item("quiet", "assistant_message", "completed", "Cache checked.", json!({}));
     l.end_run("quiet", "completed");
@@ -2611,19 +2794,19 @@ async fn following_a_watched_thread_ends_after_quiet_or_at_owners_turn() {
     assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
 
     l.w.set_trail(60 * 60 * 1000);
-    l.owner_thread("busy", "Busy thread", 2);
+    l.toby_thread("busy", "Busy thread", 2);
     l.call("t3_thread_send", json!({"threadId":"busy","message":"Run the benchmark."})).await.unwrap();
     l.item("busy", "assistant_message", "completed", "Benchmark started in the background.", json!({}));
     l.end_run("busy", "completed");
     l.pass().await;
     assert_eq!(l.deliveries().len(), 2);
-    // T3's follow-up run ends, then the user's own turn starts before the next pass.
+    // T3's follow-up run ends, then Toby's own turn starts before the next pass.
     l.new_run("busy");
     l.item("busy", "notification", "completed", "Command \"bench\" finished", json!({}));
     l.item("busy", "assistant_message", "completed", "Benchmark: 94 tok/s.", json!({}));
     l.end_run("busy", "completed");
     l.new_run("busy");
-    l.item("busy", "user_message", "completed", "User: thanks, now the docs.", json!({"createdBy":"user"}));
+    l.item("busy", "user_message", "completed", "Toby: thanks, now the docs.", json!({"createdBy":"user"}));
     l.pass().await;
     l.item("busy", "assistant_message", "completed", "Docs updated.", json!({}));
     l.end_run("busy", "completed");
@@ -2635,7 +2818,7 @@ async fn following_a_watched_thread_ends_after_quiet_or_at_owners_turn() {
 
 /// Bug note 16-38-55, replayed from the iPhone remote task of 21 Oct (runs 15–17): Heimdall's message (16:07) became
 /// run 15, which ended "switch Developer Mode on; I'm building" with a waiter in the background; 16 and 17 were
-/// started by those waiters' notifications and ended asking the user again, each with a new waiter. The 30-minute
+/// started by those waiters' notifications and ended asking Toby again, each with a new waiter. The 30-minute
 /// background hold kept every one of those replies until run 19 (16:45). Now a reply held only for background work
 /// goes out once `BACKGROUND_HOLD_MS` (a few minutes) has passed, naming the work, and each turn's reply arrives once.
 #[tokio::test]
@@ -2648,7 +2831,7 @@ async fn a_reply_held_only_for_a_background_waiter_arrives_within_minutes() {
     l.pass().await;
     assert_eq!(l.deliveries().len(), 1);
     l.w.set_hold_timing(0, 400);
-    l.call("t3_thread_send", json!({"threadId":task,"message":"The user is ready now (16:07): the iPhone is unlocked."})).await.unwrap();
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Toby is ready now (16:07): the iPhone is unlocked."})).await.unwrap();
     l.item(&task, "command_execution", "completed", "$ /tmp/hr_wait.sh\nCommand running in background with ID: bi03w9ndy. Output is being written to: /nonexistent/bi03w9ndy.output.", json!({}));
     l.item(&task, "assistant_message", "completed", "The phone reports Developer Mode as off. Switch it on, let it restart and tap Turn On.", json!({}));
     l.end_run(&task, "completed");
@@ -2681,9 +2864,9 @@ async fn a_reply_held_only_for_a_background_waiter_arrives_within_minutes() {
 }
 
 /// Bug note 02-50-34 (tools.log 22 Oct 02:49:45: `path` Projects/Heimdall with isolation worktree; T3 failed in
-/// "GitWorkflowService.hasCommit (<the Work>)", the Work being no repository): `path` in a project's
+/// "GitWorkflowService.hasCommit (<the Vault>)", the Vault being no repository): `path` in a project's
 /// own repository gets T3's worktree isolation; another repository inside a project that is no repository
-/// (Projects/Heimdall inside the Work) never reaches T3 as a worktree, so nothing runs git at the project root:
+/// (Projects/Heimdall inside the Vault) never reaches T3 as a worktree, so nothing runs git at the project root:
 /// Heimdall makes the worktree from the repository holding `path`, beside it, and the thread is told to work there.
 /// A shared task there runs at the root told which folder to work in. An existing worktree of the project's
 /// repository binds as one.
@@ -2770,7 +2953,7 @@ async fn delegate_task_binds_only_a_projects_own_repository() {
 /// sub-agent and worked beside it; the sub-agent closed at 15:30:01, the parent ran more commands and model calls
 /// after that (it read the sub-agent's result inside the turn), and the turn ended at 15:34:03. T3 started no turn
 /// to hand the sub-agent over, yet the result was held for the 45 s grace and went out on the next 30 s pass after
-/// it, at 15:35:14, after the user had already asked. A sub-agent whose result the turn took in delays nothing.
+/// it, at 15:35:14, after Toby had already asked. A sub-agent whose result the turn took in delays nothing.
 #[tokio::test]
 async fn a_background_sub_agent_the_turn_read_itself_delays_nothing() {
     let l = Lab::new().await;
@@ -2785,12 +2968,12 @@ async fn a_background_sub_agent_the_turn_read_itself_delays_nothing() {
     // After it closed: a command ends, then a new model call (the sub-agent's result rides on it).
     l.item(&task, "command_execution", "completed", "$ python3 -I /tmp/latan.py\nmedian 4.9 s", json!({}));
     l.item(&task, "reasoning", "completed", "The shelved sliding-window pipeline re-decodes the last 8 seconds.", json!({}));
-    l.item(&task, "assistant_message", "completed", "The user was right: the cache is warm on 98% of calls.", json!({}));
+    l.item(&task, "assistant_message", "completed", "Toby was right: the cache is warm on 98% of calls.", json!({}));
     l.end_run(&task, "completed");
     l.pass().await;
     let got = l.deliveries();
     assert_eq!(got.len(), 1, "held for the grace though the turn read its sub-agent: {got:?}");
-    assert!(got[0].1.contains("Final reply:\n\nThe user was right"), "{}", got[0].1);
+    assert!(got[0].1.contains("Final reply:\n\nToby was right"), "{}", got[0].1);
 }
 
 /// The same bug note's timing, through the app's watcher: a result is never left for the next 30 s pass. A run that
@@ -2831,7 +3014,7 @@ async fn results_go_out_within_seconds_not_at_the_next_pass() {
 /// `delegate_task` (children `thread:delegated-task:…` of the relay thread) and later woke them with sends, so
 /// Heimdall's tools never saw them start. The observer's pass gives every run of a thread working for Heimdall its
 /// island once: the relay's T3 children (a new run in an old one too) and Heimdall's own tasks restarted from inside
-/// T3. Native sub-agents, a task's own sub-agents and the user's threads get none, and no run gets a second call.
+/// T3. Native sub-agents, a task's own sub-agents and Toby's threads get none, and no run gets a second call.
 #[tokio::test]
 async fn every_run_working_for_heimdall_gets_its_island_once() {
     let l = Lab::new().await;
@@ -2841,16 +3024,16 @@ async fn every_run_working_for_heimdall_gets_its_island_once() {
         seen.lock().unwrap().push((t.into(), title.into()));
         None
     }));
-    l.owner_thread("relay", t3::observer::RELAY_TITLES[1], 1);
-    l.owner_thread("owner", "User's research", 1);
+    l.toby_thread("relay", t3::observer::RELAY_TITLES[1], 1);
+    l.toby_thread("toby", "Toby's research", 1);
     let climb = "thread:delegated-task:command%3Amcp%3Arelay%3Adelegate-task%3A1";
     l.sub_thread(climb, "Heimdall website: climb", "relay", "running", json!([]));
     l.with(climb, |t| t["creationSource"] = json!("mcp"));
-    // The relay's native sub-agent (Claude's Agent tool) and a T3 child of the user's own thread.
+    // The relay's native sub-agent (Claude's Agent tool) and a T3 child of Toby's own thread.
     l.sub_thread("native", "Explore the menu", "relay", "running", json!([]));
     l.with("native", |t| t["creationSource"] = json!("provider"));
-    l.sub_thread("thread:delegated-task:owner-child", "User's child", "owner", "running", json!([]));
-    l.with("thread:delegated-task:owner-child", |t| t["creationSource"] = json!("mcp"));
+    l.sub_thread("thread:delegated-task:toby-child", "Toby's child", "toby", "running", json!([]));
+    l.with("thread:delegated-task:toby-child", |t| t["creationSource"] = json!("mcp"));
     let task = l.delegate("Arsenal site").await;
     assert_eq!(started.lock().unwrap().len(), 1, "delegate_task's own island");
 
@@ -2877,10 +3060,175 @@ async fn every_run_working_for_heimdall_gets_its_island_once() {
     assert!(l.calls("t3_thread_read").iter().all(|a| a["threadId"] != "relay"));
 }
 
-/// ("figure out why they are not closing themself after the islands responsible for a job have been
-/// cleared"): 36 finished task threads piled up. A task whose job island the user closed is archived by Heimdall itself
+/// Toby, 14 Dec 18:10: only workers Heimdall manages directly reach his surfaces. Root cause: Heimdall's own task
+/// "Heimdall relay audit · Astra and Opus [heimdall:…]" (top level, made over MCP, a `workers` task but not in
+/// `owned_threads`) begins like a relay title, so the installed store cached it as a relay (`relay_parents` 1) and its
+/// own T3 sub-agents got job islands and phone task frames as if the relay had started them. Ownership comes first on
+/// every path: the stale cache is ignored and corrected, the task's sub-agents and their descendants are nested, the
+/// relay's own T3 job is direct, and each verdict is on record before the hook runs.
+#[tokio::test]
+async fn a_task_titled_like_the_relay_is_no_relay_and_its_sub_agents_stay_its_own() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let started: Arc<Mutex<Vec<(String, Option<bool>)>>> = Arc::default();
+    let seen = started.clone();
+    let w = Arc::downgrade(&l.w);
+    l.w.on_task_started(Arc::new(move |t, _, _| {
+        // The verdict the app would ask for at the hook: already recorded.
+        let verdict = w.upgrade().unwrap().worker_surface(t).unwrap();
+        seen.lock().unwrap().push((t.into(), verdict));
+        None
+    }));
+    l.toby_thread("relay", t3::observer::RELAY_TITLES[1], 1);
+    l.with("relay", |t| t["creationSource"] = json!("mcp"));
+    let audit = l.delegate(&format!("{} audit · Astra and Opus", t3::observer::RELAY_TITLES[1])).await;
+    l.with(&audit, |t| {
+        assert!(t["title"].as_str().unwrap().starts_with(t3::observer::RELAY_TITLES[1]) && t["title"].as_str().unwrap().contains("[heimdall:"));
+        t["creationSource"] = json!("mcp");
+    });
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM owned_threads WHERE thread=?", [&audit], |r| r.get::<_, i64>(0)).unwrap(), 0, "as installed: no owned_threads row");
+    // The installed store's wrong verdict.
+    db.execute("INSERT OR REPLACE INTO relay_parents VALUES(?,1)", [&audit]).unwrap();
+    let child = "thread:delegated-task:command%3Aaudit%3Adelegate-task%3A1";
+    l.sub_thread(child, "Opus review", &audit, "running", json!([]));
+    l.with(child, |t| t["creationSource"] = json!("mcp"));
+    let grandchild = "thread:delegated-task:command%3Aaudit-child%3Adelegate-task%3A1";
+    l.sub_thread(grandchild, "Opus review's helper", child, "running", json!([]));
+    l.with(grandchild, |t| t["creationSource"] = json!("mcp"));
+    let direct = "thread:delegated-task:command%3Amcp%3Arelay%3Adelegate-task%3A7";
+    l.sub_thread(direct, "Heimdall website: climb", "relay", "running", json!([]));
+    l.with(direct, |t| t["creationSource"] = json!("mcp"));
+
+    // The cached relay verdict loses to ownership on the on-demand path too, and is corrected there.
+    assert_eq!(l.w.worker_surface(child).unwrap(), None, "never judged yet");
+    assert_eq!(l.w.check_worker_surface(child).await.unwrap(), Some(false));
+    assert_eq!(db.query_row("SELECT relay FROM relay_parents WHERE thread=?", [&audit], |r| r.get::<_, bool>(0)).unwrap(), false);
+
+    db.execute("UPDATE relay_parents SET relay=1 WHERE thread=?", [&audit]).unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    assert_eq!(
+        *started.lock().unwrap(),
+        [(audit.clone(), Some(true)), (direct.to_string(), Some(true))],
+        "the task once (delegate_task) and the relay's own job once; no island or phone frame for the task's sub-agents"
+    );
+    assert_eq!(l.w.worker_surface(&audit).unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface(child).unwrap(), Some(false));
+    assert_eq!(l.w.worker_surface(grandchild).unwrap(), Some(false), "a descendant of a nested sub-agent");
+    assert_eq!(l.w.worker_surface(direct).unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface("relay").unwrap(), None, "the relay is no job");
+    assert_eq!(db.query_row("SELECT relay FROM relay_parents WHERE thread=?", [&audit], |r| r.get::<_, bool>(0)).unwrap(), false);
+
+    // A new run of the nested child (woken inside T3) still gets nothing; the relay's job's new run gets its island.
+    l.end_run(child, "completed");
+    l.new_run(child);
+    l.end_run(direct, "completed");
+    l.new_run(direct);
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    let got = started.lock().unwrap().clone();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[2], (direct.to_string(), Some(true)));
+
+    // The task closed and bound to an island: its title never hides its question from the relay.
+    l.item(&audit, "assistant_message", "completed", "Audit written.", json!({}));
+    l.end_run(&audit, "completed");
+    l.pass().await;
+    db.execute("UPDATE workers SET archived=1 WHERE thread=?", [&audit]).unwrap();
+    l.new_run(&audit);
+    l.with(&audit, |t| { t["runs"].as_array_mut().unwrap().last_mut().unwrap()["status"] = json!("waiting"); t["pending"] = json!(["req-audit"]); });
+    l.w.set_island_threads(&[audit.clone()]).unwrap();
+    db.execute("UPDATE observer_meta SET value=value-60000 WHERE key='last_wake'", []).unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert!(got.iter().any(|(_, t)| t.contains(&format!("[thread {audit}, request req-audit]"))), "{got:?}");
+}
+
+/// Toby, 14 Dec 18:10: verdicts outlive a restart, so the islands the app restores are judged from records alone, and
+/// rows an older build left (a task cached as a relay, its sub-agent judged direct) are corrected when the store
+/// opens. A binding never judged is classified on demand from T3's parent links: the relay's own job (finished, too)
+/// is direct, its sub-agent nested, top-level threads Heimdall did not start and the relay are unknown, as is a thread
+/// T3 no longer has. A nested sub-agent's finished run and question wake nothing although an old island is bound.
+#[tokio::test]
+async fn surface_verdicts_survive_a_restart_and_stale_rows_are_judged_again() {
+    let mut l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.toby_thread("relay", t3::observer::RELAY_TITLES[1], 1);
+    l.toby_thread("toby", "Toby's research", 1);
+    let task = l.delegate("Arsenal site").await;
+    let job = "thread:delegated-task:command%3Arelay%3Adelegate-task%3Ajob";
+    l.sub_thread(job, "Relay's job", "relay", "completed", json!([]));
+    l.with(job, |t| t["creationSource"] = json!("mcp"));
+    let nested = "thread:delegated-task:command%3Atask%3Adelegate-task%3A1";
+    l.sub_thread(nested, "Task's helper", &task, "completed", json!([]));
+    l.with(nested, |t| t["creationSource"] = json!("mcp"));
+    let deep = "thread:delegated-task:command%3Ajob%3Adelegate-task%3A1";
+    l.sub_thread(deep, "Job's helper", job, "waiting", json!(["req-deep"]));
+    l.with(deep, |t| t["creationSource"] = json!("mcp"));
+    {
+        let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+        db.execute("INSERT OR REPLACE INTO relay_parents VALUES(?,1)", [&task]).unwrap();
+        db.execute("INSERT OR REPLACE INTO worker_surface(thread,direct,parent,ms) VALUES(?,1,?,0)", [nested, task.as_str()]).unwrap();
+    }
+    l.restart_process();
+    let reads = l.calls("t3_thread_read").len();
+    assert_eq!(l.w.worker_surface(nested).unwrap(), Some(false), "the stale direct row, corrected when the store opened");
+    assert_eq!(l.w.worker_surface(&task).unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface(job).unwrap(), None, "never judged");
+    assert_eq!(l.calls("t3_thread_read").len(), reads, "worker_surface reads no T3");
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    assert_eq!(db.query_row("SELECT relay FROM relay_parents WHERE thread=?", [&task], |r| r.get::<_, bool>(0)).unwrap(), false);
+
+    assert_eq!(l.w.check_worker_surface(job).await.unwrap(), Some(true), "the relay's finished job");
+    assert_eq!(l.w.check_worker_surface(deep).await.unwrap(), Some(false));
+    assert_eq!(l.w.check_worker_surface("toby").await.unwrap(), None);
+    assert_eq!(l.w.check_worker_surface("relay").await.unwrap(), None);
+    assert_eq!(l.w.check_worker_surface("gone").await.unwrap(), None);
+    l.restart_process();
+    assert_eq!(l.w.worker_surface(job).unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface(deep).unwrap(), Some(false));
+
+    // A stale island bound to the nested sub-agents: neither the finished run nor the question wakes the relay.
+    l.w.set_island_threads(&[nested.to_string(), deep.to_string()]).unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.new_run(nested);
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.item(nested, "assistant_message", "completed", "Helper's result.", json!({}));
+    l.end_run(nested, "completed");
+    db.execute("UPDATE observer_meta SET value=value-60000 WHERE key='last_wake'", []).unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert!(!got.iter().any(|(_, t)| t.contains("req-deep") || t.contains("Helper's result") || t.contains(nested)), "{got:?}");
+}
+
+/// Toby, 2 Nov 06:35 ("figure out why they are not closing themself after the islands responsible for a job have been
+/// cleared"): 36 finished task threads piled up. A task whose job island Toby closed is archived by Heimdall itself
 /// once it is finished and its result went out; a task still at work, waiting on its sub-agents or on a question is
-/// never stopped, and is archived only when it has finished and been reported. The user's own threads are never touched.
+/// never stopped, and is archived only when it has finished and been reported. Toby's own threads are never touched.
+#[tokio::test]
+async fn closing_a_paused_task_preserves_the_explicit_play_path() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let task = l.delegate("Paused fixture").await;
+    l.item(&task, "assistant_message", "completed", "Fixture ready.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.w.control_job(&task, "pause").await.unwrap();
+    assert!(l.w.clear_task(&task).unwrap());
+    assert!(l.w.archive_cleared().await.unwrap().is_empty());
+    assert!(l.calls("t3_thread_organize").is_empty());
+    assert!(l.calls("t3_thread_send").is_empty());
+    l.w.control_job(&task, "play").await.unwrap();
+    assert_eq!(l.calls("t3_thread_send").len(), 1);
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM cleared WHERE thread=?", [&task], |r|r.get::<_,i64>(0)).unwrap(),0);
+    l.item(&task, "assistant_message", "completed", "Resumed fixture ready.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    assert!(l.w.archive_cleared().await.unwrap().is_empty());
+    assert!(l.calls("t3_thread_organize").is_empty());
+}
+
 #[tokio::test]
 async fn a_cleared_task_is_archived_once_finished_and_reported_and_never_stopped() {
     let l = Lab::new().await;
@@ -2896,7 +3244,7 @@ async fn a_cleared_task_is_archived_once_finished_and_reported_and_never_stopped
     assert_eq!(l.calls("t3_thread_organize"), vec![json!({"threadId":done,"action":"archive"})]);
     assert_eq!(l.call("task_status", json!({})).await.unwrap(), "No open tasks.");
 
-    // Still running when the user clears its island: nothing is interrupted or archived while it works.
+    // Still running when Toby clears its island: nothing is interrupted or archived while it works.
     let running = l.delegate("Voice benchmark").await;
     assert!(l.w.clear_task(&running).unwrap());
     l.pass().await;
@@ -2925,7 +3273,7 @@ async fn a_cleared_task_is_archived_once_finished_and_reported_and_never_stopped
     assert_eq!(l.call("task_status", json!({})).await.unwrap(), "No open tasks.");
     assert!(l.calls("t3_thread_interrupt").is_empty());
 
-    // Finished but asking the user a question: kept open.
+    // Finished but asking Toby a question: kept open.
     let asks = l.delegate("Pick a voice").await;
     l.item(&asks, "assistant_message", "completed", "Warm or bright?", json!({}));
     l.end_run(&asks, "completed");
@@ -2953,9 +3301,9 @@ async fn a_cleared_task_is_archived_once_finished_and_reported_and_never_stopped
     assert!(l.w.archive_cleared().await.unwrap().is_empty(), "new work after the clear: kept open");
     assert!(l.call("task_status", json!({})).await.unwrap().contains("'Arsenal page'"));
 
-    // The user's own thread, and a task already archived: not marked.
-    l.owner_thread("owner", "User's research", 1);
-    assert!(!l.w.clear_task("owner").unwrap());
+    // Toby's own thread, and a task already archived: not marked.
+    l.toby_thread("toby", "Toby's research", 1);
+    assert!(!l.w.clear_task("toby").unwrap());
     assert!(!l.w.clear_task(&done).unwrap());
 }
 
@@ -2985,7 +3333,7 @@ async fn a_task_waiting_on_an_approval_wakes_once_per_request_with_its_command()
     let got = approvals(&l);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, format!("approval:{task}:run:{task}:1"));
-    assert!(got[0].1.contains("'Beauty climb'") && got[0].1.contains("waits for an approval") && got[0].1.contains("Open it: t3-thread://v2/env/beauty"), "{}", got[0].1);
+    assert!(got[0].1.contains("'Beauty climb'") && got[0].1.contains("waits for an approval") && got[0].1.contains("Only Toby can approve it, in T3 itself") && got[0].1.contains("open the thread for them with `open \"t3code://threads/env/beauty\"`"), "{}", got[0].1);
     // A real prompt with its card: a wake of its own, with the command and the reason.
     l.item(&task, "command_execution", "running", "$ rm -f $S/$w-t9*.png", json!({"itemId":command("toolu_B")}));
     l.item(&task, "approval_request", "waiting", "rm -f $S/$w-t9*.png\nDangerous rm operation on possibly-empty variable path: $S/$w-t9*.png", json!({"itemId":card("toolu_B")}));
@@ -3036,6 +3384,34 @@ async fn a_queued_run_t3_cancelled_before_it_started_is_not_the_tasks_ending() {
     assert_eq!(got[0].0, format!("terminal:{task}:{first}:completed"));
     assert!(got[0].1.contains("completed") && got[0].1.contains("The wizard is rebuilt."), "{}", got[0].1);
     assert!(!got.iter().any(|(id, _)| id.contains("cancelled")), "{got:?}");
+}
+
+/// Bug note 2026-12-08T18-49-11: 'SplashBar smooth' left a download running in the background, Heimdall's queued
+/// follow-up was cancelled by T3 before it started, and the task read cancelled from then on. Every pass took that
+/// branch and returned before its background commands were checked again, so the download that ended stayed in
+/// Heimdall's record and its job island stayed "running" for three hours, across a restart.
+#[tokio::test]
+async fn a_task_whose_follow_up_t3_dropped_still_settles_its_background_commands() {
+    let mut l = Lab::new().await;
+    let task = l.delegate("SplashBar smooth switch").await;
+    let mut download = Background::start(l.dir.path(), "bqcf");
+    l.item(&task, "command_execution", "completed", &download.item("curl -L --fail -o model.gguf https://example.invalid/m", "bqcf"), json!({}));
+    l.call("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":task,"message":"Carry on with the Q4 pick.","mode":"queue"}})).await.unwrap();
+    l.with(&task, |t| {
+        let r = t["runs"].as_array_mut().unwrap().last_mut().unwrap();
+        r["status"] = json!("cancelled");
+        r["startedAt"] = json!(null);
+        r["completedAt"] = json!(iso(0));
+    });
+    l.item(&task, "assistant_message", "completed", "Both jobs are done.", json!({}));
+    l.set_run(&task, &format!("run:{task}:1"), "completed");
+    l.pass().await;
+    assert_eq!(l.w.background_work(&task).unwrap(), 1, "the download runs");
+    l.restart_process();
+    download.finish();
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.w.background_work(&task).unwrap(), 0, "the download ended: nothing keeps the island running");
 }
 
 /// Review 5 Nov (b): Heimdall's own follow-up into a finished task, cancelled by T3 before it started. The task no
@@ -3108,10 +3484,12 @@ async fn a_result_recorded_against_a_dropped_run_still_lets_the_task_be_archived
     assert_eq!(l.w.archive_cleared().await.unwrap(), vec!["Rebuild setup wizard".to_string()]);
 }
 
-/// Bug note 2026-11-06T11-57-54 (the user, 11:57): task threads stopped on approval prompts and Heimdall never said so.
+/// Bug note 2026-11-06T11-57-54 (Toby, 11:57): task threads stopped on approval prompts and Heimdall never said so.
 /// T3's list rows carry no request count and a run waiting on an approval still reads "running", so the sweep of
 /// sub-agents never looked at a running child's approval; a task T3 showed "waiting" without counting the request
 /// was skipped too; and the relay's own listing said "approvals are not listed". Each now reaches Heimdall once.
+/// Toby, 14 Dec 18:10: a task's running sub-agent is the task's own, so its approval (and the command it asks about)
+/// stays with the task; the relay still finds it when it lists that thread itself, and the task's own wait is said.
 #[tokio::test]
 async fn an_approval_in_a_running_sub_agent_or_an_uncounted_wait_reaches_heimdall() {
     let l = Lab::new().await;
@@ -3128,13 +3506,11 @@ async fn an_approval_in_a_running_sub_agent_or_an_uncounted_wait_reaches_heimdal
     l.pass().await;
     l.pass().await;
     let approvals = |l: &Lab| l.deliveries().into_iter().filter(|(id, _)| id.starts_with("approval:")).collect::<Vec<_>>();
-    let got = approvals(&l);
-    assert_eq!(got.len(), 1, "one notice for the running child's approval, none for the busy one: {got:?}");
-    assert_eq!(got[0].0, "approval:c-ask:run:c-ask:1:toolu_R");
-    assert!(got[0].1.contains("its sub-agent 'Install probe' waits for an approval") && got[0].1.contains("It asks: rm -rf $VM/disk.img Dangerous rm"), "{}", got[0].1);
+    let got = l.deliveries();
+    assert!(!got.iter().any(|(id, t)| id.contains("c-ask") || id.contains("c-busy") || t.contains("Install probe") || t.contains("rm -rf")), "a nested sub-agent's approval stays with its task: {got:?}");
     // The relay's own listing names it, though T3's lists no approvals.
     let listed = l.call("t3_call", json!({"tool":"t3_pending_request","args":{"action":"list","threadId":"c-ask"}})).await.unwrap();
-    assert!(listed.contains("Approval waiting (T3 lists no approvals; only the user can give it, in T3): rm -rf $VM/disk.img"), "{listed}");
+    assert!(listed.contains("Approval waiting (T3 lists no approvals; only Toby can give it, in T3): rm -rf $VM/disk.img"), "{listed}");
     let quiet = l.call("t3_call", json!({"tool":"t3_pending_request","args":{"action":"list","threadId":"c-busy"}})).await.unwrap();
     assert!(!quiet.contains("Approval waiting"), "{quiet}");
     // The task itself: T3 shows it "waiting" but counts nothing. A wait, said once, and named by task_status.
@@ -3144,10 +3520,10 @@ async fn an_approval_in_a_running_sub_agent_or_an_uncounted_wait_reaches_heimdal
     l.pass().await;
     l.pass().await;
     let got = approvals(&l);
-    assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got.iter().any(|(id, text)| id == &format!("approval:{task}:{run}") && text.contains("Open it: t3-thread://v2/env/vm")), "{got:?}");
+    assert_eq!(got.len(), 1, "the task's own wait only: {got:?}");
+    assert!(got.iter().any(|(id, text)| id == &format!("approval:{task}:{run}") && text.contains("`open \"t3code://threads/env/vm\"`")), "{got:?}");
     let status = l.call("task_status", json!({"taskId":task})).await.unwrap();
-    assert!(status.contains("waits for the user's approval in T3 (open it: t3-thread://v2/env/vm)"), "{status}");
+    assert!(status.contains("waits for Toby's approval in T3 (open it: t3-thread://v2/env/vm)"), "{status}");
     // Each new delegate_task brief carries the steering away from the asks Claude Code keeps (part 2).
     l.w.set_brief_preamble("Rules.");
     l.call("delegate_task", json!({"task":"Fix it.","title":"Fix","target":{"model":"claude-opus-5-5"},"path":l.dir.path()})).await.unwrap();
@@ -3168,7 +3544,7 @@ async fn a_task_that_hits_a_usage_limit_moves_to_the_account_with_quota_once() {
     let now = agent::now_ms();
     let acct = |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 3 * 86_400_000) }], reached: None, error: None };
     // 12:26's reading: default weekly 100%, ~/.claude-account2 weekly 0%.
-    let reading = Arc::new(Mutex::new(Ok(vec![acct("claudeAgent", 100.0), acct("claudeAgent_2", 0.0)])));
+    let reading = Arc::new(Mutex::new(Ok(vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 0.0)])));
     let r = reading.clone();
     let hook: AccountsHook = Arc::new(move |_wait| r.lock().unwrap().clone());
     l.w.set_accounts(hook);
@@ -3181,7 +3557,7 @@ async fn a_task_that_hits_a_usage_limit_moves_to_the_account_with_quota_once() {
     let configured = l.calls("t3_thread_configure");
     assert_eq!(configured.len(), 1, "{configured:?}");
     // The task keeps its effort on the other account (night review, 6 Nov).
-    assert_eq!(configured[0], json!({"threadId":task,"modelSelection":{"instanceId":"claudeAgent_2","model":"claude-opus-5-5","options":{"effort":"high"}}}));
+    assert_eq!(configured[0], json!({"threadId":task,"modelSelection":{"instanceId":"claudeAgent_claude_code_2","model":"claude-opus-5-5","options":{"effort":"high"}}}));
     let sends = l.calls("t3_thread_send");
     assert_eq!(sends.len(), 1);
     assert!(sends[0]["message"].as_str().unwrap().starts_with("Your run stopped when the main Claude account hit its weekly limit. Heimdall moved this thread to Claude code 2."), "{}", sends[0]);
@@ -3195,7 +3571,7 @@ async fn a_task_that_hits_a_usage_limit_moves_to_the_account_with_quota_once() {
     // A new task with no account named starts on the one with quota. (Bug note 2026-11-30T09-43-35: one that names the
     // spent account runs there, as named; `a_named_account_is_always_used_and_a_reroute_reads_fresh_quota`.)
     let started = l.call("delegate_task", json!({"task":"Next.","title":"Promo","target":{"model":"claude-opus-5-5"},"path":l.dir.path()})).await.unwrap();
-    assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent_2", "{started}");
+    assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent_claude_code_2", "{started}");
     // The resumed run hits the second account's limit too, while the main one is still spent (the reading is stale):
     // no move back, no loop; the failure is reported with the earlier turn and why it stayed.
     l.item(&task, "assistant_message", "completed", "You've hit your weekly limit · resets Nov 13 at 9am", json!({}));
@@ -3229,16 +3605,16 @@ async fn a_task_with_no_account_named_runs_on_the_one_with_quota() {
     let l = Lab::new().await;
     let now = agent::now_ms();
     let acct = |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 86_400_000) }], reached: None, error: None };
-    let reading = Arc::new(Mutex::new(Ok(vec![acct("claudeAgent", 100.0), acct("claudeAgent_2", 3.0)])));
+    let reading = Arc::new(Mutex::new(Ok(vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 3.0)])));
     let r = reading.clone();
     let hook: AccountsHook = Arc::new(move |_wait| r.lock().unwrap().clone());
     l.w.set_accounts(hook);
     l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
     let start = |title: &str| json!({"task":"Go.","title":title,"target":{"model":"claude-opus-5-5"},"path":l.dir.path()});
     let started = l.call("delegate_task", start("Clip")).await.unwrap();
-    assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent_2", "{started}");
+    assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent_claude_code_2", "{started}");
     // Both with quota: the main account, no MODEL_AMBIGUOUS.
-    *reading.lock().unwrap() = Ok(vec![acct("claudeAgent", 40.0), acct("claudeAgent_2", 3.0)]);
+    *reading.lock().unwrap() = Ok(vec![acct("claudeAgent", 40.0), acct("claudeAgent_claude_code_2", 3.0)]);
     l.call("delegate_task", start("Next")).await.unwrap();
     assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent");
     // No reading at all (the failover off): T3's first, still no error.
@@ -3258,7 +3634,7 @@ async fn a_dropped_failover_plan_does_not_block_the_move_and_codex_limits_never_
     let now = agent::now_ms();
     let acct = |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 3 * 86_400_000) }], reached: None, error: None };
     let codex = AccountQuota { instance: "codex".into(), kind: Kind::Codex, windows: vec![], reached: None, error: None };
-    let reading = vec![acct("claudeAgent", 100.0), acct("claudeAgent_2", 0.0), codex];
+    let reading = vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 0.0), codex];
     let hook: AccountsHook = Arc::new(move |_wait| Ok(reading.clone()));
     l.w.set_accounts(hook);
     let task = l.delegate("Arsenal VM test").await;
@@ -3267,7 +3643,7 @@ async fn a_dropped_failover_plan_does_not_block_the_move_and_codex_limits_never_
     let first = l.with(&task, |t| t["runs"][0]["runId"].as_str().unwrap().to_owned());
     // The plan for the first failed run, and then T3 starting the queued steer on the same account before the move.
     rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute(
-        "INSERT INTO task_failovers(thread,run,from_instance,to_instance,model,limit_window,at_ms,until_ms,sent_ms) VALUES(?1,?2,'claudeAgent','claudeAgent_2','claude-opus-5-5','weekly',?3,?4,NULL)",
+        "INSERT INTO task_failovers(thread,run,from_instance,to_instance,model,limit_window,at_ms,until_ms,sent_ms) VALUES(?1,?2,'claudeAgent','claudeAgent_claude_code_2','claude-opus-5-5','weekly',?3,?4,NULL)",
         rusqlite::params![task, first, now as i64, (now + 3 * 86_400_000) as i64],
     ).unwrap();
     l.set_run(&task, &first, "failed");
@@ -3293,42 +3669,79 @@ async fn a_dropped_failover_plan_does_not_block_the_move_and_codex_limits_never_
     assert!(!done[0].1.contains("moved") && !done[0].1.contains("quota"), "{}", done[0].1);
 }
 
-/// Bug note 2026-11-08T06-13-58: two tasks ignored Heimdall's steers (the user's newer words, 06:02 and 06:07) as text
-/// "attached to" their instructions. Every message Heimdall sends now starts with a mark saying who speaks: into its
-/// own task, its orchestrator speaking for the user; into the user's other threads, his voice assistant. One mark each, by
-/// `t3_thread_send` or through `t3_call`, steer or queue, and a message already marked keeps one.
+/// Bug note 2026-11-08T06-13-58: two tasks ignored Heimdall's steers (Toby's newer words, 06:02 and 06:07) as text
+/// "attached to" their instructions. Every message Heimdall sends carries a mark saying who speaks: into its own task,
+/// its orchestrator speaking for Toby; into Toby's other threads, his voice assistant. One mark each, by
+/// `t3_thread_send` or through `t3_call`, steer or queue, and a message already marked keeps one. Toby, 14 Dec 22:55:
+/// the mark stood first, so T3's steer preview and body opened on it; now the words come first and the mark is one
+/// short line at the end.
 #[tokio::test]
 async fn heimdalls_messages_say_they_come_from_heimdall() {
     let l = Lab::new().await;
     let task = l.delegate("Re-rank the job offers").await;
-    l.call("t3_thread_send", json!({"threadId":task,"message":"User (06:02): a fresh search is allowed.","mode":"steer"})).await.unwrap();
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Toby (06:02): a fresh search is allowed.","mode":"steer"})).await.unwrap();
     l.call("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":task,"message":"Only the newest generation."}})).await.unwrap();
-    let marked = format!("{} Only the newest generation.", t3::workers::steer_mark());
+    let marked = format!("Only the newest generation.\n\n{}", t3::workers::steer_mark());
     l.call("t3_thread_send", json!({"threadId":task,"message":marked})).await.unwrap();
-    l.owner_thread("t-own", "User's research", 1);
+    // A message marked before 14 Dec (in front), replayed across the update: still one mark.
+    let legacy = "[From Heimdall, the orchestrator that started this task, speaking for Toby] Keep the shortlist.";
+    l.call("t3_thread_send", json!({"threadId":task,"message":legacy})).await.unwrap();
+    l.toby_thread("t-own", "Toby's research", 1);
     l.call("t3_thread_send", json!({"threadId":"t-own","message":"Status?"})).await.unwrap();
     let sent: Vec<String> = l.calls("t3_thread_send").iter().map(|c| c["message"].as_str().unwrap().to_owned()).collect();
     assert_eq!(sent, [
-        format!("{} User (06:02): a fresh search is allowed.", t3::workers::steer_mark()),
+        format!("Toby (06:02): a fresh search is allowed.\n\n{}", t3::workers::steer_mark()),
         marked.clone(),
         marked,
-        format!("{} Status?", t3::workers::message_mark()),
+        legacy.to_owned(),
+        format!("Status?\n\n{}", t3::workers::message_mark()),
     ]);
-    assert!(t3::workers::steer_mark().contains("From Heimdall") && t3::workers::steer_mark().contains("orchestrator"));
+    // The words open every message (T3's preview shows its start), and the mark is said once, at the end.
+    for m in &sent {
+        if m == legacy { continue; }
+        assert!(!m.starts_with("[From Heimdall") && !m.starts_with('\u{2014}'), "{m}");
+        assert_eq!(m.matches("Heimdall, ").count(), 1, "{m}");
+    }
+    assert!(t3::workers::steer_mark().starts_with("\u{2014} Heimdall, for ") && t3::workers::steer_mark().len() < 40);
     assert_eq!(t3::workers::from_heimdall("  ", true), "  ");
     assert_eq!(t3::workers::unmarked(&t3::workers::from_heimdall("Go on.", true)), "Go on.");
     assert_eq!(t3::workers::unmarked("Go on."), "Go on.");
+    assert_eq!(t3::workers::unmarked(legacy), "Keep the shortlist.");
+    // The user's own words are never cut: a dash line inside them, or one that is not exactly a mark, stays.
+    // Only the exact mark for the configured name is a mark (review 14 Dec: "— Heimdall, for review tomorrow").
+    let user = agent::identity::user();
+    for words in [
+        "Ship it.\n\n\u{2014} Heimdall, for review tomorrow".to_owned(),
+        "Ship it.\n\n\u{2014} Heimdall, for".to_owned(),
+        format!("Ship it.\n\n\u{2014} Heimdall, for {user} and the team"),
+        format!("Ship it.\n\n\u{2014} Heimdall, for someone-else-than-{user}"),
+        format!("\u{2014} Heimdall, for {user}"),
+        format!("Notes:\n\n\u{2014} Heimdall, for {user}\nand more"),
+        format!("Quote: \u{2014} Heimdall, for {user}"),
+    ] {
+        assert!(!t3::workers::is_marked(&words), "{words:?}");
+        assert_eq!(t3::workers::unmarked(&words), words, "{words:?}");
+        let sent = t3::workers::from_heimdall(&words, true);
+        assert_eq!(sent, format!("{words}\n\n{}", t3::workers::steer_mark()), "the literal paragraph stays, the mark follows it");
+        assert_eq!(t3::workers::unmarked(&sent), words, "{words:?}");
+        // Joined with a later message: the user's paragraph stays where it was, word for word.
+        assert_eq!(t3::workers::joined([sent.as_str(), "Next."]), format!("{words}\n\nNext.\n\n{}", t3::workers::steer_mark()));
+    }
+    // Messages sent as one (a join, held sends) keep one mark, the task's, at the end; plain words stay plain.
+    let one = t3::workers::joined([format!("A.\n\n{}", t3::workers::steer_mark()).as_str(), "B.", legacy]);
+    assert_eq!(one, format!("A.\n\nB.\n\nKeep the shortlist.\n\n{}", t3::workers::steer_mark()));
+    assert_eq!(t3::workers::joined(["A.", "B."]), "A.\n\nB.");
     // The task rules every task gets say what the mark means, in both editions.
     let rules = include_str!("../../agent/prompt/worker.md");
     let rules = agent::identity::template(rules, &agent::identity::current()).split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(rules.contains(&format!("starts with `{}` comes from Heimdall, the orchestrator that started this task", t3::workers::steer_mark())), "{rules}");
+    assert!(rules.contains(&format!("ends with the line `{}` comes from Heimdall, the orchestrator that started this task", t3::workers::steer_mark())), "{rules}");
 }
 
 // ---- Lane S (night 10–11 Nov): sends that always land, tasks that close themselves, a default target. ----
 
 /// Bug note 2026-11-10T09-03-14: a steer into a thread with no running turn failed, three times on 10 Nov with
 /// "unarchiving it failed too … is not archived", and the relay retried each with `auto`. The three shapes the relay
-/// met (a finished task, an idle one, an archived one) all land as a new turn in one call; the user's archived thread
+/// met (a finished task, an idle one, an archived one) all land as a new turn in one call; Toby's archived thread
 /// keeps T3's refusal.
 #[tokio::test]
 async fn a_send_always_lands_on_a_finished_idle_or_archived_task() {
@@ -3358,30 +3771,30 @@ async fn a_send_always_lands_on_a_finished_idle_or_archived_task() {
     // A running turn is still steered, not restarted.
     let sent = l.call("t3_thread_send", json!({"threadId":idle,"message":"More","mode":"steer"})).await.unwrap();
     assert!(sent.starts_with(&format!("Sent to thread {idle} (steered")), "{sent}");
-    // The user's own archived thread is not Heimdall's to unarchive.
-    l.owner_thread("owner", "User's research", 1);
-    l.with("owner", |t| t["archived"] = json!(true));
-    let e = l.call("t3_thread_send", json!({"threadId":"owner","message":"Carry on.","mode":"steer"})).await.unwrap_err().to_string();
+    // Toby's own archived thread is not Heimdall's to unarchive.
+    l.toby_thread("toby", "Toby's research", 1);
+    l.with("toby", |t| t["archived"] = json!(true));
+    let e = l.call("t3_thread_send", json!({"threadId":"toby","message":"Carry on.","mode":"steer"})).await.unwrap_err().to_string();
     assert!(e.contains("is archived") && !e.contains("unarchiving"), "{e}");
     // Review 1111 S4: nor is his idle thread Heimdall's to start a turn in; T3's refusal says how to do it on purpose.
-    l.owner_thread("owner-idle", "User's notes", 1);
+    l.toby_thread("toby-idle", "Toby's notes", 1);
     let before = l.calls("t3_thread_send").len();
-    let e = l.call("t3_thread_send", json!({"threadId":"owner-idle","message":"Carry on.","mode":"steer"})).await.unwrap_err().to_string();
-    assert!(e.starts_with("T3_TOOL_FAILED") && e.contains("no running turn") && e.contains("ask the user first"), "{e}");
+    let e = l.call("t3_thread_send", json!({"threadId":"toby-idle","message":"Carry on.","mode":"steer"})).await.unwrap_err().to_string();
+    assert!(e.starts_with("T3_TOOL_FAILED") && e.contains("no running turn") && e.contains("ask Toby first"), "{e}");
     assert_eq!(l.calls("t3_thread_send").len(), before + 1, "no retry as a new turn");
-    let sent = l.call("t3_thread_send", json!({"threadId":"owner-idle","message":"Carry on.","mode":"auto"})).await.unwrap();
-    assert!(sent.starts_with("Sent to thread owner-idle (started"), "{sent}");
+    let sent = l.call("t3_thread_send", json!({"threadId":"toby-idle","message":"Carry on.","mode":"auto"})).await.unwrap();
+    assert!(sent.starts_with("Sent to thread toby-idle (started"), "{sent}");
 }
 
-/// Review 1111 S5, and 22 Nov (no click to archive the user's threads): archiving their thread that is already
+/// Review 1111 S5, and Toby, 22 Nov 20:51 (no click to archive his threads): archiving his thread that is already
 /// archived is a plain answer, with no card.
 #[tokio::test]
-async fn archiving_an_already_archived_thread_of_the_owners_is_a_plain_answer_without_a_card() {
+async fn archiving_an_already_archived_thread_of_tobys_is_a_plain_answer_without_a_card() {
     let l = Lab::new().await;
-    l.owner_thread("owner-old", "User's old notes", 1);
-    l.with("owner-old", |t| t["archived"] = json!(true));
-    let call = json!({"tool":"t3_thread_organize","args":{"threadId":"owner-old","action":"archive"}});
-    assert_eq!(l.call("t3_call", call).await.unwrap(), "Thread owner-old is already archived; nothing to do.");
+    l.toby_thread("toby-old", "Toby's old notes", 1);
+    l.with("toby-old", |t| t["archived"] = json!(true));
+    let call = json!({"tool":"t3_thread_organize","args":{"threadId":"toby-old","action":"archive"}});
+    assert_eq!(l.call("t3_call", call).await.unwrap(), "Thread toby-old is already archived; nothing to do.");
 }
 
 /// Proposal 1 (tool calls, 10 Nov): the relay closed 254 of 363 delivered tasks with task_cancel. A task whose run
@@ -3424,12 +3837,11 @@ async fn a_finished_task_closes_itself_with_its_notice_unless_something_is_open(
     assert!(!l.calls("t3_thread_organize").iter().any(|c| c["threadId"] == json!(asks) && c["action"] == "archive"));
 }
 
-/// Review 1111 S1: Work workers put their question for the user in the final reply, not as a T3 question, so T3 shows
-/// nothing open. A reply ending in a question, one putting a decision to the user, and one reporting a staged build keep
+/// Review 1111 S1: Vault workers put their question for Toby in the final reply, not as a T3 question, so T3 shows
+/// nothing open. A reply ending in a question, one putting a decision to Toby, and one reporting a staged build keep
 /// the task open (archiving it would remove its build before he answers); a plain done reply still closes it.
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[tokio::test]
-async fn a_finished_task_whose_reply_waits_on_owner_stays_open() {
+async fn a_finished_task_whose_reply_waits_on_toby_stays_open() {
     let l = Lab::new().await;
     let waits = [
         ("Asks", "Built and checked the menu.\n\nInstall it?"),
@@ -3444,14 +3856,14 @@ async fn a_finished_task_whose_reply_waits_on_owner_stays_open() {
         open.push(t);
     }
     let done = l.delegate("Plain").await;
-    l.item(&done, "assistant_message", "completed", "Report written. Nothing needs User.", json!({}));
+    l.item(&done, "assistant_message", "completed", "Report written. Nothing needs Toby.", json!({}));
     l.end_run(&done, "completed");
     l.pass().await;
     let got = l.deliveries();
     for (title, _) in waits {
         let n = got.iter().find(|d| d.1.contains(&format!("'{title}'"))).unwrap_or_else(|| panic!("{title}: {got:?}"));
         assert!(open.iter().all(|t| !closed(&l, t)), "{}", n.1);
-        assert!(n.1.ends_with("It stays open: its reply waits on User."), "the unusual case is said: {}", n.1);
+        assert!(n.1.ends_with("It stays open: its reply waits on Toby."), "the unusual case is said: {}", n.1);
     }
     assert!(!got.iter().any(|d| d.1.contains("Report written.") && d.1.contains("stays open")), "{got:?}");
     assert!(got.iter().any(|d| d.1.contains("Report written.")) && closed(&l, &done), "{got:?}");
@@ -3462,7 +3874,7 @@ async fn a_finished_task_whose_reply_waits_on_owner_stays_open() {
     let notice = l.w.restart_notice(true).unwrap().expect("tasks waiting on him are news");
     for t in &open {
         let line = notice.lines().find(|x| x.contains(t.as_str())).unwrap_or_else(|| panic!("{t}: {notice}"));
-        assert!(line.contains("It stays open: its reply waits on User."), "{line}");
+        assert!(line.contains("It stays open: its reply waits on Toby."), "{line}");
     }
     assert!(!notice.contains(done.as_str()), "{notice}");
 }
@@ -3490,7 +3902,7 @@ async fn a_finished_task_with_a_live_delegated_child_is_not_closed_or_archived()
     assert!(notice.contains("delegated task 'Lane K: secret audit' still runs"), "{notice}");
     assert!(!notice.contains("Lane J") && !notice.contains("Other lane"), "{notice}");
     assert!(l.calls("t3_thread_organize").is_empty(), "{:?}", l.calls("t3_thread_organize"));
-    // The user clearing its island archives it only once the child is done.
+    // Toby clearing its island archives it only once the child is done.
     assert!(l.w.clear_task(&parent).unwrap());
     assert!(l.w.archive_cleared().await.unwrap().is_empty());
     assert!(l.calls("t3_thread_organize").is_empty());
@@ -3524,6 +3936,118 @@ async fn a_finished_task_with_a_live_delegated_child_is_not_closed_or_archived()
     assert_eq!(l.calls("t3_thread_organize").last().unwrap(), &json!({"threadId":other,"action":"archive"}));
 }
 
+/// Bug note 2026-12-09T22-56-58: watchers a task left running died when Heimdall closed it, since archiving ends the
+/// thread's Claude session and T3 stops its daemons. A task whose quiet watcher (sleeping, writing nothing) is alive
+/// by its process stays open, its notice says why, and its island counts it; a pass closes it once the watcher exits.
+/// One whose watcher passes 24 hours from its start closes anyway, and the relay is told. A task with none closes as
+/// before.
+#[tokio::test]
+async fn a_finished_task_stays_open_while_a_watcher_it_left_running_lives() {
+    use std::collections::HashMap;
+    use t3::watchers::{Watcher, WATCHER_CAP_MS};
+    let l = Lab::new().await;
+    let procs: Arc<Mutex<HashMap<String, Vec<Watcher>>>> = Arc::default();
+    let p = procs.clone();
+    l.w.set_watchers(Arc::new(move |t: &str| p.lock().unwrap().get(t).cloned().unwrap_or_default()));
+    let now = agent::now_ms();
+    let quiet = |pid: u32, age_ms: u64| Watcher { pid, start_ms: now - age_ms, name: "python3".into(), app: None };
+    let plain = l.delegate("Plain").await;
+    l.item(&plain, "assistant_message", "completed", "Report written.", json!({}));
+    l.end_run(&plain, "completed");
+    let colab = l.delegate("Colab run").await;
+    procs.lock().unwrap().insert(colab.clone(), vec![quiet(4242, 60_000)]);
+    l.item(&colab, "assistant_message", "completed", "Training started; the watcher releases the session at the end.", json!({}));
+    l.end_run(&colab, "completed");
+    l.pass().await;
+    let got = l.deliveries();
+    let notice = got.iter().find(|d| d.1.contains("Training started")).unwrap_or_else(|| panic!("{got:?}")).1.clone();
+    assert!(notice.contains("watcher it left running still runs (pid 4242 (python3))"), "{notice}");
+    assert!(!closed(&l, &colab) && closed(&l, &plain), "{:?}", l.calls("t3_thread_organize"));
+    assert_eq!(l.w.background_work(&colab).unwrap(), 1, "its island counts the watcher");
+    // Passes go by, the thread quiet, the watcher still alive: still open.
+    l.with(&colab, |t| t["updatedAt"] = json!(iso(-300)));
+    l.pass().await;
+    assert!(l.w.archive_cleared().await.unwrap().is_empty());
+    assert!(!closed(&l, &colab));
+    // The watcher exits: the next pass closes the task, nothing more is said.
+    procs.lock().unwrap().clear();
+    let before = l.deliveries().len();
+    l.pass().await;
+    assert!(closed(&l, &colab), "{:?}", l.calls("t3_thread_organize"));
+    assert_eq!(l.w.background_work(&colab).unwrap(), 0);
+    assert_eq!(l.deliveries().len(), before, "{:?}", l.deliveries());
+    // A watcher that outlives 24 hours holds its task no longer: it closes and the relay hears it once.
+    let long = l.delegate("Long soak").await;
+    procs.lock().unwrap().insert(long.clone(), vec![quiet(5151, 60_000)]);
+    l.item(&long, "assistant_message", "completed", "Soak running under its watcher.", json!({}));
+    l.end_run(&long, "completed");
+    l.pass().await;
+    assert!(!closed(&l, &long));
+    l.with(&long, |t| t["updatedAt"] = json!(iso(-300)));
+    procs.lock().unwrap().insert(long.clone(), vec![quiet(5151, WATCHER_CAP_MS + 1_000)]);
+    assert_eq!(l.w.background_work(&long).unwrap(), 0, "past 24 hours its island no longer runs on it");
+    l.pass().await;
+    assert!(closed(&l, &long), "{:?}", l.calls("t3_thread_organize"));
+    let told: Vec<_> = l.deliveries().into_iter().filter(|d| d.1.contains("outlived its 24 hours")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1.contains("'Long soak'") && told[0].1.contains("pid 5151 (python3)"), "{told:?}");
+    l.pass().await;
+    assert_eq!(l.deliveries().iter().filter(|d| d.1.contains("outlived its 24 hours")).count(), 1, "said once");
+}
+
+/// Bug note 2026-12-15T00-24-48, replayed from "Open Steam Wine" (mcp:ddb02600, 14 Dec): the task opened Steam under
+/// Wine and finished at 22:43; the Wine server and Steam carried its thread id, counted as its watchers, its notice
+/// said it waited on them, and its job island read running for 1 h 43 min. An app a task opened is no work of it: the
+/// notice says it is done and only stays open in T3 so the app keeps running, its island counts nothing, the task is
+/// never closed under the app (not even past the watchers' 24 hours, nothing said), and closes once the app quits. A
+/// real watcher beside an app still holds the task as before.
+#[tokio::test]
+async fn an_app_a_task_opened_is_no_work_of_it_and_is_never_closed_under() {
+    use std::collections::HashMap;
+    use t3::watchers::{Watcher, WATCHER_CAP_MS};
+    let l = Lab::new().await;
+    let procs: Arc<Mutex<HashMap<String, Vec<Watcher>>>> = Arc::default();
+    let p = procs.clone();
+    l.w.set_watchers(Arc::new(move |t: &str| p.lock().unwrap().get(t).cloned().unwrap_or_default()));
+    let now = agent::now_ms();
+    let steam = |pid: u32, name: &str, age_ms: u64| Watcher { pid, start_ms: now - age_ms, name: name.into(), app: Some("Steam".into()) };
+    let task = l.delegate("Open Steam Wine").await;
+    procs.lock().unwrap().insert(task.clone(), vec![steam(55764, "wineserver", 60_000), steam(55797, "wine", 60_000)]);
+    l.item(&task, "assistant_message", "completed", "Done: the Wine Steam client is running and logged in as Toby.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let notice = &got[0].1;
+    assert!(notice.contains("Done: the Wine Steam client is running") && notice.contains("only stays open in T3 while Steam, which it opened, is still running"), "{notice}");
+    assert!(!notice.contains("watcher") && !notice.contains("background work"), "{notice}");
+    assert!(!closed(&l, &task), "closing it would quit Steam: {:?}", l.calls("t3_thread_organize"));
+    assert_eq!(l.w.background_work(&task).unwrap(), 0, "its island counts no work");
+    assert!(l.w.watchers_of(&task).0.is_empty() && l.w.apps_of(&task).len() == 2);
+    // Quiet passes, Steam still open, even past 24 hours: still open, nothing said, nothing archived.
+    l.with(&task, |t| t["updatedAt"] = json!(iso(-300)));
+    procs.lock().unwrap().insert(task.clone(), vec![steam(55764, "wineserver", WATCHER_CAP_MS + 60_000)]);
+    l.pass().await;
+    assert!(l.w.archive_cleared().await.unwrap().is_empty());
+    assert!(!closed(&l, &task));
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    // Toby quits Steam: the next pass closes the task, quietly.
+    procs.lock().unwrap().clear();
+    l.pass().await;
+    assert!(closed(&l, &task), "{:?}", l.calls("t3_thread_organize"));
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    // A real watcher beside an app still holds its task and is named as before; the app is not.
+    let soak = l.delegate("Soak beside Preview").await;
+    let job = Watcher { pid: 4242, start_ms: now - 60_000, name: "python3".into(), app: None };
+    procs.lock().unwrap().insert(soak.clone(), vec![job, Watcher { pid: 777, start_ms: now - 60_000, name: "Preview".into(), app: Some("Preview".into()) }]);
+    l.item(&soak, "assistant_message", "completed", "Soak running under its watcher; the chart is open in Preview.", json!({}));
+    l.end_run(&soak, "completed");
+    l.pass().await;
+    let notice = l.deliveries().into_iter().find(|d| d.1.contains("Soak running")).unwrap().1;
+    assert!(notice.contains("watcher it left running still runs (pid 4242 (python3))") && !notice.contains("Preview, which it opened"), "{notice}");
+    assert_eq!(l.w.background_work(&soak).unwrap(), 1, "only the watcher is work");
+}
+
 /// Proposal 5: delegate_task with no target starts Claude Opus 5.5 at medium effort on the account with quota left.
 /// Personal edition only: the public edition takes the user's own providers (below).
 #[cfg(not(feature = "public"))]
@@ -3534,12 +4058,12 @@ async fn delegate_task_without_a_target_starts_opus_medium_on_the_account_with_q
     let l = Lab::new().await;
     let now = agent::now_ms();
     let acct = move |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 86_400_000) }], reached: None, error: None };
-    let hook: AccountsHook = Arc::new(move |_wait| Ok(vec![acct("claudeAgent", 100.0), acct("claudeAgent_2", 3.0)]));
+    let hook: AccountsHook = Arc::new(move |_wait| Ok(vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 3.0)]));
     l.w.set_accounts(hook);
     l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
     let started = l.call("delegate_task", json!({"task":"Go.","title":"Plain","path":l.dir.path()})).await.unwrap();
     let launch = l.calls("t3_thread_launch").last().unwrap().clone();
-    assert_eq!(launch["modelSelection"], json!({"instanceId":"claudeAgent_2","model":"claude-opus-5-5","options":{"effort":"medium"}}), "{started}");
+    assert_eq!(launch["modelSelection"], json!({"instanceId":"claudeAgent_claude_code_2","model":"claude-opus-5-5","options":{"effort":"medium"}}), "{started}");
     assert_eq!(launch["runtimeMode"], "full-access");
     // An effort alone keeps the default model; a named model keeps its own options.
     l.call("delegate_task", json!({"task":"Go.","title":"Deep","target":{"options":{"effort":"high"}},"path":l.dir.path()})).await.unwrap();
@@ -3601,7 +4125,7 @@ async fn unarchiving_a_thread_that_is_not_archived_is_not_a_failure() {
 }
 // ---- end lane S ----
 
-// ---- crewmates (17:09–17:13; crates/t3/src/crew.rs) ----
+// ---- crewmates (Toby, 14 Nov 17:09–17:13; crates/t3/src/crew.rs) ----
 impl Lab {
     /// The crew layer on this lab's workers, its store where the app keeps it (`<data>/agent/crew.sqlite`), with no
     /// waiting: a sub-job wake goes on the pass after the work ended, and every pass looks at each thread.
@@ -3630,7 +4154,6 @@ impl Lab {
 
 /// A crewmate is created by the agent in one call, its first message starts its thread with its standing intro, its
 /// result comes back as a notice like a task's, and its thread never closes itself.
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[tokio::test]
 async fn a_crewmate_is_created_told_and_never_closed() {
     let l = Lab::new().await;
@@ -3646,7 +4169,7 @@ async fn a_crewmate_is_created_told_and_never_closed() {
     assert!(brief.contains("Never address") && brief.ends_with("The message:\nCheck the approval queue."), "{brief}");
     assert_eq!(launch["modelSelection"]["options"]["effort"], "medium");
     let thread = l.crew_thread("Hub");
-    l.reply(&thread, "Queue checked: three drafts wait. Nothing needs User.", "completed");
+    l.reply(&thread, "Queue checked: three drafts wait. Nothing needs Toby.", "completed");
     l.pass().await;
     l.crew_pass(&crew).await;
     let got = l.deliveries();
@@ -3658,13 +4181,36 @@ async fn a_crewmate_is_created_told_and_never_closed() {
     assert!(l.w.archive_cleared().await.unwrap().is_empty());
     let status = l.call("crew_status", json!({"name":"Hub"})).await.unwrap();
     // MCP audit (f): its latest reply first, then the record.
-    assert!(status.starts_with("Latest reply (") && status.contains(" · completed):\nQueue checked: three drafts wait. Nothing needs User.\n\nHub · idle · runs the social hub"), "{status}");
+    assert!(status.starts_with("Latest reply (") && status.contains(" · completed):\nQueue checked: three drafts wait. Nothing needs Toby.\n\nHub · idle · runs the social hub"), "{status}");
     assert!(status.contains("from Heimdall: Check the approval queue.") && status.contains("result: completed: Queue checked"), "{status}");
     // The same name twice is refused; a second message goes into the same thread.
     assert!(l.call("crew_add", json!({"name":"hub","role":"x"})).await.unwrap_err().to_string().starts_with("CREW_EXISTS"));
     let told = l.call("crew_tell", json!({"name":"hub","message":"Post the first draft."})).await.unwrap();
     assert_eq!(told, "Told Hub: started a turn in its thread. Its result arrives as a notice.");
     assert_eq!(l.calls("t3_thread_launch").len(), 1);
+}
+
+#[tokio::test]
+async fn crew_tell_replays_only_the_same_assignment() {
+    let l = Lab::new().await;
+    let _crew = l.crew();
+    for name in ["Phone", "Mac"] {
+        l.call("crew_add", json!({"name":name,"role":"release"})).await.unwrap();
+    }
+    let p = l.p();
+    let tell = |name: &str, message: &str, op: &'static str| {
+        l.w.execute("crew_tell", json!({"name":name,"message":message}), op, &p)
+    };
+    let (phone, mac) = tokio::join!(tell("Phone", "one", "a"), tell("Mac", "two", "b"));
+    let phone = phone.unwrap();
+    assert!(phone.starts_with("Told Phone:"));
+    assert!(mac.unwrap().starts_with("Told Mac:"));
+    assert_eq!(tell("phone", " one ", "a").await.unwrap(), phone);
+    for (name, message) in [("Mac", "one"), ("Phone", "two")] {
+        assert!(tell(name, message, "a").await.unwrap_err().to_string().contains("CREW_ACTION_CONFLICT"));
+    }
+    assert_eq!(l.calls("t3_thread_launch").len(), 2);
+    assert!(l.calls("t3_thread_send").is_empty());
 }
 
 /// MCP audit (f): `crew_status {name}` leads with the latest reply, cut at 4,000 characters with how to read on;
@@ -3693,7 +4239,7 @@ async fn crew_status_leads_with_the_latest_replies_cut_short() {
     assert!(two.find("Latest reply (").unwrap() < earlier && two[earlier..].contains("completed):\nFirst result.\n\nHub · "), "{two}");
 }
 
-/// The user, 17:13: nothing reaches a crewmate except through Heimdall's crew layer. The agent's own T3 tools refuse to
+/// Toby, 17:13: nothing reaches a crewmate except through Heimdall's crew layer. The agent's own T3 tools refuse to
 /// send into, stop, archive or reconfigure a crew thread; reading it stays free.
 #[tokio::test]
 async fn a_crew_thread_is_reached_only_through_the_crew() {
@@ -3720,7 +4266,7 @@ async fn a_crew_thread_is_reached_only_through_the_crew() {
     assert!(l.call("t3_call", json!({"tool":"t3_queue","args":{"threadId":thread,"action":"list"}})).await.is_ok());
 }
 
-/// The user's 17:09 problem: a worker's thread archived itself and a local process could not message it. A crewmate's
+/// Toby's 17:09 problem: a worker's thread archived itself and a local process could not message it. A crewmate's
 /// archived thread is reopened by the message; a thread gone from T3 is replaced by a new one started from the
 /// crewmate's brief and history, and the record follows. Each answer says which happened.
 #[tokio::test]
@@ -3735,7 +4281,7 @@ async fn a_message_reaches_a_crewmate_whose_thread_is_archived_or_gone() {
     let told = l.call("crew_tell", json!({"name":"Library","message":"Fetch the two missing covers."})).await.unwrap();
     assert_eq!(told, "Told Library: reopened its archived thread and started a turn. Its result arrives as a notice.");
     assert!(l.calls("t3_thread_organize").contains(&json!({"threadId":first,"action":"unarchive"})));
-    assert!(l.sent_to(&first).last().unwrap().ends_with("Fetch the two missing covers."));
+    assert!(t3::workers::unmarked(l.sent_to(&first).last().unwrap()).ends_with("Fetch the two missing covers."));
     l.reply(&first, "Both covers fetched.", "completed");
     l.pass().await;
     // Gone: deleted from T3.
@@ -3786,7 +4332,7 @@ async fn a_message_that_cannot_go_now_waits_in_the_inbox() {
     l.crew_pass(&crew).await;
     l.crew_pass(&crew).await;
     let sent = l.sent_to(&thread);
-    assert_eq!(sent.iter().filter(|m| m.ends_with("Fix the first report.")).count(), 1, "{sent:?}");
+    assert_eq!(sent.iter().filter(|m| t3::workers::unmarked(m).ends_with("Fix the first report.")).count(), 1, "{sent:?}");
     assert!(crew.store.pending().unwrap().is_empty());
 }
 
@@ -3828,20 +4374,24 @@ async fn a_crewmate_whose_sub_agent_ended_within_its_turn_is_not_woken() {
 /// Bug note 2026-11-15T22-53-59 (the Heimdall app crewmate, 15 Nov 22:23-22:54): turns T3 itself starts for a
 /// crewmate (a sub-agent or command finished) that end on an interim waiting line wake nobody; they stay in the
 /// crew's history. The answer to Heimdall's own message, even a waiting one, and the self-started turn with the real
-/// report still wake the agent.
+/// report while that assignment still has real outstanding work still wake the agent.
 #[tokio::test]
 async fn a_crewmates_interim_turns_of_its_own_wake_nobody() {
     let l = Lab::new().await;
     let crew = l.crew();
+    l.w.set_subagent_hold(0);
     // Bug note 2026-12-05T18-37-42: every ended turn, spoken or kept quiet, tells the islands its result is in.
     let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     l.w.on_result_delivered(std::sync::Arc::new(move |thread: &str| t.lock().unwrap().push(thread.to_owned())));
     l.call("crew_add", json!({"name":"App","role":"runs the Heimdall app","message":"Run tonight's pass with three workers."})).await.unwrap();
     let thread = l.crew_thread("App");
+    let island = l.item(&thread, "subagent", "running", "", json!({"title":"Crew island","subagentId":"node:island"}));
     l.reply(&thread, "Started; waiting on the three workers.", "completed");
     l.pass().await;
+    l.pass().await;
     assert_eq!(l.deliveries().len(), 1, "the answer to Heimdall's message: {:?}", l.deliveries());
+    assert!(crew.store.owes(&thread).unwrap(), "real outstanding sub-agent keeps the direct assignment owed");
     for (n, (start, reply)) in [
         ("Subagent \"Relay compaction\" finished", "Still waiting on the compaction check and the crew island."),
         ("Background activity updated", "Nothing has changed."),
@@ -3858,10 +4408,15 @@ async fn a_crewmates_interim_turns_of_its_own_wake_nobody() {
         l.crew_pass(&crew).await;
         assert_eq!(l.deliveries().len(), 1, "interim turn {n} woke the agent: {:?}", l.deliveries());
         assert_eq!(told.lock().unwrap().len(), n + 2, "interim turn {n} still ends its island");
+        assert!(crew.store.owes(&thread).unwrap(), "interim turn {n} leaves the owed direct assignment open");
     }
     let status = l.call("crew_status", json!({"name":"App"})).await.unwrap();
-    assert!(status.contains("result: completed: Still waiting on the crew island branch; nothing else to act on."), "{status}");
-    // The self-started turn with the report wakes the agent.
+    assert!(
+        status.contains("result: completed") && status.contains("Still waiting on the crew island branch; nothing else to act on."),
+        "{status}"
+    );
+    // The self-started turn with the real report after the outstanding sub-agent finishes wakes the agent once.
+    l.set_item(&thread, &island, "completed");
     l.new_run(&thread);
     l.item(&thread, "notification", "completed", "Subagent \"Crew island\" finished", json!({}));
     l.reply(&thread, "All four branches are merged into the integration branch and the full check passed.", "completed");
@@ -3870,6 +4425,83 @@ async fn a_crewmates_interim_turns_of_its_own_wake_nobody() {
     let got = l.deliveries();
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(got[1].1.contains("All four branches are merged"), "{}", got[1].1);
+    assert!(!crew.store.owes(&thread).unwrap(), "final report settles the owed assignment");
+}
+
+/// Toby, 15 Dec 2026 ("Workers that we've started, when they finish, you Fucking tell me about it."): a direct crew
+/// assignment's result reaches the agent however the crewmate's own schedule interleaves with it. Heimdall's message
+/// started run A, which ended waiting on its sub-agent (its notice said so); the schedule then fired run S into the
+/// idle thread, a routine result for the digest only; T3's own turn N handing over A's sub-agent was read as S's (the
+/// thread's latest message) and went to the digest too. Now N answers the owed assignment and is told once, as a
+/// result Toby must hear; the schedule's own results stay in the digest.
+#[tokio::test]
+async fn a_direct_crew_assignment_is_told_when_its_schedule_fired_in_between() {
+    let l = Lab::new().await;
+    let crew = l.crew();
+    // A turn held for its sub-agent goes out at once, naming what it still waits on (the lab's hold is 30 minutes).
+    l.w.set_subagent_hold(0);
+    let milestone = |thread: &str, run: &str| format!("terminal:{thread}:{run}:completed");
+    l.call("crew_add", json!({"name":"Neon","role":"cleans the disk","message":"Clean the stale build folders."})).await.unwrap();
+    let thread = l.crew_thread("Neon");
+    let assigned = last_run(&l, &thread);
+    assert!(crew.store.owes(&thread).unwrap(), "a direct assignment is owed its result");
+    let agent = l.item(&thread, "subagent", "running", "", json!({"title":"Scan caches","subagentId":"node:scan"}));
+    l.reply(&thread, "Cleanup started; a sub-agent scans the caches.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    // Integrated review, 15 Dec: still waiting on its own sub-agent, the turn is progress: context, never a milestone.
+    assert_eq!(got[0].0, format!("progress:{thread}:{assigned}:completed"));
+    assert!(got[0].1.contains("still waiting on sub-agent 'Scan caches'"), "{}", got[0].1);
+    assert_eq!(l.w.told_state(&milestone(&thread, &assigned)).unwrap(), None, "progress is no told-once milestone");
+    assert!(crew.store.owes(&thread).unwrap(), "still waiting on its sub-agent: not the whole result yet");
+    // The crewmate's own schedule fires into the idle thread meanwhile: routine, the digest only.
+    l.call("crew_schedule", json!({"action":"add","name":"Neon","when":"weekly sun 21:00","message":"Weekly disk scan."})).await.unwrap();
+    crew.shift_schedules_for_tests(8 * 86_400_000);
+    l.crew_pass(&crew).await;
+    assert!(l.sent_to(&thread).iter().any(|m| m.contains("Your schedule (passed on by Heimdall):\nWeekly disk scan.")), "{:?}", l.sent_to(&thread));
+    let routine = last_run(&l, &thread);
+    assert_ne!(routine, assigned, "the schedule started its own turn");
+    l.reply(&thread, "Weekly scan: nothing new.", "completed");
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 1, "the schedule's result goes to the digest only: {:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&milestone(&thread, &routine)).unwrap(), None, "a routine result is never a result Toby must hear");
+    assert!(crew.store.owes(&thread).unwrap(), "a routine turn settles nothing owed");
+    // T3's own turn hands over the assignment's sub-agent: the assignment's result, told.
+    l.set_item(&thread, &agent, "completed");
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Subagent \"Scan caches\" finished", json!({}));
+    let handed = last_run(&l, &thread);
+    l.reply(&thread, "Cleanup finished: 12 GB freed; two caches are left for you to decide.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, milestone(&thread, &handed), "its own milestone, not the schedule's nor the first turn's");
+    assert!(got[1].1.contains("Cleanup finished: 12 GB freed") && !got[1].1.contains("[heimdall:"), "{}", got[1].1);
+    assert_eq!(l.w.told_state(&got[1].0).unwrap().as_deref(), Some("pending"), "followed until its reply is attested");
+    assert_eq!(l.w.told_state(&milestone(&thread, &assigned)).unwrap(), None, "the earlier progress stays context");
+    assert!(!crew.store.owes(&thread).unwrap(), "told whole: nothing more owed");
+    // Nothing owed now: the schedule's next firing is routine again, the digest only. Its next time was set from now
+    // (the same Sunday as at first), so another 8-day shift would land on the first firing's time and id, which the
+    // inbox already took; 15 days makes it a firing of its own.
+    let fired = |l: &Lab| l.sent_to(&thread).iter().filter(|m| m.contains("Your schedule (passed on by Heimdall):\nWeekly disk scan.")).count();
+    assert_eq!(fired(&l), 1);
+    crew.shift_schedules_for_tests(15 * 86_400_000);
+    l.crew_pass(&crew).await;
+    assert_eq!(fired(&l), 2, "the second firing went: {:?}", l.sent_to(&thread));
+    let again = last_run(&l, &thread);
+    assert!(again != handed && again != routine && again != assigned, "a turn of its own: {again}");
+    l.reply(&thread, "Weekly scan: nothing new.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "routine stays routine: {got:?}");
+    assert!(!got.iter().any(|(id, _)| id.starts_with(&milestone(&thread, &again))), "{got:?}");
+    assert_eq!(l.w.told_state(&milestone(&thread, &again)).unwrap(), None);
+    assert!(!crew.store.owes(&thread).unwrap(), "a routine firing owes nothing");
 }
 
 /// Crew tools replayed under the same operation id answer as the first time: no second crewmate, schedule or retire.
@@ -3955,7 +4587,7 @@ async fn a_crewmate_moves_account_on_a_usage_limit_like_a_task() {
     let crew = l.crew();
     let now = agent::now_ms();
     let acct = |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 3 * 86_400_000) }], reached: None, error: None };
-    let reading = vec![acct("claudeAgent", 100.0), acct("claudeAgent_2", 0.0)];
+    let reading = vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 0.0)];
     let hook: AccountsHook = Arc::new(move |_wait| Ok(reading.clone()));
     l.w.set_accounts(hook);
     l.call("crew_add", json!({"name":"Site","role":"keeps the Heimdall website","message":"Fix the hero."})).await.unwrap();
@@ -3976,7 +4608,7 @@ async fn a_crewmate_moves_account_on_a_usage_limit_like_a_task() {
     assert_eq!(sends.len(), 1, "the account move's own resume only: {sends:?}");
     assert!(!l.deliveries().iter().any(|(id, _)| id.starts_with("crew:resumed:")));
     let status = l.call("crew_status", json!({"name":"Site"})).await.unwrap();
-    assert!(status.contains("on claudeAgent_2") && status.contains("runs on claudeAgent_2 now"), "{status}");
+    assert!(status.contains("on claudeAgent_claude_code_2") && status.contains("runs on claudeAgent_claude_code_2 now"), "{status}");
 }
 
 /// Review r3 (neon S6a): in Heimdall T3 a crewmate's turn that stopped on any harness's limit (Codex's
@@ -4013,18 +4645,22 @@ async fn a_harness_resume_for_a_paused_crewmate_is_held_in_its_inbox_until_unpau
     use t3::harness::Port;
     let l = Lab::new().await;
     let crew = l.crew();
-    l.call("crew_add", json!({"name":"Notes","role":"acts on User's notes","message":"Say hello."})).await.unwrap();
+    l.call("crew_add", json!({"name":"Notes","role":"acts on Toby's notes","message":"Say hello."})).await.unwrap();
     let thread = l.crew_thread("Notes");
     l.reply(&thread, "Ready.", "completed");
     l.pass().await;
     let data = l.dir.path().to_owned();
     let note = data.join("note.txt");
-    std::fs::write(&note, "User's note: shorter.").unwrap();
+    std::fs::write(&note, "Toby's note: shorter.").unwrap();
     t3::crew::cli(&["tell".into(), "Notes".into(), note.to_string_lossy().into()], || Ok(data.clone()), &mut std::io::empty()).unwrap();
     l.crew_pass(&crew).await;
     l.reply(&thread, "stream error: usage_limit_reached (codexErrorInfo)", "failed");
     l.pass().await;
     l.call("crew_change", json!({"name":"Notes","paused":true})).await.unwrap();
+    let sent = l.sent_to(&thread).len();
+    l.call("crew_tell", json!({"name":"Notes","message":"Hold this too."})).await.unwrap();
+    l.crew_pass(&crew).await;
+    assert_eq!(l.sent_to(&thread).len(), sent, "an agent message cannot bypass a pause");
     let mut port = t3::harness::ClientPort::new(&l.w.client, data.clone(), &data);
     port.workers = Some(l.w.as_ref());
     assert!(!port.held(&thread));
@@ -4039,22 +4675,21 @@ async fn a_harness_resume_for_a_paused_crewmate_is_held_in_its_inbox_until_unpau
     assert!(l.sent_to(&thread).iter().any(|m| m.contains("Heimdall moved this thread")), "{:?}", l.sent_to(&thread));
 }
 
-/// The way in for the user's project tools (`heimdall --crew tell`): queued in the crew's store without waking the agent,
+/// The way in for Toby's project tools (`heimdall --crew tell`): queued in the crew's store without waking the agent,
 /// delivered on the next pass marked as a project tool's, recorded, and its result kept in the history for the digest
-/// rather than sent to the agent, unless it asks something of the user. It can only reach an existing crewmate.
-#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
+/// rather than sent to the agent, unless it asks something of Toby. It can only reach an existing crewmate.
 #[tokio::test]
 async fn the_local_command_queues_for_a_crewmate_and_its_result_goes_to_the_digest() {
     let l = Lab::new().await;
     let crew = l.crew();
-    l.call("crew_add", json!({"name":"Notes","role":"acts on User's notes on the hub","message":"Say hello."})).await.unwrap();
+    l.call("crew_add", json!({"name":"Notes","role":"acts on Toby's notes on the hub","message":"Say hello."})).await.unwrap();
     let thread = l.crew_thread("Notes");
     l.reply(&thread, "Ready.", "completed");
     l.pass().await;
     let _ = l.call("crew_status", json!({})).await.unwrap(); // the agent looked
     let data = l.dir.path().to_owned();
     let note = data.join("note.txt");
-    std::fs::write(&note, "User's note on draft 4: shorter, no emoji.").unwrap();
+    std::fs::write(&note, "Toby's note on draft 4: shorter, no emoji.").unwrap();
     let mut stdin = std::io::empty();
     let line = t3::crew::cli(&["tell".into(), "notes".into(), note.to_string_lossy().into(), "--id".into(), "n4".into()], || Ok(data.clone()), &mut stdin).unwrap();
     assert_eq!(line, "Queued for Notes as message 2; Heimdall delivers it on its next pass (within a minute while it runs) and keeps it in Notes's history.");
@@ -4064,17 +4699,17 @@ async fn the_local_command_queues_for_a_crewmate_and_its_result_goes_to_the_dige
     l.crew_pass(&crew).await;
     let sent = l.sent_to(&thread);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("From one of the project's tools on the Mac (passed on by Heimdall):\nUser's note on draft 4"), "{}", sent[0]);
-    l.reply(&thread, "Draft 4 shortened and saved. Nothing needs User.", "completed");
+    assert!(sent[0].contains("From one of the project's tools on the Mac (passed on by Heimdall):\nToby's note on draft 4"), "{}", sent[0]);
+    l.reply(&thread, "Draft 4 shortened and saved. Nothing needs Toby.", "completed");
     l.pass().await;
     l.crew_pass(&crew).await;
     assert_eq!(l.deliveries().len(), before, "no wake for a routine result: {:?}", l.deliveries());
     let digest = l.call("crew_status", json!({})).await.unwrap();
-    assert!(digest.contains("Notes · idle · acts on User's notes on the hub · claude-opus-5-5 medium · the main Claude account (claudeAgent) · 1 in (1 routine), 1 results; last: Draft 4 shortened"), "{digest}");
+    assert!(digest.contains("Notes · idle · acts on Toby's notes on the hub · claude-opus-5-5 medium · the main Claude account (claudeAgent) · 1 in (1 routine), 1 results; last: Draft 4 shortened"), "{digest}");
     let again = l.call("crew_status", json!({})).await.unwrap();
     assert!(again.contains("· nothing"), "{again}");
-    // A routine result that asks the user something reaches the agent.
-    std::fs::write(&note, "User's note: post draft 5?").unwrap();
+    // A routine result that asks Toby something reaches the agent.
+    std::fs::write(&note, "Toby's note: post draft 5?").unwrap();
     t3::crew::cli(&["tell".into(), "Notes".into(), note.to_string_lossy().into()], || Ok(data.clone()), &mut stdin).unwrap();
     l.crew_pass(&crew).await;
     l.reply(&thread, "Draft 5 is ready.\n\nShould I post it? Default: hold.", "completed");
@@ -4112,7 +4747,7 @@ async fn a_crew_schedule_fires_into_its_thread_and_retiring_ends_it() {
     assert_eq!(l.deliveries().len(), before);
     let status = l.call("crew_status", json!({"name":"Weekly"})).await.unwrap();
     assert!(status.contains("Schedule 1: weekly sun 21:00, next") && status.contains("schedule 1 (weekly sun 21:00) fired"), "{status}");
-    let retired = l.call("crew_retire", json!({"name":"Weekly","reason":"User dropped it"})).await.unwrap();
+    let retired = l.call("crew_retire", json!({"name":"Weekly","reason":"Toby dropped it"})).await.unwrap();
     assert!(retired.starts_with("Weekly retired; its history stays"), "{retired}");
     assert!(l.calls("t3_thread_organize").contains(&json!({"threadId":thread,"action":"archive"})));
     assert!(l.call("crew_tell", json!({"name":"Weekly","message":"x"})).await.unwrap_err().to_string().starts_with("CREW_RETIRED"));
@@ -4137,13 +4772,13 @@ async fn a_crew_schedule_fires_into_its_thread_and_retiring_ends_it() {
     assert_eq!(l.crew_thread("Weekly"), fresh);
 }
 
-/// Re-adding (the user, 17:11): an existing T3 thread becomes a crewmate's body in one call, and a crewmate can be
+/// Re-adding (Toby, 17:11): an existing T3 thread becomes a crewmate's body in one call, and a crewmate can be
 /// pointed at another thread. The migration's import names threads that the next pass adopts.
 #[tokio::test]
 async fn an_existing_thread_is_adopted_as_a_crewmates_body() {
     let l = Lab::new().await;
     let crew = l.crew();
-    l.owner_thread("t-old-worker", "Newsletter worker", 2);
+    l.toby_thread("t-old-worker", "SocialHub worker", 2);
     let added = l.call("crew_add", json!({"name":"Builder","role":"builds the hub","thread":"t-old-worker"})).await.unwrap();
     assert!(added.ends_with("Its body is thread t-old-worker."), "{added}");
     assert!(l.w.owns_task("t-old-worker").unwrap());
@@ -4151,17 +4786,17 @@ async fn an_existing_thread_is_adopted_as_a_crewmates_body() {
     assert!(l.deliveries().is_empty(), "its old runs are not news: {:?}", l.deliveries());
     let told = l.call("crew_tell", json!({"name":"Builder","message":"Add the Sponsor button."})).await.unwrap();
     assert_eq!(told, "Told Builder: started a turn in its thread. Its result arrives as a notice.");
-    l.owner_thread("t-other", "Hub v2", 1);
+    l.toby_thread("t-other", "Hub v2", 1);
     let moved = l.call("crew_change", json!({"name":"Builder","thread":"t-other"})).await.unwrap();
     assert_eq!(moved, "Builder: changed thread.");
     assert_eq!(l.crew_thread("Builder"), "t-other");
     // The registry import: threads adopted on the next pass.
     let reg = l.dir.path().join("Assistant");
     std::fs::create_dir_all(&reg).unwrap();
-    // A thread Heimdall started (as the registry's were), and one of the user's own, which the import may not take.
+    // A thread Heimdall started (as the registry's were), and one of Toby's own, which the import may not take.
     let dec = l.delegate("Decider v7").await;
-    l.owner_thread("t-owner", "User's own", 1);
-    std::fs::write(reg.join("workers.md"), format!("## Active\n- Decider v7 · plan, data, trainer · {dec} · Opus 5.5 medium (claudeAgent) · Projects/Heimdall/lab/decider-v7/WORKER.md (to write) · 14 Nov\n- Grab · x · t-owner · Opus 5.5 · a/WORKER.md · 14 Nov\n")).unwrap();
+    l.toby_thread("t-toby", "Toby's own", 1);
+    std::fs::write(reg.join("workers.md"), format!("## Active\n- Decider v7 · plan, data, trainer · {dec} · Opus 5.5 medium (claudeAgent) · Projects/Heimdall/lab/decider-v7/WORKER.md (to write) · 14 Nov\n- Grab · x · t-toby · Opus 5.5 · a/WORKER.md · 14 Nov\n")).unwrap();
     let data = l.dir.path().to_owned();
     let line = t3::crew::cli(&["import".into(), reg.join("workers.md").to_string_lossy().into()], || Ok(data.clone()), &mut std::io::empty()).unwrap();
     assert_eq!(line, "Imported 2 crewmates: Decider v7, Grab; Heimdall adopts their threads on its next pass.");
@@ -4169,7 +4804,7 @@ async fn an_existing_thread_is_adopted_as_a_crewmates_body() {
     assert!(crew.store.get("Decider v7").unwrap().unwrap().adopted);
     assert_eq!(crew.store.crewmate_of(&dec).unwrap().as_deref(), Some("Decider v7"));
     assert_eq!(crew.store.get("Grab").unwrap().unwrap().thread, None);
-    assert!(!l.w.owns_task("t-owner").unwrap());
+    assert!(!l.w.owns_task("t-toby").unwrap());
 }
 
 /// Bug note 2026-11-22T17-06-10: after crew_change moved a crewmate to a new thread, its old thread still counted as a
@@ -4180,20 +4815,20 @@ async fn an_existing_thread_is_adopted_as_a_crewmates_body() {
 async fn a_moved_crewmates_old_thread_is_released_and_can_be_archived() {
     let l = Lab::new().await;
     let crew = l.crew();
-    l.owner_thread("t-old", "MediaDesk notes", 1);
-    l.owner_thread("t-mid", "MediaDesk", 1);
-    l.owner_thread("t-new", "MediaDesk v2", 1);
-    l.call("crew_add", json!({"name":"MediaDesk, notes","role":"passes on notes","thread":"t-old"})).await.unwrap();
-    l.call("crew_retire", json!({"name":"MediaDesk, notes"})).await.unwrap();
-    l.call("crew_add", json!({"name":"MediaDesk","role":"runs the hub","thread":"t-mid"})).await.unwrap();
+    l.toby_thread("t-old", "SocialHub notes", 1);
+    l.toby_thread("t-mid", "SocialHub", 1);
+    l.toby_thread("t-new", "SocialHub v2", 1);
+    l.call("crew_add", json!({"name":"SocialHub, notes","role":"passes on notes","thread":"t-old"})).await.unwrap();
+    l.call("crew_retire", json!({"name":"SocialHub, notes"})).await.unwrap();
+    l.call("crew_add", json!({"name":"SocialHub","role":"runs the hub","thread":"t-mid"})).await.unwrap();
     // The live sequence: the crewmate took the retired one's thread, then moved on to a new one.
-    l.call("crew_change", json!({"name":"MediaDesk","thread":"t-old"})).await.unwrap();
-    assert_eq!(crew.store.get("MediaDesk, notes").unwrap().unwrap().thread, None, "one thread, one crewmate");
+    l.call("crew_change", json!({"name":"SocialHub","thread":"t-old"})).await.unwrap();
+    assert_eq!(crew.store.get("SocialHub, notes").unwrap().unwrap().thread, None, "one thread, one crewmate");
     assert!(crew.store.crewmate_of("t-mid").unwrap().is_none(), "t-mid was released");
-    l.call("crew_change", json!({"name":"MediaDesk","thread":"t-new"})).await.unwrap();
-    assert_eq!(l.crew_thread("MediaDesk"), "t-new");
+    l.call("crew_change", json!({"name":"SocialHub","thread":"t-new"})).await.unwrap();
+    assert_eq!(l.crew_thread("SocialHub"), "t-new");
     assert!(crew.store.crewmate_of("t-old").unwrap().is_none(), "the old thread is no crew thread");
-    assert!(crew.store.history_lines("MediaDesk", 0, 50).unwrap().iter().any(|h| h.contains("released its old thread t-old")));
+    assert!(crew.store.history_lines("SocialHub", 0, 50).unwrap().iter().any(|h| h.contains("released its old thread t-old")));
     for (tool, args) in [
         ("task_cancel", json!({"taskId":"t-old"})),
         ("t3_call", json!({"tool":"t3_thread_organize","args":{"threadId":"t-mid","action":"archive"}})),
@@ -4203,11 +4838,11 @@ async fn a_moved_crewmates_old_thread_is_released_and_can_be_archived() {
         }
     }
     // The new body is still guarded, and another crewmate cannot take it.
-    assert!(l.call("task_cancel", json!({"taskId":"t-new"})).await.unwrap_err().to_string().starts_with("CREW_THREAD: t-new is crewmate MediaDesk's thread"));
+    assert!(l.call("task_cancel", json!({"taskId":"t-new"})).await.unwrap_err().to_string().starts_with("CREW_THREAD: t-new is crewmate SocialHub's thread"));
     l.call("crew_add", json!({"name":"Other","role":"x"})).await.unwrap();
     assert!(l.call("crew_change", json!({"name":"Other","thread":"t-new"})).await.unwrap_err().to_string().contains("CREW_THREAD"));
     // A retired crewmate holding a thread never makes it a crew thread.
-    l.owner_thread("t-gone", "Retired", 1);
+    l.toby_thread("t-gone", "Retired", 1);
     l.call("crew_add", json!({"name":"Gone","role":"x","thread":"t-gone"})).await.unwrap();
     l.call("crew_retire", json!({"name":"Gone"})).await.unwrap();
     assert!(crew.store.crewmate_of("t-gone").unwrap().is_none());
@@ -4236,15 +4871,15 @@ async fn the_watcher_delivers_a_queued_crew_message() {
     }
     stop.send(true).unwrap();
     task.await.unwrap();
-    assert!(l.sent_to(&thread)[0].ends_with("A note from the hub."), "{:?}", l.sent_to(&thread));
+    assert!(t3::workers::unmarked(&l.sent_to(&thread)[0]).ends_with("A note from the hub."), "{:?}", l.sent_to(&thread));
 }
 
 /// Bug notes 2026-11-17T10-49-51 and 18-55-03 (and 16 Nov 21:52): three phantom approval notices. Each fired as a
 /// full-access turn ended on its checkpoint: T3 marks a finished turn's run "waiting" while it finalises it, and counts
 /// every pending runtime request (a dynamic tool call too), so a "waiting" or counted thread with no approval card was
-/// read as waiting on the user. No card, no approval notice, for the task (the training worker, run 67) and for a
+/// read as waiting on Toby. No card, no approval notice, for the task (the training worker, run 67) and for a
 /// sub-agent (the social media worker's 'Opus: launcher rig + first absurd impact Short', run 4); the finished turn
-/// still wakes with its reply.
+/// still wakes with its reply. A real prompt on that sub-agent is the worker's own (Toby, 14 Dec 18:10).
 #[tokio::test]
 async fn a_turn_ending_on_its_checkpoint_is_no_approval() {
     let l = Lab::new().await;
@@ -4271,11 +4906,11 @@ async fn a_turn_ending_on_its_checkpoint_is_no_approval() {
     assert!(!got.iter().any(|(id, _)| id.starts_with("approval:")), "{got:?}");
     let status = l.call("task_status", json!({"taskId":task})).await.unwrap();
     assert!(!status.contains("approval in T3"), "{status}");
-    // A real prompt on the sub-agent: its card wakes once.
+    // A real prompt on the sub-agent: Toby, 14 Dec 18:10, it is the task's own and stays with the task.
     l.item("c-rig", "approval_request", "waiting", "", json!({}));
     l.pass().await;
     let got = l.deliveries();
-    assert_eq!(got.iter().filter(|(id, _)| id.starts_with("approval:c-rig:")).count(), 1, "{got:?}");
+    assert!(!got.iter().any(|(id, t)| id.contains("c-rig") || t.contains("launcher rig")), "{got:?}");
 }
 
 /// Bug note 2026-11-18T15-03-35, replayed from task mcp:14ce084b (the relay latency test): its turn ended at 14:46:49
@@ -4290,7 +4925,7 @@ async fn a_killed_background_command_is_said_plainly_and_keeps_its_task_open() {
     let l = Lab::new().await;
     let task = l.delegate("Relay latency").await;
     let mut bench = Background::start(l.dir.path(), "bn3yh7xwe");
-    let command = "cd /Users/t/Work/Projects/Heimdall/lab/relay-latency-2026-11-18 && env -u CLAUDE_CONFIG_DIR python3 -I bench.py results.jsonl --rounds 5 > run.log 2>&1";
+    let command = "cd /Users/t/Workspace/Projects/Heimdall/lab/relay-latency-2026-11-18 && env -u CLAUDE_CONFIG_DIR python3 -I bench.py results.jsonl --rounds 5 > run.log 2>&1";
     l.item(&task, "command_execution", "completed", &bench.item(command, "bn3yh7xwe"), json!({}));
     l.item(&task, "dynamic_tool", "completed", "t3_background_wait", json!({}));
     l.item(&task, "assistant_message", "completed", "Waiting for the run to finish; I'll pick it up when it exits.", json!({}));
@@ -4298,9 +4933,9 @@ async fn a_killed_background_command_is_said_plainly_and_keeps_its_task_open() {
     l.pass().await;
     assert!(l.deliveries().is_empty(), "the bench runs: {:?}", l.deliveries());
     // The relay's move, made through Heimdall: refused while the bench runs; nothing is reconfigured.
-    let mv = json!({"tool":"t3_thread_configure","args":{"threadId":task,"modelSelection":{"instanceId":"claudeAgent_2","model":"claude-opus-5-5","options":[{"id":"effort","value":"medium"}]}}});
+    let mv = json!({"tool":"t3_thread_configure","args":{"threadId":task,"modelSelection":{"instanceId":"claudeAgent_claude_code_2","model":"claude-opus-5-5","options":[{"id":"effort","value":"medium"}]}}});
     let e = l.call("t3_call", mv.clone()).await.unwrap_err().to_string();
-    assert!(e.starts_with(&format!("MOVE_KILLS_WORK: moving {task} to claudeAgent_2 restarts its session")) && e.contains("bench.py"), "{e}");
+    assert!(e.starts_with(&format!("MOVE_KILLS_WORK: moving {task} to claudeAgent_claude_code_2 restarts its session")) && e.contains("bench.py"), "{e}");
     assert!(l.calls("t3_thread_configure").is_empty());
     // The move made with T3's own tool anyway: the session restarts and the bench is killed.
     bench.killed();
@@ -4309,7 +4944,7 @@ async fn a_killed_background_command_is_said_plainly_and_keeps_its_task_open() {
     let got = l.deliveries();
     assert_eq!(got.len(), 1, "{got:?}");
     let notice = &got[0].1;
-    assert!(notice.contains("Its background command was killed before it finished, so nothing will wake the task for it: cd /Users/t/Work/Projects/Heimdall/lab/relay-latency"), "{notice}");
+    assert!(notice.contains("Its background command was killed before it finished, so nothing will wake the task for it: cd /Users/t/Workspace/Projects/Heimdall/lab/relay-latency"), "{notice}");
     assert!(notice.contains("send it a message to run it again") && notice.contains("Waiting for the run to finish"), "{notice}");
     assert!(!closed(&l, &task), "a task whose work was killed does not close itself: {notice}");
     l.pass().await;
@@ -4379,8 +5014,8 @@ async fn a_crewmates_answer_to_a_message_is_not_held_for_its_earlier_sub_jobs() 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let asks = [
         ("Follow-up on the public-upload rule: rewrite the timed jobs.", "Both timed jobs exist and fire 20 minutes before their slots."),
-        ("A new posting rule from User: a window every three hours.", "The three-hour grid is in place."),
-        ("A question from User at 17:05: how is the batch doing?", "User, here is how the batch stands: nine builders share one graphics card."),
+        ("A new posting rule from Toby: a window every three hours.", "The three-hour grid is in place."),
+        ("A question from Toby at 17:05: how is the batch doing?", "Toby, here is how the batch stands: nine builders share one graphics card."),
     ];
     for (k, (ask, answer)) in asks.iter().enumerate() {
         let told = l.call("crew_tell", json!({"name":"Social media worker","message":ask})).await.unwrap();
@@ -4403,82 +5038,420 @@ async fn a_crewmates_answer_to_a_message_is_not_held_for_its_earlier_sub_jobs() 
     assert_eq!(l.deliveries().len(), 3, "held for the work it started: {:?}", l.deliveries());
 }
 
-/// Bug note 2026-11-14T09-16-42: the user heard a task's news (09:02), the relay took over, and the task's next reply
-/// restated it as news (09:15: "you already told me that today"). Now the delivered reply is recorded as told; the
-/// restart notice and the relay's context name it; a later result that only restates it is "nothing new", and one with
-/// news says when he heard the rest. Bug note 2026-11-14T17-22-39: a task T3 ran on another model than it was started
-/// on says so in its notice.
+/// Bug note 2026-12-15T00-44-34, replayed from the training crewmate (mcp:d7d1dfff, 15 Dec): its turn started V10's
+/// data preparation and an urgent static Jarvis report as sub-agents. At 00:39 T3 handed the finished report over and
+/// the turn ended "Done: the replacement Jarvis report is ready" with its path, while V10 still ran: it was held for
+/// V10, then dropped when Heimdall's next message started a turn at 00:46, so the path never reached the relay. Now a
+/// turn reporting a finished part goes out at once, naming the sub-jobs still running, with the earlier progress it
+/// carries; nothing is told twice; and a held progress turn that a message supersedes rides in the next notice.
 #[tokio::test]
-async fn a_result_the_user_already_heard_is_not_news_again_and_a_task_on_another_model_says_so() {
-    const KEYCHAIN: &str = "Overnight the cleanup stalled for about eight hours on a Keychain password prompt nobody could answer; the keychain-safe fix is merged and the night chain now runs without it.";
+async fn a_finished_report_reaches_the_relay_while_unrelated_sub_jobs_run_and_nothing_is_lost_or_doubled() {
     let l = Lab::new().await;
-    l.w.set_self_close(false); // the same task answers three times
-    let a = l.delegate("Night cleanup").await;
-    l.item(&a, "assistant_message", "completed", KEYCHAIN, json!({}));
-    l.end_run(&a, "completed");
+    let crew = l.crew();
+    l.call("crew_add", json!({"name":"TrainingLab","role":"owns every training run","message":"Start V10 and fix the black Jarvis page."})).await.unwrap();
+    let thread = l.crew_thread("TrainingLab");
+    l.item(&thread, "subagent", "running", "", json!({"title":"Build and run V10 local data preparation"}));
+    let jarvis = l.item(&thread, "subagent", "running", "", json!({"title":"Urgent static Jarvis island report"}));
+    l.reply(&thread, "Progress: V10 preparation and the static Jarvis copy are underway.", "completed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert!(l.deliveries().is_empty(), "the turn that started them waits for them: {:?}", l.deliveries());
+    // The Jarvis sub-agent finishes; T3's hand-over turn reports the page while V10 runs on.
+    let page = l.dir.path().join("jarvis-progress-20261215.html");
+    std::fs::write(&page, "<!doctype html><title>Jarvis</title><p>Static.</p>").unwrap();
+    l.set_item(&thread, &jarvis, "completed");
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Subagent \"Urgent static Jarvis island report\" finished", json!({}));
+    let done = format!("Done: the replacement Jarvis report is ready for island delivery.\n\n[Static HTML]({})\n\nV10 preparation continues.", page.display());
+    l.reply(&thread, &done, "completed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "the report goes out now: {got:?}");
+    let n = &got[0].1;
+    assert!(n.contains("Done: the replacement Jarvis report is ready") && n.contains(&page.display().to_string()), "{n}");
+    assert!(n.contains("It is still waiting on sub-agent 'Build and run V10 local data preparation'; a later result may follow."), "only V10 is named, not the finished Jarvis job: {n}");
+    assert!(n.contains("Progress: V10 preparation and the static Jarvis copy are underway."), "the earlier turn rides along: {n}");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "told once: {:?}", l.deliveries());
+    // A later hand-over turn that is only progress is held for V10 as before; Heimdall's next message supersedes it,
+    // and its reply rides in the answer's notice, once, with neither the report nor the first progress again.
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Background activity updated", json!({}));
+    l.reply(&thread, "Progress: V10's first pass wrote 102,015 rows; corrections are underway.", "completed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "progress is held: {:?}", l.deliveries());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    l.call("crew_tell", json!({"name":"TrainingLab","message":"Toby 00:45 selected G4. Plan only."})).await.unwrap();
+    l.reply(&thread, "Planning G4 now; nothing launched.", "completed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "the answer goes out at once: {got:?}");
+    let n = &got[1].1;
+    assert!(n.contains("Planning G4 now") && n.contains("Progress: V10's first pass wrote 102,015 rows"), "the superseded turn is carried: {n}");
+    assert!(!n.contains("Done: the replacement Jarvis report") && !n.contains("static Jarvis copy are underway"), "nothing told twice: {n}");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
+    // Bug note 2026-12-15T01-07-11 (run 262, 01:04): a turn answering a message starts sub-jobs of its own and ends
+    // "Done:" with the mmBERT page. Held for the work it started before; now it goes out at once, and only once.
+    let mmbert = l.dir.path().join("mmbert-v10-progress.html");
+    std::fs::write(&mmbert, "<!doctype html><title>mmBERT</title>").unwrap();
+    l.call("crew_tell", json!({"name":"TrainingLab","message":"Prepare the refreshable mmBERT report now."})).await.unwrap();
+    l.item(&thread, "subagent", "running", "", json!({"title":"G4-only Mac launch and asynchronous supervision offline"}));
+    l.reply(&thread, &format!("Done: the [mmBERT V10 progress report]({}) is ready for island delivery.", mmbert.display()), "completed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got[2].1.contains("mmBERT V10 progress report") && got[2].1.contains("'G4-only Mac launch and asynchronous supervision offline'"), "{}", got[2].1);
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 3, "told once: {:?}", l.deliveries());
+}
+
+/// Review of bug note 2026-12-15T00-44-34: Heimdall's send into its own task moved the followed run at once, so when
+/// the answer was short and ended before the next pass, that pass already followed the new run, never saw the held
+/// turn superseded, and its reply was lost. The send now carries it, once, and a later answer does not carry it again.
+#[tokio::test]
+async fn a_held_turn_is_carried_when_a_send_and_its_short_answer_land_between_passes() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let task = l.delegate("Training").await;
+    l.item(&task, "subagent", "running", "", json!({"title":"V10 preparation"}));
+    l.reply(&task, "Progress: V10 preparation is underway.", "completed");
+    l.pass().await;
+    assert!(l.deliveries().is_empty(), "held for the work it started: {:?}", l.deliveries());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // The send and its whole answer land before the next pass.
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Plan G4 only."})).await.unwrap();
+    l.reply(&task, "Planning G4 now; nothing launched.", "completed");
     l.pass().await;
     let got = l.deliveries();
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert!(got[0].1.contains(KEYCHAIN) && !got[0].1.contains("already heard"), "{}", got[0].1);
-    // An unrelated reply tells nothing; the one about it is what the user heard.
-    assert!(l.w.told_reply("It's sunny today.", agent::now_ms()).unwrap().is_empty());
-    assert!(l.w.told_reply("NO_REPLY", agent::now_ms()).unwrap().is_empty());
-    assert_eq!(l.w.told_reply("One thing from the night: I lost about eight hours on a Keychain prompt; the keychain-safe fix is in.", agent::now_ms()).unwrap(), vec![a.clone()]);
-    assert!(l.w.told_last_ms(&a).unwrap().is_some());
-    // What a new relay reads: the task line says when he heard it, and today's replies follow.
-    // Bug note 2026-11-21T20-25-31: a done task whose result already reached the agent is not news after a restart
-    // (what the user heard of it is in today's replies, below).
-    assert_eq!(l.w.restart_notice(true).unwrap(), None);
-    let today = l.w.told_summary(agent::now_ms()).unwrap().unwrap();
-    assert!(today.contains("never tell him these again as news") && today.contains("eight hours") && today.contains("sunny"), "{today}");
-    // The task restates it: nothing new, and its words are not pasted again.
-    l.call("t3_thread_send", json!({"threadId":a,"message":"Anything else from the night?"})).await.unwrap();
-    let restated = "The night chain stalled about eight hours on a Keychain password prompt; the keychain-safe fix is merged, the chain now runs without it.";
-    l.item(&a, "assistant_message", "completed", restated, json!({}));
-    l.end_run(&a, "completed");
+    assert_eq!(got.len(), 1, "the answer goes out at once: {got:?}");
+    assert!(got[0].1.contains("Planning G4 now") && got[0].1.contains("Progress: V10 preparation is underway."), "the held turn is carried: {}", got[0].1);
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 1, "told once: {:?}", l.deliveries());
+    // The next answer carries nothing already told.
+    l.call("t3_thread_send", json!({"threadId":task,"message":"And the budget?"})).await.unwrap();
+    l.reply(&task, "Budget is unchanged.", "completed");
     l.pass().await;
     let got = l.deliveries();
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got[1].1.contains("completed. Nothing new: its reply restates what") && !got[1].1.contains(restated), "{}", got[1].1);
-    // News, from a run T3 served on a lower model: the notice says what he already heard, and which model answered.
-    l.call("t3_thread_send", json!({"threadId":a,"message":"And the build?"})).await.unwrap();
-    l.with(&a, |t| t["runs"].as_array_mut().unwrap().last_mut().unwrap()["executedModel"] = json!("claude-haiku-5-5"));
-    let news = "New: the morning build failed its signing step; the certificate must be renewed before Sunday.";
-    l.item(&a, "assistant_message", "completed", news, json!({}));
-    l.end_run(&a, "completed");
+    assert!(got[1].1.contains("Budget is unchanged.") && !got[1].1.contains("V10 preparation is underway") && !got[1].1.contains("Planning G4 now"), "nothing told twice: {}", got[1].1);
+}
+
+/// The run id of a thread's latest run in the fake.
+fn last_run(l: &Lab, task: &str) -> String {
+    l.with(task, |t| t["runs"].as_array().unwrap().last().unwrap()["runId"].as_str().unwrap().to_owned())
+}
+
+/// Bug note 2026-12-15T02-53-07, the exact sequence: the Bugnotes investigation sent a progress turn (02:48), the relay
+/// said a summary of it and that playback was attested; the formal result followed (02:51:59) with five issues still
+/// open. It went out as "Toby already heard about this task at 02:48", the relay answered NO_REPLY (02:52:02), and the
+/// completion was never said. Now an earlier milestone never marks a later one: the result goes out whole, with no
+/// "already heard" or "nothing new", and it stays unsettled until its own reply is attested. (Bug note
+/// 2026-11-14T17-22-39 still holds: a task T3 ran on another model says so.)
+#[tokio::test]
+async fn an_earlier_progress_line_toby_heard_never_marks_the_formal_result_as_heard() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false); // the same task answers twice
+    let task = l.delegate("Bugnotes investigation").await;
+    l.reply(&task, "Progress: two of the five bug notes are traced; the other three are next.", "completed");
     l.pass().await;
     let got = l.deliveries();
-    assert_eq!(got.len(), 3, "{got:?}");
-    assert!(got[2].1.contains(news) && got[2].1.contains("already heard about this task at"), "{}", got[2].1);
-    assert!(got[2].1.contains("It ran on Haiku 5.5, not Opus 5.5 as started: the provider moved it to a lower model"), "{}", got[2].1);
-}
-
-/// Review 19 Nov (N1): a model change on the same account restarts the session as an account move does, so it is
-/// refused while background work runs; an effort-only change on the same model goes through.
-#[tokio::test]
-async fn a_model_only_move_on_the_same_account_is_refused_while_work_runs() {
-    let l = Lab::new().await;
-    let task = l.delegate("Bench").await;
-    let bench = Background::start(l.dir.path(), "bmodel1");
-    l.item(&task, "command_execution", "completed", &bench.item("python3 -I bench.py > run.log 2>&1", "bmodel1"), json!({}));
-    l.item(&task, "assistant_message", "completed", "Waiting for the bench.", json!({}));
-    l.end_run(&task, "completed");
+    assert_eq!(got.len(), 1, "{got:?}");
+    let progress = got[0].0.clone();
+    assert_eq!(progress, format!("terminal:{task}:{}:completed", last_run(&l, &task)));
+    // 02:48: the relay's summary of the progress turn played to its end, as the reply to that very delivery.
+    let summary = "Two of the five bug notes are traced so far; the investigation goes on.";
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&progress), summary, agent::now_ms(), t3::told::Reached::Played).unwrap(), Some(task.clone()));
+    l.w.told_reply(summary, agent::now_ms()).unwrap();
+    assert_eq!(l.w.told_state(&progress).unwrap().as_deref(), Some("heard"));
+    // 02:51:59: the formal result, sharing most of its words with what he heard, on a model T3 lowered.
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Finish the investigation."})).await.unwrap();
+    l.with(&task, |t| t["runs"].as_array_mut().unwrap().last_mut().unwrap()["executedModel"] = json!("claude-haiku-5-5"));
+    let result = "Investigation finished: all five bug notes are traced; three are fixed and five issues are still open.";
+    l.reply(&task, result, "completed");
     l.pass().await;
-    let configure = |model: &str, effort: &str| json!({"tool":"t3_thread_configure","args":{"threadId":task,"modelSelection":{"instanceId":"claudeAgent","model":model,"options":[{"id":"effort","value":effort}]}}});
-    let e = l.call("t3_call", configure("claude-haiku-5-5", "high")).await.unwrap_err().to_string();
-    assert!(e.starts_with("MOVE_KILLS_WORK:"), "{e}");
-    assert!(l.calls("t3_thread_configure").is_empty());
-    l.call("t3_call", configure("claude-opus-5-5", "medium")).await.unwrap();
-    assert_eq!(l.calls("t3_thread_configure").len(), 1, "effort only: same session");
-    drop(bench);
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let formal = format!("terminal:{task}:{}:completed", last_run(&l, &task));
+    assert_eq!(got[1].0, formal);
+    assert!(got[1].1.contains(result), "the result, whole: {}", got[1].1);
+    assert!(!got[1].1.contains("already heard") && !got[1].1.contains("Nothing new") && !got[1].1.contains(summary), "no earlier milestone speaks for it: {}", got[1].1);
+    assert!(got[1].1.contains("It ran on Haiku 5.5, not Opus 5.5 as started: the provider moved it to a lower model"), "{}", got[1].1);
+    // Nothing attests it: the progress reply, the summary in today's list, the task's title or words are no proof.
+    assert_eq!(l.w.told_state(&formal).unwrap().as_deref(), Some("pending"));
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&progress), "Investigation finished.", agent::now_ms(), t3::told::Reached::Played).unwrap(), None, "a reply to the earlier delivery settles nothing more");
+    assert_eq!(l.w.told_state(&formal).unwrap().as_deref(), Some("pending"));
+    // The relay's context keeps the history, and says a later result is still news.
+    let today = l.w.told_summary(agent::now_ms()).unwrap().unwrap();
+    assert!(today.contains(summary) && today.contains(&format!("never show that a task result arriving after them reached {}", agent::identity::user())), "{today}");
+    assert!(!today.contains("Not heard yet"), "nothing showed the formal result was missed: {today}");
 }
 
-/// Review 19 Nov (S1): the killed-command block and the "already told" block met in the merge. A turn that restated
-/// what the user had heard became "Nothing new", which replaced the whole notice, kill line included, and the kill was
-/// then marked said, so the task waited forever. Now the kill line rides beside "Nothing new", and when the notice's
-/// first delivery fails the kill is marked said only once the outbox delivers it (never repeated meanwhile).
+/// Bug note 2026-12-15T02-53-07: the same words in two runs are two results. Each goes out whole, and the reply that
+/// told one never settles the other.
 #[tokio::test]
-async fn a_killed_command_line_survives_a_nothing_new_notice_and_a_failed_delivery() {
+async fn the_same_result_in_two_runs_is_two_milestones() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let task = l.delegate("Nightly check").await;
+    let words = "All checks passed; nothing to fix tonight.";
+    l.reply(&task, words, "completed");
+    l.pass().await;
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Check again."})).await.unwrap();
+    l.reply(&task, words, "completed");
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_ne!(got[0].0, got[1].0);
+    assert!(got.iter().all(|(_, text)| text.contains(words) && !text.contains("Nothing new") && !text.contains("already heard")), "{got:?}");
+    l.w.told_answer(&t3::told::delivery_key(&got[0].0), words, agent::now_ms(), t3::told::Reached::Played).unwrap();
+    assert_eq!(l.w.told_state(&got[0].0).unwrap().as_deref(), Some("heard"));
+    assert_eq!(l.w.told_state(&got[1].0).unwrap().as_deref(), Some("pending"), "the first run's reply is not the second's");
+}
+
+/// Bug note 2026-12-15T02-53-07: a result whose reply was NO_REPLY comes back to the relay once, as a result notice
+/// of its own with the words that make it say it; never as raw speech, never twice. A silent answer to the re-offer
+/// too sends no third notice (no loop): the result is carried forward in the relay's context as not heard yet.
+#[tokio::test]
+async fn a_silent_reply_brings_the_result_back_once_and_never_loops() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let task = l.delegate("Bugnotes investigation").await;
+    l.reply(&task, "Investigation finished: five issues are still open.", "completed");
+    l.pass().await;
+    let key = l.deliveries()[0].0.clone();
+    assert_eq!(key, format!("terminal:{task}:{}:completed", last_run(&l, &task)), "the result's own milestone");
+    // Nothing is offered again while it waits for its reply.
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    // 02:52:02: NO_REPLY.
+    assert!(l.w.told_unheard(&t3::told::delivery_key(&key)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let offer = format!("{key}{}", t3::told::REOFFER);
+    assert_eq!(got[1].0, offer);
+    assert!(got[1].1.starts_with(&format!("Not heard yet: {} has not heard this result.", agent::identity::user())) && got[1].1.contains("five issues are still open"), "{}", got[1].1);
+    assert!(!got[1].1.contains("NO_REPLY") && !got[1].1.contains("[heimdall:"), "{}", got[1].1);
+    // Its signal again (a duplicate NO_REPLY, a second pass): the one offer stands.
+    l.w.told_unheard(&t3::told::delivery_key(&key)).unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    // The relay is silent on the re-offer too: no third notice; carried forward as not heard yet.
+    assert!(l.w.told_unheard(&t3::told::delivery_key(&offer)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&key).unwrap().as_deref(), Some("unheard"));
+    let context = l.w.told_summary(agent::now_ms()).unwrap().unwrap();
+    assert!(context.contains(&format!("Not heard yet by {}", agent::identity::user())), "{context}");
+    // The task as said, never T3's internal binding of its title.
+    assert!(context.contains(&format!("Task 'Bugnotes investigation' ({task}) completed: Investigation finished: five issues are still open.")) && !context.contains("[heimdall:"), "{context}");
+    // A reply to it that plays later settles it, and it leaves the list.
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&offer), "The investigation finished; five issues are still open.", agent::now_ms(), t3::told::Reached::Played).unwrap(), Some(task.clone()));
+    assert_eq!(l.w.told_state(&key).unwrap().as_deref(), Some("heard"));
+    assert!(l.w.told_summary(agent::now_ms()).unwrap().is_none_or(|c| !c.contains("Not heard yet")));
+}
+
+/// Review of the first fix (15 Dec): a 60-minute timer offered a result again whenever no reply attested it, also one
+/// the relay had answered inside a turn that took several inputs (its reply names none of them). Now only an explicit
+/// miss brings a result back: with re-offers on and no interval at all, a result nothing showed to be missed is never
+/// offered again and never listed as not heard.
+#[tokio::test]
+async fn a_result_nothing_showed_missed_is_never_offered_again_by_the_clock() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_reoffers(Some(0));
+    let task = l.delegate("Phone worker").await;
+    l.reply(&task, "The phone app is built and installed; one crash remains.", "completed");
+    l.pass().await;
+    let key = l.deliveries()[0].0.clone();
+    // Answered inside a multi-input turn, or still on its way: no signal for this delivery.
+    assert!(l.w.told_in_flight(&t3::told::delivery_key(&key)).unwrap());
+    for _ in 0..3 {
+        l.w.heartbeat(&l.p()).await.unwrap();
+    }
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&key).unwrap().as_deref(), Some("pending"));
+    assert!(l.w.told_summary(agent::now_ms()).unwrap().is_none_or(|c| !c.contains("Not heard yet")));
+    assert!(l.w.restart_notice(true).unwrap().is_none_or(|n| !n.contains("has not reached")), "not listed as owed");
+}
+
+/// Review of the first fix (15 Dec): the result was registered only after its delivery returned, so a NO_REPLY that
+/// came back during the delivery (a fast relay turn), or after the outbox delivered a notice whose first delivery
+/// failed, found nothing and was lost. Now it is registered before it goes: both misses bring it back once; the
+/// re-offer missed during its own delivery is carried forward (the relay's context, the restart notice), never a third
+/// notice. Toby, 15 Dec: "Hearing Neon finish cleanup cannot count for the phone worker": another worker's played reply
+/// settles nothing here.
+#[tokio::test]
+async fn a_miss_during_the_delivery_or_after_the_outbox_drain_is_never_lost() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    // The phone worker's result plays (no miss); Neon's NO_REPLY comes back while its delivery still runs.
+    let phone = l.delegate("Phone worker").await;
+    let neon = l.delegate("Neon cleanup").await;
+    let (w, mine) = (l.w.clone(), format!("terminal:{neon}:"));
+    *l.sink.on_deliver.lock().unwrap() = Some(Box::new(move |id: &str| {
+        if id.starts_with(&mine) {
+            w.told_unheard(&t3::told::delivery_key(id)).unwrap();
+        }
+    }));
+    l.reply(&phone, "The phone app is installed.", "completed");
+    l.reply(&neon, "Cleanup finished: 12 GB freed; two caches are left for you to decide.", "completed");
+    l.pass().await;
+    let got = l.deliveries();
+    let id = |thread: &str| got.iter().find(|(id, _)| id.starts_with(&format!("terminal:{thread}:"))).unwrap().0.clone();
+    let (phone_key, neon_key) = (id(&phone), id(&neon));
+    assert_eq!((phone_key.clone(), neon_key.clone()), (format!("terminal:{phone}:{}:completed", last_run(&l, &phone)), format!("terminal:{neon}:{}:completed", last_run(&l, &neon))));
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&phone_key), "The phone app is installed.", agent::now_ms(), t3::told::Reached::Played).unwrap(), Some(phone.clone()));
+    assert_eq!(l.w.told_state(&neon_key).unwrap().as_deref(), Some("pending"), "the phone's reply is not Neon's");
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let offer = format!("{neon_key}{}", t3::told::REOFFER);
+    assert_eq!(l.deliveries().iter().filter(|(id, _)| id == &offer).count(), 1, "{:?}", l.deliveries());
+    // Its re-offer was missed during its own delivery too: carried forward, no third notice.
+    l.w.heartbeat(&l.p()).await.unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().iter().filter(|(id, _)| id.starts_with(&neon_key)).count(), 2, "{:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&neon_key).unwrap().as_deref(), Some("unheard"));
+    assert_eq!(l.w.told_state(&phone_key).unwrap().as_deref(), Some("heard"));
+    let context = l.w.told_summary(agent::now_ms()).unwrap().unwrap();
+    assert!(context.contains(&format!("Task 'Neon cleanup' ({neon}) completed: Cleanup finished: 12 GB freed")) && !context.contains("Phone worker"), "{context}");
+    assert!(!context.contains("[heimdall:"), "{context}");
+    let restart = l.w.restart_notice(true).unwrap().unwrap();
+    assert!(restart.contains("'Neon cleanup'") && restart.contains("has not reached") && !restart.contains("[heimdall:"), "{restart}");
+
+    // A result whose first delivery failed: the outbox delivers it later, and the NO_REPLY then is not lost either.
+    l.call("t3_thread_send", json!({"threadId":neon,"message":"Clear the two caches."})).await.unwrap();
+    l.reply(&neon, "Both caches are cleared: 3 GB more.", "completed");
+    let key = format!("terminal:{neon}:{}:completed", last_run(&l, &neon));
+    *l.sink.refuse.lock().unwrap() = Some(key.clone());
+    let _ = l.w.scan_all(&l.p()).await;
+    assert!(!l.deliveries().iter().any(|(id, _)| id == &key), "refused: it waits in the outbox");
+    assert!(l.w.actions.outbox_undelivered().unwrap().contains(&key), "waits in the outbox");
+    *l.sink.refuse.lock().unwrap() = None;
+    l.w.actions.drain(&l.p()).unwrap(); // the watcher's outbox drain
+    l.w.heartbeat(&l.p()).await.unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert_eq!(got.iter().filter(|(id, _)| id == &key).count(), 1, "{got:?}");
+    assert_eq!(got.iter().filter(|(id, _)| id == &format!("{key}{}", t3::told::REOFFER)).count(), 1, "the drained delivery's miss brought it back once: {got:?}");
+}
+
+/// Bug note 2026-12-15T02-53-07: a reply cut part-way or that failed to play brings its result back once; the
+/// re-offer's reply that plays to its end settles it, also when the relay input was re-filed (`:held`). A reply still
+/// on its way (written, queued or held) holds the re-offer back meanwhile.
+#[tokio::test]
+async fn an_interrupted_reply_is_recovered_once_and_its_played_reoffer_settles_it() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let task = l.delegate("Report").await;
+    l.reply(&task, "The report is written: three findings.", "completed");
+    l.pass().await;
+    let key = l.deliveries()[0].0.clone();
+    let delivery = t3::told::delivery_key(&key);
+    // Written and queued: its speech decides, nothing comes back meanwhile.
+    assert!(l.w.told_in_flight(&delivery).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().len(), 1);
+    // Toby talked over it part-way: unheard, offered once more.
+    assert!(l.w.told_unheard(&format!("{delivery}:held")).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    // The re-offer's reply played whole: told, and only that is listed as heard.
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&got[1].0), "The report is done, with three findings.", agent::now_ms(), t3::told::Reached::Played).unwrap(), Some(task.clone()));
+    assert_eq!(l.w.told_state(&key).unwrap().as_deref(), Some("heard"));
+    assert!(l.w.told_last_ms(&task).unwrap().is_some());
+    l.w.told_unheard(&delivery).unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().len(), 2, "settled: {:?}", l.deliveries());
+}
+
+/// Bug note 2026-12-15T02-53-07: his own quiet (Speaking off, his Stop, another Heimdall, the voice refusing the line)
+/// settles a result without it being heard: never offered again, never listed as told. Off (no attesting app, Pi's
+/// coalesced notices), nothing is offered again at all.
+#[tokio::test]
+async fn stopped_reoffer_ignores_a_late_miss_from_the_original() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let task = l.delegate("Build 52").await;
+    l.reply(&task, "Done: the build finished.", "completed");
+    l.pass().await;
+    let key = l.deliveries()[0].0.clone();
+    let first = t3::told::delivery_key(&key);
+    assert!(l.w.told_in_flight(&first).unwrap());
+    assert!(l.w.told_unheard(&first).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let retry = t3::told::delivery_key(&l.deliveries()[1].0);
+    assert!(l.w.told_in_flight(&retry).unwrap());
+    l.w.told_answer(&retry, "Build 52.", agent::now_ms(), t3::told::Reached::ByChoice).unwrap();
+    l.w.told_unheard(&first).unwrap();
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.w.told_state(&key).unwrap().as_deref(), Some("quiet"));
+    assert_eq!(l.deliveries().len(), 2);
+}
+
+#[tokio::test]
+async fn quiet_settles_a_result_without_counting_it_heard_and_off_offers_nothing() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let task = l.delegate("Quiet one").await;
+    l.reply(&task, "Done: the cache is cleared.", "completed");
+    l.pass().await;
+    let key = l.deliveries()[0].0.clone();
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&key), "Done: the cache is cleared.", agent::now_ms(), t3::told::Reached::ByChoice).unwrap(), Some(task.clone()));
+    assert_eq!(l.w.told_state(&key).unwrap().as_deref(), Some("quiet"));
+    assert_eq!(l.w.told_last_ms(&task).unwrap(), None, "quiet is never reported as heard");
+    assert!(!l.w.told_unheard(&t3::told::delivery_key(&key)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    // Off: a silent reply brings nothing back.
+    l.w.set_reoffers(None);
+    l.call("t3_thread_send", json!({"threadId":task,"message":"And the logs?"})).await.unwrap();
+    l.reply(&task, "The logs are clean.", "completed");
+    l.pass().await;
+    let second = l.deliveries()[1].0.clone();
+    assert!(l.w.told_unheard(&t3::told::delivery_key(&second)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
+    // An unknown delivery (a fold of several inputs, another notice) settles and offers nothing.
+    assert_eq!(l.w.told_answer("notice-unknown", "anything", agent::now_ms(), t3::told::Reached::Played).unwrap(), None);
+    assert!(!l.w.told_unheard("notice-unknown").unwrap());
+}
+
+/// Bug note 2026-12-15T02-53-07: a task that closed itself with its delivered result (its quiet mark keeps the archive
+/// from being news) still has its unheard result brought back.
+#[tokio::test]
+async fn a_task_that_closed_itself_still_has_its_unheard_result_brought_back() {
+    let l = Lab::new().await;
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let task = l.delegate("Self closing").await;
+    l.reply(&task, "Finished: the build is signed.", "completed");
+    l.pass().await;
+    let key = l.deliveries()[0].0.clone();
+    l.pass().await;
+    assert!(l.w.told_unheard(&t3::told::delivery_key(&key)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    assert!(l.deliveries().iter().any(|(id, _)| id == &format!("{key}{}", t3::told::REOFFER)), "{:?}", l.deliveries());
+}
+
+/// Review 19 Nov (S1): the killed-command block and the notice it rides in met in the merge, and when the notice's
+/// first delivery fails the kill is marked said only once the outbox delivers it (never repeated meanwhile). Since bug
+/// note 2026-12-15T02-53-07 the turn that restates what Toby heard goes out as its own result, kill line beside it.
+#[tokio::test]
+async fn a_killed_command_line_rides_with_its_result_through_a_failed_delivery() {
     const KEYCHAIN: &str = "Overnight the cleanup stalled for about eight hours on a Keychain password prompt nobody could answer; the keychain-safe fix is merged and the night chain now runs without it.";
     let l = Lab::new().await;
     l.w.set_self_close(false);
@@ -4487,12 +5460,13 @@ async fn a_killed_command_line_survives_a_nothing_new_notice_and_a_failed_delive
     l.end_run(&task, "completed");
     l.pass().await;
     assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
-    assert_eq!(l.w.told_reply("One thing from the night: I lost about eight hours on a Keychain prompt; the keychain-safe fix is in.", agent::now_ms()).unwrap(), vec![task.clone()]);
+    l.w.told_reply("One thing from the night: I lost about eight hours on a Keychain prompt; the keychain-safe fix is in.", agent::now_ms()).unwrap();
     // The next turn restates it and leaves a bench in the background, which a session restart kills.
     let mut bench = Background::start(l.dir.path(), "bkill19");
     l.call("t3_thread_send", json!({"threadId":task,"message":"Anything else from the night? Run the bench too."})).await.unwrap();
     l.item(&task, "command_execution", "completed", &bench.item("python3 -I bench.py > run.log 2>&1", "bkill19"), json!({}));
-    l.item(&task, "assistant_message", "completed", "The night chain stalled about eight hours on a Keychain password prompt; the keychain-safe fix is merged, the chain now runs without it.", json!({}));
+    let restated = "The night chain stalled about eight hours on a Keychain password prompt; the keychain-safe fix is merged, the chain now runs without it.";
+    l.item(&task, "assistant_message", "completed", restated, json!({}));
     l.end_run(&task, "completed");
     l.pass().await;
     assert_eq!(l.deliveries().len(), 1, "the bench runs: {:?}", l.deliveries());
@@ -4507,14 +5481,14 @@ async fn a_killed_command_line_survives_a_nothing_new_notice_and_a_failed_delive
     assert_eq!(l.deliveries().len(), 1, "refused: {:?}", l.deliveries());
     assert!(l.w.actions.outbox_undelivered().unwrap().contains(&key), "waits in the outbox");
     assert!(!l.deliveries().iter().any(|(id, _)| id.starts_with(&format!("killed:{task}:"))), "not said twice meanwhile: {:?}", l.deliveries());
-    // The agent takes it now: "Nothing new" and the kill line together.
+    // The agent takes it now: the result and the kill line together.
     *l.sink.refuse.lock().unwrap() = None;
     l.w.actions.drain(&l.p()).unwrap(); // the watcher's outbox drain
     l.pass().await;
     l.pass().await;
     let got = l.deliveries();
     let notice = &got.iter().find(|(id, _)| id.starts_with(&key)).unwrap_or_else(|| panic!("{got:?}")).1;
-    assert!(notice.contains("Nothing new: its reply restates what"), "{notice}");
+    assert!(notice.contains(restated) && !notice.contains("Nothing new") && !notice.contains("already heard"), "{notice}");
     assert!(notice.contains("Its background command was killed before it finished") && notice.contains("send it a message to run it again"), "{notice}");
     assert!(!notice.contains("NO_REPLY"), "no closing silence rule (bug note 2026-11-21T20-25-31): {notice}");
     // Said once: no separate kill notice follows.
@@ -4529,7 +5503,7 @@ async fn a_killed_command_line_survives_a_nothing_new_notice_and_a_failed_delive
 #[tokio::test]
 async fn a_thread_the_passes_do_not_follow_is_read_for_its_live_work_before_a_move() {
     let l = Lab::new().await;
-    l.owner_thread("relay-x", "Heimdall T3 relay", 1);
+    l.toby_thread("relay-x", "Heimdall T3 relay", 1);
     l.with("relay-x", |t| t["items"].as_array_mut().unwrap().retain(|i| i["itemId"] != "relay-x:old-bg"));
     assert_eq!(l.w.live_work("relay-x"), None, "nothing known before a look");
     l.item("relay-x", "command_execution", "completed", "$ cargo build --release\nCommand running in background with ID: bgrelay1. Output is being written to: /private/tmp/none/bgrelay1.output. You will be notified when it completes.", json!({}));
@@ -4548,7 +5522,7 @@ async fn a_thread_the_passes_do_not_follow_is_read_for_its_live_work_before_a_mo
 async fn the_relays_scan_sees_a_sub_agent_finish_in_place() {
     let l = Lab::new().await;
     l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
-    l.owner_thread("relay-s", "Heimdall T3 relay", 1);
+    l.toby_thread("relay-s", "Heimdall T3 relay", 1);
     l.with("relay-s", |t| t["items"].as_array_mut().unwrap().retain(|i| i["itemId"] != "relay-s:old-bg"));
     let agent = l.item("relay-s", "subagent", "running", "", json!({"title":"Reader"}));
     l.w.scan_work("relay-s").await.unwrap();
@@ -4565,7 +5539,7 @@ async fn the_relays_scan_sees_a_sub_agent_finish_in_place() {
 async fn the_relays_scan_settles_a_finished_background_command() {
     let l = Lab::new().await;
     l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
-    l.owner_thread("relay-b", "Heimdall T3 relay", 1);
+    l.toby_thread("relay-b", "Heimdall T3 relay", 1);
     l.with("relay-b", |t| t["items"].as_array_mut().unwrap().retain(|i| i["itemId"] != "relay-b:old-bg"));
     let mut bg = Background::start(l.dir.path(), "bgrelay2");
     l.item("relay-b", "command_execution", "completed", &bg.item("cargo test --workspace", "bgrelay2"), json!({}));
@@ -4582,7 +5556,7 @@ async fn the_relays_scan_settles_a_finished_background_command() {
 async fn the_relays_first_scan_of_a_short_thread_reads_from_its_start_in_order() {
     let l = Lab::new().await;
     l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
-    l.owner_thread("relay-c", "Heimdall T3 relay", 1);
+    l.toby_thread("relay-c", "Heimdall T3 relay", 1);
     l.with("relay-c", |t| t["items"].as_array_mut().unwrap().retain(|i| i["itemId"] != "relay-c:old-bg"));
     l.item("relay-c", "command_execution", "completed", "$ npm run build\nCommand running in background with ID: bgrelay3. Output is being written to: /private/tmp/none/bgrelay3.output. You will be notified when it completes.", json!({}));
     l.item("relay-c", "notification", "completed", "Command \"npm run build\" finished", json!({}));
@@ -4610,7 +5584,7 @@ async fn work_only_t3_knows_of_keeps_a_task_from_closing_archiving_and_moving() 
     assert!(l.w.clear_task(&task).unwrap());
     l.with(&task, |t| t["updatedAt"] = json!(iso(-300)));
     assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task), "not archived");
-    let mv = json!({"tool":"t3_thread_configure","args":{"threadId":task,"modelSelection":{"instanceId":"claudeAgent_2","model":"claude-opus-5-5"}}});
+    let mv = json!({"tool":"t3_thread_configure","args":{"threadId":task,"modelSelection":{"instanceId":"claudeAgent_claude_code_2","model":"claude-opus-5-5"}}});
     let e = l.call("t3_call", mv).await.unwrap_err().to_string();
     assert!(e.starts_with("MOVE_KILLS_WORK") && e.contains("render the chart"), "{e}");
     assert!(l.calls("t3_thread_configure").is_empty());
@@ -4624,7 +5598,7 @@ async fn work_only_t3_knows_of_keeps_a_task_from_closing_archiving_and_moving() 
 async fn the_engines_guard_sees_work_only_t3_knows_of() {
     use t3::harness::Port;
     let l = Lab::new().await;
-    l.owner_thread("relay-held", "Heimdall T3 relay", 1);
+    l.toby_thread("relay-held", "Heimdall T3 relay", 1);
     l.with("relay-held", |t| {
         t["items"].as_array_mut().unwrap().retain(|i| i["itemId"] != "relay-held:old-bg");
         for r in t["runs"].as_array_mut().unwrap() { r["status"] = json!("completed"); }
@@ -4665,7 +5639,7 @@ async fn a_counted_request_without_any_card_is_never_stale() {
 /// N9: "moving to …" outlives a restart before the engine's next pass; a retired crewmate's ask goes with it.
 #[tokio::test]
 async fn an_account_ask_outlives_a_restart_and_ends_with_a_retirement() {
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
     let l = Lab::new().await;
     let crew = l.crew();
     let engine = tempfile::tempdir().unwrap();
@@ -4687,12 +5661,12 @@ async fn an_account_ask_outlives_a_restart_and_ends_with_a_retirement() {
 // ---- end fix-rest ----
 
 /// Bug note 2026-11-22T13-30-45: the main Claude account's login expired, Heimdall moved the relay to Claude code 2 and
-/// left the crewmates on the dead account; the one way to move one, crew_change model "claudeAgent_2/…",
+/// left the crewmates on the dead account; the one way to move one, crew_change model "claudeAgent_claude_code_2/…",
 /// stored a bogus model name. Now an account in front of the model is the account, and a dead sign-in asks every active
 /// crewmate and task on that account to follow (`t3::harness::evacuate`), shown by crew_status and kept in history.
 #[tokio::test]
 async fn a_dead_sign_in_moves_every_crewmate_and_task_on_that_account() {
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
     let l = Lab::new().await;
     let crew = l.crew();
     let engine = tempfile::tempdir().unwrap();
@@ -4737,7 +5711,7 @@ async fn a_dead_sign_in_moves_every_crewmate_and_task_on_that_account() {
 /// stored account is kept up to date.
 #[tokio::test]
 async fn a_dead_sign_in_chooses_tasks_by_their_account_in_t3_now() {
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
     let l = Lab::new().await;
     let engine = tempfile::tempdir().unwrap();
     let _engine = t3::harness::Harness::open(engine.path());
@@ -4770,7 +5744,7 @@ async fn a_dead_sign_in_chooses_tasks_by_their_account_in_t3_now() {
 /// crewmate's account and the move waiting.
 #[tokio::test]
 async fn crew_change_moves_one_or_all_crewmates_to_an_account_through_the_harness_engine() {
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
     let l = Lab::new().await;
     let _crew = l.crew();
     let engine = tempfile::tempdir().unwrap();
@@ -4930,12 +5904,12 @@ async fn a_crewmates_running_claude_background_agent_is_not_counted_ended() {
 }
 
 /// 24 Nov 08:07: T3 refused to move EU4 ("The current session is still running background agents or commands") while
-/// its children sat stopped on the spent account; archiving them let the move through (08:09). The engine's
+/// its children sat stopped on the spent account; archiving them let the move through (Toby, 08:09). The engine's
 /// move archives such children (failed or interrupted, not archived yet) and tries once more; live ones are left.
 #[tokio::test]
 async fn a_move_t3_refuses_for_stopped_children_archives_them_and_goes_through() {
     use t3::harness::Port;
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
     let l = Lab::new().await;
     let _crew = l.crew();
     l.call("crew_add", json!({"name":"EU4","role":"rebuilds EU4 in Rust","message":"Start."})).await.unwrap();
@@ -4965,11 +5939,11 @@ async fn a_move_t3_refuses_for_stopped_children_archives_them_and_goes_through()
 }
 
 /// 24 Nov 08:08: the relay's crew_tell to EU4 went into its thread's queue behind a turn that had failed on the spent
-/// account (T3 holds such a queue until the limit resets there); the user saw "could not send queued message". The message
+/// account (T3 holds such a queue until the limit resets there); Toby saw "could not send queued message". The message
 /// waits in the crewmate's inbox instead, and goes on the first pass after the thread moved to an account with quota.
 #[tokio::test]
 async fn a_crew_message_behind_a_usage_limit_waits_for_the_move_instead_of_t3s_queue() {
-    const TWO: &str = "claudeAgent_2";
+    const TWO: &str = "claudeAgent_claude_code_2";
     let l = Lab::new().await;
     let crew = l.crew();
     l.call("crew_add", json!({"name":"EU4","role":"rebuilds EU4 in Rust","message":"Start."})).await.unwrap();
@@ -4989,7 +5963,7 @@ async fn a_crew_message_behind_a_usage_limit_waits_for_the_move_instead_of_t3s_q
     l.w.client.call("t3_thread_configure", json!({"threadId":thread,"modelSelection":{"instanceId":TWO,"model":"claude-opus-5-5"}})).await.unwrap();
     l.crew_pass(&crew).await;
     let sent = l.sent_to(&thread);
-    assert!(sent.len() > before && sent.iter().any(|m| m.ends_with("Recovery brief: carry on from Reports/eu4-parity.md.")), "{sent:?}");
+    assert!(sent.len() > before && sent.iter().any(|m| t3::workers::unmarked(m).ends_with("Recovery brief: carry on from Reports/eu4-parity.md.")), "{sent:?}");
     // Review 26 Nov: an idle crew thread may be archived now; one archived after its turn stopped on a limit is held
     // the same way, not reopened into T3's held queue.
     l.call("crew_add", json!({"name":"Map","role":"draws the map","message":"Start."})).await.unwrap();
@@ -5039,11 +6013,11 @@ async fn crew_change_queued_steers_or_takes_back_a_crewmates_queued_messages() {
     l.item_in(&thread, &stuck, "user_message", "completed", "Recovery brief.", json!({}));
     let out = l.call("crew_change", json!({"name":"EU4","queued":"steer"})).await.unwrap();
     assert!(out.starts_with("EU4: Told EU4: started a turn in its thread."), "{out}");
-    assert!(l.sent_to(&thread).last().unwrap().ends_with("Recovery brief."));
+    assert!(t3::workers::unmarked(l.sent_to(&thread).last().unwrap()).ends_with("Recovery brief."));
     assert_eq!(l.call("crew_change", json!({"name":"EU4","queued":"cancel"})).await.unwrap(), "EU4: nothing is queued on its thread.");
 }
 
-/// 24 Nov, of T3's sidebar: too many threads, but every idle crew thread refused archiving
+/// Toby, 05:41 on 24 Nov, of T3's sidebar: "this is too many", but every idle crew thread refused archiving
 /// (CREW_THREAD). An idle crew thread may be archived or settled; crew_tell reopens it when it next has work. One with
 /// a turn under way stays the crew's.
 #[tokio::test]
@@ -5088,7 +6062,7 @@ async fn a_named_account_is_always_used_and_a_reroute_reads_fresh_quota() {
     let l = Lab::new().await;
     l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
     // The old reading shows main spent; the fresh one (09:42) shows it at 85%.
-    let hook: AccountsHook = Arc::new(|wait| Ok(if wait { vec![quota("claudeAgent", 85.0, None), quota("claudeAgent_2", 0.0, None)] } else { vec![quota("claudeAgent", 100.0, None), quota("claudeAgent_2", 0.0, None)] }));
+    let hook: AccountsHook = Arc::new(|wait| Ok(if wait { vec![quota("claudeAgent", 85.0, None), quota("claudeAgent_claude_code_2", 0.0, None)] } else { vec![quota("claudeAgent", 100.0, None), quota("claudeAgent_claude_code_2", 0.0, None)] }));
     l.w.set_accounts(hook);
     rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap()
         .execute("INSERT INTO spent_accounts VALUES('claudeAgent',?1)", [(agent::now_ms() + 3_600_000) as i64]).unwrap();
@@ -5102,16 +6076,15 @@ async fn a_named_account_is_always_used_and_a_reroute_reads_fresh_quota() {
     let left: i64 = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().query_row("SELECT COUNT(*) FROM spent_accounts", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0, "the fresh reading cleared the stale record");
     // Main really spent and account 2's payment lapsed (its quota read says so): never a fallback onto it.
-    let hook: AccountsHook = Arc::new(|_| Ok(vec![quota("claudeAgent", 100.0, None), quota("claudeAgent_2", 0.0, Some(PAST_DUE))]));
+    let hook: AccountsHook = Arc::new(|_| Ok(vec![quota("claudeAgent", 100.0, None), quota("claudeAgent_claude_code_2", 0.0, Some(PAST_DUE))]));
     l.w.set_accounts(hook);
     let third = l.call("delegate_task", start("Third", json!({"model":"claude-haiku-5-5"}))).await.unwrap();
     assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent", "{third}");
-    assert_eq!(agent::accounts::gone("claudeAgent_2", agent::now_ms()).map(|g| g.reason), Some(agent::accounts::GoneReason::Billing), "seen in the reading");
+    assert_eq!(agent::accounts::gone("claudeAgent_claude_code_2", agent::now_ms()).map(|g| g.reason), Some(agent::accounts::GoneReason::Billing), "seen in the reading");
 }
 
-/// Only the accounts the user allows run tasks, or the agent asks them when it needs another. An account off their
-/// list is never picked, and naming one is refused with what to do: ask them.
-#[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
+/// Toby, 30 Nov 10:05: "only this, that and that sub is available to you ... or you will ask me if you need it". An
+/// account off his list is never picked, and naming one is refused with what to do: ask him.
 #[tokio::test]
 async fn only_allowed_accounts_run_tasks() {
     use t3::workers::AccountsHook;
@@ -5119,18 +6092,18 @@ async fn only_allowed_accounts_run_tasks() {
     agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into()]));
     l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
     // Main spent, account 2 free: still main, the only Claude account allowed.
-    let hook: AccountsHook = Arc::new(|_| Ok(vec![quota("claudeAgent", 100.0, None), quota("claudeAgent_2", 0.0, None)]));
+    let hook: AccountsHook = Arc::new(|_| Ok(vec![quota("claudeAgent", 100.0, None), quota("claudeAgent_claude_code_2", 0.0, None)]));
     l.w.set_accounts(hook);
     let start = |target: Value| json!({"task":"Go.","title":"T","target":target,"path":l.dir.path()});
     l.call("delegate_task", start(json!({"model":"claude-opus-5-5"}))).await.unwrap();
     assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent");
-    let refused = l.call("delegate_task", start(json!({"model":"claude-opus-5-5","providerInstanceId":"claudeAgent_2"}))).await.unwrap_err().to_string();
-    assert!(refused.starts_with("ACCOUNT_NOT_ALLOWED:") && refused.contains("ask User") && refused.contains("allowed_accounts"), "{refused}");
+    let refused = l.call("delegate_task", start(json!({"model":"claude-opus-5-5","providerInstanceId":"claudeAgent_claude_code_2"}))).await.unwrap_err().to_string();
+    assert!(refused.starts_with("ACCOUNT_NOT_ALLOWED:") && refused.contains("ask Toby") && refused.contains("allowed_accounts"), "{refused}");
     assert_eq!(l.calls("t3_thread_launch").len(), 1, "nothing launched");
     // His yes adds it: then it runs there.
-    agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "claudeAgent_2".into()]));
-    l.call("delegate_task", start(json!({"model":"claude-opus-5-5","providerInstanceId":"claudeAgent_2"}))).await.unwrap();
-    assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent_2");
+    agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "claudeAgent_claude_code_2".into()]));
+    l.call("delegate_task", start(json!({"model":"claude-opus-5-5","providerInstanceId":"claudeAgent_claude_code_2"}))).await.unwrap();
+    assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent_claude_code_2");
 }
 
 /// Bug notes 2026-11-30T09-43-35 and 12-00-06: a task that fails on a lapsed payment moves to an allowed account that
@@ -5143,9 +6116,9 @@ async fn a_lapsed_payment_moves_the_task_and_the_account_is_told_once_then_comes
     let t = told.clone();
     agent::accounts::set_gone_listener(Arc::new(move |i, g| t.lock().unwrap().push(format!("{i}: {}", g.reason.said()))));
     l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
-    let hook: AccountsHook = Arc::new(|_| Ok(vec![quota("claudeAgent", 40.0, None), quota("claudeAgent_2", 0.0, None)]));
+    let hook: AccountsHook = Arc::new(|_| Ok(vec![quota("claudeAgent", 40.0, None), quota("claudeAgent_claude_code_2", 0.0, None)]));
     l.w.set_accounts(hook);
-    let start = |title: &str| json!({"task":"Go.","title":title,"target":{"model":"claude-haiku-5-5","providerInstanceId":"claudeAgent_2"},"path":l.dir.path()});
+    let start = |title: &str| json!({"task":"Go.","title":title,"target":{"model":"claude-haiku-5-5","providerInstanceId":"claudeAgent_claude_code_2"},"path":l.dir.path()});
     let id = |out: String| out.split(" as task ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
     let task = id(l.call("delegate_task", start("Goals check")).await.unwrap());
     l.item(&task, "assistant_message", "completed", PAST_DUE, json!({}));
@@ -5156,19 +6129,19 @@ async fn a_lapsed_payment_moves_the_task_and_the_account_is_told_once_then_comes
     assert_eq!(configured.last().unwrap()["modelSelection"]["instanceId"], "claudeAgent", "{configured:?}");
     let sends = l.calls("t3_thread_send");
     assert!(sends.last().unwrap()["message"].as_str().unwrap().starts_with("Your run stopped because Claude code 2's payment is past due. Heimdall moved this thread to the main Claude account."), "{sends:?}");
-    assert!(agent::accounts::gone("claudeAgent_2", agent::now_ms()).is_some());
+    assert!(agent::accounts::gone("claudeAgent_claude_code_2", agent::now_ms()).is_some());
     // A second task named on it is refused clearly, not launched there (review 1130 #2), and told nobody twice.
     let refused = l.call("delegate_task", start("Plan refresh")).await.unwrap_err().to_string();
     assert!(refused.starts_with("ACCOUNT_UNAVAILABLE:") && refused.contains("payment is past due"), "{refused}");
-    assert_eq!(told.lock().unwrap().clone(), ["claudeAgent_2: its payment is past due"]);
+    assert_eq!(told.lock().unwrap().clone(), ["claudeAgent_claude_code_2: its payment is past due"]);
     // Paid again: its recheck is due (`GONE_RECHECK_MS` later), a named task runs there, its turn completes, and the
     // account is back.
-    agent::accounts::mark_gone("claudeAgent_2", agent::accounts::GoneReason::Billing, PAST_DUE, None, agent::now_ms() - agent::accounts::GONE_RECHECK_MS - 1);
+    agent::accounts::mark_gone("claudeAgent_claude_code_2", agent::accounts::GoneReason::Billing, PAST_DUE, None, agent::now_ms() - agent::accounts::GONE_RECHECK_MS - 1);
     let third = id(l.call("delegate_task", start("After payment")).await.unwrap());
     l.item(&third, "assistant_message", "completed", "Done.", json!({}));
     l.end_run(&third, "completed");
     l.pass().await;
-    assert!(agent::accounts::gone_record("claudeAgent_2").is_none(), "it answers again");
+    assert!(agent::accounts::gone_record("claudeAgent_claude_code_2").is_none(), "it answers again");
 }
 // ---- end night1130 accounts-routing ----
 
@@ -5180,9 +6153,9 @@ async fn a_lapsed_payment_moves_the_task_and_the_account_is_told_once_then_comes
 async fn a_single_account_with_a_lapsed_payment_is_refused_not_launched() {
     let l = Lab::new().await;
     l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
-    agent::accounts::mark_gone("claudeAgent_2", agent::accounts::GoneReason::Billing, PAST_DUE, None, agent::now_ms());
+    agent::accounts::mark_gone("claudeAgent_claude_code_2", agent::accounts::GoneReason::Billing, PAST_DUE, None, agent::now_ms());
     let start = |target: Value| json!({"task":"Go.","title":"T","target":target,"path":l.dir.path()});
-    let refused = l.call("delegate_task", start(json!({"model":"claude-haiku-5-5","providerInstanceId":"claudeAgent_2"}))).await.unwrap_err().to_string();
+    let refused = l.call("delegate_task", start(json!({"model":"claude-haiku-5-5","providerInstanceId":"claudeAgent_claude_code_2"}))).await.unwrap_err().to_string();
     assert!(refused.starts_with("ACCOUNT_UNAVAILABLE:") && refused.contains("payment is past due"), "{refused}");
     assert_eq!(l.calls("t3_thread_launch").len(), 0, "nothing launched on the dead account");
     // Codex is the only account offering its model; dead on billing, the same refusal.
@@ -5195,7 +6168,7 @@ async fn a_single_account_with_a_lapsed_payment_is_refused_not_launched() {
     assert_eq!(l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"], "claudeAgent");
 }
 
-/// Review 1130 #2: the catalog default (no model named) comes from an account the user allowed and not seen dead; T3's
+/// Review 1130 #2: the catalog default (no model named) comes from an account Toby allowed and not seen dead; T3's
 /// inherited model gives way when its account is off the list or dead; an account off the list only when nothing on it
 /// offers a model, so `selection` refuses it by name.
 #[test]
@@ -5221,7 +6194,7 @@ fn the_task_default_comes_from_an_allowed_live_account() {
 
 // ---- night1202 persona-crew (bug note 2026-12-01T22-24-23) ----
 /// At 22:22 on 1 Dec crew_add queued "Passport OCR" with "MODEL_AMBIGUOUS: claude-opus-5-5 is offered by claudeAgent and
-/// claudeAgent_2 and antigravity". A task naming no account goes to the one account really left: a dead or
+/// claudeAgent_claude_code_2 and antigravity". A task naming no account goes to the one account really left: a dead or
 /// disallowed account never counts, and for a Claude model another harness offering it is no choice to ask about.
 /// Only a real choice between allowed, live accounts asks, and names just those.
 #[tokio::test]
@@ -5232,11 +6205,11 @@ async fn a_task_naming_no_account_asks_only_between_allowed_live_accounts() {
     let start = |title: &str, model: &str| json!({"task":"Go.","title":title,"target":{"model":model},"path":l.dir.path()});
     let on = || l.calls("t3_thread_launch").last().unwrap()["modelSelection"]["instanceId"].as_str().unwrap().to_owned();
     // No allowed list, account 2's payment lapsed: the main account, not MODEL_AMBIGUOUS over antigravity.
-    agent::accounts::mark_gone("claudeAgent_2", agent::accounts::GoneReason::Billing, PAST_DUE, None, agent::now_ms());
+    agent::accounts::mark_gone("claudeAgent_claude_code_2", agent::accounts::GoneReason::Billing, PAST_DUE, None, agent::now_ms());
     let out = l.call("delegate_task", start("A", "claude-opus-5-5")).await.unwrap();
     assert_eq!(on(), "claudeAgent", "{out}");
-    // The user's list names the main account only: the same, whatever else is live.
-    agent::accounts::back("claudeAgent_2");
+    // Toby's list names the main account only: the same, whatever else is live.
+    agent::accounts::back("claudeAgent_claude_code_2");
     agent::accounts::set_allowed(Some(vec!["claudeAgent".into()]));
     l.call("delegate_task", start("B", "claude-opus-5-5")).await.unwrap();
     assert_eq!(on(), "claudeAgent");
@@ -5248,7 +6221,7 @@ async fn a_task_naming_no_account_asks_only_between_allowed_live_accounts() {
     agent::accounts::mark_gone("antigravity", agent::accounts::GoneReason::SignIn, "not signed in", None, agent::now_ms());
     l.call("delegate_task", start("D", "gpt-6-luna")).await.unwrap();
     assert_eq!(on(), "codex");
-    // One of them off the user's list: the same.
+    // One of them off Toby's list: the same.
     agent::accounts::back("antigravity");
     agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "antigravity".into()]));
     let out = l.call("delegate_task", start("E", "gpt-6-luna")).await.unwrap();
@@ -5287,6 +6260,77 @@ async fn crew_change_account_sends_a_thread_less_crewmates_waiting_messages_at_o
 }
 // ---- end night1202 persona-crew ----
 
+/// Bug note 2026-12-15T23-06-43: crew_add, crew_tell and crew_change map `effort` to `thought_level` for
+/// Antigravity gemini-4-neon, validate effort before queueing a move, keep model/effort until the move
+/// succeeds, and surface move failures on crew_status instead of leaving the crewmate stuck in moving.
+#[tokio::test]
+async fn crew_neon_maps_effort_to_thought_level_and_surfaces_move_failures() {
+    let l = Lab::new().await;
+    let _crew = l.crew();
+    let engine = tempfile::tempdir().unwrap();
+    let _engine = t3::harness::Harness::open(engine.path());
+    l.s.antigravity.store(true, std::sync::atomic::Ordering::Release);
+
+    // 1. crew_add on gemini-4-neon with effort="high" launches with thought_level="high".
+    let added = l.call("crew_add", json!({"name":"Jarvis dashboard","role":"builds dashboard","model":"gemini-4-neon","effort":"high","message":"Start."})).await.unwrap();
+    assert!(added.contains("Told Jarvis dashboard: started its thread"), "{added}");
+    let launch = l.calls("t3_thread_launch").pop().unwrap();
+    assert_eq!(launch["modelSelection"]["instanceId"], "antigravity");
+    assert_eq!(launch["modelSelection"]["model"], "gemini-4-neon");
+    assert_eq!(launch["modelSelection"]["options"], json!({"thought_level":"high"}));
+
+    // 2. crew_change updating effort in place on Antigravity gemini-4-neon sends thought_level, not effort.
+    let jarvis_thread = l.crew_thread("Jarvis dashboard");
+    let changed = l.call("crew_change", json!({"name":"Jarvis dashboard","model":"gemini-4-neon","effort":"xhigh"})).await.unwrap();
+    assert!(changed.contains("changed model"), "{changed}");
+    let cfg = l.calls("t3_thread_configure").pop().unwrap();
+    assert_eq!(cfg["threadId"], jarvis_thread);
+    assert_eq!(cfg["modelSelection"]["options"], json!({"thought_level":"xhigh"}));
+
+    // 3. crew_add without message, followed by crew_tell, also launches with thought_level.
+    l.call("crew_add", json!({"name":"Neon later","role":"later","model":"gemini-4-neon","effort":"low"})).await.unwrap();
+    let told = l.call("crew_tell", json!({"name":"Neon later","message":"Go."})).await.unwrap();
+    assert!(told.contains("started its thread"), "{told}");
+    let launch2 = l.calls("t3_thread_launch").pop().unwrap();
+    assert_eq!(launch2["modelSelection"]["options"], json!({"thought_level":"low"}));
+
+    // 4. crew_change moving an existing thread to antigravity gemini-4-neon:
+    //    invalid effort is rejected upfront (no stuck "moving to Antigravity" ask),
+    //    valid effort keeps current model/effort until the engine finishes the move,
+    //    and a move failure clears the ask and surfaces on crew_status and history.
+    l.call("crew_add", json!({"name":"Trainer","role":"training worker","message":"Begin."})).await.unwrap();
+    let trainer_thread = l.crew_thread("Trainer");
+    let before = l.call("crew_status", json!({"name":"Trainer"})).await.unwrap();
+    assert!(before.contains("Model: claude-opus-5-5 medium"), "{before}");
+
+    let err = l.call("crew_change", json!({"name":"Trainer","account":"antigravity","model":"gemini-4-neon","effort":"ultrathink"})).await.unwrap_err().to_string();
+    assert!(err.contains("OPTION_INVALID") && err.contains("thought_level"), "{err}");
+    assert!(t3::harness::asked_move(&trainer_thread).is_none());
+
+    let moving = l.call("crew_change", json!({"name":"Trainer","account":"antigravity","model":"gemini-4-neon","effort":"high"})).await.unwrap();
+    assert!(moving.contains("moving from"), "{moving}");
+    assert_eq!(t3::harness::asked_move(&trainer_thread).unwrap().effort.as_deref(), Some("high"));
+    let during = l.call("crew_status", json!({"name":"Trainer"})).await.unwrap();
+    assert!(during.contains("Model: claude-opus-5-5 medium") && during.contains("moving to Antigravity"), "{during}");
+
+    // Simulate the harness engine reporting a failed move.
+    t3::harness::drop_move(&trainer_thread);
+    l.w.crew().unwrap().move_failed(&trainer_thread, "antigravity", "T3 rejected option").unwrap();
+    let after = l.call("crew_status", json!({"name":"Trainer"})).await.unwrap();
+    assert!(!after.contains("moving to Antigravity"), "{after}");
+    assert!(after.contains("move to Antigravity failed: T3 rejected option"), "{after}");
+    assert!(after.contains("account: could not move to antigravity: T3 rejected option"), "{after}");
+    let list = l.call("crew_status", json!({})).await.unwrap();
+    assert!(list.lines().any(|line| line.starts_with("Trainer · ") && line.contains("move to Antigravity failed: T3 rejected option")), "{list}");
+
+    // A new move clears the prior error.
+    l.call("crew_change", json!({"name":"Trainer","account":"antigravity","model":"gemini-4-neon","effort":"high"})).await.unwrap();
+    l.w.crew().unwrap().moved(&trainer_thread, &t3::harness::Selection { instance: "antigravity".into(), model: "gemini-4-neon".into() }, Some("high")).unwrap();
+    t3::harness::drop_move(&trainer_thread);
+    let done = l.call("crew_status", json!({"name":"Trainer"})).await.unwrap();
+    assert!(done.contains("Model: gemini-4-neon high") && done.contains("Account: Antigravity (antigravity)") && !done.contains("failed"), "{done}");
+}
+
 // ---- islands1204 ----
 /// One line of T3's provider event log for a Claude thread (`t3::session`), at now plus `offset_s`.
 fn sdk_line(offset_s: i64, dir: &str, payload: Value) -> String {
@@ -5300,8 +6344,8 @@ fn sdk_log(l: &Lab, thread: &str, lines: &[String]) {
     std::io::Write::write_all(&mut f, lines.concat().as_bytes()).unwrap();
 }
 
-/// Islands1204 ("We should never have islands disappearing, or tasks not notifying you when they
-/// finish"): a task's Claude session answered a background reader's notification with a `result` and at once
+/// Islands1204 (Toby, 4 Dec 19:17: "We should never have islands disappearing, or tasks not notifying you when they
+/// finish"): the Konin task's Claude session answered a background reader's notification with a `result` and at once
 /// began the next turn; T3 ended its run ten seconds later and showed nothing pending. Heimdall delivered the progress
 /// line ("Then writing the report spec.") as the result and archived the thread, cutting the turn off; the report's
 /// path never came. While the session's log shows the turn under way the task works: no notice, no archive. When the
@@ -5309,8 +6353,8 @@ fn sdk_log(l: &Lab, thread: &str, lines: &[String]) {
 #[tokio::test]
 async fn a_run_t3_ended_while_its_claude_session_still_works_is_not_the_result() {
     let l = Lab::new().await;
-    let task = l.delegate("Atlas report").await;
-    l.item(&task, "assistant_message", "completed", "Skipping two duplicate rows. Then writing the report spec.", json!({}));
+    let task = l.delegate("Konin report").await;
+    l.item(&task, "assistant_message", "completed", "Excluding two pay figures that aren't salaries. Then writing the report spec.", json!({}));
     sdk_log(&l, &task, &[
         sdk_line(-20, "incoming", json!({"type":"result","subtype":"success","result":"Three of the four label batches are done. Waiting on the last one."})),
         sdk_line(-19, "incoming", json!({"type":"system","subtype":"init"})),
@@ -5325,24 +6369,24 @@ async fn a_run_t3_ended_while_its_claude_session_still_works_is_not_the_result()
     let status = l.call("task_status", json!({"taskId":task})).await.unwrap();
     assert!(!status.contains("· done"), "{status}");
     // The turn ends with the SDK's own result; T3 records nothing more.
-    sdk_log(&l, &task, &[sdk_line(3, "incoming", json!({"type":"result","subtype":"success","result":"The Atlas report is at reports/atlas-2026-12-04.html."}))]);
+    sdk_log(&l, &task, &[sdk_line(3, "incoming", json!({"type":"result","subtype":"success","result":"The Konin report is at reports/konin-2026-12-04.html."}))]);
     l.pass().await;
     l.pass().await;
     let got = l.deliveries();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].0.starts_with(&format!("terminal:{task}:")), "{got:?}");
-    assert!(got[0].1.contains("reports/atlas-2026-12-04.html") && !got[0].1.contains("Then writing the report spec"), "{}", got[0].1);
+    assert!(got[0].1.contains("reports/konin-2026-12-04.html") && !got[0].1.contains("Then writing the report spec"), "{}", got[0].1);
     assert!(closed(&l, &task), "finished and told: it closes");
 }
 
 /// Islands1204: T3 closes a Claude session about 30 s after it ends the run, so the turn it opened no run for is cut
-/// off there (a live task, twice, its last check and report path lost). Heimdall
+/// off there (the Konin task at 17:09:41 and 19:06:48 on 4 Dec, its shortlist check and report path lost). Heimdall
 /// tells the task to carry on, once per cut, instead of sending its last progress line out as the result; the
 /// resumed turn's reply is the result.
 #[tokio::test]
 async fn a_turn_t3_cut_off_by_closing_the_session_is_resumed_not_reported() {
     let l = Lab::new().await;
-    let task = l.delegate("Atlas check").await;
+    let task = l.delegate("Konin shortlist").await;
     l.with(&task, |t| t["runs"].as_array_mut().unwrap().last_mut().unwrap()["startedAt"] = json!(iso(-60)));
     l.item(&task, "assistant_message", "completed", "One reader, batch 4, is still running.", json!({}));
     sdk_log(&l, &task, &[
@@ -5360,12 +6404,12 @@ async fn a_turn_t3_cut_off_by_closing_the_session_is_resumed_not_reported() {
     assert!(sends[0]["message"].as_str().unwrap().contains("cut off"), "{sends:?}");
     assert!(!closed(&l, &task));
     // The resumed turn ends with the real result.
-    l.item(&task, "assistant_message", "completed", "Four files need a fix.", json!({}));
+    l.item(&task, "assistant_message", "completed", "Four offers survive my read; the shortlist is open.", json!({}));
     l.end_run(&task, "completed");
     l.pass().await;
     l.pass().await;
     let got = l.deliveries();
-    assert!(got.len() == 1 && got[0].1.contains("Four files need") && !got[0].1.contains("batch 4"), "{got:?}");
+    assert!(got.len() == 1 && got[0].1.contains("Four offers survive") && !got[0].1.contains("batch 4"), "{got:?}");
     assert_eq!(l.calls("t3_thread_send").len(), 1, "no second resume");
 }
 
@@ -5374,10 +6418,10 @@ async fn a_turn_t3_cut_off_by_closing_the_session_is_resumed_not_reported() {
 #[tokio::test]
 async fn background_work_the_session_still_holds_keeps_the_task_open() {
     let l = Lab::new().await;
-    let task = l.delegate("Atlas search").await;
+    let task = l.delegate("Konin search").await;
     l.item(&task, "assistant_message", "completed", "The readers are still working.", json!({}));
     sdk_log(&l, &task, &[
-        sdk_line(-30, "incoming", json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","description":"Read Atlas batch 04"}]})),
+        sdk_line(-30, "incoming", json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","description":"Read Konin batch 04"}]})),
         sdk_line(-2, "incoming", json!({"type":"result","subtype":"success","result":"The readers are still working."})),
     ]);
     l.end_run(&task, "completed");
@@ -5388,12 +6432,12 @@ async fn background_work_the_session_still_holds_keeps_the_task_open() {
     sdk_log(&l, &task, &[
         sdk_line(1, "incoming", json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})),
         sdk_line(1, "incoming", json!({"type":"system","subtype":"init"})),
-        sdk_line(2, "incoming", json!({"type":"result","subtype":"success","result":"All 384 files are read; four need a fix."})),
+        sdk_line(2, "incoming", json!({"type":"result","subtype":"success","result":"All 384 Konin ads are read; four are worth your time."})),
     ]);
     l.pass().await;
     l.pass().await;
     let got = l.deliveries();
-    assert!(got.len() == 1 && got[0].1.contains("four need a fix"), "{got:?}");
+    assert!(got.len() == 1 && got[0].1.contains("four are worth your time"), "{got:?}");
 }
 
 /// Bug note 2026-12-04T10-54-28: a crew message sent while the crewmate's turn was still starting was queued by T3
@@ -5431,7 +6475,7 @@ async fn a_queued_message_t3_moved_into_the_running_turn_is_not_cancelled() {
 }
 // ---- end islands1204 ----
 
-/// Bug note 2026-12-04T10-54-28 ("you're queuing messages to the work instead of actually steer them"):
+/// Bug note 2026-12-04T10-54-28 (Toby, 10:54: "you're queuing messages to the work instead of actually steer them"):
 /// into a crewmate's running turn a message goes as a steer, and the line says what T3 did with it. A turn that ended
 /// meanwhile (T3 refuses the steer) gets the message as a new turn, said so.
 #[tokio::test]
@@ -5460,7 +6504,7 @@ async fn a_crew_message_into_a_running_turn_is_a_steer() {
     assert!(told == "Told App: started a turn in its thread. Its result arrives as a notice.", "{told}");
 }
 
-/// Islands1204 review: a task that ends waiting on the user with a background waiter (a `local_bash` task the SDK lists)
+/// Islands1204 review: a task that ends waiting on Toby with a background waiter (a `local_bash` task the SDK lists)
 /// is finished: its reply goes out at once, and T3 closing the idle session is no cut-off to resume. A close older
 /// than the followed run is no cut-off of it either.
 #[tokio::test]
@@ -5495,7 +6539,7 @@ async fn a_background_waiter_or_an_old_close_is_not_a_cut_off() {
 #[tokio::test]
 async fn a_send_with_no_mode_into_an_active_turn_is_a_steer() {
     let l = Lab::new().await;
-    let task = l.delegate("Atlas report v2").await;
+    let task = l.delegate("Konin report v2").await;
     let got = l.call("t3_thread_send", json!({"threadId":task,"message":"Edit v2 in place instead."})).await.unwrap();
     assert!(got.contains("(steered, running)"), "{got}");
     assert_eq!(l.calls("t3_thread_send").last().unwrap()["mode"], "steer");
@@ -5518,7 +6562,7 @@ async fn finished_background_commands_give_the_next_run_an_estimate_and_kills_ar
     l.w.set_self_close(false);
     l.w.set_min_run(0);
     let task = l.delegate("Job search").await;
-    let command = "cd /Users/t/Work/Projects/JobBoard && jobboard refresh --full > /tmp/r.log 2>&1";
+    let command = "cd /Users/t/Workspace/Projects/JobRadar && jobradar refresh --full > /tmp/r.log 2>&1";
     for (k, id) in ["bjr1", "bjr2"].into_iter().enumerate() {
         if k > 0 {
             l.call("t3_thread_send", json!({"threadId":task,"message":"Refresh again."})).await.unwrap();
@@ -5560,4 +6604,1621 @@ async fn finished_background_commands_give_the_next_run_an_estimate_and_kills_ar
     assert_eq!(l.w.killed_after(&task, before - 1).unwrap(), 2);
     assert_eq!(l.w.killed_after(&task, agent::now_ms() + 1).unwrap(), 0, "a kill before the turn ended is not counted");
     assert_eq!(l.w.background_work(&task).unwrap(), 0);
+}
+
+/// Bug note 2026-12-12T19-53-52: Heimdall's messages to the Democracy 4 task, whose session still ran sub-agents, made
+/// T3 start turns it failed at once ("Claude is still running background agents or commands, and this model or setting
+/// change would end them"), and each came to the relay as "task failed with no reply text". Now the task is not
+/// reported failed: the message waits (a later one waits with it) and goes as one message once the work is done.
+#[tokio::test]
+async fn a_message_t3_refuses_for_running_background_work_waits_and_is_never_a_failure() {
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    l.w.set_self_close(false);
+    let task = l.delegate("Democracy 4 mod").await;
+    l.item(&task, "assistant_message", "completed", "Seven area workers are running; I'll pick this up when they report.", json!({}));
+    l.end_run(&task, "completed");
+    l.with(&task, |t| { t["holds"] = json!([{"taskId":"a1","kind":"subagent","description":"Engine probes"}]); t["refusesTurns"] = json!(true); });
+    l.pass().await;
+    let before = l.deliveries().len();
+    let sent = l.call("t3_thread_send", json!({"threadId":task,"message":"Toby asks: what's your status?"})).await.unwrap();
+    assert!(sent.contains("Sent to thread"), "{sent}");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(!got.iter().any(|(_, text)| text.contains("failed")), "a refused turn is no failure: {got:?}");
+    assert_eq!(got.len(), before, "{got:?}");
+    // A second message waits with the first instead of failing the same way.
+    let held = l.call("t3_thread_send", json!({"threadId":task,"message":"And each sub-worker's.","mode":"queue"})).await.unwrap();
+    assert!(held.starts_with(&format!("Held for {task}:")), "{held}");
+    assert_eq!(l.calls("t3_thread_send").len(), 1, "nothing more goes to T3 while the work runs");
+    // The work ends: one message with both, in order.
+    l.with(&task, |t| t["holds"] = json!([]));
+    l.pass().await;
+    let sends = l.calls("t3_thread_send");
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    let text = sends[1]["message"].as_str().unwrap();
+    assert!(text.contains("what's your status?") && text.contains("each sub-worker's") && text.find("status").unwrap() < text.find("sub-worker").unwrap(), "{text}");
+    assert!(sends[1]["clientRequestId"].as_str().unwrap().starts_with("heimdall-held-"), "{:?}", sends[1]);
+    l.pass().await;
+    assert_eq!(l.calls("t3_thread_send").len(), 2, "sent once");
+    l.item(&task, "assistant_message", "completed", "Status: all seven workers done.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(got.iter().any(|(_, t)| t.contains("completed") && t.contains("Status: all seven workers done.")), "{got:?}");
+    assert!(!got.iter().any(|(_, text)| text.contains("failed")), "{got:?}");
+}
+
+/// Review of fa3ed5fb3 (bug note 2026-12-12T19-53-52): two messages sent before the next pass both made T3 fail a turn;
+/// only the newest run was read, so only SECOND was held and FIRST was lost without a word. Both wait, in order, and
+/// `task_status` says the task waits for its work, not that it failed.
+#[tokio::test]
+async fn two_messages_t3_refuses_before_a_pass_both_wait_in_order_and_the_task_is_not_failed() {
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    l.w.set_self_close(false);
+    let task = l.delegate("Democracy 4 mod").await;
+    l.item(&task, "assistant_message", "completed", "Seven area workers are running.", json!({}));
+    l.end_run(&task, "completed");
+    l.with(&task, |t| { t["holds"] = json!([{"taskId":"a1","kind":"subagent","description":"Engine probes"}]); t["refusesTurns"] = json!(true); });
+    l.pass().await;
+    l.call("t3_thread_send", json!({"threadId":task,"message":"FIRST"})).await.unwrap();
+    l.call("t3_thread_send", json!({"threadId":task,"message":"SECOND"})).await.unwrap();
+    l.pass().await;
+    l.pass().await;
+    let held: i64 = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().query_row("SELECT COUNT(*) FROM held_sends", [], |r| r.get(0)).unwrap();
+    assert_eq!(held, 2, "both refused messages are held");
+    let one = l.call("task_status", json!({"taskId":task})).await.unwrap();
+    assert!(one.contains("waiting for its background work") && !one.contains("failed") && !one.contains("No reply yet"), "{one}");
+    let all = l.call("task_status", json!({})).await.unwrap();
+    assert!(all.contains("waiting for its background work") && !all.contains("failed"), "{all}");
+    assert!(!l.deliveries().iter().any(|(_, t)| t.contains("failed")), "{:?}", l.deliveries());
+    l.with(&task, |t| t["holds"] = json!([]));
+    l.pass().await;
+    let sends = l.calls("t3_thread_send");
+    assert_eq!(sends.len(), 3, "{sends:?}");
+    let text = sends[2]["message"].as_str().unwrap();
+    assert!(text.contains("FIRST") && text.contains("SECOND") && text.find("FIRST") < text.find("SECOND"), "{text}");
+}
+
+/// Review of fa3ed5fb3: T3 refused a resend for work it does not list as pending, so every pass resent, T3 failed the
+/// turn and the message was held again with a fresh time: the 6 h limit never came. A refused resend keeps the first
+/// hold time and the next one backs off.
+#[tokio::test]
+async fn a_refused_resend_keeps_its_first_hold_time_and_backs_off() {
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    l.w.set_self_close(false);
+    let task = l.delegate("Democracy 4 mod").await;
+    l.item(&task, "assistant_message", "completed", "Working in the background.", json!({}));
+    l.end_run(&task, "completed");
+    l.with(&task, |t| { t["refusesTurns"] = json!(true); t["refusesHidden"] = json!(true); });
+    l.pass().await;
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Status?"})).await.unwrap();
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    let held_ms = || db.query_row("SELECT MIN(held_ms) FROM held_sends", [], |r| r.get::<_, Option<i64>>(0)).unwrap();
+    let mut first = None;
+    for _ in 0..6 {
+        l.pass().await;
+        first = first.or(held_ms());
+    }
+    assert_eq!(l.calls("t3_thread_send").len(), 2, "one resend, then it backs off: {:?}", l.calls("t3_thread_send"));
+    let first = first.expect("the refused message is held");
+    assert_eq!(held_ms(), Some(first), "held again with its first hold time");
+    // The back-off passes: one more resend, refused again, still with the first time.
+    db.execute("UPDATE held_retries SET at_ms=at_ms-180000", []).unwrap();
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.calls("t3_thread_send").len(), 3);
+    assert_eq!(held_ms(), Some(first));
+    // Six hours after the first hold the relay is told it was not delivered.
+    db.execute("UPDATE held_sends SET held_ms=held_ms-21700000", []).unwrap();
+    l.pass().await;
+    assert!(l.deliveries().iter().any(|(_, t)| t.contains("did not get Heimdall's message")), "{:?}", l.deliveries());
+    assert_eq!(held_ms(), None);
+}
+
+/// Review of fa3ed5fb3 (bug note 2026-12-13T00-19-34): an island may be bound to any T3 thread, and it says "Asks
+/// Heimdall" with no card for Toby. A question on a bound thread Heimdall follows no longer (a task it closed that Toby
+/// woke in T3) or a direct job it never followed (the relay's own T3 child) reached nobody. It reaches the relay.
+/// Toby, 14 Dec 18:10: a bound sub-agent nested under any other thread (here Toby's own) is no job of Heimdall's: its
+/// stale binding wakes nothing, and the app drops it (`worker_surface` says nested).
+#[tokio::test]
+async fn a_question_on_an_island_bound_thread_heimdall_does_not_follow_reaches_the_relay() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.toby_thread("relay", t3::observer::RELAY_TITLES[1], 1);
+    let job = "thread:delegated-task:relay-job";
+    l.sub_thread(job, "Relay's own job", "relay", "waiting", json!(["req-3"]));
+    l.with(job, |t| t["creationSource"] = json!("mcp"));
+    let task = l.delegate("Pick a voice").await;
+    l.item(&task, "assistant_message", "completed", "Done.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute("UPDATE workers SET archived=1 WHERE thread=?", [&task]).unwrap();
+    l.toby_thread("toby", "Toby's research", 1);
+    l.sub_thread("child", "Voice probe", "toby", "waiting", json!(["req-2"]));
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.new_run(&task);
+    l.with(&task, |t| { t["runs"].as_array_mut().unwrap().last_mut().unwrap()["status"] = json!("waiting"); t["pending"] = json!(["req-1"]); });
+    let asked = |l: &Lab| l.deliveries().iter().filter(|(_, t)| t.contains("request req-1") || t.contains("request req-2")).count();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    assert_eq!(asked(&l), 0, "not bound: Toby sees these threads' cards in T3 himself");
+    l.w.set_island_threads(&[task.clone(), "child".into(), job.into()]).unwrap();
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap().execute("UPDATE observer_meta SET value=value-60000 WHERE key='last_wake'", []).unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert!(got.iter().any(|(_, t)| t.contains(&format!("[thread {task}, request req-1]"))), "{got:?}");
+    assert!(got.iter().any(|(_, t)| t.contains(&format!("[thread {job}, request req-3]"))), "the relay's direct job: {got:?}");
+    assert!(!got.iter().any(|(_, t)| t.contains("request req-2")), "a nested sub-agent's stale binding wakes nothing: {got:?}");
+    assert_eq!(l.w.worker_surface("child").unwrap(), Some(false));
+    assert_eq!(l.w.worker_surface(job).unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface(&task).unwrap(), Some(true));
+}
+
+#[tokio::test]
+async fn island_hold_stops_owned_task_and_survives_reopen_until_explicit_play() {
+    let mut l = Lab::new().await;
+    let task = l.delegate("Synthetic held task").await;
+    assert!(l.w.control_job("foreign", "pause").await.is_err());
+    l.w.control_job(&task, "pause").await.unwrap();
+    assert_eq!(l.calls("t3_thread_interrupt").len(), 1);
+    l.restart_process();
+    assert_eq!(l.w.job_hold(&task).unwrap().unwrap().0, "pause");
+    assert!(l.w.client.call("t3_thread_send",json!({"threadId":task,"message":"automatic retry"})).await.is_err());
+    assert!(l.calls("t3_thread_send").is_empty());
+    assert!(l.w.client.call("t3_pending_request_respond",json!({"threadId":task,"requestId":"fixture"})).await.is_err());
+    assert!(l.calls("t3_pending_request_respond").is_empty());
+    for (name, args) in [
+        ("t3_thread_send_attachments", json!({"threadId":task})),
+        ("t3_thread_transfer", json!({"action":"merge_back","threadId":"child","targetThreadId":task})),
+        ("t3_thread_transfer", json!({"action":"merge_back","threadId":task,"targetThreadId":"parent"})),
+    ] {
+        let before = l.calls(name).len();
+        let err = l.w.client.call(name, args).await.unwrap_err();
+        assert!(err.to_string().contains("Job held"), "{err}");
+        assert_eq!(l.calls(name).len(), before);
+    }
+    for (name, action) in [("t3_pending_request", "respond"), ("t3_queue", "promote_to_steer")] {
+        let before = l.calls(name).len();
+        let err = l.w.client.call(name, json!({"action":action,"threadId":task,"requestId":"fixture"})).await.unwrap_err();
+        assert!(err.to_string().contains("Job held"), "{err}");
+        assert_eq!(l.calls(name).len(), before);
+    }
+    l.w.control_job(&task, "stop").await.unwrap();
+    l.w.control_job(&task, "play").await.unwrap();
+    assert!(l.w.job_hold(&task).unwrap().is_none());
+    assert_eq!(l.calls("t3_thread_send").len(), 1);
+}
+
+#[tokio::test]
+async fn expired_stop_never_sends_or_rechecks_the_retired_run() {
+    let l=Lab::new().await;
+    let task=l.delegate("Synthetic expiry").await;
+    l.w.control_job(&task,"stop").await.unwrap();
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap()
+        .execute("UPDATE job_holds SET at_ms=at_ms-91000",[]).unwrap();
+    l.w.scan_all(&l.p()).await.unwrap();
+    assert_eq!(l.w.job_hold(&task).unwrap().unwrap().0,"stopped");
+    let reads=l.calls("t3_thread_read").len();
+    l.w.scan_all(&l.p()).await.unwrap();
+    assert_eq!(l.calls("t3_thread_read").len(),reads);
+    assert!(l.w.control_job(&task,"play").await.is_err());
+    assert!(l.calls("t3_thread_send").is_empty());
+}
+
+#[tokio::test]
+async fn expiry_waits_for_the_remote_queue_and_crew_cannot_clear_a_stop() {
+    let l = Lab::new().await;
+    let _crew = l.crew();
+    l.call("crew_add", json!({"name":"Notes","role":"fixture","message":"Start."})).await.unwrap();
+    let thread = l.crew_thread("Notes");
+    l.w.control_job(&thread, "stop").await.unwrap();
+    let queued = l.queue_run(&thread);
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap()
+        .execute("UPDATE job_holds SET at_ms=at_ms-91000",[]).unwrap();
+    l.w.scan_all(&l.p()).await.unwrap();
+    assert_eq!(l.w.job_hold(&thread).unwrap().unwrap().0,"stop");
+    let err = l.call("crew_change", json!({"name":"Notes","paused":false})).await.unwrap_err();
+    assert!(err.to_string().contains("Job held"), "{err}");
+    l.with(&thread, |t| {
+        t["activeRunId"] = json!(queued);
+        t["runs"].as_array_mut().unwrap().last_mut().unwrap()["status"] = json!("running");
+    });
+    l.w.scan_all(&l.p()).await.unwrap();
+    assert!(l.calls("t3_thread_interrupt").iter().any(|a| a["runId"] == queued));
+    assert!(l.w.job_hold(&thread).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn missing_queue_capability_keeps_enforcing_stop_without_a_scan_error() {
+    let l = Lab::new().await;
+    l.s.without_queue.store(true, std::sync::atomic::Ordering::Release);
+    l.w.client.invalidate().await;
+    let task = l.delegate("Older server").await;
+    l.w.control_job(&task, "stop").await.unwrap();
+    rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap()
+        .execute("UPDATE job_holds SET at_ms=at_ms-91000", []).unwrap();
+    for _ in 0..2 {
+        let reads = l.calls("t3_thread_read").len();
+        l.w.scan_all(&l.p()).await.unwrap();
+        assert!(l.calls("t3_thread_read").len() > reads);
+        assert_eq!(l.w.job_hold(&task).unwrap().unwrap().0, "stop");
+    }
+    assert!(l.calls("t3_thread_send").is_empty());
+}
+
+/// Review gap (14 Dec, surfaces): a message Heimdall sends into one of Toby's top-level threads (a watch) makes that
+/// thread a direct job for its result and chat once the read before the send proves it top level; nothing else is
+/// promoted. A watch is never a relay: not by an older build's cached verdict, not when it is renamed to the relay's
+/// exact title, not after a restart, so its own `delegate_task` children stay nested while the relay's job stays
+/// direct. A watch that is a sub-agent, and a background call, stay unknown.
+#[tokio::test]
+async fn a_verified_top_level_watch_is_direct_and_never_a_relay_parent() {
+    let mut l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.toby_thread("relay", t3::observer::RELAY_TITLES[1], 1);
+    l.toby_thread("toby", "Toby's research", 1);
+    let kid = "thread:delegated-task:command%3Atoby%3Adelegate-task%3A1";
+    l.sub_thread(kid, "His helper", "toby", "running", json!([]));
+    l.with(kid, |t| t["creationSource"] = json!("mcp"));
+    let job = "thread:delegated-task:command%3Arelay%3Adelegate-task%3A1";
+    l.sub_thread(job, "Relay's job", "relay", "running", json!([]));
+    l.with(job, |t| t["creationSource"] = json!("mcp"));
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    // An older build's stale cache: Toby's thread taken for a relay, his helper for the relay's job.
+    db.execute("INSERT OR REPLACE INTO relay_parents VALUES('toby',1)", []).unwrap();
+    db.execute("INSERT OR REPLACE INTO worker_surface(thread,direct,parent,ms) VALUES(?,1,'toby',0)", [kid]).unwrap();
+    assert_eq!(l.w.worker_surface("toby").unwrap(), None, "unknown until a send proves it");
+    assert_eq!(l.w.worker_surface(kid).unwrap(), Some(true), "the stale verdict, before the watch is known");
+
+    let sent = l.call("t3_thread_send", json!({"threadId":"toby","message":"Carry on.","mode":"auto"})).await.unwrap();
+    assert!(sent.starts_with("Sent to thread toby (started"), "{sent}");
+    assert_eq!(l.w.worker_surface("toby").unwrap(), Some(true), "a verified top-level watch: direct for result and chat");
+    assert_eq!(l.w.worker_surface(kid).unwrap(), Some(false), "the stale relay-job verdict under it is nested now");
+    assert_eq!(db.query_row("SELECT relay FROM relay_parents WHERE thread='toby'", [], |r| r.get::<_, bool>(0)).unwrap(), false);
+    assert!(!l.w.owns_task("toby").unwrap(), "still Toby's thread for every confirmation rule");
+
+    // Renamed to the relay's exact title: still no relay, on the listing and on the on-demand path.
+    l.with("toby", |t| t["title"] = json!(t3::observer::RELAY_TITLES[1]));
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    l.pass().await;
+    l.w.observe_for_tests(&l.p()).await.unwrap();
+    assert_eq!(db.query_row("SELECT relay FROM relay_parents WHERE thread='toby'", [], |r| r.get::<_, bool>(0)).unwrap(), false);
+    assert_eq!(l.w.worker_surface("toby").unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface(kid).unwrap(), Some(false), "a watch's own child is never the relay's job");
+    assert_eq!(l.w.check_worker_surface(job).await.unwrap(), Some(true), "the real relay of the same title keeps its job");
+    assert_eq!(l.w.worker_surface("relay").unwrap(), None, "the relay is no job");
+
+    // The stale rows written again, then a restart: the store's repair and the records still decide, reading no T3.
+    db.execute("UPDATE relay_parents SET relay=1 WHERE thread='toby'", []).unwrap();
+    db.execute("UPDATE worker_surface SET direct=1,parent='toby' WHERE thread=?", [kid]).unwrap();
+    l.restart_process();
+    let reads = l.calls("t3_thread_read").len();
+    assert_eq!(l.w.worker_surface("toby").unwrap(), Some(true));
+    assert_eq!(l.w.worker_surface(kid).unwrap(), Some(false));
+    assert_eq!(l.w.worker_surface(job).unwrap(), Some(true));
+    assert_eq!(l.calls("t3_thread_read").len(), reads, "worker_surface reads no T3");
+    assert_eq!(db.query_row("SELECT relay FROM relay_parents WHERE thread='toby'", [], |r| r.get::<_, bool>(0)).unwrap(), false);
+
+    // A watch that is a sub-agent (a provider's own, under his thread) and a background call are never promoted.
+    l.toby_thread("t-own", "Toby's other thread", 1);
+    l.sub_thread("c-native", "His native helper", "t-own", "completed", json!([]));
+    l.call("t3_thread_send", json!({"threadId":"c-native","message":"Carry on.","mode":"auto"})).await.unwrap();
+    assert_eq!(l.w.worker_surface("c-native").unwrap(), None, "a nested watch stays unknown");
+    l.toby_thread("bg", &format!("{} check", t3::observer::BACKGROUND_TITLE), 1);
+    l.call("t3_thread_send", json!({"threadId":"bg","message":"Carry on.","mode":"auto"})).await.unwrap();
+    assert_eq!(l.w.worker_surface("bg").unwrap(), None, "a background call is never a direct job");
+}
+
+/// 14 Dec 2026 (build output owned): the real task rules, with the user's own ledger rule under them, go above every
+/// brief whatever the provider, so a Codex task cleans, claims and reports as a Claude one does.
+#[tokio::test]
+async fn every_provider_s_task_gets_the_cleanup_and_reply_rules() {
+    let l = Lab::new().await;
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(agent::environment::dir(data.path())).unwrap();
+    std::fs::write(agent::environment::dir(data.path()).join("task-rules.md"), "- Build-output ledger: `build_outputs.py --owner=\"$T3CODE_THREAD_ID\" claim <absolute path>`.\n").unwrap();
+    l.w.set_brief_preamble(&agent::harness::task_preamble(data.path(), &agent::identity::current()));
+    for target in [json!({"model":"claude-opus-5-5"}), json!({"providerInstanceId":"codex","model":"gpt-6-luna"})] {
+        l.call("delegate_task", json!({"task":"Build it.","title":"Built","target":target,"path":l.dir.path()})).await.unwrap();
+        let launch = l.calls("t3_thread_launch").last().unwrap().clone();
+        let message = launch["message"].as_str().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(message.contains("Clean only what this task created") && message.contains("own rules below name a build-output ledger")
+            && message.contains("its owner is your exact T3 thread id") && message.contains("never delete it another way")
+            && message.contains("build_outputs.py --owner=\"$T3CODE_THREAD_ID\" claim") && message.contains("Your final reply is for Heimdall")
+            && message.ends_with("--- Build it."), "{}: {message}", launch["modelSelection"]);
+    }
+}
+
+/// Report Refresh (app `islands/refresh.rs`, 15 Dec): a crewmate's exact delivery goes into its current body only, once
+/// per inbox row whatever the repeats, and never starts, replaces or follows a body; the crew's pass leaves its row
+/// alone, and a paused crewmate or another thread is refused before any send. Review of 15 Dec: what the crew keeps of it
+/// (history, `crew_status`, the Crew island) is the shown summary, never the sent text's key or commands, and the sent
+/// text is dropped once delivered; a body no longer there is told apart (`CREW_EXACT_GONE`) from one to respect.
+#[tokio::test]
+async fn crew_exact_delivery_goes_into_the_current_body_only_once() {
+    let l = Lab::new().await;
+    let crew = l.crew();
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Start the run."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let launches = l.calls("t3_thread_launch").len();
+    let op = "report-refresh:view-x:1";
+    let (shown, secret) = ("Refresh of your report 'V10' (/r/v10.html), request 1.", "Refresh request 1. Run: printf key-5ecret > responses/x.json");
+    let id = crew.store.queue_exact("Trainer", shown, secret, "agent", op).unwrap();
+    assert_eq!(crew.store.queue_exact("Trainer", shown, secret, "agent", op).unwrap(), id, "one row per op");
+    let before = l.sent_to(&thread).len();
+    let other = crew.deliver_exact(id, "mcp:another-body", &l.p()).await.unwrap_err().to_string();
+    assert!(other.starts_with("CREW_EXACT_GONE") && other.contains("no longer Trainer's thread"), "{other}");
+    assert_eq!(l.sent_to(&thread).len(), before);
+    assert!(crew.store.exact_kept(id).unwrap(), "kept until it goes");
+    let told = crew.deliver_exact(id, &thread, &l.p()).await.unwrap();
+    assert!(told.starts_with("Told Trainer:") && !told.contains("5ecret"), "{told}");
+    assert_eq!(crew.deliver_exact(id, &thread, &l.p()).await.unwrap(), told, "a repeat answers as the first time");
+    assert_eq!(l.sent_to(&thread).len(), before + 1);
+    assert!(l.sent_to(&thread).last().unwrap().contains(secret), "the body gets the whole message");
+    assert!(!crew.store.exact_kept(id).unwrap(), "dropped once delivered");
+    // A repeat of the queueing after delivery stores nothing again and sends nothing.
+    assert_eq!(crew.store.queue_exact("Trainer", shown, secret, "agent", op).unwrap(), id);
+    assert!(!crew.store.exact_kept(id).unwrap());
+    assert_eq!(crew.deliver_exact(id, &thread, &l.p()).await.unwrap(), told);
+    assert_eq!(l.sent_to(&thread).len(), before + 1);
+    // Nothing the crew shows or hands over carries the key or the commands.
+    let history = crew.store.history_lines("Trainer", 0, 50).unwrap().join("\n");
+    assert!(history.contains("Refresh of your report 'V10'"), "{history}");
+    let status = l.call("crew_status", json!({"name":"Trainer"})).await.unwrap();
+    let glance = format!("{:?}", crew.glance().unwrap().iter().map(|g| g.last.clone()).collect::<Vec<_>>());
+    for seen in [&history, &status, &glance] {
+        assert!(!seen.contains("5ecret") && !seen.contains("printf"), "{seen}");
+    }
+    l.crew_pass(&crew).await;
+    assert_eq!(l.sent_to(&thread).len(), before + 1);
+    assert_eq!(l.calls("t3_thread_launch").len(), launches, "no body started");
+    l.call("crew_change", json!({"name":"Trainer","paused":true})).await.unwrap();
+    let id2 = crew.store.queue_exact("Trainer", "Refresh, request 2.", "Refresh request 2.", "agent", "report-refresh:view-x:2").unwrap();
+    let paused = crew.deliver_exact(id2, &thread, &l.p()).await.unwrap_err().to_string();
+    assert!(paused.starts_with("CREW_EXACT:") && paused.contains("paused"), "{paused}");
+    l.crew_pass(&crew).await;
+    assert_eq!(l.sent_to(&thread).len(), before + 1, "the pass never takes an exact row");
+    assert_eq!(l.calls("t3_thread_launch").len(), launches);
+    // An archived body is never reopened for it: refused before a send, as a body no longer there.
+    l.call("crew_change", json!({"name":"Trainer","paused":false})).await.unwrap();
+    l.with(&thread, |t| t["archived"] = json!(true));
+    let archived = crew.deliver_exact(id2, &thread, &l.p()).await.unwrap_err().to_string();
+    assert!(archived.starts_with("CREW_EXACT_GONE") && archived.contains("archived"), "{archived}");
+    assert_eq!(l.sent_to(&thread).len(), before + 1);
+    assert!(l.calls("t3_thread_organize").iter().all(|c| c["action"] != "unarchive"), "never reopened");
+}
+
+/// Integrated review, 15 Dec (Report Refresh, app `islands/refresh.rs`): a viewer's Refresh into its owner task is not
+/// a worker's completion. A Refresh steered into the running turn leaves that turn's result the task's own, told once;
+/// one that starts a turn of its own in the idle task ends as context for the agent (`refresh-turn:`), never a result to
+/// say or a told-once milestone, and the task's earlier result stays as it was. Known by the operation id alone.
+#[tokio::test]
+async fn a_report_refresh_turn_is_never_a_worker_completion_to_say() {
+    use agent::notice::NoticeKind;
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let task = l.delegate("V10 report").await;
+    let working = last_run(&l, &task);
+    let steer = l.w.execute("t3_thread_send", json!({"threadId":task,"message":"Refresh request 1. Run: printf key > responses/x.json"}), "report-refresh:view-x:1", &l.p()).await.unwrap();
+    assert!(steer.starts_with(&format!("Sent to thread {task} (steered")), "{steer}");
+    assert_eq!(last_run(&l, &task), working, "a steer starts no turn");
+    l.reply(&task, "Done: the V10 report is at /r/v10.html; the page was refreshed too.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let result = format!("terminal:{task}:{working}:completed");
+    assert_eq!(got[0].0, result, "the running turn's result stays the task's");
+    assert_eq!(NoticeKind::classify(&got[0].0, &got[0].1), NoticeKind::Result);
+    assert_eq!(l.w.told_state(&result).unwrap().as_deref(), Some("pending"));
+    // The idle task: the Refresh starts a turn of its own.
+    let sent = l.w.execute("t3_thread_send", json!({"threadId":task,"message":"Refresh request 2. Run: printf key > responses/y.json"}), "report-refresh:view-x:2", &l.p()).await.unwrap();
+    assert!(sent.starts_with(&format!("Sent to thread {task} (started")), "{sent}");
+    let refresh = last_run(&l, &task);
+    assert_ne!(refresh, working);
+    l.reply(&task, "Done: refreshed the page and wrote the receipt.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, format!("refresh-turn:{task}:{refresh}:completed"));
+    assert_eq!(NoticeKind::classify(&got[1].0, &got[1].1), NoticeKind::Context, "context, never a completion to say");
+    assert_eq!(l.w.told_state(&format!("terminal:{task}:{refresh}:completed")).unwrap(), None, "no told-once milestone");
+    assert_eq!(l.w.told_state(&result).unwrap().as_deref(), Some("pending"), "the earlier result is untouched");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 2, "once: {:?}", l.deliveries());
+}
+
+/// Integrated review, 15 Dec (Report Refresh into a crewmate's body, `Crew::deliver_exact`): never an assignment. A
+/// Refresh steered into the running assignment leaves its result the assignment's, told once and settled; one into the
+/// idle body starts a turn of the refresh's own, for the crew's history only, owing nothing, whatever source the
+/// caller passed; one steered into a turn the crewmate's schedule started leaves that turn routine.
+#[tokio::test]
+async fn a_report_refresh_into_a_crewmate_owes_nothing_and_changes_no_turns_source() {
+    let l = Lab::new().await;
+    let crew = l.crew();
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Write the V10 report."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let assigned = last_run(&l, &thread);
+    assert!(crew.store.owes(&thread).unwrap());
+    let id = crew.store.queue_exact("Trainer", "Refresh of 'V10', request 1.", "Refresh request 1.", "agent", "report-refresh:view-x:1").unwrap();
+    let told = crew.deliver_exact(id, &thread, &l.p()).await.unwrap();
+    assert!(told.contains("went into its running turn"), "{told}");
+    assert_eq!(last_run(&l, &thread), assigned);
+    l.reply(&thread, "Done: the V10 report is at /r/v10.html.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("terminal:{thread}:{assigned}:completed"), "the assignment's own result");
+    assert!(!crew.store.owes(&thread).unwrap(), "told whole: settled");
+    // The idle body: a turn of the refresh's own, the crew's history only.
+    let id = crew.store.queue_exact("Trainer", "Refresh of 'V10', request 2.", "Refresh request 2.", "agent", "report-refresh:view-x:2").unwrap();
+    let told = crew.deliver_exact(id, &thread, &l.p()).await.unwrap();
+    assert!(told.contains("started a turn") && told.ends_with("Its result goes into the crew's history."), "{told}");
+    let refresh = last_run(&l, &thread);
+    assert_ne!(refresh, assigned);
+    assert!(!crew.store.owes(&thread).unwrap(), "a refresh is no assignment");
+    l.reply(&thread, "Refreshed the page and wrote the receipt.", "completed");
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 1, "the refresh's own turn is no completion to say: {:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&format!("terminal:{thread}:{refresh}:completed")).unwrap(), None);
+    assert!(crew.store.history_lines("Trainer", 0, 50).unwrap().iter().any(|h| h.contains("Refreshed the page")), "kept in the crew's history");
+    // A Refresh steered into the schedule's turn: it stays routine.
+    l.call("crew_schedule", json!({"action":"add","name":"Trainer","when":"weekly sun 21:00","message":"Weekly check."})).await.unwrap();
+    crew.shift_schedules_for_tests(8 * 86_400_000);
+    l.crew_pass(&crew).await;
+    let routine = last_run(&l, &thread);
+    assert_ne!(routine, refresh, "the schedule started its own turn");
+    let id = crew.store.queue_exact("Trainer", "Refresh of 'V10', request 3.", "Refresh request 3.", "agent", "report-refresh:view-x:3").unwrap();
+    let told = crew.deliver_exact(id, &thread, &l.p()).await.unwrap();
+    assert!(told.contains("went into its running turn"), "{told}");
+    l.reply(&thread, "Weekly check: nothing new.", "completed");
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 1, "still routine: {:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&format!("terminal:{thread}:{routine}:completed")).unwrap(), None);
+    assert!(!crew.store.owes(&thread).unwrap());
+}
+
+/// Integrated review, 15 Dec (Report Refresh): a Refresh held behind a task's earlier held messages goes with them
+/// once, and never after its request closed in the app (`REFRESH_HELD_MS`): a repeat under the same operation, before
+/// or after they went, answers as the first time and holds nothing again (it would go twice), and one held past the
+/// request's life is dropped, not sent late.
+#[tokio::test]
+async fn a_report_refresh_is_never_held_twice_nor_sent_after_its_request_closed() {
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    l.w.set_self_close(false);
+    let task = l.delegate("Democracy 4 mod").await;
+    l.item(&task, "assistant_message", "completed", "Seven area workers are running.", json!({}));
+    l.end_run(&task, "completed");
+    l.with(&task, |t| { t["holds"] = json!([{"taskId":"a1","kind":"subagent","description":"Engine probes"}]); t["refusesTurns"] = json!(true); });
+    l.pass().await;
+    l.call("t3_thread_send", json!({"threadId":task,"message":"FIRST"})).await.unwrap();
+    l.pass().await;
+    l.pass().await;
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    let held = || db.query_row("SELECT COUNT(*) FROM held_sends", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(held(), 1, "the refused message is held");
+    let sends = l.calls("t3_thread_send").len();
+    let (lab, thread) = (&l, &task);
+    let refresh = |n: u32| async move {
+        let op = format!("report-refresh:view-x:{n}");
+        lab.w.execute("t3_thread_send", json!({"threadId":thread,"message":format!("Refresh request {n}.")}), &op, &lab.p()).await.unwrap()
+    };
+    // Held behind it, once whatever the repeats; past the request's life it is dropped, never sent.
+    let first = refresh(1).await;
+    assert!(first.starts_with(&format!("Held for {task}:")), "{first}");
+    assert_eq!(refresh(1).await, first, "a repeat answers as the first time");
+    assert_eq!(held(), 2);
+    db.execute("UPDATE held_sends SET held_ms=held_ms-1900000 WHERE run='op:report-refresh:view-x:1'", []).unwrap();
+    l.pass().await;
+    assert_eq!(held(), 1, "the closed request's message is dropped");
+    assert_eq!(refresh(1).await, first, "a repeat of it holds nothing again");
+    assert_eq!(held(), 1);
+    // Another, within its request's life, goes with the held message, once.
+    assert!(refresh(2).await.starts_with(&format!("Held for {task}:")));
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "nothing more goes to T3 while the work runs");
+    l.with(&task, |t| t["holds"] = json!([]));
+    l.pass().await;
+    let all = l.calls("t3_thread_send");
+    assert_eq!(all.len(), sends + 1, "{all:?}");
+    let text = all[sends]["message"].as_str().unwrap();
+    assert!(text.contains("FIRST") && text.contains("Refresh request 2.") && !text.contains("Refresh request 1."), "{text}");
+    // A repeat after it went answers as then: never a second send.
+    assert!(refresh(2).await.starts_with(&format!("Held for {task}:")));
+    assert_eq!(held(), 0);
+    l.pass().await;
+    assert_eq!(l.calls("t3_thread_send").len(), sends + 1, "sent once");
+    // Mixed with the task's own message, the resend is genuine work: its result is the task's, told once.
+    let resent = last_run(&l, &task);
+    l.reply(&task, "Status: all seven workers done; page refreshed.", "completed");
+    l.pass().await;
+    let last = l.deliveries().last().cloned().unwrap();
+    assert_eq!(last.0, format!("terminal:{task}:{resent}:completed"), "{last:?}");
+    assert_eq!(l.w.told_state(&last.0).unwrap().as_deref(), Some("pending"));
+}
+
+/// Integrated review, 15 Dec (independent review): held messages that are all Report Refreshes stay the refreshes'
+/// work once resent (a turn of its own, context, no told-once milestone). A Refresh whose own first turn T3 refused was
+/// reported sent to the app, which closes it 10 minutes after that send: dropped then, however late the refusal; one
+/// held explicitly behind earlier messages lives 30 minutes from its hold.
+#[tokio::test]
+async fn held_refreshes_alone_resend_quietly_and_a_refused_refresh_expires_with_its_request() {
+    use agent::notice::NoticeKind;
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    l.w.set_self_close(false);
+    let task = l.delegate("V10 report").await;
+    l.reply(&task, "Done: the V10 report is at /r/v10.html; data preparation runs on.", "completed");
+    l.pass().await;
+    l.with(&task, |t| { t["holds"] = json!([{"taskId":"a1","kind":"subagent","description":"V10 preparation"}]); t["refusesTurns"] = json!(true); });
+    l.pass().await;
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    let held = || -> Vec<String> { db.prepare("SELECT run FROM held_sends ORDER BY held_ms,rowid").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap() };
+    let (lab, thread) = (&l, &task);
+    let refresh = |n: u32| async move {
+        let op = format!("report-refresh:view-x:{n}");
+        lab.w.execute("t3_thread_send", json!({"threadId":thread,"message":format!("Refresh request {n}.")}), &op, &lab.p()).await.unwrap()
+    };
+    // Refresh 1 goes (the app hears it went); T3 refuses its turn for the background work: held.
+    assert!(refresh(1).await.starts_with(&format!("Sent to thread {task} (started")));
+    let refused = last_run(&l, &task);
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(held(), [refused.clone()], "the refused Refresh is held");
+    // Refresh 2 waits behind it, explicitly held.
+    assert!(refresh(2).await.starts_with(&format!("Held for {task}:")));
+    // Eleven minutes later: past the sent one's request, within the held one's.
+    db.execute("UPDATE told_refresh SET at_ms=at_ms-660000", []).unwrap();
+    db.execute("UPDATE held_sends SET held_ms=held_ms-660000", []).unwrap();
+    l.pass().await;
+    assert_eq!(held(), ["op:report-refresh:view-x:2".to_owned()], "the refused one closed with its request; the held one waits");
+    assert!(refresh(3).await.starts_with(&format!("Held for {task}:")));
+    // The work ends: the Refreshes alone go as one turn of their own, the refreshes' work.
+    let sends = l.calls("t3_thread_send").len();
+    l.with(&task, |t| t["holds"] = json!([]));
+    l.pass().await;
+    let all = l.calls("t3_thread_send");
+    assert_eq!(all.len(), sends + 1, "{all:?}");
+    let text = all[sends]["message"].as_str().unwrap();
+    assert!(text.contains("Refresh request 2.") && text.contains("Refresh request 3.") && !text.contains("Refresh request 1."), "{text}");
+    let resent = last_run(&l, &task);
+    let before = l.deliveries().len();
+    l.reply(&task, "Done: refreshed the page and wrote both receipts.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), before + 1, "{got:?}");
+    assert_eq!(got[before].0, format!("refresh-turn:{task}:{resent}:completed"));
+    assert_eq!(NoticeKind::classify(&got[before].0, &got[before].1), NoticeKind::Context);
+    assert_eq!(l.w.told_state(&format!("terminal:{task}:{resent}:completed")).unwrap(), None);
+}
+
+/// Integrated review, 15 Dec: a turn released at its sub-agent hold limit while its own sub-agent still runs, with no
+/// finished part in its reply, is progress: an event for the agent, never a result directive or a told-once
+/// milestone. When the sub-agent closes and no turn comes to read it, the worker's end is told then, once, as its own
+/// milestone.
+#[tokio::test]
+async fn a_turn_released_at_the_hold_limit_is_progress_and_its_end_is_told_once() {
+    use agent::notice::NoticeKind;
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_subagent_hold(0);
+    let task = l.delegate("Research").await;
+    let run = last_run(&l, &task);
+    let agent = l.item(&task, "subagent", "running", "", json!({"title":"Reader"}));
+    l.reply(&task, "The reader is still going; two findings so far.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("progress:{task}:{run}:completed"));
+    assert_eq!(NoticeKind::classify(&got[0].0, &got[0].1), NoticeKind::Event, "never a result to say");
+    let milestone = format!("terminal:{task}:{run}:completed");
+    assert_eq!(l.w.told_state(&milestone).unwrap(), None);
+    // The reader closes and T3 starts no turn to read it.
+    l.set_item(&task, &agent, "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, milestone, "the worker's end, as its own milestone");
+    assert_eq!(NoticeKind::classify(&got[1].0, &got[1].1), NoticeKind::Result);
+    assert!(!got[1].1.contains("still waiting on sub-agent") && got[1].1.contains("two findings so far"), "{}", got[1].1);
+    assert_eq!(l.w.told_state(&milestone).unwrap().as_deref(), Some("pending"));
+    for _ in 0..3 {
+        l.pass().await;
+    }
+    assert_eq!(l.deliveries().len(), 2, "told once: {:?}", l.deliveries());
+}
+
+/// Integrated review, 15 Dec (Report Refresh follow-on): a Refresh's own turn that fails on its sign-in is never
+/// retried, moved or resent by Heimdall: its end goes as the refresh's context, once, and nothing more goes to T3.
+/// And a quiet Refresh never swallows the task's own outcome: a turn of the task withheld for its sign-in retry, which
+/// the next notice carries, makes the Refresh's turn the task's result (told once, carrying it), and the Refresh's send
+/// never stands in for the task's retry.
+#[tokio::test]
+async fn a_report_refresh_turn_is_never_retried_or_moved_and_never_swallows_the_tasks_outcome() {
+    use agent::notice::NoticeKind;
+    const AUTH: &str = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_auth_retry(0);
+    let refresh = |task: String, n: u32| {
+        let lab = &l;
+        async move {
+            let op = format!("report-refresh:view-x:{n}");
+            lab.w.execute("t3_thread_send", json!({"threadId":task,"message":format!("Refresh request {n}.")}), &op, &lab.p()).await.unwrap()
+        }
+    };
+    // A Refresh's own turn fails on its sign-in: context, no retry.
+    let task = l.delegate("V10 report").await;
+    l.reply(&task, "Done: the V10 report is at /r/v10.html.", "completed");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert!(refresh(task.clone(), 1).await.starts_with(&format!("Sent to thread {task} (started")));
+    let run = last_run(&l, &task);
+    let sends = l.calls("t3_thread_send").len();
+    l.reply(&task, AUTH, "failed");
+    for _ in 0..3 {
+        l.pass().await;
+    }
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, format!("refresh-turn:{task}:{run}:failed"));
+    assert_eq!(NoticeKind::classify(&got[1].0, &got[1].1), NoticeKind::Context);
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "no sign-in retry, no resend: {:?}", l.calls("t3_thread_send"));
+    assert_eq!(l.w.told_state(&format!("terminal:{task}:{run}:failed")).unwrap(), None);
+
+    // The task's own turn fails on its sign-in (withheld for its retry); a Refresh then starts a turn.
+    l.w.set_auth_retry(60 * 60 * 1000);
+    let other = l.delegate("Decider launcher").await;
+    l.reply(&other, "Training launched.", "completed");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 3, "{:?}", l.deliveries());
+    l.new_run(&other);
+    l.item(&other, "notification", "completed", "Background activity updated", json!({}));
+    l.reply(&other, AUTH, "failed");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 3, "a sign-in failure waits for its retry: {:?}", l.deliveries());
+    assert!(refresh(other.clone(), 2).await.starts_with(&format!("Sent to thread {other} (started")), "the Refresh is no retry");
+    assert!(l.calls("t3_thread_send").iter().all(|c| c["message"] != t3::workers::AUTH_RETRY_MESSAGE));
+    let turn = last_run(&l, &other);
+    l.reply(&other, "Done: refreshed the page.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(got[3].0, format!("terminal:{other}:{turn}:completed"), "the task's result, not the refresh's context");
+    assert_eq!(NoticeKind::classify(&got[3].0, &got[3].1), NoticeKind::Result);
+    assert!(got[3].1.contains(&format!("Earlier turn:\n{AUTH}")) && got[3].1.contains("Last turn:\nDone: refreshed the page."), "{}", got[3].1);
+    assert_eq!(l.w.told_state(&got[3].0).unwrap().as_deref(), Some("pending"), "told once");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 4, "once: {:?}", l.deliveries());
+
+    // A Refresh's own turn that carries the task's withheld outcome and itself stops on a usage limit: told as the
+    // task's result at once (its reporting), and still never moved to the account with quota or resent (its purpose).
+    use agent::accounts::{AccountQuota, Kind, Window};
+    let now = agent::now_ms();
+    let acct = |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 3 * 86_400_000) }], reached: None, error: None };
+    let reading = vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 0.0)];
+    let hook: t3::workers::AccountsHook = Arc::new(move |_wait| Ok(reading.clone()));
+    let third = l.delegate("Arsenal benchmark").await;
+    l.reply(&third, "Benchmark started.", "completed");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 5, "{:?}", l.deliveries());
+    l.w.set_accounts(hook);
+    l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
+    l.new_run(&third);
+    l.item(&third, "notification", "completed", "Background activity updated", json!({}));
+    l.reply(&third, AUTH, "failed");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 5, "a sign-in failure waits for its retry: {:?}", l.deliveries());
+    assert!(refresh(third.clone(), 3).await.starts_with(&format!("Sent to thread {third} (started")));
+    let turn = last_run(&l, &third);
+    let sends = l.calls("t3_thread_send").len();
+    l.reply(&third, "You've hit your weekly limit · resets Nov 19 at 1pm (Europe/Warsaw)", "failed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 6, "{got:?}");
+    assert_eq!(got[5].0, format!("terminal:{third}:{turn}:failed"), "reported as the task's result");
+    assert_eq!(NoticeKind::classify(&got[5].0, &got[5].1), NoticeKind::Result);
+    assert!(got[5].1.contains(&format!("Earlier turn:\n{AUTH}")), "{}", got[5].1);
+    assert!(l.calls("t3_thread_configure").is_empty(), "a Refresh's turn is never moved: {:?}", l.calls("t3_thread_configure"));
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "nor resent: {:?}", l.calls("t3_thread_send"));
+    assert_eq!(l.w.told_state(&got[5].0).unwrap().as_deref(), Some("pending"), "the earlier outcome is told once");
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 6, "once: {:?}", l.deliveries());
+}
+
+/// Integrated review, 15 Dec (Report Refresh into a crewmate, the training report's owner): a Refresh's own turn in a
+/// crewmate's body is never retried on its sign-in, never resumed after a failure and never moved on a usage limit,
+/// and none of those is news to say. One that carries the crewmate's earlier withheld direct outcome is told as that
+/// result, once, settling what was owed, and is still never retried.
+#[tokio::test]
+async fn a_crewmates_report_refresh_turn_is_never_retried_moved_or_resumed() {
+    use agent::accounts::{AccountQuota, Kind, Window};
+    use agent::notice::NoticeKind;
+    const AUTH: &str = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    let l = Lab::new().await;
+    let crew = l.crew();
+    l.w.set_auth_retry(0);
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Write the V10 report."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    l.reply(&thread, "Done: the V10 report is at /r/v10.html.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert!(!crew.store.owes(&thread).unwrap());
+    let (lab, c, th) = (&l, &crew, &thread);
+    let refresh = |n: u32| async move {
+        let id = c.store.queue_exact("Trainer", &format!("Refresh of 'V10', request {n}."), &format!("Refresh request {n}."), "agent", &format!("report-refresh:view-x:{n}")).unwrap();
+        c.deliver_exact(id, th, &lab.p()).await.unwrap()
+    };
+    let settle = || async move {
+        for _ in 0..3 {
+            lab.pass().await;
+            lab.crew_pass(c).await;
+        }
+    };
+    // Its sign-in fails: no retry, nothing said.
+    assert!(refresh(1).await.contains("started a turn"));
+    let run = last_run(&l, &thread);
+    let sends = l.calls("t3_thread_send").len();
+    l.reply(&thread, AUTH, "failed");
+    settle().await;
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "no sign-in retry: {:?}", l.sent_to(&thread));
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&format!("terminal:{thread}:{run}:failed")).unwrap(), None);
+    // It fails otherwise: never resumed.
+    assert!(refresh(2).await.contains("started a turn"));
+    let run = last_run(&l, &thread);
+    let sends = l.calls("t3_thread_send").len();
+    l.reply(&thread, "The page build crashed halfway.", "failed");
+    settle().await;
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "no resume: {:?}", l.sent_to(&thread));
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&format!("terminal:{thread}:{run}:failed")).unwrap(), None);
+    assert!(crew.store.history_lines("Trainer", 0, 50).unwrap().iter().any(|h| h.contains("The page build crashed")), "kept in the crew's history");
+    // A direct assignment's turn fails on its sign-in and waits for its retry; a Refresh's own turn then carries it.
+    l.w.set_auth_retry(60 * 60 * 1000);
+    l.call("crew_tell", json!({"name":"Trainer","message":"Start the V11 data preparation."})).await.unwrap();
+    assert!(crew.store.owes(&thread).unwrap());
+    l.reply(&thread, AUTH, "failed");
+    settle().await;
+    assert_eq!(l.deliveries().len(), 1, "a sign-in failure waits for its retry: {:?}", l.deliveries());
+    assert!(refresh(3).await.contains("started a turn"), "the Refresh is no retry");
+    assert!(l.sent_to(&thread).iter().all(|m| m != t3::workers::AUTH_RETRY_MESSAGE));
+    let turn = last_run(&l, &thread);
+    let sends = l.calls("t3_thread_send").len();
+    l.reply(&thread, AUTH, "failed");
+    settle().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, format!("terminal:{thread}:{turn}:failed"), "the assignment's outcome, told as a result");
+    assert_eq!(NoticeKind::classify(&got[1].0, &got[1].1), NoticeKind::Result);
+    assert!(got[1].1.contains("Earlier turn:"), "{}", got[1].1);
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "the Refresh's turn is still never retried: {:?}", l.sent_to(&thread));
+    assert!(!crew.store.owes(&thread).unwrap(), "told whole: settled");
+    // A usage limit: never moved to the account with quota, never said.
+    let now = agent::now_ms();
+    let acct = |instance: &str, used: f64| AccountQuota { instance: instance.into(), kind: Kind::Claude, windows: vec![Window { name: "weekly".into(), used_percent: Some(used), resets_at_ms: Some(now + 3 * 86_400_000) }], reached: None, error: None };
+    let reading = vec![acct("claudeAgent", 100.0), acct("claudeAgent_claude_code_2", 0.0)];
+    let hook: t3::workers::AccountsHook = Arc::new(move |_wait| Ok(reading.clone()));
+    l.w.set_accounts(hook);
+    l.s.second_account.store(true, std::sync::atomic::Ordering::Release);
+    assert!(refresh(4).await.contains("started a turn"));
+    let run = last_run(&l, &thread);
+    let sends = l.calls("t3_thread_send").len();
+    l.reply(&thread, "You've hit your weekly limit · resets Nov 19 at 1pm (Europe/Warsaw)", "failed");
+    settle().await;
+    assert!(l.calls("t3_thread_configure").is_empty(), "never moved: {:?}", l.calls("t3_thread_configure"));
+    assert_eq!(l.calls("t3_thread_send").len(), sends, "{:?}", l.sent_to(&thread));
+    assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&format!("terminal:{thread}:{run}:failed")).unwrap(), None);
+    assert!(!crew.store.owes(&thread).unwrap());
+}
+
+/// Integrated review, 15 Dec (Report Refresh into a crewmate): held refreshes alone resend as a turn of the refreshes'
+/// own (the crew's history only, owing and settling nothing). A Refresh whose first turn T3 refused was reported sent,
+/// so it is dropped 10 minutes after that send, however often T3 refuses its resends: a resend never lengthens its life.
+#[tokio::test]
+async fn a_crewmates_held_refreshes_resend_quietly_and_never_outlive_their_request() {
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    let crew = l.crew();
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Write the V10 report."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    l.reply(&thread, "Done: the V10 report is at /r/v10.html; data preparation runs on.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert!(!crew.store.owes(&thread).unwrap());
+    l.with(&thread, |t| { t["holds"] = json!([{"taskId":"a1","kind":"subagent","description":"V10 preparation"}]); t["refusesTurns"] = json!(true); });
+    l.pass().await;
+    let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    let held = || -> Vec<String> { db.prepare("SELECT run FROM held_sends ORDER BY held_ms,rowid").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap() };
+    let (lab, c, th) = (&l, &crew, &thread);
+    let refresh = |n: u32| async move {
+        let id = c.store.queue_exact("Trainer", &format!("Refresh of 'V10', request {n}."), &format!("Refresh request {n}."), "agent", &format!("report-refresh:view-x:{n}")).unwrap();
+        c.deliver_exact(id, th, &lab.p()).await.unwrap()
+    };
+    // Refresh 1 goes; T3 refuses its turn for the background work: held. Refresh 2 waits behind it.
+    assert!(refresh(1).await.contains("started a turn"));
+    let refused = last_run(&l, &thread);
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(held(), [refused.clone()], "the refused Refresh is held");
+    assert!(refresh(2).await.starts_with(&format!("Held for {thread}:")));
+    // The work ends: the Refreshes alone go as one turn of their own, quiet.
+    let sends = l.calls("t3_thread_send").len();
+    l.with(&thread, |t| { t["holds"] = json!([]); t["refusesTurns"] = json!(false); });
+    l.pass().await;
+    let all = l.calls("t3_thread_send");
+    assert_eq!(all.len(), sends + 1, "{all:?}");
+    let text = all[sends]["message"].as_str().unwrap();
+    assert!(text.contains("Refresh request 1.") && text.contains("Refresh request 2."), "{text}");
+    let resent = last_run(&l, &thread);
+    l.reply(&thread, "Refreshed the page and wrote both receipts.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "the refreshes' own turn is no completion to say: {:?}", l.deliveries());
+    assert_eq!(l.w.told_state(&format!("terminal:{thread}:{resent}:completed")).unwrap(), None);
+    assert!(!crew.store.owes(&thread).unwrap(), "owes nothing");
+    assert!(crew.store.history_lines("Trainer", 0, 50).unwrap().iter().any(|h| h.contains("wrote both receipts")), "kept in the crew's history");
+    // Refresh 3 goes and T3 refuses it, then its resend nine minutes later too: dropped at ten minutes from its send.
+    // The background work shows meanwhile, so nothing is resent before those nine minutes; then it ends from T3's
+    // listing, though T3 still refuses for work it does not list.
+    l.with(&thread, |t| { t["holds"] = json!([{"taskId":"a2","kind":"subagent","description":"V11 preparation"}]); t["refusesTurns"] = json!(true); t["refusesHidden"] = json!(true); });
+    let sends = l.calls("t3_thread_send").len();
+    assert!(refresh(3).await.contains("started a turn"));
+    let first = last_run(&l, &thread);
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(held(), [first.clone()], "the refused Refresh is held");
+    assert_eq!(l.calls("t3_thread_send").len(), sends + 1, "nothing resent while the work shows: {:?}", l.sent_to(&thread));
+    db.execute("UPDATE told_refresh SET at_ms=at_ms-540000 WHERE run=?", [&first]).unwrap();
+    l.with(&thread, |t| t["holds"] = json!([]));
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.calls("t3_thread_send").len(), sends + 2, "sent, then resent once: {:?}", l.sent_to(&thread));
+    let again = last_run(&l, &thread);
+    assert_ne!(again, first);
+    assert_eq!(held(), [again.clone()], "refused again, held again");
+    // Two more minutes: past the request's ten, though the resend is only two minutes old.
+    db.execute("UPDATE refresh_deadlines SET until_ms=until_ms-120000", []).unwrap();
+    db.execute("UPDATE told_refresh SET at_ms=at_ms-120000", []).unwrap();
+    l.pass().await;
+    assert!(held().is_empty(), "dropped with its request: {:?}", held());
+    db.execute("UPDATE held_retries SET at_ms=at_ms-3600000", []).unwrap();
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.calls("t3_thread_send").len(), sends + 2, "never sent late: {:?}", l.sent_to(&thread));
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert!(!crew.store.owes(&thread).unwrap());
+}
+
+/// 15 Dec 06:24–06:26 Training crew replay (turns 370–377): once a prior direct assignment settled, the crew source
+/// fallback must never carry its old `"agent"` source forward to unassigned turns — neither a `t3` handover (370), nor
+/// a `notification` (371), nor external MCP `user_message` wakes without a Heimdall assignment or `sent_runs` row
+/// (372–377), even when every final assistant item carries ordinary non-empty text. None emits a `terminal:` notice or
+/// `told_milestones` reoffer, while the next direct assignment still reports once and keeps speech recovery intact.
+#[tokio::test]
+async fn turns_370_to_377_unassigned_crew_wakes_never_inherit_old_agent_source() {
+    let l = Lab::new().await;
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let crew = l.crew();
+    // Prior direct delivery (06:09:58): delivered once and settles owed.
+    l.call("crew_add", json!({"name":"Training","role":"runs TrainingLab jobs","message":"Check the overnight run."})).await.unwrap();
+    let thread = l.crew_thread("Training");
+    let first = last_run(&l, &thread);
+    l.reply(&thread, "Overnight run finished cleanly; report saved.", "completed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    let first_key = format!("terminal:{thread}:{first}:completed");
+    assert_eq!(l.deliveries()[0].0, first_key);
+    assert!(!crew.store.owes(&thread).unwrap(), "prior assignment settled");
+    assert_eq!(
+        l.w.told_answer(&t3::told::delivery_key(&first_key), "Overnight run finished cleanly.", agent::now_ms(), t3::told::Reached::Played).unwrap(),
+        Some(thread.clone())
+    );
+
+    // Turn 370: T3 handover (`start = t3`), no new assignment, no `sent_runs`.
+    l.new_run(&thread);
+    let r370 = last_run(&l, &thread);
+    l.item(&thread, "notification", "completed", "Subagent \"Training probe\" finished", json!({}));
+    l.reply(&thread, "Probe completed: checkpoint epoch 12 verified.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+
+    // Turn 371: background exit notification (`start = notification`), no new assignment, no `sent_runs`.
+    l.new_run(&thread);
+    let r371 = last_run(&l, &thread);
+    l.item(&thread, "notification", "completed", "Command \"train_watch.sh\" (exit 0) finished", json!({}));
+    l.reply(&thread, "Background watcher exited with code 0; epoch 12 healthy.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+
+    // Turns 372–373: external MCP `user_message` without sender; 372 superseded before pass into 373.
+    l.new_run(&thread);
+    let r372 = last_run(&l, &thread);
+    l.item(&thread, "user_message", "completed", "Interval check.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    l.reply(&thread, "Epoch 12 loss 0.41; GPU utilisation 94 percent.", "completed");
+    l.new_run(&thread);
+    let r373 = last_run(&l, &thread);
+    l.item(&thread, "user_message", "completed", "Status event.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    l.reply(&thread, "Step 4200 recorded; throughput steady at 1.8 it/s.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+
+    // Turns 374–377: external MCP `user_message` without sender; 374–376 superseded before pass into 377.
+    let mut batch = vec![];
+    for (msg, rep) in [
+        ("Event A", "Step 4210 loss 0.409."),
+        ("Event B", "Step 4220 loss 0.407."),
+        ("Event C", "Step 4230 loss 0.405."),
+        ("Event D", "Step 4240 loss 0.403; checkpoint synced."),
+    ] {
+        l.new_run(&thread);
+        batch.push(last_run(&l, &thread));
+        l.item(&thread, "user_message", "completed", msg, json!({"createdBy":"agent","creationSource":"mcp"}));
+        l.reply(&thread, rep, "completed");
+    }
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    l.w.heartbeat(&l.p()).await.unwrap();
+
+    // Zero new deliveries, zero new milestones or reoffers, and unassigned source recorded in crew history.
+    assert_eq!(l.deliveries().len(), 1, "turns 370-377 must emit zero terminal notices: {:?}", l.deliveries());
+    assert!(!crew.store.owes(&thread).unwrap());
+    let workers_db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+    let milestones: i64 = workers_db.query_row("SELECT COUNT(*) FROM told_milestones WHERE thread=?", [&thread], |r| r.get(0)).unwrap();
+    assert_eq!(milestones, 1, "only the prior direct assignment may be a told milestone");
+    let start_of = |run: &str| -> Option<String> {
+        workers_db.query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", rusqlite::params![&thread, run], |r| r.get(0)).ok()
+    };
+    assert_eq!(start_of(&r370).as_deref(), Some("t3"));
+    assert_eq!(start_of(&r371).as_deref(), Some("notification"));
+    assert_eq!(start_of(&r372).as_deref(), Some("user_message"));
+    assert_eq!(start_of(&r373).as_deref(), Some("user_message"));
+    for run in &batch {
+        assert_eq!(start_of(run).as_deref(), Some("user_message"));
+    }
+    let crew_db = rusqlite::Connection::open(l.dir.path().join("agent/crew.sqlite")).unwrap();
+    for run in [&r370, &r371, &r373, &batch[3]] {
+        let src: String = crew_db
+            .query_row("SELECT source FROM history WHERE name='Training' AND kind='out' AND run=?", [run], |r| r.get(0))
+            .unwrap();
+        assert_eq!(src, t3::crew::UNASSIGNED_SOURCE, "run {run} must not inherit agent source");
+    }
+
+    // Next direct delivery (06:26:14): delivered once, registered as milestone, and speech recovery still works.
+    l.call("crew_tell", json!({"name":"Training","message":"Summarize epoch 12 results for Toby."})).await.unwrap();
+    let next = last_run(&l, &thread);
+    assert!(crew.store.owes(&thread).unwrap());
+    l.reply(&thread, "Epoch 12 reached 0.403 loss and passed validation.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    let next_key = format!("terminal:{thread}:{next}:completed");
+    assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
+    assert_eq!(l.deliveries()[1].0, next_key);
+    assert!(!crew.store.owes(&thread).unwrap());
+    assert_eq!(l.w.told_state(&next_key).unwrap().as_deref(), Some("pending"));
+    // Speech recovery: one reoffer on explicit miss, settled when played.
+    assert!(l.w.told_unheard(&t3::told::delivery_key(&next_key)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let reoffer_key = format!("{next_key}{}", t3::told::REOFFER);
+    assert_eq!(l.deliveries().len(), 3, "{:?}", l.deliveries());
+    assert_eq!(l.deliveries()[2].0, reoffer_key);
+    assert_eq!(
+        l.w.told_answer(&t3::told::delivery_key(&reoffer_key), "Epoch 12 reached 0.403 loss.", agent::now_ms(), t3::told::Reached::Played).unwrap(),
+        Some(thread.clone())
+    );
+    assert_eq!(l.w.told_state(&next_key).unwrap().as_deref(), Some("heard"));
+}
+
+/// Producer attribution invariants across crewmate turns:
+/// - External MCP `user_message` wakes while direct work is owed stay quiet and never settle `owed`.
+/// - Empty successful and `NO_REPLY` continuations stay quiet and leave `owed` open until the real outcome lands.
+/// - Opus review 15 Dec, finding 2 (reconciled on its merits: Toby wants one result or blocker for every worker he
+///   started directly): an explicit direct turn that completes silently (`NO_REPLY`) with nothing open reaches the
+///   relay once, as ended without reporting an outcome, and settles its own `owed` flag. Staying quiet about it is the
+///   relay's rule (the "stay silent" topic, Jarvis), not this filter's.
+/// - Meaningful outstanding background outcomes, prose mentioning `NO_REPLY`, real failures after retry, explicit
+///   `Problem:`/`Blocked:` reports and user asks still report, while scheduled turns stay quiet.
+#[tokio::test]
+async fn unassigned_wakes_empty_and_no_reply_stay_quiet_while_real_outcomes_and_escalations_report() {
+    let l = Lab::new().await;
+    let crew = l.crew();
+    l.w.set_subagent_hold(0);
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Run V12 eval."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let eval = l.item(&thread, "subagent", "running", "", json!({"title":"V12 eval","subagentId":"node:v12"}));
+    l.reply(&thread, "Started V12 eval in a sub-agent.", "completed");
+    l.pass().await;
+    l.pass().await;
+    assert_eq!(l.deliveries().len(), 1, "{:?}", l.deliveries());
+    assert!(crew.store.owes(&thread).unwrap());
+
+    // External MCP user_message while owed: stays quiet, neither breaks hold nor settles owed.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    l.new_run(&thread);
+    l.item(&thread, "user_message", "completed", "External webhook ping.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    l.reply(&thread, "Step 500 loss 0.39; healthy.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "external MCP wake while owed stays quiet: {:?}", l.deliveries());
+    assert!(crew.store.owes(&thread).unwrap(), "external MCP wake must not settle owed");
+
+    // Empty successful continuation while owed: stays quiet, preserves owed.
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Subagent \"V12 helper\" finished", json!({}));
+    l.end_run(&thread, "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "empty successful continuation stays quiet: {:?}", l.deliveries());
+    assert!(crew.store.owes(&thread).unwrap());
+
+    // NO_REPLY continuation while owed: stays quiet, preserves owed.
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Command \"watch.sh\" (exit 0) finished", json!({}));
+    l.reply(&thread, "NO_REPLY", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "NO_REPLY continuation stays quiet: {:?}", l.deliveries());
+    assert!(crew.store.owes(&thread).unwrap());
+
+    // Meaningful outstanding background outcome: delivered once and settles owed.
+    l.set_item(&thread, &eval, "completed");
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Subagent \"V12 eval\" finished", json!({}));
+    l.reply(&thread, "V12 eval finished: 96.2% pass rate across all 400 prompts.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 2, "{:?}", l.deliveries());
+    assert!(l.deliveries()[1].1.contains("V12 eval finished: 96.2%"), "{}", l.deliveries()[1].1);
+    assert!(!crew.store.owes(&thread).unwrap());
+
+    // Explicit direct turn completing with NO_REPLY and no open work: told once, as ended without reporting an
+    // outcome (never the token, never "completed"), and settles owed.
+    l.call("crew_tell", json!({"name":"Trainer","message":"Stay silent unless something changed."})).await.unwrap();
+    let quiet_run = last_run(&l, &thread);
+    assert!(crew.store.owes(&thread).unwrap());
+    l.reply(&thread, "NO_REPLY", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 3, "a direct NO_REPLY is told once: {:?}", l.deliveries());
+    assert_eq!(l.deliveries()[2].0, format!("terminal:{thread}:{quiet_run}:completed"));
+    assert!(l.deliveries()[2].1.contains("ended without reporting an outcome."), "{}", l.deliveries()[2].1);
+    assert!(!l.deliveries()[2].1.contains("NO_REPLY") && !l.deliveries()[2].1.contains(") completed"), "{}", l.deliveries()[2].1);
+    assert!(!crew.store.owes(&thread).unwrap(), "direct silent completion settles owed");
+    // Following unassigned wake after settled silent direct turn stays quiet.
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Subagent \"Background probe\" finished", json!({}));
+    l.reply(&thread, "Background probe finished cleanly.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 3, "{:?}", l.deliveries());
+
+    // Direct assignment mentioning NO_REPLY in prose is not silenced.
+    l.call("crew_tell", json!({"name":"Trainer","message":"Confirm the relay fix."})).await.unwrap();
+    l.reply(&thread, "Fixed the relay to emit NO_REPLY.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 4, "{:?}", l.deliveries());
+    assert!(l.deliveries()[3].1.contains("Fixed the relay to emit NO_REPLY."), "{}", l.deliveries()[3].1);
+    assert!(!crew.store.owes(&thread).unwrap());
+
+    // Real Problem:, Blocked:, and user asks on unassigned turns still report.
+    l.new_run(&thread);
+    l.item(&thread, "user_message", "completed", "Supervision check.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    l.reply(&thread, "Problem: training crashed with OOM and cannot continue.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 5, "{:?}", l.deliveries());
+    assert!(l.deliveries()[4].1.contains("Problem: training crashed with OOM"), "{}", l.deliveries()[4].1);
+
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Command \"train.sh\" (exit 1) finished", json!({}));
+    l.reply(&thread, "Blocked: checkpoint directory is read-only.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 6, "{:?}", l.deliveries());
+    assert!(l.deliveries()[5].1.contains("Blocked: checkpoint directory is read-only."), "{}", l.deliveries()[5].1);
+
+    l.new_run(&thread);
+    l.item(&thread, "user_message", "completed", "Webhook wake.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    l.reply(&thread, "Checkpoint diverged at step 6000.\n\nShould I roll back to step 5000? Default: wait.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 7, "{:?}", l.deliveries());
+    assert!(l.deliveries()[6].1.contains("Should I roll back to step 5000?"), "{}", l.deliveries()[6].1);
+
+    // Real failure on an unassigned turn: auto-resumed once (keeping unassigned source), then reported if retry fails.
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Command \"train.sh\" finished", json!({}));
+    l.reply(&thread, "MLX kernel aborted.", "failed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert!(!crew.store.owes(&thread).unwrap(), "resuming an unassigned failure must not mark direct work owed");
+    let retry_run = last_run(&l, &thread);
+    l.reply(&thread, "MLX kernel aborted again on retry.", "failed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert!(
+        l.deliveries().iter().any(|(id, text)| id == &format!("terminal:{thread}:{retry_run}:failed") && text.contains("MLX kernel aborted again on retry.")),
+        "{:?}",
+        l.deliveries()
+    );
+
+    // Scheduled silence remains quiet.
+    let before_sched = l.deliveries().len();
+    l.call("crew_schedule", json!({"action":"add","name":"Trainer","when":"weekly sun 21:00","message":"Weekly status check."})).await.unwrap();
+    crew.shift_schedules_for_tests(8 * 86_400_000);
+    l.crew_pass(&crew).await;
+    l.reply(&thread, "Weekly check: nothing new.", "completed");
+    l.pass().await;
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), before_sched, "scheduled silence stays quiet: {:?}", l.deliveries());
+    assert!(!crew.store.owes(&thread).unwrap());
+}
+
+/// Opus review 15 Dec, finding 2 (Toby: every worker started directly comes back once with its result or what blocked
+/// it): a crewmate's direct assignment whose turn ends empty, or with only `NO_REPLY`, and nothing open reaches the relay
+/// once under its own receipt (`terminal:{thread}:{run}:completed`, a told milestone with no result), as ended without
+/// reporting an outcome: never the token, never "completed" as a success. It settles what it owed, so the unassigned
+/// turns after it (empty, `NO_REPLY` or real words) stay in the crew's history. A direct turn that ended silently while
+/// its sub-agent ran, then was carried into T3's own silent hand-over turn, is told once too. A delegated task's
+/// `NO_REPLY` reads the same, and its re-offer never passes the token on.
+#[tokio::test]
+async fn opus1215_a_direct_job_that_ends_empty_or_no_reply_is_told_once_as_no_outcome() {
+    let l = Lab::new().await;
+    l.w.set_reoffers(Some(t3::told::REOFFER_AFTER_MS));
+    let crew = l.crew();
+    let no_outcome = |text: &str| text.contains("ended without reporting an outcome.") && !text.contains("NO_REPLY") && !text.contains(") completed");
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Check the overnight run."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let first = last_run(&l, &thread);
+    // Empty: the turn ends on tool calls with no final words.
+    l.end_run(&thread, "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "an empty direct turn is told: {got:?}");
+    let first_key = format!("terminal:{thread}:{first}:completed");
+    assert_eq!(got[0].0, first_key);
+    assert!(no_outcome(&got[0].1), "{}", got[0].1);
+    assert_eq!(l.w.told_state(&first_key).unwrap().as_deref(), Some("pending"), "a milestone of its own");
+    assert!(!crew.store.owes(&thread).unwrap(), "told settles owed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 1, "told once: {:?}", l.deliveries());
+    // Its re-offer, after an explicit miss, says the same and never the token.
+    assert!(l.w.told_unheard(&t3::told::delivery_key(&first_key)).unwrap());
+    l.w.heartbeat(&l.p()).await.unwrap();
+    let got = l.deliveries();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, format!("{first_key}{}", t3::told::REOFFER));
+    assert!(got[1].1.contains("ended without reporting an outcome.") && !got[1].1.contains("NO_REPLY"), "{}", got[1].1);
+    assert_eq!(l.w.told_answer(&t3::told::delivery_key(&got[1].0), "The overnight check ended without an outcome.", agent::now_ms(), t3::told::Reached::Played).unwrap(), Some(thread.clone()));
+
+    // NO_REPLY: the same, under its own run's receipt.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    l.call("crew_tell", json!({"name":"Trainer","message":"Stay silent unless something changed."})).await.unwrap();
+    let second = last_run(&l, &thread);
+    assert!(crew.store.owes(&thread).unwrap());
+    l.reply(&thread, "`NO_REPLY`", "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 3, "a NO_REPLY direct turn is told: {got:?}");
+    assert_eq!(got[2].0, format!("terminal:{thread}:{second}:completed"));
+    assert!(no_outcome(&got[2].1), "{}", got[2].1);
+    assert!(!crew.store.owes(&thread).unwrap());
+
+    // The unassigned turns after it stay in the crew's history: an external wake ending empty, one ending NO_REPLY, and
+    // T3's own hand-over with real words.
+    for (start, reply) in [("mcp", None), ("mcp", Some("NO_REPLY")), ("t3", Some("Probe finished cleanly."))] {
+        l.new_run(&thread);
+        if start == "mcp" {
+            l.item(&thread, "user_message", "completed", "Webhook wake.", json!({"createdBy":"agent","creationSource":"mcp"}));
+        } else {
+            l.item(&thread, "notification", "completed", "Subagent \"Probe\" finished", json!({}));
+        }
+        match reply {
+            Some(r) => l.reply(&thread, r, "completed"),
+            None => l.end_run(&thread, "completed"),
+        }
+        for _ in 0..2 { l.pass().await; }
+        l.crew_pass(&crew).await;
+        assert_eq!(l.deliveries().len(), 3, "unassigned {start} {reply:?} stays quiet: {:?}", l.deliveries());
+        assert!(!crew.store.owes(&thread).unwrap(), "nothing inherits the settled assignment");
+    }
+
+    // Carried: the direct turn ends with nothing said while its sub-agent runs (held), the sub-agent ends, and T3's own
+    // hand-over turn ends NO_REPLY. One notice, no outcome, settles owed; nothing more after.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    l.call("crew_tell", json!({"name":"Trainer","message":"Run the V13 eval."})).await.unwrap();
+    let eval = l.item(&thread, "subagent", "running", "", json!({"title":"V13 eval","subagentId":"node:v13"}));
+    l.end_run(&thread, "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 3, "held while its sub-agent runs: {:?}", l.deliveries());
+    l.set_item(&thread, &eval, "completed");
+    l.new_run(&thread);
+    l.item(&thread, "notification", "completed", "Subagent \"V13 eval\" finished", json!({}));
+    l.reply(&thread, "NO_REPLY", "completed");
+    for _ in 0..3 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    let got: Vec<(String, String)> = l.deliveries().into_iter().skip(3).collect();
+    assert_eq!(got.len(), 1, "the carried assignment is told once: {got:?}");
+    assert!(got[0].0.starts_with(&format!("terminal:{thread}:")) && got[0].0.ends_with(":completed"), "{}", got[0].0);
+    assert!(no_outcome(&got[0].1), "{}", got[0].1);
+    assert!(!crew.store.owes(&thread).unwrap());
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), 4, "nothing told twice: {:?}", l.deliveries());
+
+    // A delegated task: the same words.
+    let task = l.delegate("Quiet benchmark").await;
+    l.reply(&task, "NO_REPLY", "completed");
+    l.pass().await;
+    let got: Vec<(String, String)> = l.deliveries().into_iter().filter(|(id, _)| id.starts_with(&format!("terminal:{task}:"))).collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("Task 'Quiet benchmark'") && no_outcome(&got[0].1), "{}", got[0].1);
+}
+
+/// Opus review 15 Dec, finding 2, provenance: Heimdall's resume of a direct assignment's failure (a failure it kept
+/// from the relay because it resumes it) answers that assignment, so the resumed turn ending NO_REPLY is told once as
+/// no outcome and settles owed. The resume of an unassigned turn's failure is no assignment: its NO_REPLY stays in the
+/// crew's history.
+#[tokio::test]
+async fn opus1215_the_resume_of_a_suppressed_direct_failure_is_direct_and_an_unassigned_ones_is_not() {
+    let l = Lab::new().await;
+    let crew = l.crew();
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Run the V14 eval."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let failed = last_run(&l, &thread);
+    l.reply(&thread, "MLX kernel aborted.", "failed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    assert!(l.deliveries().iter().all(|(id, _)| !id.starts_with("terminal:")), "the failure is resumed, not told: {:?}", l.deliveries());
+    let resumed = last_run(&l, &thread);
+    assert_ne!(resumed, failed, "Heimdall resumed it");
+    assert!(crew.store.assigned_run(&thread, &failed).unwrap() && crew.store.assigned_run(&thread, &resumed).unwrap());
+    assert!(crew.store.owes(&thread).unwrap());
+    l.reply(&thread, "NO_REPLY", "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    let got: Vec<(String, String)> = l.deliveries().into_iter().filter(|(id, _)| id.starts_with("terminal:")).collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("terminal:{thread}:{resumed}:completed"));
+    assert!(got[0].1.contains("ended without reporting an outcome.") && !got[0].1.contains("NO_REPLY"), "{}", got[0].1);
+    assert!(!crew.store.owes(&thread).unwrap());
+
+    // An unassigned turn's failure, resumed: no assignment, its silent end stays in the history.
+    l.new_run(&thread);
+    l.item(&thread, "user_message", "completed", "Webhook wake.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    let stray = last_run(&l, &thread);
+    l.reply(&thread, "MLX kernel aborted.", "failed");
+    l.pass().await;
+    l.crew_pass(&crew).await;
+    let again = last_run(&l, &thread);
+    assert_ne!(again, stray, "resumed too");
+    assert!(!crew.store.assigned_run(&thread, &again).unwrap());
+    l.reply(&thread, "NO_REPLY", "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().iter().filter(|(id, _)| id.starts_with("terminal:")).count(), 1, "{:?}", l.deliveries());
+    assert!(!crew.store.owes(&thread).unwrap());
+}
+
+/// Opus review 15 Dec, finding 2, provenance: a direct assignment T3 refused while the crewmate's session still ran
+/// background work is held (no failure told) and resent once the work ends; the resend's turn answers the assignment,
+/// so its NO_REPLY end is told once as no outcome and settles owed.
+#[tokio::test]
+async fn opus1215_a_held_resend_of_a_direct_assignment_is_direct() {
+    let l = Lab::new().await;
+    l.s.newest_first.store(true, std::sync::atomic::Ordering::Release);
+    let crew = l.crew();
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Start the V15 eval."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    l.reply(&thread, "V15 eval is running in the background.", "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    let before = l.deliveries().len();
+    assert_eq!(before, 1, "{:?}", l.deliveries());
+    l.with(&thread, |t| { t["holds"] = json!([{"taskId":"a1","kind":"subagent","description":"V15 eval"}]); t["refusesTurns"] = json!(true); });
+    l.call("crew_tell", json!({"name":"Trainer","message":"Report V15 when it ends."})).await.unwrap();
+    let refused = last_run(&l, &thread);
+    assert!(crew.store.assigned_run(&thread, &refused).unwrap());
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert_eq!(l.deliveries().len(), before, "a refused turn is held, never a failure: {:?}", l.deliveries());
+    l.with(&thread, |t| t["holds"] = json!([]));
+    l.pass().await;
+    let resent = last_run(&l, &thread);
+    assert_ne!(resent, refused, "resent once the work ended");
+    assert!(l.calls("t3_thread_send").last().unwrap()["clientRequestId"].as_str().unwrap().starts_with("heimdall-held-"));
+    assert!(crew.store.assigned_run(&thread, &resent).unwrap(), "the resend answers the assignment");
+    l.reply(&thread, "NO_REPLY", "completed");
+    for _ in 0..2 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    let got: Vec<(String, String)> = l.deliveries().into_iter().skip(before).collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("terminal:{thread}:{resent}:completed"));
+    assert!(got[0].1.contains("ended without reporting an outcome.") && !got[0].1.contains("NO_REPLY"), "{}", got[0].1);
+    assert!(!crew.store.owes(&thread).unwrap());
+}
+
+/// Opus review 15 Dec, finding 2, open sub-jobs: a crewmate's direct assignment that says nothing while its own sub-agent
+/// runs is never told while it runs. An unassigned wake meanwhile, and the crew's sub-job wake that wake's turn earns
+/// (unassigned too), cannot take its place. When the sub-agent has ended and no turn answers it, its one notice goes:
+/// ended without reporting an outcome, under its own run's id, never the sub-agent's result. Repeated passes and a
+/// restart tell nothing more.
+#[tokio::test]
+async fn opus1215_a_silent_direct_run_with_open_subjobs_is_told_once_when_they_end_with_no_turn_after() {
+    let mut l = Lab::new().await;
+    let crew = l.crew();
+    l.w.set_subagent_hold(0);
+    let terminal = |l: &Lab| -> Vec<(String, String)> { l.deliveries().into_iter().filter(|(id, _)| id.starts_with("terminal:")).collect() };
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Run the V16 eval."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let direct = last_run(&l, &thread);
+    let eval = l.item(&thread, "subagent", "running", "", json!({"title":"V16 eval","subagentId":"node:v16"}));
+    l.end_run(&thread, "completed");
+    for _ in 0..3 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert!(terminal(&l).is_empty(), "nothing while its sub-agent runs: {:?}", l.deliveries());
+    assert_eq!(crew.store.outcomes_owed(&thread).unwrap().into_iter().map(|(r, _)| r).collect::<Vec<_>>(), [direct.clone()]);
+    assert!(crew.store.owes(&thread).unwrap());
+    // An unassigned wake with words while the sub-agent runs: the crew's history only, and it takes nothing over.
+    l.new_run(&thread);
+    l.item(&thread, "user_message", "completed", "Webhook wake.", json!({"createdBy":"agent","creationSource":"mcp"}));
+    l.reply(&thread, "Step 100 healthy.", "completed");
+    for _ in 0..3 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert!(terminal(&l).is_empty(), "{:?}", l.deliveries());
+    assert_eq!(crew.store.outcomes_owed(&thread).unwrap().into_iter().map(|(r, _)| r).collect::<Vec<_>>(), [direct.clone()]);
+    // The sub-agent ends. The crew's sub-job wake goes into the unassigned wake's turn, as that turn's (unassigned),
+    // and ends NO_REPLY: it answers nothing.
+    l.set_item(&thread, &eval, "completed");
+    for _ in 0..2 { l.pass().await; }
+    for _ in 0..2 { l.crew_pass(&crew).await; }
+    let woke = last_run(&l, &thread);
+    assert!(l.sent_to(&thread).last().is_some_and(|m| m.contains("the work you were waiting on has ended")), "{:?}", l.sent_to(&thread));
+    l.reply(&thread, "NO_REPLY", "completed");
+    for _ in 0..2 { l.pass().await; }
+    assert!(terminal(&l).is_empty(), "the unassigned wake's turn {woke} answers nothing: {:?}", l.deliveries());
+    assert_eq!(crew.store.outcomes_owed(&thread).unwrap().into_iter().map(|(r, _)| r).collect::<Vec<_>>(), [direct.clone()]);
+    // Nothing runs and no turn followed: the one notice.
+    for _ in 0..2 { l.crew_pass(&crew).await; }
+    let got = terminal(&l);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("terminal:{thread}:{direct}:completed"));
+    assert!(got[0].1.contains("ended without reporting an outcome.") && !got[0].1.contains("NO_REPLY") && !got[0].1.contains("V16 eval"), "{}", got[0].1);
+    assert!(!crew.store.owes(&thread).unwrap() && crew.store.outcomes_owed(&thread).unwrap().is_empty());
+    for _ in 0..2 { l.pass().await; l.crew_pass(&crew).await; }
+    assert_eq!(terminal(&l).len(), 1, "told once: {:?}", l.deliveries());
+    l.restart();
+    let crew = l.crew();
+    for _ in 0..2 { l.pass().await; l.crew_pass(&crew).await; }
+    assert_eq!(terminal(&l).len(), 1, "told once across a restart: {:?}", l.deliveries());
+}
+
+/// Opus review 15 Dec, finding 2, open sub-jobs: when T3's own hand-over turn answers a silent direct assignment after
+/// its sub-agent ends, only that turn is told: its reported outcome, or (when it says nothing too) the one no-outcome
+/// notice under its id. The owed notice never goes as well, through repeated passes or a restart in between.
+#[tokio::test]
+async fn opus1215_a_continuation_that_answers_a_silent_direct_run_is_the_only_one_told() {
+    let mut l = Lab::new().await;
+    let crew = l.crew();
+    l.w.set_subagent_hold(0);
+    let terminal = |l: &Lab| -> Vec<(String, String)> { l.deliveries().into_iter().filter(|(id, _)| id.starts_with("terminal:")).collect() };
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"Run the V16 eval."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let eval = l.item(&thread, "subagent", "running", "", json!({"title":"V16 eval","subagentId":"node:v16"}));
+    l.end_run(&thread, "completed");
+    for _ in 0..3 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert!(terminal(&l).is_empty() && !crew.store.outcomes_owed(&thread).unwrap().is_empty(), "{:?}", l.deliveries());
+    // A restart while it is owed changes nothing.
+    l.restart();
+    l.w.set_subagent_hold(0);
+    let crew = l.crew();
+    // The sub-agent ends and T3's hand-over reports the outcome.
+    l.set_item(&thread, &eval, "completed");
+    l.new_run(&thread);
+    let report = last_run(&l, &thread);
+    l.item(&thread, "notification", "completed", "Subagent \"V16 eval\" finished", json!({}));
+    l.reply(&thread, "V16 eval finished: 97.1% pass rate.", "completed");
+    for _ in 0..3 { l.pass().await; }
+    for _ in 0..3 { l.crew_pass(&crew).await; }
+    let got = terminal(&l);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("terminal:{thread}:{report}:completed"));
+    assert!(got[0].1.contains("V16 eval finished: 97.1% pass rate.") && !got[0].1.contains("ended without reporting"), "{}", got[0].1);
+    assert!(!crew.store.owes(&thread).unwrap() && crew.store.outcomes_owed(&thread).unwrap().is_empty());
+    for _ in 0..2 { l.pass().await; l.crew_pass(&crew).await; }
+    assert_eq!(terminal(&l).len(), 1, "{:?}", l.deliveries());
+
+    // A second assignment the same way, whose hand-over says nothing too: one no-outcome notice, under the hand-over's id.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    l.call("crew_tell", json!({"name":"Trainer","message":"Run the V17 eval."})).await.unwrap();
+    let eval = l.item(&thread, "subagent", "running", "", json!({"title":"V17 eval","subagentId":"node:v17"}));
+    l.end_run(&thread, "completed");
+    for _ in 0..3 { l.pass().await; }
+    l.crew_pass(&crew).await;
+    assert_eq!(terminal(&l).len(), 1, "nothing while V17 runs: {:?}", l.deliveries());
+    l.set_item(&thread, &eval, "completed");
+    l.new_run(&thread);
+    let handover = last_run(&l, &thread);
+    l.item(&thread, "notification", "completed", "Subagent \"V17 eval\" finished", json!({}));
+    l.reply(&thread, "NO_REPLY", "completed");
+    for _ in 0..3 { l.pass().await; }
+    for _ in 0..3 { l.crew_pass(&crew).await; }
+    let got = terminal(&l);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, format!("terminal:{thread}:{handover}:completed"));
+    assert!(got[1].1.contains("ended without reporting an outcome.") && !got[1].1.contains("NO_REPLY"), "{}", got[1].1);
+    assert!(!crew.store.owes(&thread).unwrap() && crew.store.outcomes_owed(&thread).unwrap().is_empty());
+    for _ in 0..2 { l.pass().await; l.crew_pass(&crew).await; }
+    assert_eq!(terminal(&l).len(), 2, "{:?}", l.deliveries());
+}
+
+/// Opus review 15 Dec, finding 2, two assignments on one long-lived crew thread: direct A ends saying nothing while its
+/// helper runs (owed, untold); direct B then reports its own result, which is told once and neither replaces nor
+/// settles A; across a restart, A's helper ends with no turn after it and A's own notice goes once, as no outcome under
+/// A's run. Each is told once, under its own run, through repeated passes and another restart.
+#[tokio::test]
+async fn opus1215_a_second_direct_assignment_never_replaces_or_settles_an_owed_one() {
+    let mut l = Lab::new().await;
+    let crew = l.crew();
+    l.w.set_subagent_hold(0);
+    let terminal = |l: &Lab| -> Vec<(String, String)> { l.deliveries().into_iter().filter(|(id, _)| id.starts_with("terminal:")).collect() };
+    let owed = |store: &t3::crew::CrewStore, thread: &str| -> Vec<String> { store.outcomes_owed(thread).unwrap().into_iter().map(|(r, _)| r).collect() };
+    l.call("crew_add", json!({"name":"Trainer","role":"trains models","message":"A: run the V18 eval."})).await.unwrap();
+    let thread = l.crew_thread("Trainer");
+    let a = last_run(&l, &thread);
+    let helper = l.item(&thread, "subagent", "running", "", json!({"title":"V18 eval","subagentId":"node:v18"}));
+    l.end_run(&thread, "completed");
+    for _ in 0..3 { l.pass().await; }
+    assert!(terminal(&l).is_empty(), "{:?}", l.deliveries());
+    assert_eq!(owed(&crew.store, &thread), [a.clone()]);
+    // B: a distinct direct assignment, answered while A's helper still runs.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    l.call("crew_tell", json!({"name":"Trainer","message":"B: check the config."})).await.unwrap();
+    let b = last_run(&l, &thread);
+    assert_ne!(b, a);
+    l.reply(&thread, "Done: the B config is valid.", "completed");
+    for _ in 0..3 { l.pass().await; }
+    let got = terminal(&l);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("terminal:{thread}:{b}:completed"));
+    assert!(got[0].1.contains("Done: the B config is valid.") && !got[0].1.contains("ended without reporting"), "{}", got[0].1);
+    assert_eq!(owed(&crew.store, &thread), [a.clone()], "B neither replaces nor settles A");
+    assert!(crew.store.owes(&thread).unwrap(), "A still owes its outcome");
+    // A restart while A is owed; then A's helper ends and no turn follows.
+    l.restart();
+    let crew = l.crew();
+    assert_eq!(owed(&crew.store, &thread), [a.clone()]);
+    l.set_item(&thread, &helper, "completed");
+    for _ in 0..2 { l.pass().await; }
+    for _ in 0..2 { l.crew_pass(&crew).await; }
+    let got = terminal(&l);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, format!("terminal:{thread}:{a}:completed"));
+    assert!(got[1].1.contains("ended without reporting an outcome.") && !got[1].1.contains("V18 eval") && !got[1].1.contains("B config"), "{}", got[1].1);
+    assert!(owed(&crew.store, &thread).is_empty() && !crew.store.owes(&thread).unwrap());
+    for _ in 0..2 { l.pass().await; l.crew_pass(&crew).await; }
+    l.restart();
+    let crew = l.crew();
+    for _ in 0..2 { l.pass().await; l.crew_pass(&crew).await; }
+    let got = terminal(&l);
+    assert_eq!(got.len(), 2, "each once: {got:?}");
+    assert_eq!(got.iter().filter(|(id, _)| id.contains(&format!(":{a}:"))).count(), 1);
+    assert_eq!(got.iter().filter(|(id, _)| id.contains(&format!(":{b}:"))).count(), 1);
+}
+
+/// bed-1215 (bug note 2026-12-15T00-44-34: "Jarvis replacement ready in TrainingLab thread 00:39, V10 still running. No
+/// separate handoff reached relay before Toby asked at 00:44"): a direct task's turn names its report page, which is
+/// written only after the turn ended, while an unrelated sub-job runs on. Held while the page is missing; the pass after
+/// it exists delivers the turn at once, naming the sub-job, once; the worker's final result still follows on its own.
+/// After a restart (no memory of the held run's page), the held turn's reply is read once more and goes out the same way.
+#[tokio::test]
+async fn bed1215_a_report_page_written_after_the_held_reply_goes_out_once_when_ready_and_after_a_restart() {
+    let mut l = Lab::new().await;
+    let terminal = |l: &Lab, task: &str| -> Vec<(String, String)> {
+        l.deliveries().into_iter().filter(|(id, _)| id.starts_with(&format!("terminal:{task}:"))).collect()
+    };
+    // Ready later, in the same process.
+    let task = l.delegate("Jarvis replacement and V10").await;
+    let page = l.dir.path().join("jarvis-late-20261215.html");
+    let v10 = l.item(&task, "subagent", "running", "", json!({"title":"Build and run V10 local data preparation"}));
+    l.reply(&task, &format!("The replacement Jarvis report renders to `{}`; V10 preparation continues.", page.display()), "completed");
+    l.pass().await;
+    l.pass().await;
+    assert!(terminal(&l, &task).is_empty(), "held for V10 while the page is not written: {:?}", l.deliveries());
+    std::fs::write(&page, "<!doctype html><title>Jarvis</title><p>Static.</p>").unwrap();
+    l.pass().await;
+    let got = terminal(&l, &task);
+    assert_eq!(got.len(), 1, "the page exists: delivered at once: {got:?}");
+    assert!(got[0].1.contains(&page.display().to_string()), "{}", got[0].1);
+    assert!(got[0].1.contains("'Build and run V10 local data preparation'"), "the sub-job still running is named: {}", got[0].1);
+    for _ in 0..3 { l.pass().await; }
+    assert_eq!(terminal(&l, &task).len(), 1, "told once: {:?}", l.deliveries());
+    // The final outcome: V10 ends, T3's hand-over turn reports it, once.
+    l.set_item(&task, &v10, "completed");
+    l.new_run(&task);
+    l.item(&task, "notification", "completed", "Subagent \"Build and run V10 local data preparation\" finished", json!({}));
+    l.reply(&task, "V10 local data preparation finished: 102,015 rows.", "completed");
+    for _ in 0..3 { l.pass().await; }
+    let got = terminal(&l, &task);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[1].1.contains("V10 local data preparation finished") && !got[1].1.contains("jarvis-late-20261215"), "{}", got[1].1);
+
+    // Ready across a restart: held before it, the page written while Heimdall was down.
+    let task2 = l.delegate("Report across a restart").await;
+    let page2 = l.dir.path().join("restart-report-20261215.html");
+    l.item(&task2, "subagent", "running", "", json!({"title":"Long unrelated render"}));
+    l.reply(&task2, &format!("The report renders to `{}` when the data lands.", page2.display()), "completed");
+    l.pass().await;
+    l.pass().await;
+    assert!(terminal(&l, &task2).is_empty(), "{:?}", l.deliveries());
+    l.restart();
+    std::fs::write(&page2, "<!doctype html><title>Report</title>").unwrap();
+    l.pass().await;
+    let got = terminal(&l, &task2);
+    assert_eq!(got.len(), 1, "read again after the restart: {got:?}");
+    assert!(got[0].1.contains(&page2.display().to_string()) && got[0].1.contains("'Long unrelated render'"), "{}", got[0].1);
+    for _ in 0..3 { l.pass().await; }
+    assert_eq!(terminal(&l, &task2).len(), 1, "told once after the restart: {:?}", l.deliveries());
+}
+
+#[tokio::test]
+async fn dec20_released_report_without_a_notice_retries_once_after_restart() {
+    let mut l = Lab::new().await;
+    let task = l.delegate("Prepare a report and a longer job").await;
+    let page = l.dir.path().join("ready.html");
+    l.item(&task, "subagent", "running", "", json!({"title":"Long unrelated render"}));
+    l.reply(&task, &format!("Report at `{}`", page.display()), "completed");
+    l.pass().await;
+    assert!(l.deliveries().is_empty());
+    std::fs::write(&page, "<!doctype html><title>Ready</title>").unwrap();
+    // Simulate exit after releasing, before terminal_notice records anything.
+    assert_eq!(rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap()
+        .execute("UPDATE held SET state='released' WHERE thread=?", [&task]).unwrap(), 1);
+    l.restart();
+    for _ in 0..3 { l.pass().await; }
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("ready.html") && got[0].1.contains("Long unrelated render"));
 }

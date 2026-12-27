@@ -1,6 +1,6 @@
 //! A job island's bottom row (`model::glance`): the open target's chip on the left; on the right the stage, a small
 //! live graphic with its figure, and how long. And the graphics themselves, shared with the parts: the sparkline
-//! (the `line` part's look, the decider's training-loss line the user liked, 23 Oct 17:32), small for a glance, and the
+//! (the `line` part's look, the decider's training-loss line Toby liked, 23 Oct 17:32), small for a glance, and the
 //! share bar. Nothing here moves at rest: a sparkline draws itself when it arrives and draws only its newest step
 //! when a rewrite arrives; a bar grows from its last value.
 
@@ -246,6 +246,16 @@ pub fn build_footer(
     if g.is_empty() && target.is_none() {
         return if y > 0.0 { y - PART_GAP } else { y };
     }
+    // The row is one keyed piece (`model::resize::FOOT_KEY`, Mac crew VM, 15 Dec): a rewrite that grows the card slides
+    // it down with the shape's edge (`Ctl::transition_rows`) instead of putting it under the edge at once. Its bounds
+    // start at `y`, so everything below keeps the body's coordinates, hit regions included.
+    let foot = layer();
+    foot.setAnchorPoint(pt(0.0, 0.0));
+    foot.setBounds(cgr(Rect::new(0.0, y, w, FOOT_H)));
+    foot.setPosition(pt(0.0, y));
+    root.addSublayer(&foot);
+    body.rows.insert(crate::model::resize::FOOT_KEY.into(), (foot.clone(), crate::model::resize::FOOT_KEY.into()));
+    let root: &CALayer = &foot;
     // The right side, measured first: the figure, the clock and its glyph keep their size; the words give way.
     let figure = g.figure.as_deref().map(|f| text1(f, &small_mono(), &white(1.0), w, scale));
     let clock = clock_text(g.clock, time::now());
@@ -348,7 +358,7 @@ pub fn build_footer(
     y + FOOT_H
 }
 
-/// The glance's words: quiet grey, orange while waiting on the user, white for a result's value.
+/// The glance's words: quiet grey, orange while waiting on Toby, white for a result's value.
 pub fn tone_color(t: Tone) -> Retained<NSColor> {
     match t {
         Tone::Waiting => orange(),
@@ -367,5 +377,31 @@ mod tests {
         assert_eq!(clock_room("59 min"), "888 min");
         assert_eq!(clock_room("1 h 9"), "8 h 88");
         assert_eq!(clock_room("<1 min"), "<88 min");
+    }
+
+    /// Mac crew VM, 15 Dec (frame 05: "Testing · <1 min" cut by the card's edge): the bottom row is one keyed piece
+    /// (`model::resize::FOOT_KEY`) that `Ctl::transition_rows` slides with the card's growth. Everything of the row is
+    /// inside it, and its pieces and hit regions keep the body's coordinates.
+    #[test]
+    fn the_bottom_row_is_one_keyed_piece_in_the_bodys_coordinates() {
+        use super::*;
+        use crate::model::resize::FOOT_KEY;
+        // A report still to come while the work runs: its chip is live (`OpenTarget::button`).
+        let target = "/tmp/resize-fix-report-to-come.html";
+        let island = Island::new("j", crate::jobj! {"title": "History review", "state": "running", "stage": "Testing", "open": target});
+        let p = crate::jobj! {"type": "footer", "target": target};
+        let root = layer();
+        let mut body = Body::empty();
+        let y = 120.0;
+        assert_eq!(build_footer(&island, &p, &root, y, 328.0, 2.0, None, &Series::default(), false, &mut body), y + FOOT_H);
+        let (foot, _) = body.rows.get(FOOT_KEY).expect("the bottom row is keyed");
+        assert_eq!((foot.position().x, foot.position().y), (0.0, y), "it slides from where it was to where it goes");
+        let b = foot.bounds();
+        assert_eq!((b.origin.y, b.size.height), (y, FOOT_H), "its pieces keep the body's coordinates");
+        // SAFETY: reading the sublayer lists.
+        assert_eq!(unsafe { root.sublayers() }.map(|s| s.count()), Some(1), "nothing of the row is left outside the piece");
+        assert!(unsafe { foot.sublayers() }.is_some_and(|s| s.count() > 1), "chip, words and clock inside it");
+        let chip = body.regions.iter().find(|r| matches!(r.control, Control::Open { .. })).expect("the open chip answers a click");
+        assert_eq!((chip.rect.y, chip.rect.h), (y, FOOT_H), "its hit region stays in the body's coordinates");
     }
 }

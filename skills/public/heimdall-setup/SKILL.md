@@ -1,6 +1,6 @@
 ---
 name: heimdall-setup
-description: Changing your own setup. Pi settings, extensions, scripts and skills, then `reload_me`; where your files live; recording a standing rule or a correction of your behaviour in the user's environment file; what `reload_me` cannot change; the no-prompt setup for coding agents and the Developer Tools speed-up. Use when the user gives you a standing rule or corrects how you behave, asks you to change, extend or reload yourself, asks for a change to Heimdall itself, or a coding agent started asking for permission again.
+description: Use to edit Pi settings, extensions, skills, scripts (`reload_me`), record standing rules in `environment.md`, and troubleshoot coding-agent prompts.
 metadata:
   class: public
 ---

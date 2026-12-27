@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "protocol": 1,
+  "capability": "speech",
+  "id": "example.wave",
+  "title": "Wave test",
+  "executable": "runtime",
+  "assets": ["voice.json", "wave.json"],
+  "defaults": {"speaker": "Low"}
+}

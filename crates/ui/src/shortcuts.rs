@@ -2,7 +2,7 @@
 //! the Carbon registration (`mac/shortcuts.rs`), the menu's Shortcuts submenu (native key equivalents) and the
 //! conflict checks. Platform-neutral, so the table and its checks are tested without AppKit.
 //!
-//! The keys are fixed for now; the menu shows them read-only. ⌃⌘\ and ⌃⌘' are the user's live labels for the decider
+//! The keys are fixed for now; the menu shows them read-only. ⌃⌘\ and ⌃⌘' are Toby's live labels for the decider
 //! (29 Oct): wake now, suggest now (`crates/app/src/pipeline/hotkeys.rs`).
 
 /// One global shortcut's action.
@@ -18,8 +18,8 @@ pub enum Shortcut {
     Listening,
     /// Seeing on or off: the screen recording (⌃⌘/).
     Seeing,
-    /// Wake Heimdall now with what the user said since the last wake, and label that line "send" for the decider's training
-    /// (⌃⌘\; "I decide for the decider, and that goes to the training data").
+    /// Wake Heimdall now with what Toby said since the last wake, and label that line "send" for the decider's training
+    /// (⌃⌘\; Toby, 29 Oct 22:32: "I decide for the decider, and that goes to the training data").
     Wake,
     /// A suggestion card now from the current conversation, and label the line "suggest" for training (⌃⌘', the key
     /// left of backslash).
@@ -82,7 +82,7 @@ impl Shortcut {
     }
 
     /// The row as the menu shows it: the assistant's own name in place of Heimdall's ("Wake Kuzia", "Message Kuzia";
-    /// Morgan item 4, 3 Dec).
+    /// Foster item 4, 3 Dec).
     pub fn shown_title(self) -> String {
         crate::identity::named(self.title())
     }
@@ -182,7 +182,7 @@ const MODIFIER_BITS: u64 = 0b1111 << 17;
 /// Heimdall's shortcuts that one of macOS's own enabled shortcuts also uses: macOS takes those presses first.
 /// Entries the file does not list keep macOS's defaults; none of the known defaults uses ⌃⌘ with H M , . or /
 /// (Apple's Mac keyboard shortcuts list, support.apple.com/102650, checked 26 Oct: ⌃⌘ goes with Space F Q D N T A
-/// and Up Arrow; ⌘H hides, ⌥⌘H hides others, ⇧⌘H opens Home), so in practice only entries the user changed can clash.
+/// and Up Arrow; ⌘H hides, ⌥⌘H hides others, ⇧⌘H opens Home), so in practice only entries Toby changed can clash.
 pub fn system_clashes(table: &[(Shortcut, Keys)], system: &[SystemHotkey]) -> Vec<(Shortcut, u32)> {
     let mut out = vec![];
     for (s, k) in table {
@@ -204,7 +204,7 @@ pub fn defaults() -> Vec<(Shortcut, Keys)> {
 mod tests {
     use super::*;
 
-    /// Morgan item 4 (3 Dec): renamed Kuzia, the menu says "Wake Kuzia" and "Message Kuzia", never Heimdall.
+    /// Foster item 4 (3 Dec): renamed Kuzia, the menu says "Wake Kuzia" and "Message Kuzia", never Heimdall.
     #[test]
     fn wake_and_message_rows_use_the_assistants_name() {
         assert_eq!(Shortcut::Wake.title_for("Kuzia"), "Wake Kuzia");
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seven_shortcuts_are_owners_and_each_is_distinct() {
+    fn the_seven_shortcuts_are_tobys_and_each_is_distinct() {
         let labels: Vec<(Shortcut, String)> = Shortcut::ALL.iter().map(|s| (*s, s.keys().label())).collect();
         assert_eq!(
             labels,
@@ -256,13 +256,13 @@ mod tests {
 
     #[test]
     fn only_an_enabled_system_shortcut_on_the_same_keys_clashes() {
-        // The user's file on 24 Oct: the input-source switches on ⌃Space and ⌃⌥Space, nothing on ⌃⌘.
-        let owner = [
+        // Toby's file on 24 Oct: the input-source switches on ⌃Space and ⌃⌥Space, nothing on ⌃⌘.
+        let toby = [
             SystemHotkey { id: 60, enabled: true, code: 49, modifiers: 262144 },
             SystemHotkey { id: 61, enabled: true, code: 49, modifiers: 786432 },
             SystemHotkey { id: 164, enabled: false, code: 65535, modifiers: 0 },
         ];
-        assert!(system_clashes(&defaults(), &owner).is_empty());
+        assert!(system_clashes(&defaults(), &toby).is_empty());
         // A screenshot shortcut moved onto ⌃⌘M (with the fn bit macOS adds for some keys) clashes; off, it does not.
         let moved = SystemHotkey { id: 28, enabled: true, code: KEY_M, modifiers: 0x40000 | 0x100000 | 0x800000 };
         assert_eq!(system_clashes(&defaults(), &[moved]), vec![(Shortcut::Drawing, 28)]);

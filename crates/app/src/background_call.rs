@@ -14,7 +14,7 @@
 //!   so their automatic prefix caching can reuse the stable part.
 //! - No output cap of our own: `max_tokens` is the model's maximum (`MODELS`), lowered only where the run's $0.50
 //!   limit needs it.
-//! - $0.50 a run (`LIMIT_USD`, the user clicked "Max per run"). Before a call the worst case is priced: every input token
+//! - $0.50 a run (`LIMIT_USD`, Toby clicked "Max per run"). Before a call the worst case is priced: every input token
 //!   in a cached stretch as a one-hour cache write (a cold cache), the rest at the input price, the price tier by
 //!   the whole prompt (input estimated at 2.5 bytes a token: more tokens than English, JSON, ids or Polish give),
 //!   plus `max_tokens` of output. `max_tokens` is the model's maximum when that fits under $0.50, else as many as
@@ -42,14 +42,14 @@
 //! - A harness T3 runs (`background_t3`, provider "t3:<instance>": the Claude subscription through T3, no key): `ask`
 //!   is one short-lived T3 thread per call, unpriced, one ledger line at $0. Tool loops are not offered there
 //!   (`background_t3::NoToolsOnT3`); the suggester runs there as two `ask` calls instead (`suggester::t3`).
-//! - Background Tasks ▸ Model's thinking level for the chosen model (`background_model::effort_for`, the user's pick from
+//! - Background Tasks ▸ Model's thinking level for the chosen model (`background_model::effort_for`, Toby's pick from
 //!   that model's own list) replaces each job's default effort on every format that takes one (`with_effort`): Messages'
 //!   `output_config.effort`, Responses' and chat completions' reasoning effort (through `wire`'s mapping to what the
 //!   model lists), and T3's `options.effort`. The prompt hash includes the effort, so each level keeps its own cache.
 //!
 //! - A rolling session (the Goals shadow only, docs/background-call.md): `Call::history` carries the earlier turns,
 //!   oldest first and append-only, before the new prompt, so the provider's prefix cache serves all but the newest
-//!   turn ("It's like a rolling context, just like yours, but a way cheaper model, so we can afford to
+//!   turn (Toby, 31 Oct: "It's like a rolling context, just like yours, but a way cheaper model, so we can afford to
 //!   shadow you completely because we're hitting cache anyway"; it reverses the 30 Oct 01:08 stateless rule for that
 //!   job alone). Messages: breakpoints on the system, the end of the last earlier answer and the new message's last
 //!   stable stretch; the history is priced as cached prefix (a cold one-hour write at worst). Responses: the turns as
@@ -60,7 +60,57 @@
 //! overview, read 24 Oct 2026. A model not in the table is priced as the dearest one (Claude Fable 5.1) with a 128K
 //! maximum, so the limit still holds.
 
-use crate::plan_refresher::Endpoint;
+/// Where a background job reaches the model; read at each pass (a key added later is picked up).
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    /// `https://api.anthropic.com` (tests: a local fake).
+    pub base: String,
+    pub key: Option<String>,
+    /// `(header, workspace id)` for keys that name a workspace.
+    pub workspace: Option<(String, String)>,
+    pub timeout: Duration,
+    /// The model the call names, taken with the key in one read of the background model
+    /// (`background_model::endpoint`), so a choice changed mid-pass never pairs a new model with the old key.
+    /// `None` (tests' endpoints): `background_model::anthropic_model()` at the call.
+    pub model: Option<String>,
+    /// The request format (`background_call::Wire`): Anthropic Messages for every job's endpoint; deep search's
+    /// (`background_model::tool_endpoint`) may name another (any provider Toby picks there).
+    pub wire: Wire,
+    /// The provider id (`agent::provider`, or `ui::LOCAL_ENGINE`): Anthropic list prices and the $0.50 limit apply only
+    /// to `ANTHROPIC` on the Messages format; any other is counted in rounds, without dollars. Also names the provider
+    /// in errors.
+    pub provider: &'static str,
+    /// The model's output maximum when its catalog entry gives one (a Messages request off Anthropic needs one).
+    pub max_output: Option<u64>,
+    /// The model reasons: an OpenAI chat-completions request carries the job's effort as `reasoning_effort` (Responses
+    /// always carries it, Messages as `output_config.effort`).
+    pub reasoning: bool,
+    /// The reasoning efforts the model's catalog entry lists (`agent::provider::ApiModel::efforts`); empty when unknown.
+    pub efforts: Vec<String>,
+}
+
+impl Default for Endpoint {
+    fn default() -> Endpoint {
+        Endpoint { base: String::new(), key: None, workspace: None, timeout: Duration::ZERO, model: None,
+                   wire: Default::default(), provider: agent::provider::ANTHROPIC, max_output: None, reasoning: false, efforts: vec![] }
+    }
+}
+
+impl Endpoint {
+    /// The Anthropic provider's stored key (the environment's for lab binaries, the Keychain's in the installed app).
+    pub fn anthropic() -> Endpoint {
+        let p = agent::provider::provider(agent::provider::ANTHROPIC).expect("Anthropic provider");
+        Endpoint {
+            base: p.anthropic_base.unwrap_or("https://api.anthropic.com").to_owned(),
+            key: agent::provider::api_key(p).ok(),
+            workspace: p.workspaces.zip(agent::provider::workspace_id(p)).map(|(w, id)| (w.header.to_owned(), id)),
+            timeout: TIMEOUT,
+            model: None,
+            ..Endpoint::default()
+        }
+    }
+}
+
 #[path = "background_wire.rs"]
 pub mod wire;
 pub use wire::Wire;
@@ -297,6 +347,19 @@ pub fn budget(c: &Call) -> std::result::Result<Budget, OverLimit> {
     Ok(Budget { max_tokens, worst_usd: input_usd + max_tokens as f64 * price.output / 1e6, prompt_tokens, limited: max_tokens < m.max_output })
 }
 
+/// Anthropic Messages API `output_config.effort` only accepts `"low"`, `"medium"`, `"high"`, or `"max"`.
+/// Sanitize any canonical/cross-provider effort (e.g. `"none"`, `"minimal"`, `"xhigh"`, `"ultrathink"`) so
+/// Claude / Haiku on the Messages API never receives an unsupported level.
+pub(crate) fn anthropic_effort(effort: &str) -> &'static str {
+    match effort {
+        "none" | "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" | "max" | "ultra" | "ultrathink" | "ultracode" => "max",
+        _ => "low",
+    }
+}
+
 /// The Messages API body: adaptive thinking at the job's effort, structured output, the system block and the
 /// user's stable blocks marked for the one-hour cache, no sampling parameters, no prefill.
 pub fn body(c: &Call, max_tokens: u64) -> Value {
@@ -304,7 +367,7 @@ pub fn body(c: &Call, max_tokens: u64) -> Value {
         "model": c.model, // Background Tasks ▸ Model
         "max_tokens": max_tokens,
         "thinking": {"type": "adaptive"},
-        "output_config": {"effort": c.effort, "format": {"type": "json_schema", "schema": c.schema}},
+        "output_config": {"effort": anthropic_effort(c.effort), "format": {"type": "json_schema", "schema": c.schema}},
         "system": [{"type": "text", "text": c.system, "cache_control": cache_control()}],
         "messages": messages(c)
     })
@@ -508,7 +571,7 @@ async fn post(e: &Endpoint, key: &str, c: &Call<'_>, hash: u64, body: &Value, wo
         Wire::ChatCompletions => client.post(format!("{base}/chat/completions")).bearer_auth(key),
         // The cache key also as the session affinity headers Pi 1.4.0 sends on the same ChatGPT route
         // (`openai-responses.js`, `createClient`: `session_id` and `x-client-request-id`), where the agent reads ~98%
-        // of its prompt from cache. The jobs sent the key in the body alone and read 0 or 8,448 tokens (27 Oct, the user:
+        // of its prompt from cache. The jobs sent the key in the body alone and read 0 or 8,448 tokens (27 Oct, Toby:
         // "we have to cache Luna prompts"; their prompts' prefixes were byte-identical pass to pass).
         Wire::Responses => {
             let r = client.post(format!("{base}/responses")).bearer_auth(key).header("accept", "text/event-stream");
@@ -543,7 +606,7 @@ async fn post(e: &Endpoint, key: &str, c: &Call<'_>, hash: u64, body: &Value, wo
     let text = resp.text().await.map_err(|err| anyhow::anyhow!("response unreadable: {}", err.without_url()))?;
     let clean = |m: String| if key.len() >= 8 { m.replace(key, "[key]") } else { m };
     if !status.is_success() {
-        // The backend's own fault (a spent plan or credit, a 429, a 5xx, the sign-in lost) moves the next calls on (the user,
+        // The backend's own fault (a spent plan or credit, a 429, a 5xx, the sign-in lost) moves the next calls on (Toby,
         // 30 Oct 07:37); a job's own failure (a 400, a prompt too long) marks nothing (`background_gate::fault`).
         let now = agent::now_ms();
         let fault = crate::background_gate::fault(Some(status.as_u16()), &text);
@@ -573,10 +636,44 @@ async fn post(e: &Endpoint, key: &str, c: &Call<'_>, hash: u64, body: &Value, wo
 /// One run on `e` (`background_model::endpoint`: the background model and, only while it is on Anthropic, the
 /// stored key). Errors never carry the key.
 pub async fn ask(e: &Endpoint, c: &Call<'_>) -> Result<Answer> {
+    let pick = crate::background_model::current();
+    if crate::background_fallback::restricted(&pick) {
+        let now = agent::now_ms();
+        let glimmer_down = crate::background_fallback::glimmer(&pick.provider, &pick.id)
+            && crate::background_gate::episode(&pick.provider, now).is_some();
+        let exact_pick = pick.provider == e.provider && pick.id == c.model && ui::t3_instance(e.provider).is_some();
+        let authorized_glimmer_fallback = glimmer_down
+            && e.model.as_deref() == Some(c.model.as_str())
+            && ui::t3_instance(e.provider).is_some_and(|inst| {
+                agent::accounts::routable(inst, now) && crate::background_gate::usable(e.provider, now)
+            });
+        anyhow::ensure!(
+            exact_pick || authorized_glimmer_fallback,
+            "Background selection changed before dispatch"
+        );
+    }
     let key = e.key.clone().with_context(|| format!("{} is not connected, or the background model is not on it", provider_name(e)))?;
     let names = agent::identity::current();
     let system = agent::identity::for_agent(&agent::identity::tokens(c.system, &names), &names);
     let c = &with_effort(e, &edition_worded(c, &system));
+    if let Some(direct) = local_direct_endpoint(e, c) {
+        let direct_call = direct_call_for(&direct, c);
+        let direct_key = direct.key.as_deref().unwrap_or(&key);
+        let l = Loop::for_endpoint(&direct);
+        let result = ask_unpriced(&direct, &l, direct_key, &direct_call).await;
+        if crate::background_fallback::glimmer(e.provider, &c.model) {
+            match &result {
+                Ok(_) => crate::background_fallback::glimmer_succeeded(c.job),
+                Err(err) => {
+                    if !err.is::<Stopped>() && crate::background_fallback::glimmer_unreachable(err) {
+                        crate::background_gate::backend_down(e.provider, &format!("{err:#}"), agent::now_ms());
+                    }
+                    crate::background_fallback::glimmer_failed(c.job, err.is::<Stopped>());
+                }
+            }
+        }
+        return result;
+    }
     if ui::t3_instance(e.provider).is_some() { return t3::ask(e, c).await }
     let l = Loop::for_endpoint(e);
     if l.limit.is_none() { return ask_unpriced(e, &l, &key, c).await }
@@ -647,7 +744,7 @@ pub fn tool_body(c: &Call, tools: &[Tool], messages: &[Value], max_tokens: u64) 
         "model": c.model,
         "max_tokens": max_tokens,
         "thinking": {"type": "adaptive"},
-        "output_config": {"effort": c.effort},
+        "output_config": {"effort": anthropic_effort(c.effort)},
         "tools": wire::tools_json(Wire::Anthropic, tools),
         "system": [{"type": "text", "text": c.system, "cache_control": cache_control()}],
         "messages": messages,
@@ -689,6 +786,7 @@ impl Loop {
 }
 
 /// An unpriced Messages request's `max_tokens`: the catalog's, else the price table's for a Claude id, else 32K.
+/// Ignored by `wire::answer_body` and `wire::body` on `Wire::ChatCompletions` and `Wire::Responses` (no artificial cap).
 fn unpriced_max_tokens(l: &Loop, id: &str) -> u64 {
     l.max_output.filter(|n| *n > 0).or_else(|| MODELS.iter().find(|m| m.id == id).map(|m| m.max_output)).unwrap_or(32_000)
 }
@@ -768,18 +866,21 @@ pub fn run_tools_on(
 /// `endpoint`: Anthropic): each round is one POST in `e.wire`'s format with `e`'s credential. No credential (not
 /// connected, or a job's endpoint off Anthropic): no call. Blocking: call it from a thread outside the async runtime.
 pub fn ask_tools_blocking(e: &Endpoint, c: &Call<'_>, tools: &[Tool], submit: &str, max_rounds: usize, run: &mut dyn FnMut(&str, &Value) -> String) -> Result<Answer> {
+    let direct = local_direct_endpoint(e, c);
+    let e = direct.as_ref().unwrap_or(e);
     // The tools run here; a T3 thread cannot call them (module doc).
-    if ui::t3_instance(e.provider).is_some() { return Err(t3::NoToolsOnT3 { job: c.job }.into()) }
+    if ui::t3_instance(e.provider).is_some() && direct.is_none() { return Err(t3::NoToolsOnT3 { job: c.job }.into()) }
     let key = e.key.clone().with_context(|| format!("{} is not connected, or the background model is not on it", provider_name(e)))?;
     let names = agent::identity::current();
     let system = agent::identity::for_agent(&agent::identity::tokens(c.system, &names), &names);
     let c = &with_effort(e, &edition_worded(c, &system));
+    let c = if let Some(d) = direct.as_ref() { direct_call_for(d, c) } else { c.clone() };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let hash = prompt_hash(c);
-    let mut send = |body: &Value, worst: f64| rt.block_on(post(e, &key, c, hash, body, worst));
+    let hash = prompt_hash(&c);
+    let mut send = |body: &Value, worst: f64| rt.block_on(post(e, &key, &c, hash, body, worst));
     let names = agent::identity::current();
     let mut worded = |name: &str, input: &Value| agent::identity::for_agent(&run(name, input), &names);
-    run_tools_on(&Loop::for_endpoint(e), c, tools, submit, max_rounds, &mut worded, &mut send)
+    run_tools_on(&Loop::for_endpoint(e), &c, tools, submit, max_rounds, &mut worded, &mut send)
 }
 
 /// `c` in the edition's wording, its system text given as `system` (`agent::identity::for_agent`: the public edition
@@ -795,18 +896,203 @@ pub(crate) fn edition_worded<'a>(c: &Call<'_>, system: &'a str) -> Call<'a> {
 use wire::EFFORT_NAMES;
 
 /// The effort a level asks for on `e`'s format: the level itself when it is a known name; the menu's "off" as the
-/// least each format takes (Messages' and T3's "low", OpenAI's "minimal"); an unknown name: `None` (the job's own).
+/// least each format takes (Messages' and T3's "low", local Splash's "none", other OpenAI formats' "minimal"); an
+/// unknown name: `None` (the job's own).
 pub fn effort_name(level: &str, e: &Endpoint) -> Option<&'static str> {
     if level == "off" {
+        if e.wire == Wire::ChatCompletions && e.efforts.iter().any(|x| x == "none") { return Some("none") }
         return Some(if e.wire == Wire::Anthropic || ui::t3_instance(e.provider).is_some() { "low" } else { "minimal" });
     }
     EFFORT_NAMES.iter().find(|n| **n == level).copied()
 }
 
-/// Jobs the user waits on while they talk: Background Tasks ▸ Model's level applies to them only up to the job's own effort
-/// (bug 2026-11-05T02-32-17: the suggester ran at their "max" on gpt-6-luna, 7-31 s a pass, its cards 11-21 s after the
+/// Canonical reasoning tier for a background job, independent of provider or model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningTier {
+    /// Default high reasoning effort across all background jobs (Toby, 24 Dec 2026: keep thinking on `"high"` by default).
+    High,
+}
+
+/// Canonical resource profile for a background job, independent of provider or model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobProfile {
+    pub reasoning: ReasoningTier,
+}
+
+/// Canonical profile for every built-in background job (`None` for ad-hoc/test/probe jobs).
+pub fn job_profile(job: &str) -> Option<JobProfile> {
+    match job {
+        crate::voice_namer::JOB
+        | crate::day_timeline::JOB
+        | crate::island_agent::JOB => Some(JobProfile { reasoning: ReasoningTier::High }),
+        _ => None,
+    }
+}
+
+/// Maps a job's canonical `JobProfile` to `"high"` (or the nearest supported reasoning level on `e`, never `"none"`).
+pub fn profile_effort(e: &Endpoint, job: &str, own: &'static str) -> &'static str {
+    let Some(profile) = job_profile(job) else { return own };
+    match profile.reasoning {
+        ReasoningTier::High => {
+            if e.efforts.is_empty() || e.efforts.iter().any(|x| x == "high") {
+                return "high";
+            }
+            for candidate in ["xhigh", "max", "medium", "low", "minimal"] {
+                if e.efforts.iter().any(|x| x == candidate) { return candidate }
+            }
+            "high"
+        }
+    }
+}
+
+/// Generalized direct loopback-HTTP fast-path for ANY T3 instance backed by a local OpenAI-compatible server
+/// (Muse / Splash / Glimmer, OpenCode `heimdall-custom` / `splash-*` / local Ollama / LM Studio / vLLM, etc.):
+/// bypasses heavy agent harnesses (system prompts + MCP tools + skills) on stateless no-tool JSON background jobs,
+/// unlocks native `response_format: json_schema`, KV-cache prefix reuse, safe reasoning effort, and real token counts.
+/// Strictly loopback-only (`127.0.0.1` / `localhost` / `[::1]`): cloud T3 instances (Claude/Haiku, Codex/Luna/Astra,
+/// Antigravity/Neon, OpenCode Go, OpenCode Ultra) never bypass.
+pub(crate) fn local_direct_endpoint(e: &Endpoint, c: &Call<'_>) -> Option<Endpoint> {
+    let instance = ui::t3_instance(e.provider)?;
+    if instance == "muse" {
+        let base = muse_local_base(e.provider, &c.model)?;
+        let efforts = if e.efforts.is_empty() {
+            vec!["none".into(), "minimal".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]
+        } else {
+            let mut list = e.efforts.clone();
+            if !list.iter().any(|x| x == "none") { list.insert(0, "none".into()); }
+            list
+        };
+        return Some(Endpoint {
+            base,
+            key: Some(agent::provider::NO_KEY.into()),
+            workspace: None,
+            timeout: e.timeout,
+            model: Some(c.model.clone()),
+            wire: Wire::ChatCompletions,
+            provider: e.provider,
+            max_output: e.max_output,
+            reasoning: true,
+            efforts,
+        });
+    }
+    if instance.starts_with("opencode") {
+        return opencode_local_endpoint(e, &c.model);
+    }
+    None
+}
+
+/// Loopback OpenAI-compatible `/v1` base URL for a `t3:muse` instance. In tests, enabled only when
+/// `HEIMDALL_LOCAL_DIRECT_URL` or `HEIMDALL_GLIMMER_SPLASH_URL` is set so scripted `background_t3` tests never touch
+/// the network.
+fn muse_local_base(provider: &str, model: &str) -> Option<String> {
+    for var in ["HEIMDALL_LOCAL_DIRECT_URL", "HEIMDALL_GLIMMER_SPLASH_URL"] {
+        if let Ok(url) = std::env::var(var) {
+            let u = url.trim().trim_end_matches('/').to_owned();
+            return is_loopback_http(&u).then_some(u);
+        }
+    }
+    if cfg!(test) { return None }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        let mut candidates = Vec::new();
+        if let Some(custom) = std::env::var_os("HEIMDALL_MUSE_SETTINGS") {
+            candidates.push(std::path::PathBuf::from(custom));
+        }
+        candidates.push(home.join(".muse/settings.json"));
+        for path in candidates {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(url) = v["endpoint_transport"]["base_url"].as_str() {
+                        let u = url.trim().trim_end_matches('/').to_owned();
+                        if is_loopback_http(&u) { return Some(u) }
+                    }
+                }
+            }
+        }
+    }
+    crate::background_fallback::glimmer(provider, model).then(|| "http://127.0.0.1:8127/v1".into())
+}
+
+/// Resolves a loopback OpenAI-compatible HTTP endpoint from OpenCode's config (`opencode.jsonc`/`opencode.json`) for
+/// any `t3:opencode*` model slug (`<provider>/<model>`), e.g. `heimdall-custom/*`, `splash-*/*`, local Ollama/LM Studio.
+/// In tests, enabled only when `HEIMDALL_LOCAL_DIRECT_OPENCODE_CONFIG` points to a test config file.
+fn opencode_local_endpoint(e: &Endpoint, slug: &str) -> Option<Endpoint> {
+    let (prov_key, model_key) = slug.split_once('/')?;
+    let path = match std::env::var("HEIMDALL_LOCAL_DIRECT_OPENCODE_CONFIG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
+        _ if cfg!(test) => return None,
+        _ => crate::custom_opencode::opencode_config(&std::path::PathBuf::from(std::env::var_os("HOME")?)),
+    };
+    let (cfg, _) = crate::custom_opencode::read_settings(&path).ok()?;
+    resolve_opencode_local_from_config(e, &cfg, prov_key, model_key)
+}
+
+/// Pure config-to-Endpoint resolver for OpenCode local loopback OpenAI-compatible providers (testable without env/disk).
+pub(crate) fn resolve_opencode_local_from_config(e: &Endpoint, cfg: &Value, prov_key: &str, model_key: &str) -> Option<Endpoint> {
+    let entry = cfg.get("provider").and_then(|p| p.get(prov_key))
+        .or_else(|| cfg.get("providers").and_then(|p| p.get(prov_key)))?;
+    let openai_compat = entry["npm"].as_str().is_some_and(|s| s.contains("openai-compatible"))
+        || entry["package"].as_str().is_some_and(|s| s.contains("openai-compatible"));
+    if !openai_compat { return None }
+    let opts = entry.get("options").or_else(|| entry.get("settings"))?;
+    let base = opts["baseURL"].as_str()?.trim().trim_end_matches('/').to_owned();
+    if !is_loopback_http(&base) { return None }
+    let model_entry = entry.get("models").and_then(|m| m.get(model_key));
+    let upstream_model = model_entry.and_then(|m| m["id"].as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(model_key).to_owned();
+    let key = resolve_opencode_api_key(opts["apiKey"].as_str()).unwrap_or_else(|| agent::provider::NO_KEY.into());
+    let reasoning = model_entry.and_then(|m| m["reasoning"].as_bool()).unwrap_or(false);
+    let max_output = model_entry.and_then(|m| m["limit"]["output"].as_u64()).filter(|n| *n > 0).or(e.max_output);
+    let efforts = if reasoning {
+        let mut list: Vec<String> = model_entry.and_then(|m| m["variants"].as_object())
+            .into_iter().flatten()
+            .filter(|(_, v)| v["disabled"] != true)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if list.is_empty() { list = e.efforts.clone(); }
+        list
+    } else {
+        vec![]
+    };
+    Some(Endpoint {
+        base,
+        key: Some(key),
+        workspace: None,
+        timeout: e.timeout,
+        model: Some(upstream_model),
+        wire: Wire::ChatCompletions,
+        provider: e.provider,
+        max_output,
+        reasoning,
+        efforts,
+    })
+}
+
+fn resolve_opencode_api_key(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() { return None }
+    if let Some(path) = s.strip_prefix("{file:").and_then(|r| r.strip_suffix('}')) {
+        let text = std::fs::read_to_string(path).ok()?;
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    Some(s.to_owned())
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:")
+}
+
+/// Adapts `c` for a direct loopback endpoint (`local_direct_endpoint`): swaps in the upstream model id when mapped
+/// (e.g. OpenCode alias → real server model id), preserving the resolved reasoning effort (default `"high"`).
+pub(crate) fn direct_call_for<'a>(direct: &Endpoint, c: &Call<'a>) -> Call<'a> {
+    let model = direct.model.clone().unwrap_or_else(|| c.model.clone());
+    Call { model, ..c.clone() }
+}
+
+/// Jobs Toby waits on while he talks: Background Tasks ▸ Model's level applies to them only up to the job's own effort
+/// (bug 2026-11-05T02-32-17: the suggester ran at his "max" on gpt-6-luna, 7-31 s a pass, its cards 11-21 s after the
 /// line that started them).
-const LIVE_JOBS: [&str; 1] = [crate::suggester::JOB];
+const LIVE_JOBS: [&str; 1] = ["suggester"];
 
 /// The effort `job` runs at when the menu asks for `level`: the level, except that a live job never goes above its own.
 pub fn capped_effort(job: &str, level: &'static str, own: &'static str) -> &'static str {
@@ -814,13 +1100,13 @@ pub fn capped_effort(job: &str, level: &'static str, own: &'static str) -> &'sta
     if LIVE_JOBS.contains(&job) && rank(level) > rank(own) { own } else { level }
 }
 
-/// `c` at Background Tasks ▸ Model's level for `e`'s model, when the user picked one (else the job's default effort); a
-/// live job at most at its own effort (`capped_effort`).
+/// `c` at Background Tasks ▸ Model's level for `e`'s model when Toby picked one (else the job's canonical
+/// `profile_effort` mapped safely for `e`); a live job at most at its own effort (`capped_effort`).
 pub fn with_effort<'a>(e: &Endpoint, c: &Call<'a>) -> Call<'a> {
     let level = crate::background_model::effort_for(e.provider, &c.model);
     match level.as_deref().and_then(|l| effort_name(l, e)) {
         Some(effort) => Call { effort: capped_effort(c.job, effort, c.effort), ..c.clone() },
-        None => c.clone(),
+        None => Call { effort: profile_effort(e, c.job, c.effort), ..c.clone() },
     }
 }
 

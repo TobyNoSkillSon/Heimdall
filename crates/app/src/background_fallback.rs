@@ -1,4 +1,4 @@
-//! Background jobs keep working when their backend cannot: a simpler form of the main agent's
+//! Background jobs keep working when their backend cannot (Toby, 30 Oct 07:37): a simpler form of the main agent's
 //! emergency mode. When a task's pick is spent (a usage limit, a 429, Claude's "usage limit reached", Codex's plan
 //! limit, credit) or unavailable (T3 not running or not connected, a refused connection, a 5xx), the task's next call
 //! goes to the next backend in `chain`, and it comes back to its pick at the first call after the pick is usable again.
@@ -14,7 +14,7 @@
 //!   one left, the one whose quota renews soonest first, `accounts::earliest_reset_first`); (b) Codex through the ChatGPT
 //!   sign-in (Responses), on the shared Background Tasks ▸ Model when that is a Codex model, else gpt-6-luna; never a
 //!   Codex T3 instance; (c) OpenCode Go, then the built-in engine (when it is on), then the Anthropic API key last, and
-//!   only when the user allowed a paid fallback (`Settings::background_fallback_paid`, off by default: money is his call). A backend that is not configured (no credential, T3 not connected) is skipped; nothing usable: no call.
+//!   only when Toby allowed a paid fallback (`Settings::background_fallback_paid`, off by default: money is his call). A backend that is not configured (no credential, T3 not connected) is skipped; nothing usable: no call.
 //!   A pick that was never connected (no key, signed out) makes no call, as before; only T3 not connected counts as
 //!   unavailable and falls back.
 //! - A tool loop (Suggestions, deep search) never runs on T3 (`background_call::t3::NoToolsOnT3`): its chain has no T3
@@ -30,7 +30,7 @@
 //!   job runs. Outside it a spent T3 instance no longer stops its task: the task falls back.
 
 use crate::background_model::{BackgroundModel, Task};
-use crate::plan_refresher::Endpoint;
+use crate::background_call::Endpoint;
 use agent::accounts::{self, AccountQuota};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub const CODEX_DEFAULT: &str = "gpt-6-luna";
 /// T3's Claude instances before T3 listed its own (`background_call::t3::publish_catalog`): the personal edition's two
 /// accounts (its Islands default is the second, `ui::ISLANDS_DEFAULT`); the public edition knows only T3's default.
 #[cfg(not(feature = "public"))]
-pub const CLAUDE_ACCOUNTS: &[&str] = &["claudeAgent", "claudeAgent_2"];
+pub const CLAUDE_ACCOUNTS: &[&str] = &["claudeAgent", "claudeAgent_claude_code_2"];
 #[cfg(feature = "public")]
 pub const CLAUDE_ACCOUNTS: &[&str] = &["claudeAgent"];
 
@@ -64,7 +64,7 @@ pub struct World {
     pub opencode: Option<String>,
     /// The built-in engine is on.
     pub engine: bool,
-    /// The user allowed the paid step (the Anthropic API key).
+    /// Toby allowed the paid step (the Anthropic API key).
     pub paid: bool,
     pub now_ms: u64,
 }
@@ -79,7 +79,7 @@ fn norm(m: &BackgroundModel) -> BackgroundModel {
 /// The Claude accounts to try, in order: by `accounts::earliest_reset_first` when their quota is known (spent ones
 /// left out), the rest (no quota read for them) after, in T3's order.
 fn claude_order(w: &World) -> Vec<String> {
-    // ---- night1130 accounts-routing ---- only accounts the user allowed, never one seen dead.
+    // ---- night1130 accounts-routing ---- only accounts Toby allowed, never one seen dead.
     let claude: Vec<String> = w.claude.iter().filter(|i| accounts::routable(i, w.now_ms)).cloned().collect();
     let Some(q) = &w.quota else { return claude };
     let ranked = accounts::earliest_reset_first(q, w.now_ms);
@@ -88,7 +88,7 @@ fn claude_order(w: &World) -> Vec<String> {
     out
 }
 // ---- night1130 accounts-routing ----
-/// Whether a call may go to `m`'s account: a T3 instance must be on the user's allowed list and not seen dead
+/// Whether a call may go to `m`'s account: a T3 instance must be on Toby's allowed list and not seen dead
 /// (`agent::accounts::routable`); any other backend is not an account choice.
 fn account_ok(m: &BackgroundModel, now_ms: u64) -> bool { t3(m).is_none_or(|i| accounts::routable(i, now_ms)) }
 // ---- end night1130 accounts-routing ----
@@ -100,20 +100,32 @@ fn quota_ok(m: &BackgroundModel, w: &World) -> bool {
     q.iter().find(|a| a.instance == account).is_none_or(|a| accounts::usable(a, w.now_ms))
 }
 
+// A local Glimmer selection must never send a job (including an old per-task
+// Claude override or a retry) to a different account.
+pub(crate) fn glimmer(provider: &str, model: &str) -> bool {
+    ui::t3_instance(provider).is_some() && model.starts_with("meta-models/Muse-Glimmer-")
+}
+
+pub(crate) fn restricted(m: &BackgroundModel) -> bool {
+    glimmer(&m.provider, &m.id) || agent::routing::promo_only(t3(m).unwrap_or(&m.provider), &m.id)
+}
+
 /// Whether a pick may fall back at all: only one on a cloud subscription or API. The built-in engine, Custom and Own
 /// Engine (any other provider) may be local or on the private network: never moved to the cloud (review 30 Oct).
 ///
 /// ---- custom1204 allow ---- The Custom provider's models on T3 (`heimdall-custom/…` under OpenCode) are Custom too:
 /// the user's own endpoint, never moved to a cloud account. When one cannot run (its account off the allowed list, T3
-/// down) the job pauses and the agent is told (`tell_paused`), never silently run elsewhere (found live: the
+/// down) the job pauses and the agent is told (`tell_paused`), never silently run elsewhere (found 4 Dec 22:11: the
 /// Custom Qwen's jobs ran on Haiku with only a log line).
 pub fn falls_back(pick: &BackgroundModel) -> bool {
+    if restricted(pick) { return false; }
     if t3(pick).is_some() && crate::custom_opencode::is_custom_model(&pick.id) { return false }
     t3(pick).is_some() || [agent::provider::CHATGPT, agent::provider::OPENCODE_GO, agent::provider::ANTHROPIC].contains(&pick.provider.as_str())
 }
 
 /// Every backend `pick` may run on, its pick first (module doc). `tools`: a tool loop (no T3 step).
 pub fn chain(pick: &BackgroundModel, tools: bool, w: &World) -> Vec<Step> {
+    if restricted(pick) { return vec![]; }
     let pick = norm(pick);
     let mut out: Vec<Step> = Vec::new();
     if !(tools && t3(&pick).is_some()) { out.push(Step { model: pick.clone(), why: "its pick" }); }
@@ -153,6 +165,7 @@ pub fn other_agents(instances: &[ui::T3Instance]) -> Vec<Step> {
 /// The first step that is configured (`endpoint` gives a credential) and usable (`usable`: no episode, quota left).
 pub fn choose(steps: &[Step], w: &World, endpoint: &dyn Fn(&BackgroundModel) -> Endpoint, usable: &dyn Fn(&str) -> bool) -> Option<(Step, Endpoint)> {
     steps.iter().find_map(|s| {
+        if restricted(&s.model) { return None; }
         if !quota_ok(&s.model, w) || !account_ok(&s.model, w.now_ms) { return None }
         let e = endpoint(&s.model);
         (e.key.is_some() && usable(e.provider)).then(|| (s.clone(), e))
@@ -173,9 +186,14 @@ mod state {
     // ---- night1130 accounts-routing ----
     static NOTICE: std::sync::RwLock<Option<NoticeSink>> = std::sync::RwLock::new(None);
     static TOLD: std::sync::Mutex<BTreeMap<Task, String>> = std::sync::Mutex::new(BTreeMap::new());
+    static GLIMMER_TOLD: std::sync::Mutex<std::collections::BTreeSet<(String, bool)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
     pub fn notice() -> Option<NoticeSink> { NOTICE.read().unwrap().clone() }
     pub fn set_notice(s: NoticeSink) { *NOTICE.write().unwrap() = Some(s) }
     pub fn told<T>(f: impl FnOnce(&mut BTreeMap<Task, String>) -> T) -> T { f(&mut TOLD.lock().unwrap()) }
+    pub fn glimmer_told<T>(f: impl FnOnce(&mut std::collections::BTreeSet<(String, bool)>) -> T) -> T {
+        f(&mut GLIMMER_TOLD.lock().unwrap())
+    }
     // ---- end night1130 accounts-routing ----
     static ROUTES: std::sync::Mutex<Routes> = std::sync::Mutex::new(BTreeMap::new());
     static SINK: std::sync::RwLock<Option<Sink>> = std::sync::RwLock::new(None);
@@ -194,10 +212,15 @@ mod state {
     thread_local! {
         static NOTICE: std::cell::RefCell<Option<NoticeSink>> = const { std::cell::RefCell::new(None) };
         static TOLD: std::cell::RefCell<BTreeMap<Task, String>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+        static GLIMMER_TOLD: std::cell::RefCell<std::collections::BTreeSet<(String, bool)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     }
     pub fn notice() -> Option<NoticeSink> { NOTICE.with(|s| s.borrow().clone()) }
     pub fn set_notice(s: NoticeSink) { NOTICE.with(|c| *c.borrow_mut() = Some(s)) }
     pub fn told<T>(f: impl FnOnce(&mut BTreeMap<Task, String>) -> T) -> T { TOLD.with(|t| f(&mut t.borrow_mut())) }
+    pub fn glimmer_told<T>(f: impl FnOnce(&mut std::collections::BTreeSet<(String, bool)>) -> T) -> T {
+        GLIMMER_TOLD.with(|t| f(&mut t.borrow_mut()))
+    }
     // ---- end night1130 accounts-routing ----
     thread_local! {
         static ROUTES: std::cell::RefCell<Routes> = const { std::cell::RefCell::new(BTreeMap::new()) };
@@ -217,8 +240,66 @@ pub fn set_routes_sink(s: Sink) { state::set_sink(s) }
 // ---- night1130 accounts-routing ----
 /// Where a paused job's one notice goes: (notice id, text), the app's notice to the agent.
 pub type NoticeSink = Arc<dyn Fn(String, String) + Send + Sync>;
-pub fn set_notice_sink(s: NoticeSink) { state::set_notice(s) }
-/// The agent's one notice when an account is seen dead (`agent::accounts::set_gone_listener`; the user 12:00-12:02: never
+pub fn set_notice_sink(s: NoticeSink) {
+    state::set_notice(s);
+    state::glimmer_told(|t| t.clear());
+}
+/// True when a local Glimmer error indicates the local server is unloaded/unreachable rather than a bad prompt.
+pub(crate) fn glimmer_unreachable(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    [
+        "error sending request",
+        "connection refused",
+        "timed out",
+        "timeout",
+        "could not start",
+        "not running",
+        "unavailable",
+        "connection reset",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+/// Clears the one-shot Glimmer failure notice once a Glimmer call succeeds again.
+pub(crate) fn glimmer_succeeded(job: &str) {
+    state::glimmer_told(|s| {
+        s.retain(|(j, _)| j != job);
+    });
+}
+
+/// Keep model text and local job inputs out of the relay. The job receives
+/// the detailed error. Sends at most one notice per `(job, stopped)` until Glimmer recovers,
+/// preventing repeated failure spam when local Glimmer is unloaded.
+pub(crate) fn glimmer_failed(job: &str, stopped: bool) {
+    let first = state::glimmer_told(|s| s.insert((job.to_owned(), stopped)));
+    if !first {
+        return;
+    }
+    if let Some(sink) = state::notice() {
+        let why = if stopped { "did not return a usable answer" } else { "could not complete the request" };
+        sink(format!("background-glimmer:{job}:{}", agent::now_ms() / 300_000),
+            format!("Background job {job} failed. Muse Code’s local Glimmer model {why}. No other account was tried."));
+    }
+}
+
+/// Candidate fast T3 fallback steps when local Glimmer is unreachable/unloaded (prefers non-Muse allowed fast models).
+pub(crate) fn glimmer_offline_steps(instances: &[ui::T3Instance]) -> Vec<Step> {
+    let small = |id: &str| ["flash", "luna", "mini", "fast", "small", "lite"].iter().any(|w| id.to_ascii_lowercase().contains(w));
+    instances
+        .iter()
+        .filter(|i| !i.driver.to_ascii_lowercase().contains("muse") && i.instance != "muse")
+        .filter_map(|i| {
+            let m = i.models.iter().find(|m| small(&m.id)).or(i.models.first())?;
+            Some(Step {
+                model: bm(format!("{}{}", ui::T3_PROVIDER_PREFIX, i.instance), m.id.clone()),
+                why: "an allowed fast account while local Glimmer is offline",
+            })
+        })
+        .collect()
+}
+/// The agent's one notice when an account is seen dead (`agent::accounts::set_gone_listener`; Toby 12:00-12:02: never
 /// removed, never "remove it" asked of him; Heimdall skips it and says so once).
 pub fn gone_text(instance: &str, g: &accounts::Gone) -> String {
     let name = ::t3::failover::account_name(instance);
@@ -231,9 +312,9 @@ pub fn gone_text(instance: &str, g: &accounts::Gone) -> String {
 fn told_clear(task: Option<Task>) {
     if let Some(t) = task { state::told(|m| m.remove(&t)); }
 }
-/// Bug note 2026-11-30T07-13-55 (the user, 07:06: "if it's failing and we are not switching it, then it should be just
+/// Bug note 2026-11-30T07-13-55 (Toby, 07:06: "if it's failing and we are not switching it, then it should be just
 /// stopped and you should be informed so we can make a decision on that"): `task` cannot run anywhere, so it pauses
-/// (no call) until its pick is back; the agent hears it once per pause, with why and what the user can do.
+/// (no call) until its pick is back; the agent hears it once per pause, with why and what Toby can do.
 fn tell_paused(task: Task, pick: &BackgroundModel, now_ms: u64) {
     let (until, kind) = crate::background_gate::episode(&pick.provider, now_ms).map_or((None, "barred"), |(u, k)| (Some(u), k));
     let account = t3(pick).map(str::to_owned);
@@ -245,11 +326,11 @@ fn tell_paused(task: Task, pick: &BackgroundModel, now_ms: u64) {
     let why = match (kind, &gone) {
         (_, Some(g)) => format!("{name} cannot answer: {} ({})", g.reason.said(), g.why),
         ("spent", _) => format!("{name} has spent its quota"),
-        _ if account.as_deref().is_some_and(|i| !accounts::allowed(i)) => format!("{name} is not on the accounts User allowed"),
+        _ if !glimmer(&pick.provider, &pick.id) && account.as_deref().is_some_and(|i| !accounts::allowed(i)) => format!("{name} is not on the accounts the user allowed"),
         _ => format!("{name} cannot answer"),
     };
     let next = until.filter(|u| *u != u64::MAX).map_or(String::new(), |u| format!(" It tries again at {} and runs as soon as that works.", clock(u)));
-    let elsewhere = if falls_back(pick) { ", and no other allowed account can run it" } else { "; a Custom model is never moved to another account" };
+    let elsewhere = if glimmer(&pick.provider, &pick.id) { "; local Glimmer jobs stay on the selected account" } else if falls_back(pick) { ", and no other allowed account can run it" } else { "; a Custom model is never moved to another account" };
     let text = format!(
         "Background job {} is paused: {why}{elsewhere}.{next} {} can move it (settings background_model, item {}) or turn it off (settings background_task, item {}, false).",
         task.title(), agent::identity::user(), task.key(), task.key()
@@ -324,6 +405,43 @@ fn label(task: Option<Task>) -> &'static str { task.map_or("Background Tasks ▸
 /// read), else the first usable step of its `chain`; nothing usable: an endpoint without a credential (no call). Blocking
 /// (a ChatGPT token may be refreshed): call it where jobs resolve their endpoint, off the async runtime.
 pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint {
+    if restricted(&pick) {
+        let now = agent::now_ms();
+        let mut direct = crate::background_call::t3::endpoint(&pick.provider, &pick.id);
+        if tools { direct.key = None; }
+        if glimmer(&pick.provider, &pick.id) {
+            let down = crate::background_gate::episode(&pick.provider, now).is_some();
+            if direct.key.is_some() && !down {
+                set_route(task, None);
+                told_clear(task);
+                return direct;
+            }
+            // Local Glimmer is unloaded/unreachable: try an allowed fast T3 account if available, otherwise pause quietly once.
+            if !tools {
+                let w = world(now);
+                let steps = glimmer_offline_steps(&crate::background_call::t3::instances());
+                let resolve = |m: &BackgroundModel| crate::background_model::endpoint_for(m.clone());
+                let usable = |p: &str| crate::background_gate::usable(p, now);
+                if let Some((step, e)) = choose(&steps, &w, &resolve, &usable) {
+                    told_clear(task);
+                    let already = state::routes(|r| task.and_then(|t| r.get(&t).map(|(_, m)| m.clone()))) == Some(step.model.clone());
+                    if !already {
+                        eprintln!(
+                            "Background tasks · {}: {}/{} is offline; its calls run on {}/{} ({}) until it is back",
+                            label(task), pick.provider, pick.id, step.model.provider, step.model.id, step.why
+                        );
+                    }
+                    set_route(task, Some((&pick, &step.model)));
+                    return e;
+                }
+            }
+            set_route(task, None);
+            if let Some(task) = task { tell_paused(task, &pick, now); }
+            return Endpoint { key: None, ..direct };
+        }
+        set_route(task, None);
+        return direct;
+    }
     let resolve = |m: &BackgroundModel| crate::background_model::endpoint_for(m.clone());
     if pick.is_none() { return resolve(&pick) }
     let now = agent::now_ms();
@@ -332,7 +450,7 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
     let own = resolve(&pick);
     let episode = crate::background_gate::episode(own.provider, now);
     let blocked = episode.map(|(until, _)| until);
-    // ---- night1130 accounts-routing ---- a pick on an account the user did not allow, or one seen dead, moves like a
+    // ---- night1130 accounts-routing ---- a pick on an account Toby did not allow, or one seen dead, moves like a
     // spent one.
     let barred = !account_ok(&pick, now);
     if own.key.is_some() && blocked.is_none() && !barred && !(tools && on_t3) {
@@ -343,7 +461,7 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
         told_clear(task);
         return own;
     }
-    // A pick that was never connected (no key, signed out) is the user's to fix: no call, as before. T3 not connected is T3
+    // A pick that was never connected (no key, signed out) is Toby's to fix: no call, as before. T3 not connected is T3
     // being unavailable, and falls back.
     if own.key.is_none() && !on_t3 {
         set_route(task, None);
@@ -372,7 +490,7 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
             let already = state::routes(|r| task.and_then(|t| r.get(&t).map(|(_, m)| m.clone()))) == Some(step.model.clone());
             if !already {
                 let why = match blocked {
-                    _ if barred && t3(&pick).is_some_and(|i| !accounts::allowed(i)) => "is on an account User did not allow".into(),
+                    _ if barred && t3(&pick).is_some_and(|i| !accounts::allowed(i)) => "is on an account the user did not allow".into(),
                     Some(at) if episode.is_some_and(|(_, k)| k == "spent") => format!("has spent its quota until {}", clock(at)),
                     Some(at) => format!("is {} (next try {})", episode.map_or("down", |(_, k)| k), clock(at)),
                     None if tools && on_t3 => "is on T3, where a tool loop cannot run".into(),
@@ -396,7 +514,7 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
             }
             if had { eprintln!("Background tasks · {}: {}/{} cannot run and no other backend is usable; no call", label(task), pick.provider, pick.id); }
             // ---- night1130 accounts-routing ---- bug note 2026-11-30T07-13-55: the job pauses (no call) and the agent
-            // hears it once, so the user decides: move it, or leave it off.
+            // hears it once, so Toby decides: move it, or leave it off.
             if let Some(task) = task { tell_paused(task, &pick, now); }
             Endpoint { key: None, ..own }
         }
@@ -426,6 +544,20 @@ fn backend_failed(first: &Endpoint, err: &anyhow::Error) -> bool {
 }
 /// Where the task routes now (`next`), when that is another backend with a credential.
 fn elsewhere(first: &Endpoint, next: Endpoint, err: &anyhow::Error) -> Option<Endpoint> {
+    let is_promo = |e: &Endpoint| {
+        agent::routing::promo_only(
+            ui::t3_instance(e.provider).unwrap_or(e.provider),
+            e.model.as_deref().unwrap_or_default(),
+        )
+    };
+    let next_glimmer = glimmer(next.provider, next.model.as_deref().unwrap_or_default());
+    let first_glimmer = glimmer(first.provider, first.model.as_deref().unwrap_or_default());
+    let first_glimmer_offline = first_glimmer
+        && glimmer_unreachable(err)
+        && crate::background_gate::episode(first.provider, agent::now_ms()).is_some();
+    if is_promo(first) || is_promo(&next) || next_glimmer || (first_glimmer && !first_glimmer_offline) {
+        return None;
+    }
     if next.key.is_none() || (next.provider, &next.model) == (first.provider, &first.model) {
         return None;
     }

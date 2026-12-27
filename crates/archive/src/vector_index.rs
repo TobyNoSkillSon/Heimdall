@@ -1,9 +1,9 @@
-//! Semantic search over a separate, memory-mapped copy of the timeline embeddings ("the embeddings
+//! Semantic search over a separate, memory-mapped copy of the timeline embeddings (Toby, 13 Nov: "the embeddings
 //! should be stored separately from the data itself ... we can just simply check on the embeddings").
 //!
 //! The SQLite index keeps every vector as zstd-compressed float32 (`vectors`), the source of truth. This module keeps
 //! a search-side copy: each current vector normalised and stored as 8-bit integers with one float32 scale per vector
-//! (the user, 14:45: "store it at 8 bits or half precision"), in a side file `vector-cache/<key>.hvx` beside the index,
+//! (Toby, 14:45: "store it at 8 bits or half precision"), in a side file `vector-cache/<key>.hvx` beside the index,
 //! memory-mapped (clean file pages: the OS can drop them under pressure, they never go to swap). A query scores every
 //! entry with an int8 dot product, keeps the best few hundred, and `timeline::search` re-scores those exactly from
 //! SQLite's float32 vectors, so the returned order and similarities are today's (measured on the 60-question set:
@@ -173,6 +173,8 @@ impl Base {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = (lo + hi) / 2;
+            #[cfg(test)]
+            FIND_PROBES.with(|c| c.set(c.get()+1));
             match self.id(mid).cmp(id) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -386,27 +388,58 @@ impl Index {
                 && filter.session.is_none_or(|s| s == self.base.session(i))
                 && filter.ids.as_ref().is_none_or(|set| set.contains(self.base.id(i)))
         };
-        // Score in parallel slices of the mapped copy; a few threads cover 400k x 768 in milliseconds.
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
         let n = self.base.count;
-        let per = n.div_ceil(threads).max(1);
-        let mut scored: Vec<(f32, u32)> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..threads).map(|t| {
-                let (a, b) = ((t * per).min(n), ((t + 1) * per).min(n));
-                let q = &q;
-                let allowed = &allowed_base;
-                s.spawn(move || {
-                    let mut out = Vec::with_capacity(b - a);
-                    for i in a..b {
-                        if !allowed(i) { continue; }
-                        let score = dot(q, self.base.vector(i)) as f32 * self.base.scale(i) * qscale;
-                        out.push((score, i as u32));
-                    }
-                    out
-                })
-            }).collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
+        let mut scored: Vec<(f32, u32)> = if let Some(ids) = filter.ids.as_ref().filter(|set| set.len().saturating_mul(16) < n) {
+            // Narrow time/text/tag filter: binary-search only the allowed ids in sorted `base` instead of scanning every
+            // vector and probing the HashSet `n` times. Ties still break by base position (strictly sorted id order).
+            let mut out = Vec::with_capacity(ids.len().min(n));
+            for id in ids {
+                let Some(i) = self.base.find(id) else { continue };
+                #[cfg(test)]
+                TOP_BASE_SCANNED.with(|c| c.set(c.get() + 1));
+                if self.superseded[i]
+                    || !(filter.kinds.is_empty() || filter.kinds.contains(&self.base.kind(i)))
+                    || !filter.session.is_none_or(|s| s == self.base.session(i))
+                {
+                    continue;
+                }
+                let score = dot(&q, self.base.vector(i)) as f32 * self.base.scale(i) * qscale;
+                out.push((score, i as u32));
+            }
+            out
+        } else if n < 4096 {
+            let mut out = Vec::new();
+            for i in 0..n {
+                #[cfg(test)]
+                TOP_BASE_SCANNED.with(|c| c.set(c.get() + 1));
+                if !allowed_base(i) { continue; }
+                let score = dot(&q, self.base.vector(i)) as f32 * self.base.scale(i) * qscale;
+                out.push((score, i as u32));
+            }
+            out
+        } else {
+            // Score in parallel slices of the mapped copy; a few threads cover 400k x 768 in milliseconds.
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+            let per = n.div_ceil(threads).max(1);
+            let filtered = !filter.kinds.is_empty() || filter.session.is_some() || filter.ids.is_some();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads).map(|t| {
+                    let (a, b) = ((t * per).min(n), ((t + 1) * per).min(n));
+                    let q = &q;
+                    let allowed = &allowed_base;
+                    s.spawn(move || {
+                        let mut out = if filtered { Vec::new() } else { Vec::with_capacity(b - a) };
+                        for i in a..b {
+                            if !allowed(i) { continue; }
+                            let score = dot(q, self.base.vector(i)) as f32 * self.base.scale(i) * qscale;
+                            out.push((score, i as u32));
+                        }
+                        out
+                    })
+                }).collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        };
         let mut out: Vec<Candidate> = Vec::with_capacity(pool * 2);
         if scored.len() > pool {
             // Ties broken by position, which is id order (the copy is sorted by id), so equal scores at the cut keep
@@ -429,6 +462,12 @@ impl Index {
         let mut all = self.top(query, skip + pool, filter)?;
         Ok(all.split_off(skip.min(all.len())))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIND_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TOP_BASE_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn map(path: &Path) -> Result<memmap2::Mmap> {
@@ -472,7 +511,7 @@ fn registry() -> &'static Mutex<Vec<(PathBuf, Key, Shared)>> {
     R.get_or_init(|| Mutex::new(vec![]))
 }
 /// Where the side file lives: `vector-cache/` beside the index, or `HEIMDALL_VECTOR_CACHE` (a directory, or `off`
-/// for RAM only: lab runs against the user's live archive never write into it).
+/// for RAM only: lab runs against Toby's live archive never write into it).
 fn cache_file(db_path: &Path, key: &Key) -> Option<PathBuf> {
     let dir = match std::env::var("HEIMDALL_VECTOR_CACHE") {
         Ok(v) if v == "off" => return None,
@@ -710,5 +749,53 @@ mod tests {
         let other = Key { model_version: "2".into(), ..key.clone() };
         assert!(Base::parse(Bytes::Owned(bytes.clone()), &other).is_err());
         assert!(Base::parse(Bytes::Owned(bytes[..bytes.len() - 1].to_vec()), &key).is_err());
+    }
+
+    #[test]
+    fn narrow_id_filter_binary_searches_base_with_exact_parity() {
+        let key = Key { model_id: "m".into(), model_version: "1".into(), dimensions: 4, scheme: Scheme::Chunks };
+        let mut rows = Vec::with_capacity(2000);
+        for i in 0..2000usize {
+            let v = [((i % 17) as f32 - 8.) / 8., ((i % 13) as f32 - 6.) / 6., 0.5, 0.25];
+            let (scale, vector) = quantize(&v);
+            rows.push(Row { id: format!("row-{i:05}"), kind: (i % 3) as u8, session: (i % 2) as i64, scale, vector });
+        }
+        let bytes = encode(&key, 1, 1, rows);
+        let base = Base::parse(Bytes::Owned(bytes), &key).unwrap();
+        let index = Index::with_base(&key, Path::new("/tmp/test.sqlite"), None, base);
+        let query = [0.75f32, -0.25, 0.5, 0.25];
+        let ids: std::collections::HashSet<String> = [5, 17, 42, 100, 333, 500, 999, 1234, 1500, 1999]
+            .into_iter()
+            .map(|i| format!("row-{i:05}"))
+            .collect();
+        let filter = Filter { kinds: vec![], session: None, ids: Some(ids.clone()) };
+
+        // Baseline: full scan of all 2,000 rows filtered by `ids`.
+        let (qscale, q) = quantize(&query);
+        let mut expected: Vec<Candidate> = (0..index.base.count)
+            .filter(|&i| ids.contains(index.base.id(i)))
+            .map(|i| Candidate {
+                approx: dot(&q, index.base.vector(i)) as f32 * index.base.scale(i) * qscale,
+                id: index.base.id(i).to_owned(),
+                kind: index.base.kind(i),
+            })
+            .collect();
+        expected.sort_by(|a, b| b.approx.total_cmp(&a.approx).then_with(|| a.id.cmp(&b.id)));
+        expected.truncate(5);
+
+        FIND_PROBES.with(|c| c.set(0));
+        TOP_BASE_SCANNED.with(|c| c.set(0));
+        let got = index.top(&query, 5, &filter).unwrap();
+        let scanned = TOP_BASE_SCANNED.with(|c| c.replace(0));
+        assert_eq!(scanned, 10);
+        let probes = FIND_PROBES.with(|c| c.replace(0));
+        assert!((10..=110).contains(&probes));
+        eprintln!("INDEX_PROBES old=2000 comparisons={probes} scored={scanned}");
+        assert_eq!(got.len(), expected.len());
+        for (a, b) in got.iter().zip(&expected) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.approx.to_bits(), b.approx.to_bits());
+        }
     }
 }

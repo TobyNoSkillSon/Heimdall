@@ -11,7 +11,7 @@
 //!    in-memory store; lab, replay and `--data-dir` runs call `isolate`; `HEIMDALL_SECRET_STORE` (`memory` or an
 //!    absolute folder) isolates any process but the installed app, which ignores it. Every other binary gets `Error::Off` at once and nothing is asked.
 //!    A public copy run from elsewhere offers at launch to move itself into Applications (crates/app/src/relocate.rs,
-//!    Morgan item 9), and its refusal names where keys are kept.
+//!    Foster item 9), and its refusal names where keys are kept.
 //! 2. No prompt. The installed app turns Keychain user interaction off for the whole process (the legacy file
 //!    keychain's switch) and skips items that need authentication (`kSecUseAuthenticationUISkip`): a read that would
 //!    show a dialog fails with errSecInteractionNotAllowed instead.
@@ -684,7 +684,7 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// The installed app runs from `~/Applications` (the user's install, the night pass) or `/Applications` (another user's
+/// The installed app runs from `~/Applications` (Toby's install, the night pass) or `/Applications` (another user's
 /// install of the public edition); a build, test or lab copy runs from anywhere else.
 pub fn installed_at(exe: &Path, home: Option<&Path>) -> bool {
     let macos = Path::new(APP_BUNDLE).join("Contents/MacOS");
@@ -715,7 +715,7 @@ pub fn choose(exe: Option<&Path>, home: Option<&Path>, env: Option<&str>) -> (Ki
 }
 
 /// Why a copy gets no Keychain. An app bundle run from anywhere else (a build's `dist` folder, Downloads) is told
-/// where it would get one (Morgan item 9, 3 Dec: a public build run from its dist folder met only Keychain errors; the
+/// where it would get one (Foster item 9, 3 Dec: a public build run from its dist folder met only Keychain errors; the
 /// app offers to move itself there at launch). The rule itself is unchanged.
 fn off_reason(exe: &Path) -> String {
     let bundle = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|x| x == "app"));
@@ -744,10 +744,10 @@ fn automatic() -> Store {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// ---- t3native ---- The switchover's one handover of the installed Heimdall's items ("I want
+// ---- t3native ---- The switchover's one handover of the installed Heimdall's items (Toby, 21 Nov 17:14: "I want
 // everything to be copied over").
 
-/// Reads an item another app saved (the installed Heimdall's), with the Keychain's own dialog allowed: macOS asks the user
+/// Reads an item another app saved (the installed Heimdall's), with the Keychain's own dialog allowed: macOS asks Toby
 /// once whether Heimdall T3 may use it (his login password, then Allow or Always Allow). Every other read in Heimdall
 /// keeps prompts off (rule 2); this one is the switchover's, run by hand once, and only by the installed Heimdall T3
 /// (rule 1: a build or lab binary is refused here and nothing is asked). It must run before this process touches its
@@ -761,7 +761,7 @@ pub fn read_other_app(service: &str, account: &str) -> Result<Option<Vec<u8>>, E
 }
 /// Whether an item exists (the account itself or a generation of it), by the same attribute-only listing: no item is
 /// opened, so no dialog shows and this process's prompts stay as they are. The handover's `--missing` run asks this of
-/// Heimdall T3's own names first, so macOS asks the user only for the items Heimdall T3 does not hold yet. Only the
+/// Heimdall T3's own names first, so macOS asks Toby only for the items Heimdall T3 does not hold yet. Only the
 /// installed Heimdall T3 (rule 1).
 pub fn listed_unprompted(service: &str, account: &str) -> Result<bool, Error> {
     if !installed_app() {

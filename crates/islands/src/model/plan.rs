@@ -1,4 +1,4 @@
-//! Plan islands (Goals, Scheduled, Settled), their items, attention and the responses a click writes.
+//! Plan islands (Goals, Scheduled, Settled), their items, attention and the responses a click writes. Toby 31 Oct
 //! 17:58: "I don't think we should have a to-do list, I think we should have a goal list": an old `todo.json` is not
 //! drawn (Heimdall migrates it). The preset name "todo" stays as a file-format key for every list island.
 
@@ -16,7 +16,7 @@ impl PlanList {
     pub const ALL: [&'static str; 3] = ["goals", "scheduled", "settled"];
 
     /// The retired To do list (`todo.json`, or a file whose `list` is "todo"): never drawn, its file left alone for
-    /// Heimdall to migrate.
+    /// Heimdall to migrate (Toby 31 Oct 17:58).
     pub fn legacy_todo(id: &str, raw: &Json) -> bool {
         id == "todo" || j::str(raw.get("list")) == Some("todo")
     }
@@ -24,7 +24,7 @@ impl PlanList {
     pub fn title(l: &str) -> &'static str {
         match l {
             "goals" => "Goals",
-            "scheduled" => "Scheduled",
+            "scheduled" => "Schedule",
             "settled" => "Settled",
             _ => "List",
         }
@@ -67,7 +67,7 @@ impl PlanList {
     }
 
     /// Where a plan list's last content waits when its file is gone (the names Heimdall's writers use,
-    /// `crates/app/src/goals/ops.rs`): the copy kept when the user closed it (`.closed-<list>.json`), and the copy kept at
+    /// `crates/app/src/goals/ops.rs`): the copy kept when Toby closed it (`.closed-<list>.json`), and the copy kept at
     /// its last write (`.kept-<list>.json`).
     pub fn closed_copy(list: &str) -> String {
         format!(".closed-{list}.json")
@@ -108,12 +108,12 @@ impl PlanList {
     }
 
     /// What closing an island (its X, right-click › Close) does to its file: a plan list, known by id or by its `list`
-    /// key, is kept, hidden and minimised (the returned object; bug 2026-10-31T15-57-16: the user closed To do by accident
+    /// key, is kept, hidden and minimised (the returned object; bug 2026-10-31T15-57-16: Toby closed To do by accident
     /// and the whole list was deleted). `None`: any other island's file is removed, as before.
     pub fn closed(id: &str, raw: &Json) -> Option<Json> {
         // The Crew island is Heimdall's, rewritten as the crew changes: closed, it stays hidden rather than coming
         // straight back.
-        let crew = id == super::crew::ISLAND;
+        let crew = id == "crew";
         if !(crew || Self::ALL.contains(&id) || j::str(raw.get("list")).is_some_and(|l| Self::ALL.contains(&l))) {
             return None;
         }
@@ -178,7 +178,7 @@ pub struct PlanItem {
     pub due: Option<f64>,
     pub detail: Option<String>,
     pub proposal: Option<Proposal>,
-    /// The approval the user picked (written by the app when he clicks; Rust then moves the item).
+    /// The approval Toby picked (written by the app when he clicks; Rust then moves the item).
     pub chosen: Option<String>,
     /// The item's own SF Symbol (`icon`), else one is picked from its title (`PlanItem::symbol`).
     pub icon: Option<String>,
@@ -192,7 +192,7 @@ pub struct PlanItem {
 
 /// An item's optional live state, the plan list's share of a job island's (the `band` part on job islands: stage,
 /// progress, when it started, its stages with their seconds). A waiting item: `kind` of ask (`approve`, `test`,
-/// `pick`, `send`, `decide`, `review`, `write`, `fix`, `answer`), `asked` (epoch s) and who acts `next` (`owner`,
+/// `pick`, `send`, `decide`, `review`, `write`, `fix`, `answer`), `asked` (epoch s) and who acts `next` (`toby`,
 /// `heimdall`, or a name). A running item: `stage`, `progress` (0 to 1), `started` (epoch s) and `segments`
 /// (`[{"title", "secs"}]`, oldest first, the last one current). Absent keys draw nothing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -277,7 +277,7 @@ pub const PLAN_SYMBOLS: [(&str, &str); 40] = [
 
 impl PlanItem {
     /// The small symbol beside the title: the item's own `icon`, else the first `PLAN_SYMBOLS` word in its project
-    /// prefix, then in its title, else one for its kind (waiting on the user, discussed, running, scheduled, settled).
+    /// prefix, then in its title, else one for its kind (waiting on Toby, discussed, running, scheduled, settled).
     pub fn symbol(&self, list: &str) -> String {
         if let Some(i) = &self.icon {
             return i.clone();
@@ -516,7 +516,7 @@ impl Attention {
     pub const INTERVAL: f64 = 6.0;
 
     /// The island's own `attention` key, or `waiting` for a plan island with an open waiting item (derived): on Goals,
-    /// an ask that waits on the user (`Goals::waiting`); never a goal.
+    /// an ask that waits on Toby (`Goals::waiting`); never a goal.
     pub fn of(i: &Island) -> Option<String> {
         if let Some(a) = j::str(i.raw.get("attention")).filter(|a| Self::KINDS.contains(a)) {
             return Some(a.to_owned());
@@ -524,16 +524,12 @@ impl Attention {
         (i.preset() == "todo" && i.waits_on_user()).then(|| "waiting".to_owned())
     }
 
-    /// What the user has seen once he opens the island: the same kind with the same open waiting items and question
+    /// What Toby has seen once he opens the island: the same kind with the same open waiting items and question
     /// buttons does not pulse again; a new one does.
     pub fn signature(i: &Island) -> Option<String> {
         let kind = Self::of(i)?;
         let items = Plan::items(&i.raw);
-        let mut waiting: Vec<String> = if i.list().as_deref() == Some("goals") {
-            super::goals::Goals::waiting(&items).into_iter().map(|t| t.key.clone()).collect()
-        } else {
-            items.into_iter().filter(|t| t.group.as_deref() == Some("waiting") && !t.done).map(|t| t.key).collect()
-        };
+        let mut waiting: Vec<String> = items.into_iter().filter(|t| t.group.as_deref() == Some("waiting") && !t.done).map(|t| t.key).collect();
         waiting.sort();
         let actions: Vec<String> = i.parts().iter().filter_map(|p| j::str(p.get("action")).map(str::to_owned)).collect();
         let mut all = vec![kind];
@@ -564,7 +560,7 @@ impl Responses {
         ])
     }
 
-    /// A Scheduled item fell due: it stays in Scheduled, drawn as due now (what has to be done
+    /// A Scheduled item fell due: it stays in Scheduled, drawn as due now (Toby 31 Oct 17:58: what has to be done
     /// because it is scheduled lives in Scheduled); the app hears it once.
     pub fn due(item: &str) -> Json {
         j::object([

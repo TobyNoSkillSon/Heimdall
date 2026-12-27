@@ -1,4 +1,4 @@
-//! A drop on the open pull-down (30 Oct 03:00, the user: "With the pull-down open, I can't drop an image/screenshot onto
+//! A drop on the open pull-down (30 Oct 03:00, Toby: "With the pull-down open, I can't drop an image/screenshot onto
 //! it"), offscreen through the real island, its click target and composer field, and the drop target's catcher: the
 //! click target lets an armed drag through; an empty composer sends the drop like a notch drop; while he types it
 //! attaches, shows in the composer, goes with Return, and its badge removes it.

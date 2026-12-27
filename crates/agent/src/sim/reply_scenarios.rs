@@ -1,7 +1,7 @@
 //! The reply path on the virtual clock (`crate::reply`; "your final response will be actually the
 //! speaking response … you can use it while you're thinking, while you're doing the task and then the final response
-//! will be also read"). The final reply is what the user hears or reads, `speak` is for updates during the work, a turn
-//! with nothing for the user stays silent, and no sentence is said twice. Each test ends with G1 and G2.
+//! will be also read"). The final reply is what Toby hears or reads, `speak` is for updates during the work, a turn
+//! with nothing for Toby stays silent, and no sentence is said twice. Each test ends with G1 and G2.
 use super::*;
 
 fn finals(sim: &Sim) -> Vec<String> {
@@ -11,10 +11,10 @@ fn reply(sim: &Sim, steps: Vec<Step>) {
     sim.world.lock().unwrap().replies.push_back(steps);
 }
 
-/// R1: an answer without tools is one model call, and its text is what the user gets when the turn settles; with work
+/// R1: an answer without tools is one model call, and its text is what Toby gets when the turn settles; with work
 /// in between, `speak` lines arrive during it and the final reply ends it. The pull-down keeps the final reply.
 #[test]
-fn r1_the_final_reply_is_what_owner_hears() {
+fn r1_the_final_reply_is_what_toby_hears() {
     let mut sim = Sim::new(EVENING_MS);
     reply(&sim, vec![Step::Think(2_000), Step::Final("Yes, I can hear you.")]);
     let t0 = sim.now();
@@ -41,7 +41,7 @@ fn r1_the_final_reply_is_what_owner_hears() {
     sim.check_global();
 }
 
-/// R2: a turn with nothing for the user says and shows nothing: the silent token, an empty reply, the earlier
+/// R2: a turn with nothing for Toby says and shows nothing: the silent token, an empty reply, the earlier
 /// "No request." habit, a worker notice that needs nothing, and context that never makes a turn. The next real
 /// reply is heard whole.
 #[test]
@@ -57,17 +57,17 @@ fn r2_silent_turns_stay_silent() {
     reply(&sim, vec![Step::Think(1_000), Step::Final("NO_REPLY")]);
     sim.notice("terminal:w1:r1:completed", "Worker w1 finished: the tests pass.");
     sim.settle();
-    sim.aside("Dave", "did you push the fix");
-    sim.aside("User", "yeah an hour ago");
+    sim.aside("Kuba", "did you push the fix");
+    sim.aside("Toby", "yeah an hour ago");
     sim.settle();
     assert_eq!(sim.turns().len(), 5);
     assert!(sim.heard.is_empty(), "{:?}", sim.heard);
     assert!(sim.effects().is_empty());
     assert_eq!(sim.last_reply, None, "the pull-down keeps nothing new");
-    reply(&sim, vec![Step::Think(1_000), Step::Final("Dave pushed the fix an hour ago.")]);
-    sim.say("did Dave push it?");
+    reply(&sim, vec![Step::Think(1_000), Step::Final("Kuba pushed the fix an hour ago.")]);
+    sim.say("did Kuba push it?");
     sim.settle();
-    assert_eq!(sim.heard_texts(), ["Dave pushed the fix an hour ago."]);
+    assert_eq!(sim.heard_texts(), ["Kuba pushed the fix an hour ago."]);
     sim.check_global();
 }
 
@@ -106,9 +106,9 @@ fn r3_speak_then_final_never_says_a_sentence_twice() {
     sim.check_global();
 }
 
-/// R4: the user steers a running turn. During a tool, the steer joins before the model writes its reply: one final reply.
+/// R4: Toby steers a running turn. During a tool, the steer joins before the model writes its reply: one final reply.
 /// After the last tool, while the reply is already written, Pi keeps the same run but the written reply ended its own
-/// model turn: the user hears it, then the reply to the steer (review 19 Oct: "the user asks A; while A's final text streams
+/// model turn: Toby hears it, then the reply to the steer (review 19 Oct: "Toby asks A; while A's final text streams
 /// he adds B → A is never said"). Nothing is said twice.
 #[test]
 fn r4_a_steered_turn_ends_with_one_final_reply() {
@@ -148,7 +148,7 @@ fn r4_a_steered_turn_ends_with_one_final_reply() {
     sim.check_global();
 }
 
-/// R5: the user's Stop and a provider error end a turn without a final reply: only what was already spoken reached
+/// R5: Toby's Stop and a provider error end a turn without a final reply: only what was already spoken reached
 /// him, and the next turn starts with nothing said.
 #[test]
 fn r5_stopped_or_failed_turns_say_nothing_more() {
@@ -175,7 +175,7 @@ fn r5_stopped_or_failed_turns_say_nothing_more() {
 #[test]
 fn r6_restart_and_catch_up_say_nothing() {
     let mut sim = Sim::new(EVENING_MS);
-    sim.heard_while_off(EVENING_MS - 5 * MIN, "User", "remember to check the build");
+    sim.heard_while_off(EVENING_MS - 5 * MIN, "Toby", "remember to check the build");
     reply(&sim, vec![Step::Speak("Checking.", 500), Step::Tool("bash", 20_000)]);
     sim.say("check the build");
     sim.advance(3 * S);

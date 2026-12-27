@@ -16,15 +16,21 @@
 //! - `timeout_ms` (> 0) is checked before each question's forward: a request past it fails with "timeout". A forward
 //!   that has started is not cut short.
 
+#[cfg(not(feature="nax_only"))]
 use crate::{prompt, Engine, Question};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
+#[cfg(not(feature="nax_only"))]
+use serde_json::{json, Map};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature="nax_only"))]
 pub const VERSION: &str = concat!("d1v5-engine@", env!("CARGO_PKG_VERSION"), ";mlx-rs-0.32;text-only;json-v1;affine-q8q4-v1;mmbert-v1\0");
+#[cfg(feature="nax_only")]
+pub const VERSION: &str = crate::nax::VERSION;
 pub const GPU_FAULT: &str = "HEIMDALL_GPU_FAULT";
 
 /// One lock for all MLX work in the process (MLX's streams and caches are process-wide).
@@ -36,12 +42,17 @@ fn mlx_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// What a handle runs: a d1-2B decider (V5 to V8) or Decider V9 mmBERT (`crate::mmbert`), from the folder's config.
 enum Model {
+#[cfg(not(feature="nax_only"))]
     D1(Engine),
+#[cfg(not(feature="nax_only"))]
     MmBert(crate::mmbert::MmBert),
+    #[cfg(feature="nax_only")]
+    MmBertNax(crate::nax::MmBertNax),
 }
 
 struct Handle {
     engine: Model,
+    #[allow(dead_code)]
     gpu: bool,
     fail_next: AtomicBool,
 }
@@ -55,6 +66,9 @@ fn set_error(error: *mut *mut c_char, message: &str) {
 
 /// An error message, marked as a GPU fault when MLX's text says Metal or the GPU failed.
 pub fn classify(message: &str) -> String {
+    if message.contains("HEIMDALL_GPU_UNSUPPORTED") {
+        return message.to_string();
+    }
     let lower = message.to_lowercase();
     let gpu = ["metal", "command buffer", "mtl", "gpu", "device"].iter().any(|k| lower.contains(k));
     if gpu && !message.contains(GPU_FAULT) {
@@ -64,6 +78,7 @@ pub fn classify(message: &str) -> String {
     }
 }
 
+#[cfg(not(feature="nax_only"))]
 fn run_on<T>(gpu: bool, f: impl FnOnce() -> T) -> T {
     if gpu {
         f()
@@ -73,6 +88,7 @@ fn run_on<T>(gpu: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Answers one request, `stop` checked before each question's forward (Some(reason) stops).
+#[cfg(not(feature="nax_only"))]
 pub fn answer(engine: &Engine, request: &Value, stop: &dyn Fn() -> Option<&'static str>) -> anyhow::Result<Value> {
     let state = prompt::state_text(request.get("state").unwrap_or(&Value::Null))?;
     let questions = request
@@ -125,10 +141,15 @@ pub extern "C" fn heimdall_d1_create_text_backend(
         }
         let path = unsafe { CStr::from_ptr(model) }.to_str()?.to_string();
         let _lock = mlx_lock();
+#[cfg(not(feature="nax_only"))]
         let engine = if crate::mmbert::is_mmbert(std::path::Path::new(&path)) {
             Model::MmBert(run_on(gpu, || crate::mmbert::MmBert::load(std::path::Path::new(&path)))?)
         } else {
             Model::D1(run_on(gpu, || Engine::load(&path))?)
+        };
+        #[cfg(feature="nax_only")]
+        let engine = {
+            Model::MmBertNax(crate::nax::MmBertNax::load_with_gpu(std::path::Path::new(&path), gpu)?)
         };
         Ok(Box::into_raw(Box::new(Handle { engine, gpu, fail_next: AtomicBool::new(false) })) as *mut c_void)
     }));
@@ -150,6 +171,7 @@ struct Release;
 
 impl Drop for Release {
     fn drop(&mut self) {
+#[cfg(not(feature="nax_only"))]
         crate::cache::release();
     }
 }
@@ -181,8 +203,12 @@ fn decide_impl(handle: *mut c_void, request: *const c_char, timeout_ms: i32, err
             }
         };
         let out = match &h.engine {
+#[cfg(not(feature="nax_only"))]
             Model::D1(engine) => run_on(h.gpu, || answer(engine, &body, &stop))?,
+#[cfg(not(feature="nax_only"))]
             Model::MmBert(m) => run_on(h.gpu, || crate::mmbert::answer(m, &body, &stop))?,
+            #[cfg(feature="nax_only")]
+            Model::MmBertNax(m) => crate::nax::answer(m, &body, &stop)?,
         };
         Ok(serde_json::to_string(&out)?)
     }));
@@ -232,10 +258,14 @@ pub extern "C" fn heimdall_d1_tokens(handle: *mut c_void, text: *const c_char) -
         // Decider V9 mmBERT: the tokens its forward reads, `<bos>` and `<eos>` included (the training rows' count).
         let text = unsafe { CStr::from_ptr(text) }.to_str().ok();
         match &h.engine {
+            #[cfg(feature="nax_only")]
+            Model::MmBertNax(m) => text.and_then(|t| m.count(t).ok()).unwrap_or(-1),
+#[cfg(not(feature="nax_only"))]
             Model::D1(engine) => match text.and_then(|t| engine.prompt.encode_text(&engine.prompt.plain(t)).ok()) {
                 Some(ids) => ids.len() as i32,
                 None => -1,
             },
+#[cfg(not(feature="nax_only"))]
             Model::MmBert(m) => match text.and_then(|t| m.count(t).ok()) {
                 Some(n) => n as i32,
                 None => -1,
@@ -272,6 +302,7 @@ pub extern "C" fn heimdall_d1_destroy(handle: *mut c_void) {
             unsafe { drop(Box::from_raw(handle as *mut Handle)) };
             // give the freed weights and activations back to the system rather than keeping them in MLX's cache
             // (always, also under D1E_CACHE_LIMIT_MB=off, as before)
+#[cfg(not(feature="nax_only"))]
             let _ = mlx_rs::memory::clear_cache();
         }
     }));

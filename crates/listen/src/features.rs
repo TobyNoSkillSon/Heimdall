@@ -115,7 +115,6 @@ impl WhisperFeatures {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "needs the reference tensor fixtures (.bin) that are not in the public repository"]
     fn reference_tensors() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let read = |p: std::path::PathBuf| {

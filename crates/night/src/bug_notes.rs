@@ -1,4 +1,4 @@
-//! The bug-notes inbox: Heimdall files notes with its `bug_note` tool (crates/app), the user sees the count in the
+//! The bug-notes inbox: Heimdall files notes with its `bug_note` tool (crates/app), Toby sees the count in the
 //! menu, and the night fixing round resolves each note it handled into `bugs/resolved`, so the inbox ends empty.
 //!
 //! A note is `<id>.md` (what a person reads) plus `<id>.json` (the record), private (0600, folder 0700). The `.md`
@@ -22,7 +22,7 @@ const WHO: [&str; 3] = ["scout", "triage", "coordinator"];
 
 /// The configured inbox, in a code checkout where the night round works: `HEIMDALL_BUG_INBOX`, else the `bug_inbox`
 /// setting in Heimdall's settings.json, else Heimdall's own checkout in the home folder
-/// (`<home>/Projects/Heimdall/bugs/notes`, when that project's `BRIEF.md` exists). None otherwise; notes then go to
+/// (`<home>/Projects/Heimdall/bugs/inbox`, when that project's `BRIEF.md` exists). None otherwise; notes then go to
 /// `data_inbox`.
 pub fn default_inbox() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("HEIMDALL_BUG_INBOX") {
@@ -31,7 +31,7 @@ pub fn default_inbox() -> Option<PathBuf> {
     setting_inbox(&heimdall_home::data_dir()).or_else(|| checkout_inbox(&heimdall_home::home_dir()))
 }
 
-/// `<home>/Projects/Heimdall/bugs/notes` when the checkout is there (its `BRIEF.md` marks it).
+/// `<home>/Projects/Heimdall/bugs/inbox` when the checkout is there (its `BRIEF.md` marks it).
 pub fn checkout_inbox(home: &Path) -> Option<PathBuf> {
     let project = home.join("Projects").join("Heimdall");
     project.join("BRIEF.md").is_file().then(|| project.join("bugs").join("inbox"))
@@ -43,9 +43,9 @@ pub fn setting_inbox(data: &Path) -> Option<PathBuf> {
     settings["bug_inbox"].as_str().map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-/// The inbox when none is configured: `bugs/notes` in Heimdall's data folder.
+/// The inbox when none is configured: `bugs/inbox` in Heimdall's data folder.
 pub fn data_inbox(data: &Path) -> PathBuf {
-    data.join("bugs/notes")
+    data.join("bugs/inbox")
 }
 
 /// Where handled notes go: `bugs/resolved` beside the inbox.
@@ -454,18 +454,18 @@ mod tests {
     #[test]
     fn the_inbox_is_in_the_data_folder_unless_a_checkout_is_configured() {
         let t = tempfile::tempdir().unwrap();
-        assert_eq!(data_inbox(t.path()), t.path().join("bugs/notes"));
+        assert_eq!(data_inbox(t.path()), t.path().join("bugs/inbox"));
         assert_eq!(setting_inbox(t.path()), None);
         std::fs::write(t.path().join("settings.json"), r#"{"bug_inbox":"relative/inbox"}"#).unwrap();
         assert_eq!(setting_inbox(t.path()), None, "only a full path");
-        std::fs::write(t.path().join("settings.json"), r#"{"dry_run":true,"bug_inbox":"/code/bugs/notes"}"#).unwrap();
-        assert_eq!(setting_inbox(t.path()), Some(PathBuf::from("/code/bugs/notes")));
+        std::fs::write(t.path().join("settings.json"), r#"{"dry_run":true,"bug_inbox":"/code/bugs/inbox"}"#).unwrap();
+        assert_eq!(setting_inbox(t.path()), Some(PathBuf::from("/code/bugs/inbox")));
     }
 
     #[test]
     fn a_note_is_plain_text_with_its_evidence_private_and_complete() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let text = "Zażółć gęślą jaźń — the t3_workers result was a wall of JSON 🧱 at 12:32; expected one line per worker.";
         let r = write(&inbox, &format!("  {text}\n"), Some("{\"workers\":[…]}"), NOW).unwrap();
         let id = r["id"].as_str().unwrap();
@@ -493,7 +493,7 @@ mod tests {
     #[test]
     fn a_commit_naming_an_open_note_is_reported_until_the_note_is_resolved() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let first = write(&inbox, "first", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
         // Same second, so the second note's ID is `<first>-2`.
         let second = write(&inbox, "second", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn a_note_whose_fix_is_on_main_is_resolved_with_that_commit_and_the_rest_stay() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let fixed = write(&inbox, "fixed", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
         let sibling = write(&inbox, "same second", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
         let open = write(&inbox, "open", None, NOW + 5_000).unwrap()["id"].as_str().unwrap().to_owned();
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn reconcile_leaves_a_shelved_or_reopened_note_open() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let shelved = write(&inbox, "needs a decider", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
         let reopened = write(&inbox, "reopened", None, NOW + 5_000).unwrap()["id"].as_str().unwrap().to_owned();
         for (id, section) in [(&shelved, "## Shelved: needs Decider v7\n\nItem 1."), (&reopened, "## Reopened 2026-11-05\n\nOn purpose.")] {
@@ -625,12 +625,12 @@ mod tests {
     #[test]
     fn night_round_clears_handled_notes_and_keeps_the_rest() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
+        let inbox = t.path().join("bugs/inbox");
         let a = write(&inbox, "speak returned a wall of JSON", None, NOW).unwrap();
         let b = write(&inbox, "island stuck on Working", Some("log line"), NOW).unwrap();
         let c = write(&inbox, "not fixed tonight", None, NOW).unwrap();
         // A hand-written note without a record is resolvable too.
-        std::fs::write(inbox.join("2026-10-18T16-45-47.md"), "# Bug note (from User via coordinator)\n\nJarvis voice missing").unwrap();
+        std::fs::write(inbox.join("2026-10-18T16-45-47.md"), "# Bug note (from Toby via coordinator)\n\nJarvis voice missing").unwrap();
         let (a, b, c) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap(), c["id"].as_str().unwrap());
         for (id, resolution) in [(a, "Fixed in abc123: one line per result."), (b, "Fixed: the glyph ends with the turn."), ("2026-10-18T16-45-47", "Jarvis is loaded first.")] {
             resolve(&inbox, id, resolution, NOW + 1000).unwrap();
@@ -711,11 +711,11 @@ mod tests {
     #[test]
     fn decider_cases_export_only_labelled_decider_notes_open_or_resolved() {
         let t = tempfile::tempdir().unwrap();
-        let inbox = t.path().join("bugs/notes");
-        let wake = write(&inbox, "User said shut up and Heimdall acked.", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
+        let inbox = t.path().join("bugs/inbox");
+        let wake = write(&inbox, "Toby said shut up and Heimdall acked.", None, NOW).unwrap()["id"].as_str().unwrap().to_owned();
         let code = write(&inbox, "Island stuck.", None, NOW + 1000).unwrap()["id"].as_str().unwrap().to_owned();
         let old = write(&inbox, "Decider woke late.", None, NOW + 2000).unwrap()["id"].as_str().unwrap().to_owned();
-        let case = json!({"label": "not_for_heimdall", "variant": "ack", "window": [{"time": "22:45:50", "speaker": "User", "text": "shut up"}]});
+        let case = json!({"label": "not_for_heimdall", "variant": "ack", "window": [{"time": "22:45:50", "speaker": "Toby", "text": "shut up"}]});
         set_cause(&inbox, &wake, &json!({"class": "decider", "reasoning": "Named only to be quiet.", "confidence": 0.9, "decider_case": case})).unwrap();
         set_cause(&inbox, &code, &json!({"class": "code", "reasoning": "A state bug.", "confidence": 0.6})).unwrap();
         set_cause(&inbox, &old, &json!({"class": "decider", "reasoning": "Late wake.", "confidence": 0.6, "decider_case": {"label": "send"}})).unwrap();

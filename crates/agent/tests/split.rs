@@ -63,7 +63,7 @@ fn one_general_prompt_for_both_editions() {
     let prompt = agent::harness::PROMPT;
     assert!(prompt.contains("\"This install\"") && agent::environment::HEADING == "# This install");
     assert!(prompt.contains(&format!("`{}/environment.md`", agent::harness::PRIVATE_PLACEHOLDER)));
-    assert!(prompt.contains("`my-<name>` holds {user}'s own additions to `<name>`: read both, and where they differ the `my-` one wins"));
+    assert!(prompt.contains("A `my-<name>` skill overrides `<name>`"));
     let data = Path::new("/Users/x/Notes/.heimdall");
     let filled = agent::harness::fill_prompt(prompt, Path::new("/nowhere/heimdall"), None, Some(data));
     assert!(filled.contains("`/Users/x/Notes/.heimdall/agent/private/environment.md`") && !filled.contains(agent::harness::PRIVATE_PLACEHOLDER));
@@ -97,4 +97,22 @@ fn the_release_check_passes_on_this_repository() {
     }
     let out = command.output().expect("python3");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The general cleanup rule defers to "{user}'s own rules below" for a build-output ledger (14 Dec 2026): the user's
+/// rule naming it (owner flag before the command, as the tool parses it) really sits below that sentence in the
+/// preamble, under the heading, as they wrote it, and the general part above the heading names no variable.
+#[test]
+fn a_users_build_output_ledger_rule_sits_under_the_general_cleanup_rule() {
+    let d = tempfile::tempdir().unwrap();
+    let names = agent::identity::Names { assistant: "Heimdall".into(), user: "Sam".into() };
+    std::fs::create_dir_all(agent::environment::dir(d.path())).unwrap();
+    let rule = "- Build-output ledger: `python3 -I /opt/tools/build_outputs.py --owner=\"$T3CODE_THREAD_ID\" claim <absolute path>`.\n";
+    std::fs::write(agent::environment::dir(d.path()).join("task-rules.md"), rule).unwrap();
+    let preamble = agent::harness::task_preamble(d.path(), &names).split_whitespace().collect::<Vec<_>>().join(" ");
+    let general = preamble.find("When Sam's own rules below name a build-output ledger").unwrap_or_else(|| panic!("{preamble}"));
+    let heading = preamble.find(agent::harness::TASK_RULES_HEADING).unwrap();
+    let own = preamble.find("build_outputs.py --owner=\"$T3CODE_THREAD_ID\" claim").unwrap();
+    assert!(preamble[..heading].find("T3CODE_THREAD_ID").is_none(), "the variable is the user's rule, not the general text: {preamble}");
+    assert!(general < heading && heading < own, "{preamble}");
 }

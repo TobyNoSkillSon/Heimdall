@@ -1,5 +1,5 @@
 //! Hand motions' highlight (Heimdall T3; `docs/personal/hands-motions.md`): when he pinches, a rounded ring around
-//! what his gaze picked to click, so he sees what will be pressed before he lets go. "I'm looking
+//! what his gaze picked to click, so he sees what will be pressed before he lets go. Toby, 22 Nov 16:48: "I'm looking
 //! at something like subscribe and then click".
 //!
 //! - What it draws: a rounded ring a few points outside the element's frame, Heimdall's blue over a dark rim so it

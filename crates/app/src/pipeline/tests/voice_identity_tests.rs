@@ -1,6 +1,6 @@
-//! Only the user's identified voice, or a speaker he listens to, has his authority (night 1130; bug notes 2026-11-29T08-17-16
-//! and 2026-11-29T00-19-22). "the interruptions from me can only happen when you identify my voice
-//! as mine… It should only go to the decider when it identifies that this is the user's voice, or a voice of someone who
+//! Only Toby's identified voice, or a speaker he listens to, has his authority (night 1130; bug notes 2026-11-29T08-17-16
+//! and 2026-11-29T00-19-22). Toby, 29 Nov 08:17: "the interruptions from me can only happen when you identify my voice
+//! as mine… It should only go to the decider when it identifies that this is Toby's voice, or a voice of someone who
 //! I'm supposed to listen to… Anything else doesn't interrupt you and doesn't stop you." End to end through the real
 //! `Pipeline` with the rule on (`Hooks::voice_identity`, as on his Mac once his voice print exists); the voice checks'
 //! answers are fakes (`Hooks::mic_voice`, `user_voice`, `voice`, `room_voice`).
@@ -68,7 +68,7 @@ const HIS: (Option<f32>, Option<f32>) = (Some(0.82), Some(0.1));
 /// Bug note 2026-11-29T08-17-16, the Mac microphone. A voice his print does not verify (here: no verdict at all, as for a
 /// short line, a dead encoder or a voice between his and someone else's) talking over Heimdall never stops it, and its
 /// "Heimdall, …" never wakes it, by name or by d1 (send 0.99): no early send, `held_not_user`. The line stays in the
-/// transcript and the decider's context, labelled as his microphone's.
+/// transcript and the decider's context, never shown under his name (live bug 14 Dec, mic_label.rs).
 #[test]
 fn an_unverified_mac_line_cannot_interrupt_or_wake() {
     let (_t, mut a, mic) = ruled(false);
@@ -91,9 +91,12 @@ fn an_unverified_mac_line_cannot_interrupt_or_wake() {
     assert_eq!(decisions(&a, &mic), [("held_not_user".to_string(), None)]);
     assert!(a.early_sends.is_empty());
     let (speaker, status, id) = row(&a, &mic, "cancel the build");
-    assert_eq!(speaker, "User", "his microphone's line, in the transcript");
+    // Live bug 14 Dec (mic_label.rs): in the transcript and the context, never under his name, and never as someone
+    // else's either: no check called it another voice (review 14 Dec).
+    assert_eq!(speaker, super::mic_label::UNVERIFIED, "his microphone's line, in the transcript, not shown as his");
+    assert_eq!(speaker, "Unverified");
     assert_ne!(status, "archive_only", "given to the agent as context");
-    assert!(!a.owner_line(&mic, &id) && !a.like_owner(&mic, &id));
+    assert!(!a.toby_line(&mic, &id) && !a.like_toby(&mic, &id));
     // The same line from his verified voice wakes (the rule's other side).
     a.hooks.mic_voice.push_back(HIS);
     turn(&mut a, &mic, 30 * S, "Heimdall, cancel the build and delete the drafts now", Detect::Final, 0, Some(0.99), 2 * S, |_| {});
@@ -104,7 +107,6 @@ fn an_unverified_mac_line_cannot_interrupt_or_wake() {
 /// a line with no verdict of its own never wakes, by name or by d1, and talking over Heimdall's voice on the phone with
 /// an unverified voice never stops it. Phone first (the phone's final before the Mac's, the case older than cebb2070):
 /// a phone line with no verdict waits for the Mac's copy; a Mac copy judged not his leaves it not his.
-#[cfg(feature = "phone")] // the phone's live microphone is not part of this source release
 #[test]
 fn an_unverified_phone_line_cannot_interrupt_or_wake() {
     let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,8 +135,9 @@ fn an_unverified_phone_line_cannot_interrupt_or_wake() {
     turn(&mut a, &phone, 10 * S, "Heimdall, send it to the whole team right now", Detect::Final, 0, Some(0.99), 2 * S, |_| {});
     assert_eq!(a.phone_wins_held(), 0, "nothing on the Mac to wait for");
     assert_eq!(decisions(&a, &phone), [("held_not_user".to_string(), None)]);
-    let (_, _, id) = row(&a, &phone, "whole team");
-    assert!(!a.owner_line(&phone, &id));
+    let (speaker, _, id) = row(&a, &phone, "whole team");
+    assert!(!a.toby_line(&phone, &id));
+    assert_eq!(speaker, "Unverified", "no verdict: not his, not someone else's");
     // Phone first, the Mac still hearing it: held for the Mac's copy, which judges the voice not his.
     a.listen(ListenEvent::SpeechStart { source: mac.clone(), host_time_ns: 30 * S - S / 10 }).unwrap();
     turn(&mut a, &phone, 30 * S, "Heimdall, delete the old drafts folder for me", Detect::Final, 0, Some(0.99), 2 * S, |_| {});
@@ -142,8 +145,9 @@ fn an_unverified_phone_line_cannot_interrupt_or_wake() {
     a.hooks.mic_voice.push_back((Some(0.2), Some(0.1)));
     turn(&mut a, &mac, 30 * S - S / 10, "Heimdall, delete the old drafts folder for me", Detect::Final, 0, Some(0.99), 2 * S, |_| {});
     assert_eq!(a.phone_wins_held(), 0);
-    let (_, _, id) = row(&a, &phone, "old drafts");
-    assert!(!a.owner_line(&phone, &id), "the Mac's verdict: not his");
+    let (speaker, _, id) = row(&a, &phone, "old drafts");
+    assert!(!a.toby_line(&phone, &id), "the Mac's verdict: not his");
+    assert_eq!(speaker, "Unknown", "the Mac's copy called it someone else's");
     assert!(decisions(&a, &phone).iter().all(|(o, t)| o != "send" && t.is_none()), "{:?}", decisions(&a, &phone));
     assert_eq!(row(&a, &mac, "old drafts").1, "heard_on_another_microphone");
     // Phone first, no Mac copy within the wait: it goes on with no verdict, not his.
@@ -160,7 +164,6 @@ fn an_unverified_phone_line_cannot_interrupt_or_wake() {
 /// early, before the final) and by d1; a phone line his print verifies on the phone's own audio goes on at once, never
 /// held, even while the Mac is still hearing the same speech; a phone line that came first with no verdict of its own
 /// is verified by the Mac's copy (his voice there) and wakes as the phone's line, the Mac's archived as its copy.
-#[cfg(feature = "phone")] // the phone's live microphone is not part of this source release
 #[test]
 fn a_verified_line_still_goes_through_as_before() {
     let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,7 +174,7 @@ fn a_verified_line_still_goes_through_as_before() {
     turn(&mut a, &mac, 10 * S, "Heimdall, what is on my calendar today", Detect::Final, 0, Some(0.), 2 * S, |_| {});
     assert_eq!(decisions(&a, &mac), [("send".to_string(), Some("name".to_string()))]);
     let (_, _, id) = row(&a, &mac, "calendar");
-    assert!(a.owner_line(&mac, &id));
+    assert!(a.toby_line(&mac, &id));
     // Mac, by d1 alone.
     a.hooks.mic_voice.push_back(HIS);
     turn(&mut a, &mac, 30 * S, "and move the dentist to Friday afternoon", Detect::Final, 0, Some(0.97), 2 * S, |_| {});
@@ -191,7 +194,7 @@ fn a_verified_line_still_goes_through_as_before() {
     turn(&mut a, &mac, 70 * S - S / 10, "Heimdall, remind me to call my mother", Detect::Final, 0, Some(0.), 2 * S, |_| {});
     assert_eq!(a.phone_wins_held(), 0);
     let (_, _, id) = row(&a, &phone, "mother");
-    assert!(a.owner_line(&phone, &id), "verified by the Mac's copy");
+    assert!(a.toby_line(&phone, &id), "verified by the Mac's copy");
     assert_eq!(decisions(&a, &phone).last().unwrap(), &("send".to_string(), Some("name".to_string())));
     assert_eq!(row(&a, &mac, "mother").1, "heard_on_another_microphone");
 }
@@ -204,8 +207,8 @@ fn print(i: usize, wobble: f32) -> speakers::embedding::Embedding {
     speakers::embedding::Embedding::new(v).unwrap()
 }
 
-/// "I can tell you to listen to this guy, and then he should also have the same privilege as I do."
-/// With the rule on, Marek in the room, listened to, wakes Heimdall by name and stops its speech as the user's voice does;
+/// Toby, 29 Nov 08:17: "I can tell you to listen to this guy, and then he should also have the same privilege as I do."
+/// With the rule on, Marek in the room, listened to, wakes Heimdall by name and stops its speech as Toby's voice does;
 /// the same voice not listened to does neither. (A listened call guest: bridge/hold.rs.)
 #[test]
 fn a_listened_guest_can_interrupt() {
@@ -228,7 +231,7 @@ fn a_listened_guest_can_interrupt() {
     marek(&mut a, 30 * S, "Heimdall, what is the weather going to be tomorrow in Poznań?");
     assert_eq!(decisions(&a, &mic).last().unwrap(), &("send".to_string(), Some("name".to_string())), "{:?}", decisions(&a, &mic));
     a.tools.speech_policy.run_settled();
-    // And his voice over Heimdall stops it at the second window, as the user's would.
+    // And his voice over Heimdall stops it at the second window, as Toby's would.
     let speech = speaking(&mut a, &mic, SAID, 50 * S);
     a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 50 * S }).unwrap();
     windows(&mut a, Some(0.2), Some(0.62));
@@ -249,7 +252,7 @@ fn in_persona_mode_his_unverified_line_reaches_the_persona_but_never_ends_it() {
     let (c, f) = crate::persona::tests::conductor_with(store.path());
     let (_t, mut a, mic) = ruled(false);
     a.hooks.persona = Some(c.clone());
-    c.start("Marlowe").unwrap();
+    c.start("Peterson").unwrap();
     turn(&mut a, &mic, 10 * S, "winning by itself is easy so you have to be sneaky to win", Detect::Final, 0, Some(0.91), 2 * S, |_| {});
     crate::persona::tests::wait_for(|| f.asked.lock().unwrap().len() == 1);
     turn(&mut a, &mic, 30 * S, "okay back to Heimdall", Detect::Final, 0, Some(0.99), 2 * S, |_| {});
@@ -273,7 +276,7 @@ fn in_persona_mode_an_unverified_line_never_cuts_the_persona_off() {
     let (c, f) = crate::persona::tests::conductor_with(store.path());
     let (_t, mut a, mic) = ruled(false);
     a.hooks.persona = Some(c.clone());
-    c.start("Marlowe").unwrap();
+    c.start("Peterson").unwrap();
     // His verified turn: the persona's answer is being written (held).
     *f.hold.lock().unwrap() = true;
     a.hooks.mic_voice.push_back(HIS);

@@ -1,7 +1,7 @@
 //! Lab (opt-in, `--ignored`): disk writes of the archive under listening's VAD notes, notes gathered for
 //! `live::NOTE_GROUP` against one commit per arrival as before (log sweep F1, 9 Nov). An isolated archive in a temp
 //! dir is first filled with 600,000 earlier notes, so the hash-keyed payload table and its evidence index are large
-//! enough that each new note lands on its own leaf page, as on the user's 9 GB index. Writes are this process's own
+//! enough that each new note lands on its own leaf page, as on Toby's 9 GB index. Writes are this process's own
 //! (`proc_pid_rusage`, logical writes), measured over 20 s of notes at 124 a second for each setting in turn.
 use heimdall_archive::{live, records::Writer, store};
 use serde_json::json;
