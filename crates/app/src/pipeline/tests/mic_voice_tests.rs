@@ -169,6 +169,11 @@ fn whole_utterance_verdicts() {
     let s = |user: Option<f32>, heimdall: Option<f32>| v(user, heimdall, true, false);
     assert_eq!(s(Some(0.78), Some(0.2)), MicVoice::Owner);
     assert_eq!(s(Some(0.56), Some(0.40)), MicVoice::Owner);
+    assert_eq!(s(Some(0.51), Some(0.40)), MicVoice::Owner);
+    assert_eq!(s(Some(0.5099), None), MicVoice::Unverified);
+    assert_eq!(s(Some(0.51), Some(0.42)), MicVoice::Unverified);
+    assert_eq!(s(Some(0.40), None), MicVoice::Unverified);
+    assert_eq!(v(Some(0.54), Some(0.38), true, true), MicVoice::Unknown);
     assert_eq!(s(Some(0.48), Some(0.50)), MicVoice::Heimdall, "Heimdall's voice beats an unsure match of his");
     assert_eq!(s(Some(0.2), Some(0.81)), MicVoice::Heimdall, "03:08:43's echo");
     assert_eq!(s(Some(0.24), Some(0.61)), MicVoice::Heimdall, "03:08:35's echo");

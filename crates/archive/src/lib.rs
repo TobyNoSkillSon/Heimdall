@@ -11,6 +11,7 @@ pub mod image_text;
 pub mod input;
 pub mod embedding;
 pub mod embedding_media;
+pub mod embedding_power;
 pub mod embed_v2;
 pub mod legacy;
 pub mod live;

@@ -624,6 +624,7 @@ pub fn interim(reply: &str) -> bool {
     let low = t.to_lowercase().replace('\u{2019}', "'");
     !t.is_empty() && t.chars().count() <= INTERIM_MAX && t.lines().filter(|l| !l.trim().is_empty()).count() <= 2 && !t.contains('?')
         && WAITS.iter().any(|w| low.contains(w)) && !news(&low) && !waits_on_user(t)
+        && report_paths(t).is_empty()
 }
 /// Word stems that make a reply news, never an interim line: a failure or a block, or something finished. Matched at
 /// the start of a word, case-insensitively ("failed", "Errors", "BLOCKED"; "done" but not "abandoned").
@@ -715,6 +716,11 @@ mod tests {
         for loud in ["Done: all checks passed.", "Fixed the relay to emit NO_REPLY.", "NO_REPLY_X", "**NO_REPLY_X**", "NO_REPLY*foo", "Step 4200 healthy."] {
             assert!(!silent_crew_reply(loud), "{loud:?}");
         }
+    }
+    #[test]
+    fn waiting_reply_with_a_local_report_is_not_interim() {
+        assert!(!interim("Still waiting on the crew. [Report](/tmp/results.html)"));
+        assert!(interim("Still waiting on the crew. [Report](https://example.com/results.html)"));
     }
     #[test]
     fn report_paths_are_the_html_pages_a_reply_names() {

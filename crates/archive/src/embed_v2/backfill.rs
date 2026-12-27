@@ -77,27 +77,38 @@ pub fn backfill_for(
         stats.queued_left = queued(db)?;
         return Ok(stats);
     }
+    if !embedder.bulk_allowed() {
+        stats.queued_left = queued(db)?;
+        stats.done = stats.queued_left == 0;
+        return Ok(stats);
+    }
     let started = Instant::now();
     let mut go = || more() && started.elapsed() < slice;
-    loop {
-        if !go() {
-            break;
+    embedder.set_bulk(true);
+    let run = (|| -> Result<()> {
+        loop {
+            if !go() {
+                break;
+            }
+            let burst = queue::run_burst(db, writer, embedder, source, now, true, &mut go)?;
+            stats.batches += burst.batches as u64;
+            stats.embedded += burst.embedded as u64;
+            stats.reused += burst.reused as u64;
+            stats.folded += burst.folded as u64;
+            stats.skipped += burst.skipped as u64;
+            stats.failed += burst.failed as u64;
+            stats.retired += burst.retired as u64;
+            stats.vectors_replaced += burst.vectors_replaced as u64;
+            let progressed = burst.embedded + burst.reused + burst.folded + burst.skipped + burst.failed;
+            // An outage, or a burst that only waited (reuse sources not yet committed elsewhere): stop this slice.
+            if burst.outage.is_some() || progressed == 0 {
+                break;
+            }
         }
-        let burst = queue::run_burst(db, writer, embedder, source, now, true, &mut go)?;
-        stats.batches += burst.batches as u64;
-        stats.embedded += burst.embedded as u64;
-        stats.reused += burst.reused as u64;
-        stats.folded += burst.folded as u64;
-        stats.skipped += burst.skipped as u64;
-        stats.failed += burst.failed as u64;
-        stats.retired += burst.retired as u64;
-        stats.vectors_replaced += burst.vectors_replaced as u64;
-        let progressed = burst.embedded + burst.reused + burst.folded + burst.skipped + burst.failed;
-        // An outage, or a burst that only waited (reuse sources not yet committed elsewhere): stop this slice.
-        if burst.outage.is_some() || progressed == 0 {
-            break;
-        }
-    }
+        Ok(())
+    })();
+    embedder.set_bulk(false);
+    run?;
     stats.queued_left = queued(db)?;
     stats.done = stats.queued_left == 0;
     Ok(stats)

@@ -1,5 +1,7 @@
 import Foundation
 import Darwin
+import CoreML
+import Metal
 import MLX
 import MLXNN
 import MLXLMCommon
@@ -83,6 +85,54 @@ struct Request: Codable {
     var fast: String? = nil
     /// Byte lengths of the blobs that follow this header line, in order.
     var blobs: [Int]? = nil
+    /// `{"op":"mode"}`: the throughput knobs to use from now on (`Throughput`); a missing one keeps its value.
+    var rows: Int? = nil
+    var tokens: Int? = nil
+    var vision_rows: Int? = nil
+    var pipelined: Bool? = nil
+    var cache_mb: Int? = nil
+    var backend: String? = nil
+    /// `{"op":"mode","bulk":true}`: explicit bulk GPU fast mode for an admitted backfill.
+    var bulk: Bool? = nil
+    var fused_trunk: Bool? = nil
+}
+
+/// How much one batch request may hold and how its groups run (12 Dec, lab/embeddings-speed-2026-12-12). The
+/// defaults are the shipped shape: 8 items a request, length groups of at most 8 rows and 8,192 padded tokens, 4
+/// still images a vision call, each group read back before the next is queued. The host picks other values per power
+/// source with `{"op":"mode"}` (speed mode on the charger, efficiency mode on battery); HEIMDALL_EMBED_ROWS,
+/// HEIMDALL_EMBED_TOKENS, HEIMDALL_EMBED_VISION_ROWS and HEIMDALL_EMBED_PIPELINE=1 set the start values (lab).
+/// None of them changes the model: only batch shapes, which move vectors within the spread the index already holds
+/// between batch 1 and batch 8 (the gate in the lab folder checks each setting against real search questions).
+struct Throughput: Codable, Equatable {
+    var rows = 8
+    var tokens = 8192
+    var vision_rows = 4
+    var pipelined = false
+    static let maxRows = 128
+    static let maxTokens = 65536
+    static let maxVisionRows = 16
+    func clamped() -> Throughput {
+        Throughput(rows: min(max(rows, 1), Self.maxRows), tokens: min(max(tokens, 8192), Self.maxTokens),
+                   vision_rows: min(max(vision_rows, 1), Self.maxVisionRows), pipelined: pipelined)
+    }
+    static func from(environment: [String: String]) -> Throughput {
+        var t = Throughput()
+        if let v = environment["HEIMDALL_EMBED_ROWS"].flatMap(Int.init) { t.rows = v }
+        if let v = environment["HEIMDALL_EMBED_TOKENS"].flatMap(Int.init) { t.tokens = v }
+        if let v = environment["HEIMDALL_EMBED_VISION_ROWS"].flatMap(Int.init) { t.vision_rows = v }
+        if environment["HEIMDALL_EMBED_PIPELINE"] == "1" { t.pipelined = true }
+        return t.clamped()
+    }
+    /// A mode request applied over the current knobs. `"bulk": true` defaults unset fields to the bulk GPU fast shape.
+    func applying(_ request: Request) -> Throughput {
+        let base = (request.bulk == true)
+            ? Throughput(rows: 64, tokens: 32768, vision_rows: 8, pipelined: true)
+            : self
+        return Throughput(rows: request.rows ?? base.rows, tokens: request.tokens ?? base.tokens,
+                          vision_rows: request.vision_rows ?? base.vision_rows,
+                          pipelined: request.pipelined ?? base.pipelined).clamped()
+    }
 }
 /// The part of a header the reader needs before anything else: how many bytes follow it.
 struct Framing: Decodable { var blobs: [Int]? = nil }
@@ -101,6 +151,10 @@ struct Reply: Codable {
     var model_version: String? = nil
     var runtime: String? = nil
     var usage: Usage? = nil
+    var throughput: Throughput? = nil
+    var cache_limit_bytes: Int? = nil
+    var backend: String? = nil
+    var fused_checked: Bool? = nil
     var error: String? = nil
 }
 
@@ -172,7 +226,9 @@ enum CachePolicy: Equatable {
     /// No request for this long ends a burst. The app sends the next batch as soon as its media is ready (an HEVC
     /// decode takes up to a few hundred ms), so a gap this long means the queue ran dry.
     static let idleSeconds = 2.0
-    static var current: CachePolicy { parse(ProcessInfo.processInfo.environment["HEIMDALL_EMBED_CACHE_MB"]) }
+    /// Set by `{"op":"mode","cache_mb":N}` (the host's power mode); wins over the environment.
+    nonisolated(unsafe) static var override: CachePolicy? = nil
+    static var current: CachePolicy { override ?? parse(ProcessInfo.processInfo.environment["HEIMDALL_EMBED_CACHE_MB"]) }
     static func parse(_ value: String?) -> CachePolicy {
         guard let value, !value.isEmpty else { return .capped(defaultBytes) }
         if value == "legacy" { return .legacy }
@@ -188,17 +244,54 @@ enum CachePolicy: Equatable {
     func release() { if self != .legacy { Memory.clearCache() } }
 }
 
-final class Runtime {
+private final class GPUWeights {
     let model: MLXLMCommon.EmbeddingGemma2
-    let tokenizer: any Tokenizers.Tokenizer
-    let media: Media
+    let media = Media()
     let audioEncoder: AudioEncoder?
     let trunk: Trunk?
+    var visionOriginals: [String: Linear] = [:]
+    var compiledVision: (@Sendable (MLXArray) -> MLXArray)?
+    init(directory: URL, memory: MemoryState, cacheLimit: Int) throws {
+        Memory.memoryLimit = min(6 << 30, max(2 << 30, Int(memory.free / 4)))
+        Memory.cacheLimit = cacheLimit
+        let configuration = try JSONDecoder().decode(EmbeddingGemma2Configuration.self,
+            from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+        model = MLXLMCommon.EmbeddingGemma2(configuration)
+        // Eager components avoid async GPU state crossing request threads.
+        try loadWeights(modelDirectory: directory, model: model, componentLoading: .immediate)
+        model.update(parameters: model.parameters().mapValues { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 })
+        eval(model)
+        Memory.clearCache()
+        // Lab A/B controls only: HEIMDALL_EMBED_TRUNK=upstream (mlx-swift-lm graph) or
+        // exact (native trunk without the tile kernels), HEIMDALL_EMBED_AUDIO=upstream.
+        let environment = ProcessInfo.processInfo.environment
+        let rootConfig = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("config.json"))) as? [String: Any] ?? [:]
+        let parameters = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        trunk = environment["HEIMDALL_EMBED_TRUNK"] == "upstream" ? nil
+            : try Trunk(parameters: parameters, config: rootConfig, options: environment["HEIMDALL_EMBED_TRUNK"] == "exact" ? [] : .all)
+        if let trunk { Compiled.eps = trunk.eps }
+        if environment["HEIMDALL_EMBED_AUDIO"] == "upstream" {
+            audioEncoder = nil
+        } else {
+            let audioConfig = try JSONDecoder().decode(AudioConfig.self, from: JSONSerialization.data(withJSONObject: rootConfig["audio_config"] ?? [:]))
+            audioEncoder = try AudioEncoder(parameters: parameters, config: audioConfig)
+        }
+    }
+}
+
+final class Runtime {
+    private let residency = EmbeddingResidency()
+    private var gpu: GPUWeights { residency.owner as! GPUWeights }
+    var model: MLXLMCommon.EmbeddingGemma2 { gpu.model }
+    var media: Media { gpu.media }
+    var audioEncoder: AudioEncoder? { gpu.audioEncoder }
+    var trunk: Trunk? { gpu.trunk }
+    let tokenizer: any Tokenizers.Tokenizer
     let bos: [Int], eos: [Int]
     var specials: [String: Int] = [:]
     func specialID(_ token: String) -> Int { specials[token]! }
     /// Swap samples of the last `swapWindow` seconds: growth above the window's lowest sample pauses embedding. A
-    /// steady creep (8 MB a minute or more) trips it; swap another process added once stops the index for at most the
+    /// single increase trips it; swap another process added once stops the index for at most the
     /// window, not the rest of the session.
     var swapSamples: [(time: Double, swap: UInt64)]
     static let swapWindow = 120.0
@@ -210,13 +303,42 @@ final class Runtime {
     /// texts up to 2,853 tokens and a 1080p screen. It was 8 GiB until 14 Nov (VM run: refused on a 16 GB Mac).
     /// The host mirrors it (`embedding::ADMISSION_GIB`) and reads exit code 75 as this refusal.
     static let admissionBytes: UInt64 = 6 << 30
-    /// Fast parts in use (Gate.resolve); `.plain` is stock MLX everywhere.
-    var fast: Fast = .plain
+    // Compiled in Fast.swift owns process-lifetime static MLX closures. Never instantiate
+    // them in a switchable worker. The isolated GPU-only gate child still tests
+    // them. Vision compilation is instance-owned and is released on transition.
+    private var gateChild = false
+    var fast: Fast = .plain {
+        didSet { if !gateChild { fast.compiled = false } }
+    }
     var quantSpec: [String: Int] = [:]
-    var visionOriginals: [String: Linear] = [:]
-    var compiledVision: (@Sendable (MLXArray) -> MLXArray)? = nil
+    var visionOriginals: [String: Linear] {
+        get { gpu.visionOriginals }
+        set { gpu.visionOriginals = newValue }
+    }
+    var compiledVision: (@Sendable (MLXArray) -> MLXArray)? {
+        get { gpu.compiledVision }
+        set { gpu.compiledVision = newValue }
+    }
     /// The first multi-row group of this process is compared with its B=1 vector.
     var batchChecked = false
+    var fusedChecked = false
+    var usedGPU = false
+    /// Batch shape and group overlap (`Throughput`); the host changes it with `{"op":"mode"}`.
+    var throughput = Throughput.from(environment: ProcessInfo.processInfo.environment)
+    /// Weights directory (used to locate sibling `ane/` Core ML bundles and mmap `embed_tokens`).
+    let weightsDirectory: URL
+    /// Active compute backend (`"gpu"` or `"ane"`).
+    var backendMode = "gpu"
+    /// Bulk GPU trunk optimizations (fused qkv/gateUp GEMMs).
+    var fusedTrunk = false
+    private var rejectedANE = false
+    private var failedPrediction = false
+    private var parity: EmbeddingParity?
+    private var resolvedFast = false
+    private(set) var mlxInitialized = false
+    var gpuResident: Bool { residency.current == .gpu }
+    var cacheLimit: Int
+    var bulkRequested = false
     /// The current request's blobs (`Part.blob` indexes them); replaced for every request.
     var blobs: [Data] = []
     func blob(_ part: Part) throws -> Data? {
@@ -249,48 +371,350 @@ final class Runtime {
         return .path(path)
     }
     init(directory: URL, tokenizer: any Tokenizers.Tokenizer) throws {
+        self.weightsDirectory = directory
         let memory = try MemoryState.current()
         guard memory.free >= Self.admissionBytes else { throw WorkerError.invalid("embedding admission needs \(Self.admissionBytes >> 30) GiB free") }
+        cacheLimit = CachePolicy.current.limit(free: memory.free)
         swapSamples = [(ProcessInfo.processInfo.systemUptime, memory.swap)]
         // A quarter of what was free, but never under the measured peak (3.16 GB): at the 6 GiB floor a quarter
         // (1.5 GiB) is under the loaded weights' own footprint (1.8 GB) and every request would be refused.
         footprintLimit = min(8 << 30, max(4 << 30, memory.free / 4))
-        Memory.memoryLimit = min(6 << 30, max(2 << 30, Int(memory.free / 4)))
-        Memory.cacheLimit = CachePolicy.current.limit(free: memory.free)
-        let configuration = try JSONDecoder().decode(EmbeddingGemma2Configuration.self,
-            from: Data(contentsOf: directory.appendingPathComponent("config.json")))
-        model = MLXLMCommon.EmbeddingGemma2(configuration)
-        // Eager components avoid async GPU state crossing request threads.
-        try loadWeights(modelDirectory: directory, model: model, componentLoading: .immediate)
-        model.update(parameters: model.parameters().mapValues { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 })
-        eval(model)
-        Memory.clearCache()
         self.tokenizer = tokenizer
-        self.media = Media()
+
         // Added-token IDs and the post-processor's single-sequence wrapping.
         let empty = tokenizer.encode(text: "", addSpecialTokens: true)
         guard empty.count == 2 else { throw WorkerError.invalid("unexpected tokenizer post-processing") }
         bos = [empty[0]]; eos = [empty[1]]
-        // Lab A/B controls only: HEIMDALL_EMBED_TRUNK=upstream (mlx-swift-lm graph) or
-        // exact (native trunk without the tile kernels), HEIMDALL_EMBED_AUDIO=upstream.
-        let environment = ProcessInfo.processInfo.environment
-        let rootConfig = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("config.json"))) as? [String: Any] ?? [:]
-        let parameters = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-        trunk = environment["HEIMDALL_EMBED_TRUNK"] == "upstream" ? nil
-            : try Trunk(parameters: parameters, config: rootConfig, options: environment["HEIMDALL_EMBED_TRUNK"] == "exact" ? [] : .all)
-        if let trunk { Compiled.eps = trunk.eps }
-        if environment["HEIMDALL_EMBED_AUDIO"] == "upstream" {
-            audioEncoder = nil
-        } else {
-            let audioConfig = try JSONDecoder().decode(AudioConfig.self, from: JSONSerialization.data(withJSONObject: rootConfig["audio_config"] ?? [:]))
-            audioEncoder = try AudioEncoder(parameters: parameters, config: audioConfig)
-        }
         for token in ["<|image>", "<|image|>", "<image|>", "<|audio>", "<|audio|>", "<audio|>", "<|video|>"] {
             let ids = tokenizer.encode(text: token, addSpecialTokens: false)
             guard ids.count == 1 else { throw WorkerError.invalid("media token is not one added token") }
             specials[token] = ids[0]
         }
         try admit(force: true)
+    }
+
+    private func transition(_ next: EmbeddingResidency.Backend?, load: () throws -> AnyObject? = { nil }) throws {
+        try residency.select(next, drain: { old in
+            if old == .gpu && mlxInitialized {
+                MLX.Stream.gpu.synchronize()
+                MLX.Stream.cpu.synchronize()
+                WindowPlan.shared.clear()
+                batchChecked = false
+                fusedChecked = false
+            }
+        }, clear: { old in
+            if old == .gpu && mlxInitialized { Memory.clearCache() }
+        }, load: load)
+    }
+
+    private func checkLoad() throws -> MemoryState {
+        try admit(force: true)
+        let memory = try MemoryState.current()
+        guard memory.free >= Self.admissionBytes else { throw WorkerError.invalid("embedding admission needs 6 GiB free") }
+        return memory
+    }
+
+    func requireGPU(selfTest: Bool = false, reference: Bool = false) throws {
+        if gpuResident { return }
+        if #available(macOS 15.0, *), failedPrediction {
+            // Invalidate only after the final Core ML borrower and pool have left.
+            try transition(nil)
+            invalidateANE()
+            backendMode = "gpu"
+        }
+        try transition(.gpu) {
+            _ = try checkLoad()
+            if !resolvedFast && !reference {
+                gateChild = selfTest
+                fast = selfTest ? .plain : Gate.resolve(weights: weightsDirectory)
+                resolvedFast = true
+                fusedTrunk = bulkRequested && fast.batch
+            }
+            let memory = try checkLoad()
+            mlxInitialized = true
+            return try GPUWeights(directory: weightsDirectory, memory: memory, cacheLimit: cacheLimit)
+        }
+        do {
+            if !reference && !quantSpec.isEmpty { try applyQuant(quantSpec) }
+            try admit(force: true)
+        } catch {
+            try transition(nil)
+            throw error
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private var activeANE: ANEBackend? { residency.owner as? ANEBackend }
+
+    @available(macOS 15.0, *)
+    private func loadANE() throws {
+        try transition(.ane) {
+            _ = try checkLoad()
+            return ANEBackend.loadIfAvailable(weightsDirectory: weightsDirectory)
+        }
+        guard residency.current == .ane else {
+            invalidateANE()
+            throw WorkerError.invalid("ANE load failed")
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func invalidateANE() {
+        failedPrediction = false
+        rejectedANE = true
+        parity = nil
+        ANEConversion.invalidate(weightsDirectory: weightsDirectory)
+    }
+
+    /// The requested mode survives overflow. Only the next request can return to
+    /// ANE, after all pending GPU groups, their arrays and the request pool are gone.
+    func beginEmbedding() throws {
+        usedGPU = false
+        if backendMode == "ane", residency.current != .ane { try setBackend("ane") }
+        if backendMode == "gpu" { try requireGPU() }
+    }
+
+    func setBackend(_ requested: String) throws {
+        backendMode = "gpu"
+        guard #available(macOS 15.0, *), requested == "ane", !rejectedANE,
+              ProcessInfo.processInfo.environment["HEIMDALL_EMBED_SAFE"] != "1",
+              EmbeddingCapabilities.canTryANE(arm64: EmbeddingCapabilities.arm64,
+                neuralEngine: MLModel.availableComputeDevices.contains {
+                    if case .neuralEngine = $0 { return true }; return false
+                }) else {
+            if !gpuResident { try transition(nil) }
+            if requested == "ane", !rejectedANE, ProcessInfo.processInfo.environment["HEIMDALL_EMBED_SAFE"] != "1" {
+                rejectedANE = true
+                ANEConversion.invalidate(weightsDirectory: weightsDirectory)
+            }
+            return
+        }
+        do {
+            if residency.current != .ane {
+                try loadANE()
+                do { try verifyANE() }
+                catch {
+                    try transition(nil)
+                    if error.localizedDescription.hasPrefix("embedding admission needs") ||
+                        error.localizedDescription.hasPrefix("embedding paused:") { throw error }
+                    if !rejectedANE { invalidateANE() }
+                    throw error
+                }
+            }
+            backendMode = "ane"
+        } catch {
+            try transition(nil)
+            if !rejectedANE { throw error }
+            fputs("ANE unavailable: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func parityKey(assets: URL) -> [String] {
+        let binary = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: binary.path),
+              let date = attrs[.modificationDate] as? Date else { return [] }
+        return (try? EmbeddingParity.identity(weights: weightsDirectory,
+            assets: assets,
+            build: "\(modelVersion)|\(Gate.osBuild())|\(binary.path)|\(date.timeIntervalSince1970.bitPattern)")) ?? []
+    }
+
+    @available(macOS 15.0, *)
+    private func textBucket(_ count: Int) -> String? {
+        // Match ANEBackend.specFor, which skips the 32-token bucket even for short prompts.
+        (Array(ANEBackend.textSpecs.dropFirst()) + [ANEBackend.audioSpec]).first { count <= $0.seqLen }?.name
+    }
+
+    private func permitted(_ key: String) -> Bool { parity?.permits(key) == true }
+
+    @available(macOS 15.0, *)
+    private func verifyANE() throws {
+        guard let assets = activeANE?.directory else { throw WorkerError.invalid("missing ANE metadata") }
+        let key = parityKey(assets: assets)
+        // The host normally supplies a state directory. A standalone worker
+        // can also keep its verdict beside its own generated bundles.
+        let generated = FileManager.default.fileExists(atPath: assets.appendingPathComponent(".generated-by-heimdall").path)
+        let state = Gate.stateFile?.deletingLastPathComponent() ?? (generated ? assets : nil)
+        let file = state?.appendingPathComponent("embedding-ane-parity.json")
+        let specs = Array(ANEBackend.textSpecs.dropFirst()) + [ANEBackend.audioSpec]
+        // Only the shared text trunk is mandatory. A failed media probe routes that tower to Metal.
+        let required = Set(specs.map { $0.name })
+        if parity?.matches(key, required: required) == true { return }
+        if let file, let data = try? Data(contentsOf: file),
+           let saved = try? JSONDecoder().decode(EmbeddingParity.self, from: data), saved.matches(key, required: required) {
+            parity = saved
+            return
+        }
+        // Only CPU arrays cross this boundary. Do not retain ANEBackend in this frame.
+        let original = blobs
+        let previousGPU = usedGPU
+        defer { blobs = original; usedGPU = previousGPU }
+        blobs = []
+        var probes = [String: Input]()
+        if activeANE?.hasVisionAsset == true {
+            var image = Part(type: "image", text: nil, path: nil, frames: nil, blob: blobs.count)
+            image.width = 960; image.height = 624
+            var rgb = Data(count: 960 * 624 * 3)
+            for i in rgb.indices { rgb[i] = UInt8(truncatingIfNeeded: (i / 3) ^ (i / 2880) ^ (i % 3 * 73)) }
+            blobs.append(rgb)
+            probes["image"] = Input(parts: [image], query: false, weight: 1)
+        }
+        if activeANE?.hasAudioAsset == true {
+            for (name, count) in [("audio", 48_000), ("audio20", 320_000)] {
+                let audio = Part(type: "audio", text: nil, path: nil, frames: nil, blob: blobs.count)
+                var pcm = [Float](repeating: 0, count: count)
+                for i in pcm.indices { pcm[i] = 0.2 * sin(Float(i) * 0.05) + 0.05 * sin(Float(i) * 0.31) }
+                blobs.append(pcm.withUnsafeBytes { Data($0) })
+                probes[name] = Input(parts: [audio], query: false, weight: 1)
+            }
+        }
+        var ids = [String: [Int]]()
+        let seed = textTokens(" Heimdall parity test.")
+        guard !seed.isEmpty else { throw WorkerError.invalid("empty parity prompt") }
+        for spec in specs {
+            ids[spec.name] = bos + (0..<(spec.seqLen - 5)).map { seed[$0 % seed.count] } + eos
+        }
+        let vectors = autoreleasepool { () -> [String: [Float]] in
+            var out = [String: [Float]]()
+            guard let ane = activeANE else { return out }
+            for (name, tokens) in ids { out[name] = try? ane.embedText(tokens) }
+            for (name, input) in probes { out[name] = try? tryEmbedSingleANE(input, ane: ane, checking: true)?.0 }
+            return out
+        }
+        guard required.isSubset(of: vectors.keys) else {
+            try transition(nil)
+            invalidateANE()
+            throw WorkerError.invalid("ANE probes unavailable")
+        }
+        try requireGPU(reference: true)
+        let passed = try autoreleasepool { () throws -> Set<String> in
+            let previous = fast
+            fast = .plain
+            defer { fast = previous }
+            var passed = Set<String>()
+            for (name, vector) in vectors {
+                try admit(force: true)
+                let media = probes[name] != nil
+                do {
+                    let input: Prepared
+                    if let tokens = ids[name] { input = Prepared(ids: tokens, soft: []) }
+                    else if let probe = probes[name] { input = try prepare([probe])[0] }
+                    else { continue }
+                    if EmbeddingParity.accepts(vector, reference: try trunkVector(input), media: media, cosine: Gate.cosine) {
+                        passed.insert(name)
+                    }
+                } catch {
+                    // A missing media reference cannot certify this tower. Resource pauses still propagate.
+                    guard media, !error.localizedDescription.hasPrefix("embedding admission needs"),
+                          !error.localizedDescription.hasPrefix("embedding paused:") else { throw error }
+                    fputs("ANE reference unavailable for \(name): \(error.localizedDescription)\n", stderr)
+                }
+            }
+            return passed
+        }
+        try transition(nil)
+        guard required.isSubset(of: passed), !key.isEmpty, parityKey(assets: assets) == key else {
+            invalidateANE()
+            throw WorkerError.invalid("ANE parity failed or assets changed")
+        }
+        try loadANE()
+        guard parityKey(assets: assets) == key else {
+            try transition(nil)
+            invalidateANE()
+            throw WorkerError.invalid("ANE assets changed during verification")
+        }
+        parity = EmbeddingParity(identity: key, passed: passed)
+        if !key.isEmpty, let file, let parity, let data = try? JSONEncoder().encode(parity) {
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    /// Only call after checking input geometry. A nil here means a lazy model
+    /// failed to load, as opposed to a valid request too large for this route.
+    private func prediction<T>(checking: Bool, _ work: () throws -> T?) rethrows -> T? {
+        do {
+            let result = try work()
+            if result == nil && !checking { failedPrediction = true }
+            return result
+        } catch {
+            if !checking { failedPrediction = true }
+            throw error
+        }
+    }
+
+    /// Try embedding one input completely on ANE (text, 960x624 screen, or <=20s audio); nil falls back to MLX GPU.
+    @available(macOS 15.0, *)
+    func tryEmbedSingleANE(_ input: Input, ane: ANEBackend, checking: Bool = false) throws -> ([Float], Int)? {
+        let prefix = input.query ? "task: search result | query: " : "title: none | text: "
+        let hasImagePart = input.parts.contains { $0.type == "image" }
+        let hasAudioPart = input.parts.contains { $0.type == "audio" }
+        let hasVideoPart = input.parts.contains { $0.type == "video" }
+        guard input.parts.allSatisfy({ ["text", "audio", "image"].contains($0.type) && ($0.type != "text" || $0.text != nil) }) else { return nil }
+        if !checking && ((hasImagePart && !permitted("image")) || (hasAudioPart && !permitted("audio"))) { return nil }
+        if hasVideoPart || (hasImagePart && hasAudioPart) { return nil }
+
+        if !hasImagePart && !hasAudioPart {
+            var prompt = Prompt(runtime: self, prefix: prefix)
+            for part in input.parts where part.type == "text" { prompt.text(part.text ?? "") }
+            let ids = try prompt.ids()
+            guard let name = textBucket(ids.count), permitted(name),
+                  let vec = try prediction(checking: checking, { try ane.embedText(ids) }) else { return nil }
+            return (vec, ids.count)
+        }
+
+        if hasImagePart {
+            guard ane.hasVisionAsset else { return nil }
+            let imgParts = input.parts.filter { $0.type == "image" }
+            guard imgParts.count == 1, hasImage(imgParts[0]) else { return nil }
+            let (pixels, height, width) = try Media.imagePixels(try imageSource(imgParts[0]), budget: 280)
+            guard width == 960 && height == 624 else { return nil }
+            var prompt = Prompt(runtime: self, prefix: prefix)
+            var softOffset = 0
+            for part in input.parts {
+                if part.type == "text" { prompt.text(part.text ?? "") }
+                else if part.type == "image" {
+                    prompt.flush()
+                    softOffset = bos.count + prompt.body.count + 1 // +1 for <|image>
+                    prompt.media(open: "<|image>", token: "<|image|>", count: 260, close: "<image|>")
+                }
+            }
+            let ids = try prompt.ids()
+            guard ids.count <= ANEBackend.screenSpec.seqLen,
+                  let vec = try prediction(checking: checking, {
+                      try ane.embedScreen960x624(pixels: pixels, ids: ids, softOffset: softOffset)
+                  }) else { return nil }
+            return (vec, ids.count)
+        }
+
+        if hasAudioPart {
+            guard ane.hasAudioAsset else { return nil }
+            var prompt = Prompt(runtime: self, prefix: prefix)
+            var spans: [(offset: Int, count: Int, soft: MLMultiArray)] = []
+            for part in input.parts {
+                if part.type == "text" { prompt.text(part.text ?? "") }
+                else if part.type == "audio" {
+                    let samples = try audioSamples(part)
+                    let melFrames = max(0, (samples.count + 160 - 321) / 160 + 1)
+                    if melFrames == 0 {
+                        prompt.media(open: "<|audio>", token: "<|audio|>", count: 0, close: "<audio|>")
+                        continue
+                    }
+                    guard melFrames <= 2000,
+                          let encoded = try prediction(checking: checking, { try ane.encodeAudioPart(samples) }) else { return nil }
+                    prompt.flush()
+                    let offset = bos.count + prompt.body.count + 1 // +1 for <|audio>
+                    spans.append((offset: offset, count: encoded.nTok, soft: encoded.soft))
+                    prompt.media(open: "<|audio>", token: "<|audio|>", count: encoded.nTok, close: "<audio|>")
+                }
+            }
+            let ids = try prompt.ids()
+            guard ids.count <= ANEBackend.audioSpec.seqLen,
+                  let vec = try prediction(checking: checking, { try ane.embedAudioSpliced(ids: ids, spans: spans) }) else { return nil }
+            return (vec, ids.count)
+        }
+
+        return nil
     }
     func admit(force: Bool = false) throws {
         let now = ProcessInfo.processInfo.systemUptime
@@ -299,11 +723,11 @@ final class Runtime {
         swapSamples.removeAll { now - $0.time > Self.swapWindow }
         swapSamples.append((now, memory.swap))
         let lowest = swapSamples.map(\.swap).min() ?? memory.swap
-        let swapGrowing = memory.swap > lowest + (16 << 20)
+        let swapGrowing = memory.swap > lowest
         guard memory.free >= 4 << 30, !swapGrowing,
               Usage.current().footprint_bytes <= footprintLimit else {
             // Keep the weights resident; give the scratch buffers back while paused.
-            Memory.clearCache()
+            if gpuResident { Memory.clearCache() }
             throw WorkerError.invalid("embedding paused: low free memory, swap growth or bounded footprint exceeded")
         }
         // Only a passed check is remembered: a refused one is checked again on the next call.
@@ -378,6 +802,7 @@ final class Runtime {
 
     /// Media encoders and prompt IDs for each input; audio of all inputs is encoded together.
     func prepare(_ inputs: [Input]) throws -> [Prepared] {
+        try requireGPU()
         var mels: [MLXArray] = [], audioTokens: [[Int]] = []
         for input in inputs {
             var tokens: [Int] = []
@@ -407,7 +832,8 @@ final class Runtime {
             let (pixels, height, width) = decoded[cursor]; cursor += 1
             return MLXArray(pixels, [1, 3, height, width])
         }
-        // Batching: still images of one geometry go through the vision tower together (<= 4 a call).
+        // Batching: still images of one geometry go through the vision tower together (`throughput.vision_rows` a
+        // call, 4 by default).
         var stillFeatures: [Int: MLXArray] = [:]
         if fast.batch {
             var stills: [Int] = [], index = 0
@@ -416,9 +842,10 @@ final class Runtime {
                 if part.type == "video" { index += part.frames?.count ?? 0 }
             } }
             let groups = Dictionary(grouping: stills) { "\(decoded[$0].1)x\(decoded[$0].2)" }
+            let per = try MemoryState.current().free < 16 << 30 ? min(2, throughput.vision_rows) : throughput.vision_rows
             for (_, members) in groups where members.count > 1 {
-                for start in stride(from: 0, to: members.count, by: 4) {
-                    let slice = Array(members[start..<min(start + 4, members.count)])
+                for start in stride(from: 0, to: members.count, by: per) {
+                    let slice = Array(members[start..<min(start + per, members.count)])
                     let pixels = concatenated(slice.map { MLXArray(decoded[$0].0, [1, 3, decoded[$0].1, decoded[$0].2]) }, axis: 0)
                     let encoded = try visionFeatures(pixels)
                     for (offset, member) in slice.enumerated() { stillFeatures[member] = encoded[offset] }
@@ -476,6 +903,7 @@ final class Runtime {
     }
 
     func trunkVector(_ prepared: Prepared) throws -> [Float] {
+        usedGPU = true
         let inputIDs = MLXArray(prepared.ids.map(Int32.init), [1, prepared.ids.count])
         let softTokens = prepared.soft.isEmpty ? nil : concatenated(prepared.soft, axis: 0)
         let vector = trunk.map { $0(ids: inputIDs, valid: nil, soft: softTokens, fast: fast) }
@@ -520,7 +948,15 @@ final class Runtime {
     /// One vector per item (each item = the inputs of one chunk). Items that fit one context share
     /// trunk calls in length groups; anything else (windows, errors) runs alone through `embed`.
     func embedBatch(_ items: [[Input]], dimensions: Int) throws -> ([Result<[Float], Error>], Stats) {
-        guard [128,256,512,768].contains(dimensions), (1...8).contains(items.count) else { throw WorkerError.invalid("invalid embedding geometry") }
+        var shape = throughput
+        // Cap the working set on smaller or busy machines without rejecting a chip generation.
+        if shape.pipelined, try MemoryState.current().free < 16 << 30 {
+            if gpuResident { Memory.cacheLimit = min(Memory.cacheLimit, 256 << 20) }
+            shape.rows = min(shape.rows, 8)
+            shape.tokens = 8192
+            shape.pipelined = false
+        }
+        guard [128,256,512,768].contains(dimensions), (1...max(8, throughput.rows)).contains(items.count) else { throw WorkerError.invalid("invalid embedding geometry") }
         try admit()
         let start = ProcessInfo.processInfo.systemUptime
         var results = [Result<[Float], Error>?](repeating: nil, count: items.count)
@@ -532,14 +968,76 @@ final class Runtime {
             }
         }
         // Single-input items without media tokens in text, finite positive weight, audio far below the window bound.
-        var candidates: [Int] = []
+        var candidates: [Int] = [], singles: [Int] = []
         for (index, item) in items.enumerated() {
-            let simple = fast.batch && item.count == 1 && item[0].weight.isFinite && item[0].weight > 0
+            let simple = (fast.batch || residency.current == .ane) && item.count == 1 && item[0].weight.isFinite && item[0].weight > 0
                 && item[0].parts.allSatisfy { part in
                     part.type != "text" || !["<|image|>", "<|audio|>", "<|video|>"].contains(where: (part.text ?? "").contains)
                 }
                 && estimatedTokens(item[0]) <= 6000
-            if simple { candidates.append(index) } else { alone(index) }
+            if simple { candidates.append(index) } else { singles.append(index) }
+        }
+        if #available(macOS 15.0, *), !candidates.isEmpty {
+            autoreleasepool {
+                guard let ane = activeANE, !failedPrediction else { return }
+                var pureTextIdx: [Int] = []
+                var pureTextIds: [[Int]] = []
+                var remaining: [Int] = []
+                for idx in candidates {
+                    let inp = items[idx][0]
+                    if inp.parts.allSatisfy({ $0.type == "text" && $0.text != nil }) {
+                        do {
+                            var prompt = Prompt(runtime: self, prefix: inp.query ? "task: search result | query: " : "title: none | text: ")
+                            for part in inp.parts { prompt.text(part.text ?? "") }
+                            let ids = try prompt.ids()
+                            if let name = textBucket(ids.count), permitted(name) {
+                                pureTextIdx.append(idx)
+                                pureTextIds.append(ids)
+                                continue
+                            }
+                        } catch {}
+                    }
+                    remaining.append(idx)
+                }
+                if !pureTextIdx.isEmpty {
+                    if let aneVecs = try? ane.embedTextBatch(pureTextIds), aneVecs.count == pureTextIdx.count {
+                        var ran = 0
+                        for (pos, idx) in pureTextIdx.enumerated() {
+                            if let vec = aneVecs[pos], vec.count == 768 {
+                                results[idx] = Result { try finish(vec, weight: items[idx][0].weight, dimensions: dimensions) }
+                                tokens += pureTextIds[pos].count; windows += 1; ran += 1
+                            } else {
+                                failedPrediction = true
+                                remaining.append(idx)
+                            }
+                        }
+                        if ran > 0 { groups += 1 }
+                    } else {
+                        failedPrediction = true
+                        remaining.append(contentsOf: pureTextIdx)
+                    }
+                }
+                var gpuCandidates: [Int] = []
+                for idx in remaining {
+                    if !failedPrediction, let (vec, count) = try? tryEmbedSingleANE(items[idx][0], ane: ane), vec.count == 768 {
+                        results[idx] = Result { try finish(vec, weight: items[idx][0].weight, dimensions: dimensions) }
+                        tokens += count; windows += 1; groups += 1
+                    } else {
+                        gpuCandidates.append(idx)
+                    }
+                }
+                candidates = gpuCandidates
+            }
+        }
+        for index in singles { alone(index) }
+        // No ANE borrow or Core ML outputs survive into prepare, including failed
+        // or oversized rows. No attempt to restore ANE while a pipeline is live.
+        if !candidates.isEmpty {
+            try requireGPU()
+            if !fast.batch {
+                for index in candidates { alone(index) }
+                candidates.removeAll()
+            }
         }
         var prepared: [Int: Prepared] = [:]
         if candidates.count > 1 {
@@ -550,32 +1048,52 @@ final class Runtime {
             }
         }
         for index in candidates where prepared[index] == nil { alone(index) }
-        // Length groups: sorted, at most 8 rows, longest <= 1.25 x shortest + 16, <= 8192 padded tokens.
+        // Length groups: sorted, at most `shape.rows` rows (8), longest <= 1.25 x shortest + 16, <= `shape.tokens`
+        // padded tokens (8192).
         let ordered = prepared.keys.sorted { prepared[$0]!.ids.count < prepared[$1]!.ids.count }
         var group: [Int] = []
+        func store(_ members: [Int], _ vectors: [[Float]]) {
+            for (index, vector) in zip(members, vectors) {
+                results[index] = Result { try finish(vector, weight: items[index][0].weight, dimensions: dimensions) }
+                tokens += prepared[index]!.ids.count; windows += 1
+            }
+            groups += 1
+        }
+        // Pipelined (`shape.pipelined`, after this process's batch-1 check): a group is queued on the GPU before the
+        // previous one is read back, so the host builds the next graph while the GPU runs. Same kernels and shapes as
+        // reading each group at once: the vectors are the same.
+        var pending: (members: [Int], output: MLXArray)? = nil
+        func drain() {
+            guard let (members, output) = pending else { return }
+            pending = nil
+            do { store(members, try readVectors(output, rows: members.count)) }
+            catch { for index in members { alone(index) } }
+        }
         func flush() {
             defer { group = [] }
             guard !group.isEmpty else { return }
-            do {
-                let vectors = try trunkVectors(group.map { prepared[$0]! })
-                for (index, vector) in zip(group, vectors) {
-                    results[index] = Result { try finish(vector, weight: items[index][0].weight, dimensions: dimensions) }
-                    tokens += prepared[index]!.ids.count; windows += 1
-                }
-                groups += 1
-            } catch {
-                for index in group { alone(index) }
+            if shape.pipelined && batchChecked && (!fusedTrunk || fusedChecked) && group.count > 1, let output = trunkOutput(group.map { prepared[$0]! }) {
+                asyncEval(output)
+                drain()
+                pending = (group, output)
+                return
             }
+            drain()
+            do { store(group, try trunkVectors(group.map { prepared[$0]! })) }
+            catch { for index in group { alone(index) } }
         }
+        let ratioLimit = shape.rows >= 32 ? 1.15 : 1.25
+        let slackTokens = shape.rows >= 32 ? 8.0 : 16.0
         for index in ordered {
             let length = prepared[index]!.ids.count
             if let first = group.first {
                 let shortest = prepared[first]!.ids.count
-                if group.count == 8 || Double(length) > Double(shortest) * 1.25 + 16 || (group.count + 1) * length > 8192 { flush() }
+                if group.count >= shape.rows || Double(length) > Double(shortest) * ratioLimit + slackTokens || (group.count + 1) * length > shape.tokens { flush() }
             }
             group.append(index)
         }
         flush()
+        drain()
         try admit(force: true)
         return (results.map { $0 ?? .failure(WorkerError.invalid("missing result")) },
                 Stats(seconds: ProcessInfo.processInfo.systemUptime - start, tokens: tokens, windows: windows, groups: groups))
@@ -605,39 +1123,61 @@ final class Runtime {
         return vector
     }
 
-    /// Several prepared rows in one padded trunk call (pad id 0, masked in attention and pooling).
-    func trunkVectors(_ rows: [Prepared]) throws -> [[Float]] {
-        if rows.count == 1 { return [try trunkVector(rows[0])] }
-        guard let trunk else { return try rows.map { try trunkVector($0) } }
+    /// Several prepared rows in one padded trunk call (pad id 0, masked in attention and pooling), not evaluated (nil
+    /// without the native trunk).
+    func trunkOutput(_ rows: [Prepared]) -> MLXArray? {
+        guard let trunk else { return nil }
+        usedGPU = true
         let longest = rows.map(\.ids.count).max()!
         var ids = [Int32](repeating: 0, count: rows.count * longest), valid = [Int32](repeating: 0, count: rows.count * longest)
         for (row, prepared) in rows.enumerated() {
             for (column, id) in prepared.ids.enumerated() { ids[row * longest + column] = Int32(id); valid[row * longest + column] = 1 }
         }
         let soft = rows.flatMap(\.soft)
-        let output = trunk(ids: MLXArray(ids, [rows.count, longest]), valid: MLXArray(valid, [rows.count, longest]),
-                           soft: soft.isEmpty ? nil : concatenated(soft, axis: 0), fast: fast)
+        return trunk(ids: MLXArray(ids, [rows.count, longest]), valid: MLXArray(valid, [rows.count, longest]),
+                     soft: soft.isEmpty ? nil : concatenated(soft, axis: 0), fast: fast,
+                     fusedBulk: fusedTrunk)
+    }
+    /// A trunk output's rows as vectors; a non-finite or zero row throws.
+    func readVectors(_ output: MLXArray, rows: Int) throws -> [[Float]] {
         eval(output)
         let flat = output.asArray(Float.self)
-        let vectors = (0..<rows.count).map { Array(flat[($0 * 768)..<(($0 + 1) * 768)]) }
+        guard flat.count == rows * 768 else { throw WorkerError.invalid("unexpected batch geometry") }
+        let vectors = (0..<rows).map { Array(flat[($0 * 768)..<(($0 + 1) * 768)]) }
         for values in vectors {
             guard values.allSatisfy(\.isFinite), values.contains(where: { $0 != 0 }) else { throw WorkerError.invalid("nonfinite or zero embedding") }
         }
+        return vectors
+    }
+    func trunkVectors(_ rows: [Prepared]) throws -> [[Float]] {
+        if rows.count == 1 { return [try trunkVector(rows[0])] }
+        guard let output = trunkOutput(rows) else { return try rows.map { try trunkVector($0) } }
+        let vectors = try readVectors(output, rows: rows.count)
         // Runtime parity, once per process: the first row again at B=1.
-        if !batchChecked {
-            batchChecked = true
+        let fused = fusedTrunk && rows.count * (rows.map { $0.ids.count }.max() ?? 0) > 256
+        if !batchChecked || (fused && !fusedChecked) {
             let single = try trunkVector(rows[0])
             let similarity = Gate.cosine(single, vectors[0])
-            if similarity < 0.999 {
+            if !EmbeddingCapabilities.passesParity(Double(similarity)) {
+                fusedTrunk = false
                 fast.batch = false
                 Gate.recordRuntimeFailure(["batch"], reason: String(format: "B=1 cosine %.5f", similarity))
                 return try rows.map { try trunkVector($0) }
             }
+            batchChecked = true
+            if fused { fusedChecked = true }
         }
         return vectors
     }
 
     func forward(_ input: Input) throws -> ([Float], Int) {
+        if #available(macOS 15.0, *), residency.current == .ane, !failedPrediction {
+            let result = autoreleasepool { () -> ([Float], Int)? in
+                guard let ane = activeANE else { return nil }
+                return try? tryEmbedSingleANE(input, ane: ane)
+            }
+            if let result, result.0.count == 768 { return result }
+        }
         let prepared = try prepare([input])[0]
         return (try trunkVector(prepared), prepared.ids.count)
     }
@@ -859,25 +1399,36 @@ func fnv1a(_ data: Data) -> String {
                 let directory = URL(fileURLWithPath: CommandLine.arguments[2])
                 let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
                 let runtime = try Runtime(directory: directory, tokenizer: tokenizer)
+                try runtime.requireGPU(selfTest: true)
                 try Gate.selfTest(runtime: runtime, parts: CommandLine.arguments[3].split(separator: ",").map(String.init))
                 return
             }
             guard CommandLine.arguments.count == 2 else { throw WorkerError.invalid("weights directory required") }
             let directory = URL(fileURLWithPath: CommandLine.arguments[1])
-            // Self-test first, before this process loads its own copy of the weights.
-            let fast = Gate.resolve(weights: directory)
+            // The pinned MLX allocator requires Metal even for CPU streams. Fail before MLX initialization
+            // on headless guests so the host can retain and retry the queue.
+            guard MTLCreateSystemDefaultDevice() != nil else {
+                ANEConversion.invalidate(weightsDirectory: directory)
+                throw WorkerError.invalid("embedding paused: Metal unavailable")
+            }
             let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
             let runtime = try Runtime(directory: directory, tokenizer: tokenizer)
-            runtime.fast = fast
+            if ProcessInfo.processInfo.environment["HEIMDALL_EMBED_BACKEND"] == "ane" {
+                try runtime.setBackend("ane")
+            }
             let lab = ProcessInfo.processInfo.environment["HEIMDALL_EMBED_LAB"] == "1"
             // Mixed precision was measured and rejected (3 Nov): serving stays BF16. The spec is lab-only.
             if lab, let spec = ProcessInfo.processInfo.environment["HEIMDALL_EMBED_QUANT"], !spec.isEmpty {
+                try runtime.requireGPU()
                 try runtime.applyQuant(Runtime.parseQuant(spec))
             }
             let reader = stdinReader
             while true {
                 // A burst ends when no request arrives for `idleSeconds`: the MLX cache goes back to the system.
-                if !reader.waitReadable(CachePolicy.idleSeconds) { CachePolicy.current.release(); reader.release() }
+                if !reader.waitReadable(CachePolicy.idleSeconds) {
+                    if runtime.gpuResident { CachePolicy.current.release() }
+                    reader.release()
+                }
                 guard let data = try reader.line() else { break }
                 autoreleasepool {
                     var reply = Reply(id: nil)
@@ -888,18 +1439,48 @@ func fnv1a(_ data: Data) -> String {
                         let request = try JSONDecoder().decode(Request.self, from: data)
                         reply = Reply(id: request.id)
                         runtime.blobs = blobs
+                        runtime.usedGPU = false
                         switch request.op {
                         case "usage":
                             reply.usage = Usage.current(); reply.fast = runtime.fast.enabled; reply.runtime = runtimeVersion
-                            reply.mlx = ["active": Memory.activeMemory, "cache": Memory.cacheMemory, "peak": Memory.peakMemory]
+                            reply.backend = runtime.gpuResident ? "gpu" : runtime.backendMode
+                            reply.fused_checked = runtime.fusedTrunk && runtime.fusedChecked
+                            if runtime.mlxInitialized {
+                                reply.mlx = ["active": Memory.activeMemory, "cache": Memory.cacheMemory, "peak": Memory.peakMemory]
+                            }
+                        case "mode":
+                            try runtime.admit(force: true)
+                            let wasFused = runtime.fusedTrunk
+                            runtime.throughput = runtime.throughput.applying(request)
+                            if let mb = request.cache_mb {
+                                CachePolicy.override = .capped(max(0, min(mb, 4096)) << 20)
+                                runtime.cacheLimit = CachePolicy.current.limit(free: 0)
+                            } else if request.bulk == true {
+                                CachePolicy.override = .capped(2048 << 20)
+                                runtime.cacheLimit = CachePolicy.current.limit(free: 0)
+                            }
+                            if runtime.gpuResident { Memory.cacheLimit = runtime.cacheLimit }
+                            if let backend = request.backend {
+                                try runtime.setBackend(backend)
+                            } else if request.bulk == true {
+                                try runtime.setBackend("gpu")
+                            }
+                            runtime.bulkRequested = request.bulk == true && request.fused_trunk != false
+                            runtime.fusedTrunk = runtime.bulkRequested && runtime.fast.batch
+                            if wasFused != runtime.fusedTrunk { runtime.batchChecked = false }
+                            reply.throughput = runtime.throughput; reply.cache_limit_bytes = runtime.cacheLimit
+                            reply.backend = runtime.backendMode
                         case "trim":
                             // Idle: weights stay resident, scratch buffers and window plans go.
-                            WindowPlan.shared.clear()
-                            runtime.compiledVision = nil
-                            Memory.clearCache()
+                            if runtime.gpuResident {
+                                WindowPlan.shared.clear()
+                                runtime.compiledVision = nil
+                                Memory.clearCache()
+                            }
                             reply.usage = Usage.current()
                         case "batch":
                             guard let items = request.items else { throw WorkerError.invalid("missing items") }
+                            try runtime.beginEmbedding()
                             let (results, stats) = try runtime.guarded { try runtime.embedBatch(items, dimensions: request.dimensions ?? 768) }
                             reply.vectors = results.map { try? $0.get() }
                             reply.errors = results.map { result in
@@ -907,9 +1488,11 @@ func fnv1a(_ data: Data) -> String {
                                 return nil
                             }
                             reply.stats = stats
+                            reply.backend = runtime.usedGPU ? "gpu" : runtime.backendMode
                             reply.model_id = modelID; reply.model_version = modelVersion; reply.runtime = runtimeVersion
                             reply.usage = Usage.current()
                         case "lab" where lab:
+                            try runtime.requireGPU()
                             if let spec = request.quant { reply.quant_bytes = try runtime.applyQuant(Runtime.parseQuant(spec)); runtime.compiledVision = nil }
                             if let parts = request.fast {
                                 var fast = Fast()
@@ -920,8 +1503,10 @@ func fnv1a(_ data: Data) -> String {
                             Memory.peakMemory = 0
                             reply.fast = runtime.fast.enabled; reply.usage = Usage.current()
                         case nil:
+                            try runtime.beginEmbedding()
                             let (vector, stats) = try runtime.guarded { try runtime.embed(request.inputs ?? [], dimensions: request.dimensions ?? 768) }
                             reply.vector = vector; reply.stats = stats
+                            reply.backend = runtime.usedGPU ? "gpu" : runtime.backendMode
                             reply.model_id = modelID; reply.model_version = modelVersion; reply.runtime = runtimeVersion
                             reply.usage = Usage.current()
                         default: throw WorkerError.invalid("unsupported op")

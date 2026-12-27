@@ -702,10 +702,10 @@ pub(crate) fn index_catch_up(
 pub(crate) fn pass_delay(open: bool, worked: bool, backlog: bool, errors: bool, wait: Duration) -> Duration {
     if !open {
         wait
-    } else if worked || backlog {
-        Duration::from_millis(250)
     } else if errors {
         Duration::from_secs(60)
+    } else if worked || backlog {
+        Duration::from_millis(250)
     } else {
         Duration::from_secs(300)
     }
@@ -1009,6 +1009,15 @@ mod index_gate_tests {
 #[cfg(test)]
 mod pass_delay_tests {
     use std::time::Duration;
+    #[test]
+    fn partial_failure_backs_off_even_with_work_or_backlog() {
+        let wait = Duration::from_secs(30);
+        for (worked, backlog) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(super::pass_delay(true, worked, backlog, true, wait), Duration::from_secs(60));
+        }
+        assert_eq!(super::pass_delay(false, true, true, true, wait), wait);
+    }
+
     /// Bug note 2026-12-13T04-05-43: a pass whose index catch-up only reached the live session's tail (work done, no
     /// backlog) waits the normal five minutes; a real backlog or compaction work still runs back to back.
     #[test]

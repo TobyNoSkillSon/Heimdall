@@ -195,6 +195,10 @@ assert 'cat "$DATA/emergency/connection.json"' not in guide and 'plutil -extract
 readme = (real / 'README-install.md').read_text()
 link = "## [Install / Upgrade with an AI Agent](#install)"
 landing = (repo / "README.md").read_text()
+feedback = landing.split("## Feedback and pull requests\n", 1)[1].split("\n## ", 1)[0].strip()
+assert feedback == "Bugs and ideas: [GitHub Issues](https://github.com/TobyNoSkillSon/Heimdall/issues)."
+for public_text in (landing, (repo / "skills/public/report-bug/SKILL.md").read_text()):
+    assert "api/" + "feedback" not in public_text
 banner = '<p align="center">\n  <img src="docs/images/icon.png" alt="" width="88">\n</p>'
 with tempfile.TemporaryDirectory() as tmp:
     tree = tree_at(Path(tmp))

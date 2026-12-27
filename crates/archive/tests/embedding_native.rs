@@ -191,7 +191,8 @@ log = open(os.path.join(here, "log.jsonl"), "a")
 def note(o):
     log.write(json.dumps(o) + "\n"); log.flush()
 note({"start": os.getpid(), "safe": os.environ.get("HEIMDALL_EMBED_SAFE"), "state": os.environ.get("HEIMDALL_EMBED_STATE"),
-      "lab": os.environ.get("HEIMDALL_EMBED_LAB"), "quant": os.environ.get("HEIMDALL_EMBED_QUANT")})
+      "lab": os.environ.get("HEIMDALL_EMBED_LAB"), "quant": os.environ.get("HEIMDALL_EMBED_QUANT"),
+      "shape": [os.environ.get(k) for k in ("HEIMDALL_EMBED_ANE_DIR", "HEIMDALL_EMBED_BACKEND", "HEIMDALL_EMBED_ROWS", "HEIMDALL_EMBED_TOKENS", "HEIMDALL_EMBED_VISION_ROWS", "HEIMDALL_EMBED_PIPELINE")]})
 if os.path.exists(os.path.join(here, "startup.txt")):
     time.sleep(float(open(os.path.join(here, "startup.txt")).read()))
 def text(inputs):
@@ -208,6 +209,9 @@ for line in sys.stdin:
         o["id"] = r["id"]; sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
     if op in ("trim", "usage"):
         out({"usage": {"pid": os.getpid()}}); continue
+    if op == "mode":
+        shape = {k: r.get(k, d) for k, d in (("rows", 8), ("tokens", 8192), ("vision_rows", 4), ("pipelined", False))}
+        out({"throughput": shape, "cache_limit_bytes": r.get("cache_mb", 256) << 20}); continue
     if op == "batch":
         texts = [text(i) for i in r["items"]]
         if any("nobatch" in t for t in texts):
@@ -281,7 +285,7 @@ fn hot(v: &[f32]) -> usize { v.iter().position(|&x| x == 1.).unwrap() }
 #[test]
 fn batch_replies_map_to_their_items_and_item_errors_stay_local() {
     let f = fake("");
-    let mut p = MlxEmbedder::new(&f.models);
+    let mut p = MlxEmbedder::new(&f.models).with_power(|| heimdall_archive::embedding_power::PowerMode::Efficiency, heimdall_archive::embedding_power::Shape::DEFAULT, heimdall_archive::embedding_power::Shape::DEFAULT);
     let out = p.embed_inputs_many(vec![input("n:3"), input("fail:4"), Err(anyhow::anyhow!("prepare broke")), input("n:5")], &mut || true);
     assert_eq!(out.len(), 4);
     assert_eq!(hot(out[0].as_ref().unwrap()), 3);
@@ -298,7 +302,7 @@ fn batch_replies_map_to_their_items_and_item_errors_stay_local() {
 #[test]
 fn failed_batch_falls_back_to_one_legacy_request_per_item() {
     let f = fake("");
-    let mut p = MlxEmbedder::new(&f.models);
+    let mut p = MlxEmbedder::new(&f.models).with_power(|| heimdall_archive::embedding_power::PowerMode::Efficiency, heimdall_archive::embedding_power::Shape::DEFAULT, heimdall_archive::embedding_power::Shape::DEFAULT);
     let out = p.embed_inputs_many(vec![input("n:1"), input("nobatch:2"), input("fail:3")], &mut || true);
     assert_eq!(hot(out[0].as_ref().unwrap()), 1);
     assert_eq!(hot(out[1].as_ref().unwrap()), 2);
@@ -312,7 +316,7 @@ fn failed_batch_falls_back_to_one_legacy_request_per_item() {
 #[test]
 fn a_single_item_uses_the_legacy_request() {
     let f = fake("");
-    let mut p = MlxEmbedder::new(&f.models);
+    let mut p = MlxEmbedder::new(&f.models).with_power(|| heimdall_archive::embedding_power::PowerMode::Efficiency, heimdall_archive::embedding_power::Shape::DEFAULT, heimdall_archive::embedding_power::Shape::DEFAULT);
     let out = p.embed_inputs_many(vec![input("n:7"), Err(anyhow::anyhow!("gone"))], &mut || true);
     assert_eq!(hot(out[0].as_ref().unwrap()), 7);
     assert_eq!(f.ops(), ["embed"]);
@@ -324,12 +328,17 @@ fn a_single_item_uses_the_legacy_request() {
 fn serving_helper_never_inherits_lab_or_quant_switches() {
     std::env::set_var("HEIMDALL_EMBED_LAB", "1");
     std::env::set_var("HEIMDALL_EMBED_QUANT", "mlp:4");
+    // Lab batch shapes too (12 Dec): the host assumes a fresh worker is on its default shape.
+    for (k, v) in [("HEIMDALL_EMBED_ANE_DIR", "test"), ("HEIMDALL_EMBED_BACKEND", "ane"), ("HEIMDALL_EMBED_ROWS", "32"), ("HEIMDALL_EMBED_TOKENS", "16384"), ("HEIMDALL_EMBED_VISION_ROWS", "8"), ("HEIMDALL_EMBED_PIPELINE", "1")] {
+        std::env::set_var(k, v);
+    }
     let f = fake("");
     let mut p = MlxEmbedder::new(&f.models);
     assert_eq!(hot(&p.query("n:2", &mut || true).unwrap().values), 2);
     let start = &f.starts()[0];
     assert_eq!(start["lab"], Value::Null);
     assert_eq!(start["quant"], Value::Null);
+    assert_eq!(start["shape"], serde_json::json!([null, null, null, null, null, null]));
 }
 
 #[test]
@@ -420,6 +429,20 @@ fn a_refusal_to_load_for_memory_says_so_instead_of_disconnected() {
 }
 
 #[test]
+fn memory_refusal_during_single_item_recovery_stops_further_starts() {
+    let f = fake("");
+    let mut p = MlxEmbedder::new(&f.models);
+    let inputs = ["nobatch lowmem", "n:1", "n:2"].map(|s| vec![Input::text(s, false)]);
+    let results = p.embed_batch(inputs.into(), &mut || true);
+    assert_eq!(results.len(), 3);
+    for result in results {
+        assert!(heimdall_archive::embedding::memory_paused(&format!("{:#}", result.unwrap_err())));
+    }
+    assert_eq!(f.starts().len(), 2);
+    p.query("n:1", &mut || true).unwrap();
+}
+
+#[test]
 fn a_poison_item_counts_once_toward_safe_mode() {
     // The crashed batch counts; the culprit's single retry crashing again does not.
     let f = fake("");
@@ -443,11 +466,11 @@ fn trim_is_sent_once_per_idle_stretch() {
     assert!(!p.trim_if_idle(Duration::from_secs(3600)));
     assert!(p.trim_if_idle(Duration::ZERO));
     assert!(!p.trim_if_idle(Duration::ZERO));
-    assert_eq!(f.ops(), ["embed", "trim"]);
+    assert_eq!(f.ops(), ["mode", "embed", "trim"]);
     // New use re-arms one more trim; the process stayed resident throughout.
     p.query("n:2", &mut || true).unwrap();
     assert!(p.trim_if_idle(Duration::ZERO));
-    assert_eq!(f.ops(), ["embed", "trim", "embed", "trim"]);
+    assert_eq!(f.ops(), ["mode", "embed", "trim", "embed", "trim"]);
     assert_eq!(f.starts().len(), 1);
 }
 
@@ -550,7 +573,7 @@ fn cancel_while_starting_keeps_the_worker_and_drops_only_that_request() {
     assert_eq!(hot(&p.query("n:2", &mut || true).unwrap().values), 2);
     assert_eq!(p.pid(), pid);
     assert_eq!(f.starts().len(), 1);
-    assert_eq!(f.ops(), ["embed", "embed"]);
+    assert_eq!(f.ops(), ["mode", "mode", "embed"]);
 }
 
 /// Backlog indexing cancels every time Toby touches the Mac, and a short-budget search can
@@ -559,7 +582,7 @@ fn cancel_while_starting_keeps_the_worker_and_drops_only_that_request() {
 fn repeated_cancels_during_start_never_restart_it() {
     let f = fake("");
     std::fs::write(f.native.join("startup.txt"), "0.8").unwrap();
-    let mut p = MlxEmbedder::new(&f.models);
+    let mut p = MlxEmbedder::new(&f.models).with_power(|| heimdall_archive::embedding_power::PowerMode::Efficiency, heimdall_archive::embedding_power::Shape::DEFAULT, heimdall_archive::embedding_power::Shape::DEFAULT);
     for k in 1..=3 {
         assert!(p.query(&format!("n:{k}"), &mut cancel_after(40)).is_err());
         assert!(p.running());
@@ -604,6 +627,6 @@ fn trim_waits_for_a_start_abandoned_by_its_caller() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(p.running());
-    assert_eq!(f.ops(), ["embed", "trim"]);
+    assert_eq!(f.ops(), ["mode", "trim"]);
     assert_eq!(f.starts().len(), 1);
 }

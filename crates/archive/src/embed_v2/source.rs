@@ -1059,14 +1059,34 @@ impl super::Embedder for FileMediaAdapter<'_> {
         format!("{}; batch<={}; media=temp-files (PNG, f32)", crate::embedding::MODEL_VERSION, tunables::BATCH)
     }
     fn in_memory_media(&self) -> bool { false }
-    fn embed_batch(&mut self, _kind: Kind, inputs: &[Input], more: &mut dyn FnMut() -> bool) -> Vec<Result<Vec<f32>>> {
+    fn batch_limit(&mut self, kind: Kind) -> usize {
+        let shape = self.0.active_shape();
+        match kind {
+            Kind::AudioChunk => 1,
+            // ANE vision runs 1 screen at a time (292 ms, fits 22 MB ANE SRAM); GPU bulk caps screens at 32 frames
+            // (~57 MB uncompressed RGB, well below StdinReader.maxBlobBytes) while text/passages use full `rows` (128).
+            Kind::ScreenSpan if shape.backend == crate::embedding_power::Backend::Ane => 1,
+            Kind::ScreenSpan => shape.rows.min(32),
+            _ => shape.rows,
+        }
+    }
+    fn workload(&self) -> Option<crate::embedding_power::Workload> { Some(self.0.workload()) }
+    fn bulk_allowed(&self) -> bool { self.0.ac_power() }
+    fn set_bulk(&mut self, bulk: bool) {
+        self.0.set_bulk(bulk);
+    }
+    fn embed_batch(&mut self, kind: Kind, inputs: &[Input], more: &mut dyn FnMut() -> bool) -> Vec<Result<Vec<f32>>> {
         let dir = match tempfile::tempdir() {
             Ok(d) => d,
             Err(e) => return inputs.iter().map(|_| Err(anyhow::anyhow!("embedding temp dir: {e}"))).collect(),
         };
         let items: Vec<Result<Vec<crate::embedding::Input>>> =
             inputs.iter().enumerate().map(|(i, input)| file_input(dir.path(), i, input).map(|x| vec![x])).collect();
-        let out = self.0.embed_inputs_many(items, more);
+        let out = if kind == Kind::AudioChunk && items.len() > 1 {
+            items.into_iter().flat_map(|item| self.0.embed_inputs_many(vec![item], more)).collect()
+        } else {
+            self.0.embed_inputs_many(items, more)
+        };
         drop(dir);
         out
     }
@@ -1080,10 +1100,30 @@ impl super::Embedder for MemoryMediaAdapter<'_> {
         crate::embedding::runtime(crate::embedding::WORKER_RUNTIME, tunables::BATCH, "memory")
     }
     fn in_memory_media(&self) -> bool { true }
-    fn embed_batch(&mut self, _kind: Kind, inputs: &[Input], more: &mut dyn FnMut() -> bool) -> Vec<Result<Vec<f32>>> {
+    fn batch_limit(&mut self, kind: Kind) -> usize {
+        let shape = self.0.active_shape();
+        match kind {
+            Kind::AudioChunk => 1,
+            // ANE vision runs 1 screen at a time (292 ms, fits 22 MB ANE SRAM); GPU bulk caps screens at 32 frames
+            // (~57 MB uncompressed RGB, well below StdinReader.maxBlobBytes) while text/passages use full `rows` (128).
+            Kind::ScreenSpan if shape.backend == crate::embedding_power::Backend::Ane => 1,
+            Kind::ScreenSpan => shape.rows.min(32),
+            _ => shape.rows,
+        }
+    }
+    fn workload(&self) -> Option<crate::embedding_power::Workload> { Some(self.0.workload()) }
+    fn bulk_allowed(&self) -> bool { self.0.ac_power() }
+    fn set_bulk(&mut self, bulk: bool) {
+        self.0.set_bulk(bulk);
+    }
+    fn embed_batch(&mut self, kind: Kind, inputs: &[Input], more: &mut dyn FnMut() -> bool) -> Vec<Result<Vec<f32>>> {
         let items: Vec<Result<Vec<crate::embedding::Input>>> =
             inputs.iter().map(|input| memory_input(input).map(|x| vec![x]).context(super::queue::INPUT_FAULT)).collect();
-        self.0.embed_inputs_many(items, more)
+        if kind == Kind::AudioChunk && items.len() > 1 {
+            items.into_iter().flat_map(|item| self.0.embed_inputs_many(vec![item], more)).collect()
+        } else {
+            self.0.embed_inputs_many(items, more)
+        }
     }
 }
 /// One v2 input as worker parts held in memory (the same bytes `file_input` writes to its files).

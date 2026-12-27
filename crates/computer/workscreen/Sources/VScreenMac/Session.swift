@@ -124,7 +124,7 @@ public final class Session {
         guard !Session.admission.stopping else { return .error("shutting down") }
         lastUse = Date()
         let t0 = Date()
-        let before = TobyState.now(ignoring: nil, workScreen: screen?.bounds)
+        let before = DesktopState.now(ignoring: nil, workScreen: screen?.bounds)
         Session.abortLock.lock()
         if Session.baselineMain == nil { Session.baselineMain = Displays.main() }
         let base = Session.baselineMain!
@@ -158,7 +158,7 @@ public final class Session {
             captured = nil
             mapping = nil
         }
-        let after = TobyState.now(ignoring: nil, workScreen: screen?.bounds)
+        let after = DesktopState.now(ignoring: nil, workScreen: screen?.bounds)
         // The log keeps the shape of a call and what Toby's side did, never typed text or window contents.
         var shown = args
         if args.first?.lowercased() == "type" { shown = ["type", "<\(args.dropFirst().joined(separator: " ").count) characters>"] }
@@ -193,9 +193,9 @@ public final class Session {
         default: break
         }
         guard let w = win, !pending else { return .error("nothing open; open the app first") }
-        let front = TobyState.liveFront().0
-        guard front > 0, front != w.pid, !TobyState.protectedFront(front) else { return .error("refused: foreground ownership changed") }
-        let s = Sentinel(target: w.pid, front: front, space: TobyState.now(ignoring: nil, workScreen: nil).mainSpace,
+        let front = DesktopState.liveFront().0
+        guard front > 0, front != w.pid, !DesktopState.protectedFront(front) else { return .error("refused: foreground ownership changed") }
+        let s = Sentinel(target: w.pid, front: front, space: DesktopState.now(ignoring: nil, workScreen: nil).mainSpace,
                          workScreen: screen?.bounds)
         var stopped = false
         defer { if !stopped { _ = s.stop() } }   // a step that throws must not leave the sentinel running
@@ -210,7 +210,7 @@ public final class Session {
                   !app.isTerminated, NSRunningApplication(processIdentifier: w.pid) == app,
                   !app.isActive, !app.isHidden, w.frame == captured.frame,
                   screen?.bounds.contains(captured.frame) == true,
-                  TobyState.liveFront().0 == front, !Session.admission.stopping else {
+                  DesktopState.liveFront().0 == front, !Session.admission.stopping else {
                 return .error("window, controls or focus changed; see again")
             }
         default: break
@@ -247,15 +247,15 @@ public final class Session {
     // MARK: open / done
 
     private func open(_ name: String, window title: String?, inspectPID: pid_t? = nil) throws -> Reply {
-        let before = TobyState.now(ignoring: nil, workScreen: nil)
-        guard !TobyState.protectedFront(before.frontPid) else { return .error("refused: foreground protected or changed") }
+        let before = DesktopState.now(ignoring: nil, workScreen: nil)
+        guard !DesktopState.protectedFront(before.frontPid) else { return .error("refused: foreground protected or changed") }
         // An interrupted move has no published look. Finish restoring it before allowing reuse.
         if pending && last == nil { return .error("waiting to restore the previous window") }
         if let pid = inspectPID, let w = win {
             var id: UInt32 = 0
             guard !pending, w.pid == pid, w.appName == name, let app = owner, !app.isTerminated,
                   NSRunningApplication(processIdentifier: pid) == app,
-                  WindowRecovery.background(target: pid, front: TobyState.liveFront().0, active: app.isActive, hidden: app.isHidden),
+                  WindowRecovery.background(target: pid, front: DesktopState.liveFront().0, active: app.isActive, hidden: app.isHidden),
                   _AXUIElementGetWindow(w.ax, &id) == .success, id == w.wid,
                   screen?.bounds.contains(w.frame) == true else { return .error("refused: inspection owner changed") }
             var r = try see()
@@ -307,9 +307,9 @@ public final class Session {
             return .error("waited \(Int(Limits.admissionWait / 60)) minutes for one of the \(Limits.maxScreens) work screens; all are still in use")
         }
         // Admission can wait minutes. The original focus check is stale by now.
-        let current = TobyState.liveFront().0
+        let current = DesktopState.liveFront().0
         guard current == before.frontPid, current != pid, !app.isTerminated,
-              !TobyState.protectedFront(current), !Session.admission.stopping else {
+              !DesktopState.protectedFront(current), !Session.admission.stopping else {
             Session.admission.release(key)
             return .error("refused: target or foreground changed while waiting")
         }
@@ -317,10 +317,10 @@ public final class Session {
             do { screen = try WorkScreen() } catch { Session.admission.release(key); throw error }
         }
         let s = screen!
-        let atMove = TobyState.now(ignoring: nil, workScreen: s.bounds)
+        let atMove = DesktopState.now(ignoring: nil, workScreen: s.bounds)
         guard atMove.frontPid == current,
               WindowRecovery.safeDestination(fullScreen: requested.fullScreen, spaces: requested.spaces,
-                                             mainSpace: atMove.mainSpace, protected: TobyState.protectedFront(current)),
+                                             mainSpace: atMove.mainSpace, protected: DesktopState.protectedFront(current)),
               inspectPID == nil || WindowRecovery.canInspect(requested, mainSpace: atMove.mainSpace, minimized: AX.bool(ax, "AXMinimized")),
               let (selected, selectedFrame) = try? Apps.mainWindow(pid: pid, titled: title, wait: 0),
               selected == wid, selectedFrame == requested.frame,
@@ -329,7 +329,7 @@ public final class Session {
                                       fullScreen: w.fullScreen), sameElement: CFEqual(ax, liveAX)),
               !app.isTerminated, NSRunningApplication(processIdentifier: pid) == app,
               WindowRecovery.background(target: pid, front: atMove.frontPid, active: app.isActive, hidden: app.isHidden),
-              TobyState.liveFront().0 == atMove.frontPid, !Session.admission.stopping else {
+              DesktopState.liveFront().0 == atMove.frontPid, !Session.admission.stopping else {
             s.remove()
             screen = nil
             Session.admission.release(key)
@@ -347,7 +347,7 @@ public final class Session {
             func canTransition() -> Bool {
                 !Session.admission.stopping && !app.isTerminated &&
                     WindowRecovery.mayChangeFullScreen(target: pid, expectedFront: atMove.frontPid,
-                        front: TobyState.liveFront().0, active: app.isActive, protected: TobyState.protectedFront(atMove.frontPid))
+                        front: DesktopState.liveFront().0, active: app.isActive, protected: DesktopState.protectedFront(atMove.frontPid))
             }
             let hide = ProcessInfo.processInfo.environment["WS_HIDE"] != "0" && !app.isHidden
                 && Apps.onScreenWindows(pid: pid, besides: wid) == 0 && canTransition() && app.hide()
@@ -366,7 +366,7 @@ public final class Session {
             waitUntil(6, every: 0.01) { !w.fullScreen }
             let transitionFrame = w.frame
             for _ in 0..<300 {
-                guard !Session.admission.stopping, !app.isTerminated, !app.isActive, TobyState.liveFront().0 == atMove.frontPid,
+                guard !Session.admission.stopping, !app.isTerminated, !app.isActive, DesktopState.liveFront().0 == atMove.frontPid,
                       !w.fullScreen, !transitionFrame.isEmpty, w.frame == transitionFrame else { break }
                 AX.setFrame(ax, s.usable)
                 if onWork() { break }
@@ -391,7 +391,7 @@ public final class Session {
         saveState(w, original!)
         // leaving full screen animates for a while and can undo a resize made during it: re-fit until it sticks
         for _ in 0..<8 {
-            guard !Session.admission.stopping, onWork(), !app.isTerminated, !app.isActive, TobyState.liveFront().0 == atMove.frontPid,
+            guard !Session.admission.stopping, onWork(), !app.isTerminated, !app.isActive, DesktopState.liveFront().0 == atMove.frontPid,
                   _AXUIElementGetWindow(ax, &liveID) == .success, liveID == w.wid else {
                 _ = sentinel.stop()
                 pending = true
@@ -399,7 +399,7 @@ public final class Session {
             }
             let f = w.frame
             if abs(f.width - s.usable.width) <= 2 && abs(f.height - s.usable.height) <= 2 && abs(f.minX - s.usable.minX) <= 2 { break }
-            guard TobyState.liveFront().0 == atMove.frontPid else {
+            guard DesktopState.liveFront().0 == atMove.frontPid else {
                 _ = sentinel.stop()
                 pending = true
                 throw VError("foreground changed before resize")
@@ -409,7 +409,7 @@ public final class Session {
         }
         // The last resize can finish asynchronously. Recheck before any input.
         guard !Session.admission.stopping, onWork(), !app.isTerminated, !app.isHidden, !app.isActive,
-              TobyState.liveFront().0 == atMove.frontPid,
+              DesktopState.liveFront().0 == atMove.frontPid,
               _AXUIElementGetWindow(ax, &liveID) == .success, liveID == w.wid else {
             _ = sentinel.stop()
             pending = true
@@ -421,7 +421,7 @@ public final class Session {
         // An automatic search must never send input, even to a presumed title bar.
         if inspectPID == nil {
             let frame = w.frame
-            guard !Session.admission.stopping, TobyState.liveFront().0 == atMove.frontPid else {
+            guard !Session.admission.stopping, DesktopState.liveFront().0 == atMove.frontPid else {
                 _ = sentinel.stop()
                 pending = true
                 throw VError("foreground changed before input")
@@ -432,7 +432,7 @@ public final class Session {
         let report = sentinel.stop()
         if inspectPID != nil {
             guard report.clean, !app.isTerminated, !app.isActive, !app.isHidden,
-                  TobyState.liveFront().0 == atMove.frontPid, s.bounds.contains(w.frame),
+                  DesktopState.liveFront().0 == atMove.frontPid, s.bounds.contains(w.frame),
                   _AXUIElementGetWindow(ax, &liveID) == .success, liveID == w.wid else {
                 pending = true
                 return .error("refused: inspection lost the window or foreground")
@@ -470,11 +470,11 @@ public final class Session {
     }
 
     // AX lookups may stall. Re-sample the desktop after them and just before a write.
-    private static func safeReturn(_ before: TobyState, fullScreen: Bool, spaces: [UInt64]) -> Bool {
-        let protected = TobyState.protectedFront(before.frontPid)
+    private static func safeReturn(_ before: DesktopState, fullScreen: Bool, spaces: [UInt64]) -> Bool {
+        let protected = DesktopState.protectedFront(before.frontPid)
         let main = Spaces.uuid(of: CGMainDisplayID()) ?? ""
         let current = Spaces.current()[main] ?? 0
-        return current == before.mainSpace && TobyState.liveFront().0 == before.frontPid
+        return current == before.mainSpace && DesktopState.liveFront().0 == before.frontPid
             && WindowRecovery.safeDestination(fullScreen: fullScreen, spaces: spaces, mainSpace: current, protected: protected)
     }
 
@@ -488,7 +488,7 @@ public final class Session {
         }
         if o.fullScreen {
             guard let app = owner, !app.isTerminated,
-                  WindowRecovery.background(target: w.pid, front: TobyState.liveFront().0, active: app.isActive, hidden: app.isHidden) else {
+                  WindowRecovery.background(target: w.pid, front: DesktopState.liveFront().0, active: app.isActive, hidden: app.isHidden) else {
                 if !force, let app = owner, !app.isTerminated { return deferReturn() }
                 clearSession()
                 return .error("restoration refused: window changed or in use; work screen removed")
@@ -500,7 +500,7 @@ public final class Session {
                 return Reply(text: "\(w.appName) stays on the work screen until {user} pauses typing for \(Session.typingPause) s, then goes back to full screen; nothing else to do", app: w.appName, pending: true)
             }
         }
-        let before = TobyState.now(ignoring: nil, workScreen: nil)
+        let before = DesktopState.now(ignoring: nil, workScreen: nil)
         var liveID: UInt32 = 0
         let sameElement = _AXUIElementGetWindow(w.ax, &liveID) == .success && liveID == w.wid
         let frame = w.frame
@@ -510,7 +510,7 @@ public final class Session {
                                         sameWindow: sameElement && !frame.isEmpty && frame == initialFrame,
                                         onWorkScreen: onWork, rollingBackOpen: rollingBackOpen,
                                         fullScreen: o.fullScreen, typingPaused: secondsSinceTyping() >= Session.typingPause),
-              TobyState.liveFront().0 == before.frontPid else {
+              DesktopState.liveFront().0 == before.frontPid else {
             if WindowRecovery.deferReturn(force: force, ownerAlive: owner?.isTerminated == false,
                                           sameWindow: sameElement, onWorkScreen: onWork) { return deferReturn() }
             clearSession()
@@ -542,7 +542,7 @@ public final class Session {
         usleep(500_000)
         let report = sentinel.stop()
         let spaces = Spaces.of(window: w.wid)
-        let after = TobyState.now(ignoring: nil, workScreen: nil)
+        let after = DesktopState.now(ignoring: nil, workScreen: nil)
         let same = before.frontPid == after.frontPid && before.mainSpace == after.mainSpace
         return Reply(text: "put back: \(w.appName) \(how) (Space \(spaces.map(String.init).joined(separator: ",")), was \(o.spaces.map(String.init).joined(separator: ","))); work screen removed; \(report.line); "
                      + (same ? "their front app (\(after.frontName)) and Space are the same as before" : "WARNING their front app or Space differs: \(before.frontName)/\(before.mainSpace) → \(after.frontName)/\(after.mainSpace)"),
@@ -593,7 +593,7 @@ public final class Session {
             let initialFrame = w.frame
             let deadline = Date().addingTimeInterval(30)
             while secondsSinceTyping() < typingPause && Date() < deadline { usleep(50_000) }
-            let before = TobyState.now(ignoring: nil, workScreen: nil)
+            let before = DesktopState.now(ignoring: nil, workScreen: nil)
             let front = before.frontPid
             let savedSpaces = (d["spaces"] as? [NSNumber] ?? []).map { $0.uint64Value }
             guard WindowRecovery.background(target: pid, front: front, active: app.isActive, hidden: app.isHidden),

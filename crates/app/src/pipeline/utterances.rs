@@ -6,10 +6,19 @@ pub(super) fn late_screenshot_caption(words: &str, said_ms: u64) -> String {
     format!("Screenshot for \"{words}\" ({})", agent::clock::local_hms(said_ms))
 }
 
-fn command_voice_allowed(identified: bool, voice: Option<heimdall_voice::MicVoice>, playback: bool) -> bool {
+// Ordinary speech at the lower floor still gets both playback checks.
+fn playback_voice(voice: Option<heimdall_voice::MicVoice>, user_score: Option<f32>) -> Option<heimdall_voice::MicVoice> {
+    use heimdall_voice::MicVoice;
+    match voice {
+        Some(MicVoice::Owner) if user_score.is_some_and(|s| s < heimdall_voice::MIC_PLAYBACK_MIN) => Some(MicVoice::Unverified),
+        other => other,
+    }
+}
+
+fn command_voice_allowed(identified: bool, voice: Option<heimdall_voice::MicVoice>, user_score: Option<f32>, playback: bool) -> bool {
     use heimdall_voice::MicVoice;
     !playback && match voice {
-        Some(MicVoice::Owner) => true,
+        Some(MicVoice::Owner) => user_score.is_none_or(|score| score >= heimdall_voice::MIC_PLAYBACK_MIN),
         Some(MicVoice::Heimdall | MicVoice::Unknown) => false,
         Some(MicVoice::Unverified) | None => !identified,
     }
@@ -17,21 +26,21 @@ fn command_voice_allowed(identified: bool, voice: Option<heimdall_voice::MicVoic
 
 #[test]
 fn dec14_self_voice_scores_never_authorize_enrolled_screen_commands() {
-    // Archived scores only. In particular 19:44:34 misses the self threshold
-    // and must still abstain even without a playback reference.
+    // The 19:44:34 score now passes ordinary speech, but must never authorize a screen command.
     use heimdall_voice::{mic_verdict, MicVoice, Scores};
     for (user, own, expected) in [
         (0.21232617, 0.7698841, MicVoice::Heimdall),
         (0.17369619, 0.68243325, MicVoice::Heimdall),
         (0.17222202, 0.6767812, MicVoice::Heimdall),
-        (0.5460852, 0.38935217, MicVoice::Unverified),
+        (0.5460852, 0.38935217, MicVoice::Owner),
         (0.20450561, 0.818134, MicVoice::Heimdall),
     ] {
         let scores = Scores { user: Some(user), heimdall: Some(("self".into(), own)), room: None };
         for reliable in [true, false] {
             let voice = mic_verdict(&scores, reliable, false);
             assert_eq!(voice, expected);
-            assert!(!command_voice_allowed(true, Some(voice), false));
+            assert_ne!(playback_voice(Some(voice), scores.user), Some(MicVoice::Owner));
+            assert!(!command_voice_allowed(true, Some(voice), scores.user, false));
         }
     }
 }
@@ -252,7 +261,8 @@ impl Pipeline {
                 // Heimdall's own voice: a narrator can sound like it).
                 // Never over a line his print verified as his (review 12 Nov: his own voice sent back by a friend's
                 // open speakers in a call repeats his words in the app's audio).
-                let playback = !wake_sound && voice != Some(heimdall_voice::MicVoice::Owner) && self.playback_on_mic(&source, &all);
+                let playback_check = playback_voice(voice, heard.as_ref().and_then(|h| h.scores.as_ref()?.user));
+                let playback = !wake_sound && playback_check != Some(heimdall_voice::MicVoice::Owner) && self.playback_on_mic(&source, &all);
                 if playback {
                     let _ = self.index.evidence.event("mic_playback", &source, std::slice::from_ref(&utterance_id), end_ns,
                         serde_json::json!({"schema":1,"voice":voice,"words":all.len()}));
@@ -260,7 +270,7 @@ impl Pipeline {
                 // ---- echo (night 1127, bug note 2026-11-27T19-36-02): the same by its sound (pipeline/playback_echo.rs).
                 // The words can be garbled past matching; the sound of the Mac's output is not. Heimdall's own output
                 // (a reply, a persona's voice) heard back is Heimdall's; an app's is "Unknown". ----
-                let heard_back = if wake_sound || playback || !self.user_source(&source) { None } else { self.line_is_playback(&source, &utterance_id, &all, voice) };
+                let heard_back = if wake_sound || playback || !self.user_source(&source) { None } else { self.line_is_playback(&source, &utterance_id, &all, playback_check) };
                 let own_echo = heard_back.as_ref().is_some_and(|e| e.own);
                 let playback = playback || heard_back.as_ref().is_some_and(|e| !e.own);
                 if let Some(e) = heard_back.as_ref().filter(|e| !e.own) {
@@ -274,7 +284,7 @@ impl Pipeline {
                 // Gate before command inference, using this entire final (including rolled
                 // words). Never authorize from a tentative cue or an earlier line id.
                 if self.primary_mic(&source) && !command_voice_allowed(
-                    self.voice_identity_on(), voice, wake_sound || own_voice || playback || echo.is_some(),
+                    self.voice_identity_on(), voice, heard.as_ref().and_then(|h| h.scores.as_ref()?.user), wake_sound || own_voice || playback || echo.is_some(),
                 ) {
                     self.reject_voice_commands(&source, &utterance_id, end_ns)?;
                 } else {
@@ -713,13 +723,15 @@ impl Pipeline {
         if self.voice_judged(source) {
             let start = separate.or_else(|| self.active.get(source).map(|u| u.start)).unwrap_or(*start_ns);
             let utterance = self.active.get(source).filter(|_| separate.is_none()).map(|u| format!("{}:{}", self.session.file_name().unwrap().to_string_lossy(), u.id)).unwrap_or_default();
-            let voice = self.mic_voice(source, &utterance, start, *end_ns, &heard_words, echo.as_ref()).voice;
+            let heard = self.mic_voice(source, &utterance, start, *end_ns, &heard_words, echo.as_ref());
+            let voice = heard.voice;
+            let playback_check = playback_voice(Some(voice), heard.scores.as_ref().and_then(|s| s.user));
             if matches!(voice, heimdall_voice::MicVoice::Heimdall | heimdall_voice::MicVoice::Unknown) {
                 return Ok(());
             }
             // ---- echo (night 1127): the Mac's own output heard back never sends early; its final labels it. ----
-            if (voice != heimdall_voice::MicVoice::Owner && self.playback_on_mic(source, &heard_words))
-                || self.line_is_playback(source, &utterance, &heard_words, Some(voice)).is_some() {
+            if (playback_check != Some(heimdall_voice::MicVoice::Owner) && self.playback_on_mic(source, &heard_words))
+                || self.line_is_playback(source, &utterance, &heard_words, playback_check).is_some() {
                 return Ok(());
             }
             verified = voice == heimdall_voice::MicVoice::Owner;

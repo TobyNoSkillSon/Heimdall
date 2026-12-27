@@ -128,6 +128,7 @@ def build():
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copy2(PACKAGE / '.build/release/heimdall-embedding-worker', OUT / 'heimdall-embedding-worker')
     shutil.copy2(library, OUT / 'mlx.metallib')
+    shutil.copy2(PACKAGE / 'ane-graphs.deflate', OUT / 'ane-graphs.deflate')
     # Tokenizers' local default configs are SwiftPM resources; carry the bundle intact.
     for bundle in (PACKAGE / '.build/release').glob('*.bundle'):
         for old in (OUT / bundle.name).rglob('*'):

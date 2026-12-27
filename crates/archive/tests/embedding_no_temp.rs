@@ -137,13 +137,15 @@ fn the_in_memory_path_writes_no_temporary_file() -> Result<()> {
     provider.unload();
 
     let log: Vec<Value> = std::fs::read_to_string(models.join("embeddinggemma2/native/log.jsonl"))?.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(log[0]["op"], "mode");
     for request in &log {
         assert_eq!(request["tmp"], json!([]), "a file in TMPDIR while the worker read the request: {request}");
         for part in request["parts"].as_array().unwrap() {
             assert!(part.get("path").is_none(), "a file part: {part}");
         }
     }
+    let log = &log[1..];
     let parts = |n: usize| log[n]["parts"].as_array().unwrap().clone();
     // Screens: model-size RGB, the 280-token size of a 128×72 frame (`Media.targetSize`), one blob each.
     let screen_parts: Vec<_> = parts(0).into_iter().filter(|p| p["type"] == "image").collect();

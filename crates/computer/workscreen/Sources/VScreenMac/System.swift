@@ -151,8 +151,8 @@ public enum Spaces {
     }
 }
 
-/// What Toby is looking at and holding: compared before and after every action.
-public struct TobyState: Equatable {
+/// Compare the visible desktop and input state before and after every action.
+public struct DesktopState: Equatable {
     public var cursor: CGPoint
     public var frontPid: pid_t
     public var frontName: String
@@ -181,7 +181,7 @@ public struct TobyState: Equatable {
             || liveFront().0 != expected
     }
 
-    public static func now(ignoring pid: pid_t?, workScreen: CGRect?) -> TobyState {
+    public static func now(ignoring pid: pid_t?, workScreen: CGRect?) -> DesktopState {
         let (frontPid, frontName) = liveFront()
         let mainUUID = Spaces.uuid(of: CGMainDisplayID()) ?? ""
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -194,12 +194,12 @@ public struct TobyState: Equatable {
             if let ws = workScreen, ws.intersects(r) { continue }
             wins.append("\(w[kCGWindowNumber as String] ?? 0)@\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width))x\(Int(r.height))")
         }
-        return TobyState(cursor: CGEvent(source: nil)?.location ?? .zero, frontPid: frontPid,
+        return DesktopState(cursor: CGEvent(source: nil)?.location ?? .zero, frontPid: frontPid,
                          frontName: frontName, mainSpace: Spaces.current()[mainUUID] ?? 0, windows: wins.sorted())
     }
 
     /// Empty when nothing of Toby's changed; otherwise what did.
-    public func differences(to b: TobyState) -> [String] {
+    public func differences(to b: DesktopState) -> [String] {
         var out: [String] = []
         if hypot(cursor.x - b.cursor.x, cursor.y - b.cursor.y) > 0.5 { out.append("pointer moved \(Int(cursor.x)),\(Int(cursor.y)) → \(Int(b.cursor.x)),\(Int(b.cursor.y))") }
         if frontPid != b.frontPid { out.append("front app \(frontName) → \(b.frontName)") }

@@ -1,7 +1,7 @@
-SHA-256 of remaining file: d68c561620032f01f9d96a8b5afe914695dc9fc2360bc9171cc65acf7ae20a31
+SHA-256 of remaining file: 21e8477660e81cf59d6c03bbcf7464b85b1cd263bdd51071613385c9955ac79b
 Heimdall dependency notices
 
-718d8faeb571ae0f5f968a710d5b905274959853cdca62f544bf3c91333ab1f0  Cargo.lock
+908da19dadfd72a6fa13529529607271f11fa83c4feafb9a29c4c15d85a115b9  Cargo.lock
 7a0508bf59db7752a58f4e405520c177f16db1cbc21ec182e08d6d001608c1dd  crates/decide/engine-v5/Cargo.lock
 4c6be43f294d140bef0dbd74a1ad496d62003ca4bea5484a81196e6feb2614a8  crates/decide/engine-v5/nax/Cargo.lock
 d272fbba7237de16e7d85e9926d70004e89e6c4c1cf607f062f0a8394f5da805  crates/agent/runtime/package-lock.json
@@ -236,8 +236,8 @@ Rust crypto-common-0.1.7 | MIT OR Apache-2.0 | Cargo.lock, crates/decide/engine-
 Rust crypto-common-0.2.2 | MIT OR Apache-2.0 | Cargo.lock
   [e8541ea93f027a6c] LICENSE-APACHE
   [dec912e37f888cf7] LICENSE-MIT
-Rust curve25519-dalek-5.0.0 | BSD-3-Clause | Cargo.lock
-  [db7e563b03fa70fa] LICENSE
+Rust curve25519-dalek-5.1.0 | BSD-3-Clause | Cargo.lock
+  [75681f7a0b762fa3] LICENSE
 Rust curve25519-dalek-derive-0.1.1 | MIT/Apache-2.0 | Cargo.lock
   [954f335b8baf5e1a] LICENSE-APACHE
   [30fefc3a7d6a0041] LICENSE-MIT
@@ -384,7 +384,7 @@ Rust foreign-types-shared-0.1.1 | MIT/Apache-2.0 | Cargo.lock
 Rust foreign-types-shared-0.3.1 | MIT/Apache-2.0 | Cargo.lock
   [6dc0e068dcf3a5bc] LICENSE-APACHE
   [c9067b1cc20b89f5] LICENSE-MIT
-Rust form_urlencoded-1.2.2 | MIT OR Apache-2.0 | Cargo.lock
+Rust form_urlencoded-1.2.3 | MIT OR Apache-2.0 | Cargo.lock
   [954f335b8baf5e1a] LICENSE-APACHE
   [33ed9a8ecf556f16] LICENSE-MIT
 Rust fraction-0.15.4 | MIT OR Apache-2.0 | Cargo.lock
@@ -1157,10 +1157,10 @@ Rust serde_derive-1.0.229 | MIT OR Apache-2.0 | Cargo.lock, crates/decide/engine
 Rust serde_derive-1.0.230 | MIT OR Apache-2.0 | crates/decide/engine-v5/nax/Cargo.lock
   [85ad950cce8752f7] LICENSE-APACHE
   [30fefc3a7d6a0041] LICENSE-MIT
-Rust serde_json-1.0.152 | MIT OR Apache-2.0 | Cargo.lock, crates/decide/engine-v5/Cargo.lock
+Rust serde_json-1.0.152 | MIT OR Apache-2.0 | crates/decide/engine-v5/Cargo.lock
   [85ad950cce8752f7] LICENSE-APACHE
   [30fefc3a7d6a0041] LICENSE-MIT
-Rust serde_json-1.0.157 | MIT OR Apache-2.0 | crates/decide/engine-v5/nax/Cargo.lock
+Rust serde_json-1.0.157 | MIT OR Apache-2.0 | Cargo.lock, crates/decide/engine-v5/nax/Cargo.lock
   [85ad950cce8752f7] LICENSE-APACHE
   [30fefc3a7d6a0041] LICENSE-MIT
 Rust serde_path_to_error-0.1.20 | MIT OR Apache-2.0 | Cargo.lock
@@ -1389,7 +1389,7 @@ Rust ureq-3.4.2 | MIT OR Apache-2.0 | Cargo.lock
 Rust ureq-proto-0.6.4 | MIT OR Apache-2.0 | Cargo.lock
   [283ea6cc2997a1a7] LICENSE-APACHE.txt
   [bdcf37a4554aff64] LICENSE-MIT.txt
-Rust url-2.5.8 | MIT OR Apache-2.0 | Cargo.lock
+Rust url-2.5.9 | MIT OR Apache-2.0 | Cargo.lock
   [954f335b8baf5e1a] LICENSE-APACHE
   [7a8093fb4a93f23e] LICENSE-MIT
 Rust utf8-zero-0.8.1 | MIT OR Apache-2.0 | Cargo.lock
@@ -10912,6 +10912,38 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+[75681f7a0b762fa3]
+Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 [769153f04f135a5b]
 BSD 3-Clause License
 
@@ -20162,37 +20194,6 @@ SOFTWARE.
 
 [db11fec9946737df]
 MIT OR Apache-2.0
-
-[db7e563b03fa70fa]
-Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
-Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-1. Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright
-notice, this list of conditions and the following disclaimer in the
-documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
-TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 [dc08c5cf03ec0697]
 Apache License

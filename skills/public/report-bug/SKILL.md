@@ -21,10 +21,5 @@ Before you show a report or pull request for approval, remove personal data: nam
 emails, keys, and transcript content it does not need. Every issue and pull request needs their explicit yes, each
 time; never file anything silently.
 
-A complaint or an idea, or a user without GitHub: with their yes, and after showing them the text, send it to the
-developer's feedback inbox. No personal data, files or screenshots of their content unless they have seen them. Any
-text works: `curl -d "heimdall <version>: what happened, what you expected, steps to reproduce" https://tobynoskillson.com/api/feedback`.
-With a screenshot or log: `curl -F "message=heimdall: ..." -F file=@shot.png https://tobynoskillson.com/api/feedback`.
-The reply is an id like r-xxxxxx.
-
-"This install" may name another place for bugs on this Mac. Then use that place and skip this skill.
+Use [GitHub Issues](https://github.com/TobyNoSkillSon/Heimdall/issues) for bugs and ideas.
+If the user cannot sign in, leave the draft with them.

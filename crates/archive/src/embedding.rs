@@ -1,6 +1,6 @@
 //! EmbeddingGemma 2: bounded, offline MLX helper and archive-native media loading.
 //! The owning Rust process keeps reader locks, gates, clocks and publication authority.
-use crate::{audio, embedding_media::{self as media, Blob}, records, store, timeline::{self, Chunk, Embedder, Model}};
+use crate::{audio, embedding_media::{self as media, Blob}, embedding_power::{self as power, Backend, PowerMode, Shape, Workload}, records, store, timeline::{self, Chunk, Embedder, Model}};
 use anyhow::{Context, Result, ensure};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -362,8 +362,12 @@ pub const BATCH_OTHER_AUDIO: usize = 1;
 pub const BATCH_SPEECH_AUDIO: usize = 1;
 pub const BATCH_SCREEN: usize = 4;
 pub const BATCH_MOMENT: usize = 1;
-/// The worker accepts at most this many items per `op:"batch"` request.
+/// The worker accepts at most this many items per `op:"batch"` request at its default shape (`Shape::DEFAULT`).
 pub const MAX_BATCH: usize = 8;
+/// The power source is read at most this often while indexing.
+const POWER_EVERY: Duration = Duration::from_secs(5);
+/// Upper bound on one 50% duty pause between consecutive battery batches.
+const MAX_DUTY_PAUSE: Duration = Duration::from_secs(2);
 pub fn batch_size(kind:&str) -> usize {
     match kind {
         "text"=>BATCH_TEXT, "other_audio"=>BATCH_OTHER_AUDIO, "speech_audio"=>BATCH_SPEECH_AUDIO,
@@ -498,6 +502,28 @@ pub struct MlxEmbedder {
     /// Off while single items are retried after a crashed batch: one poison input must not
     /// count twice toward safe mode.
     count_crashes:bool,
+    /// The running worker's batch shape (`embedding_power`); a worker starts at `Shape::DEFAULT`.
+    shape:Shape,
+    /// The power source, read at most every `POWER_EVERY`; swapped for a fake in tests.
+    power:fn()->PowerMode,
+    power_read:Option<(Instant,PowerMode)>,
+    /// Shapes for (live-battery, bulk/speed-AC); `embedding_power::{EFFICIENCY, SPEED}` outside tests.
+    /// Live-AC derives from `shapes.0` with `half_duty: false` so ANE is default for all live work on battery and AC.
+    shapes:(Shape,Shape),
+    /// Current workload (`Live` = ANE default on battery & AC; `Bulk` = GPU fast mode for backfills/re-indexes).
+    workload:Workload,
+    /// The running worker refused `op:"mode"` (a build before 12 Dec): it keeps its default shape until it restarts.
+    shape_refused:bool,
+    /// The running worker answered `op:"mode"` with `backend:"gpu"` when asked for `ane` (no ANE assets built yet):
+    /// stop re-requesting ANE until worker restart, while still allowing GPU mode switches (bulk / live).
+    ane_unavailable:bool,
+    /// False after a mode request that did not complete (cancelled while the worker started, timed out): the worker
+    /// may or may not have applied it, so the next batch asks again; `shape` then stays the default for splitting,
+    /// which every shape accepts.
+    shape_known:bool,
+    /// Earliest instant the next background GPU request may start in half-duty (battery GPU fallback) mode; never holds
+    /// the lock after a lone batch, and breaks immediately if cancelled or a search query arrives.
+    next_batch_at:Option<Instant>,
 }
 impl MlxEmbedder {
     /// Cheap and lazy: model loading happens only on the first admitted job/query.
@@ -507,7 +533,95 @@ impl MlxEmbedder {
         Self {directory:model_root.join("embeddinggemma2"),state,process:None,sequence:0,pid:Arc::new(AtomicI32::new(0)),
             crashes:Crashes::default(),dirty:false,last_used:Instant::now(),stats:IndexStats::default(),
             waiters:Arc::new(AtomicUsize::new(0)),fresh:false,spawned:Instant::now(),abandoned:VecDeque::new(),
-            last_crash:false,count_crashes:true}
+            last_crash:false,count_crashes:true,shape:Shape::DEFAULT,power:power::power_mode,power_read:None,
+            shapes:(power::EFFICIENCY,power::SPEED),workload:Workload::Live,
+            shape_refused:false,ane_unavailable:false,shape_known:true,next_batch_at:None}
+    }
+    /// Read the power source with `power` instead of IOKit and use these shapes (tests).
+    pub fn with_power(mut self,power:fn()->PowerMode,efficiency:Shape,speed:Shape) -> Self {
+        self.power=power;self.shapes=(efficiency,speed);self.power_read=None;self.next_batch_at=None;self
+    }
+    /// Enter or leave bulk mode (backfills, full re-indexes, Library night jobs): uses GPU fast mode while true,
+    /// returns to live ANE default when false.
+    pub fn set_bulk(&mut self,bulk:bool) {
+        self.power_read=None;
+        self.workload=if bulk {Workload::Bulk} else {Workload::Live};
+    }
+    /// Current workload (`Live` vs `Bulk`).
+    pub fn workload(&self) -> Workload {self.workload}
+    /// The power mode last read, if any (status and logs).
+    pub fn power_mode(&self) -> Option<PowerMode> {self.power_read.map(|(_,m)|m)}
+    /// The running worker's batch shape.
+    pub fn shape(&self) -> Shape {self.shape}
+    pub fn active_shape(&mut self) -> Shape {
+        self.mode().select(self.workload,self.shapes.0,self.shapes.1)
+    }
+    pub fn ac_power(&self) -> bool { (self.power)()==PowerMode::Speed }
+    fn mode(&mut self) -> PowerMode {
+        match self.power_read {
+            Some((at,mode)) if self.workload==Workload::Live && at.elapsed()<POWER_EVERY => mode,
+            _ => {let mode=(self.power)();self.power_read=Some((Instant::now(),mode));mode},
+        }
+    }
+    /// Give the worker the active shape before a batch. Sent only when the worker-side fields differ from the worker's
+    /// current ones. If a worker has no ANE assets and answers `gpu`, we keep that GPU shape (50% duty on battery,
+    /// unpaced on AC) without treating it as a protocol refusal.
+    fn apply_shape(&mut self,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<()> {
+        let mode=self.mode();
+        let bulk=self.workload==Workload::Bulk;
+        let raw_want=mode.select(self.workload,self.shapes.0,self.shapes.1);
+        let want=if raw_want.backend==Backend::Ane && self.ane_unavailable {
+            Shape {backend:Backend::Gpu,..raw_want}
+        } else {raw_want};
+        if !want.half_duty {self.next_batch_at=None;}
+        if (want.worker_matches(&self.shape) && self.shape_known) || self.shape_refused {
+            self.shape.half_duty=want.half_duty;
+            return Ok(());
+        }
+        let mode_label=if bulk {"bulk"} else {mode.label()};
+        // A worker started on AC can reach its first conversion and parity pass much later.
+        // Fresh workers already receive the startup allowance in exchange_media.
+        let timeout=if want.backend==Backend::Ane && !self.fresh {STARTUP} else {Duration::from_secs(10)};
+        match self.exchange(want.request(),timeout,true,more) {
+            Ok(reply) if Shape::from_reply(&reply).is_some_and(|got|got.worker_matches(&want)) => {
+                self.shape_known=true;
+                eprintln!("embedding worker: {mode_label} mode ({}, {} rows, {} tokens, {} images, {} MB cache{}{})",
+                    want.backend.as_str(),want.rows,want.tokens,want.vision_rows,want.cache_mb,
+                    if want.pipelined {", pipelined"} else {""},if want.paces_gpu() {", 50% duty"} else {""});
+                self.shape=want;
+            },
+            Ok(reply) if want.backend==Backend::Ane
+                && Shape::from_reply(&reply).is_some_and(|got|got.backend==Backend::Gpu && got.gpu_fields_match(&want)) => {
+                self.shape_known=true;
+                self.ane_unavailable=true;
+                let mut got=Shape::from_reply(&reply).unwrap();
+                got.half_duty=want.half_duty;
+                eprintln!("embedding worker: {mode_label} mode (ane unavailable, gpu fallback: {} rows, {} MB cache{})",
+                    got.rows,got.cache_mb,if got.paces_gpu() {", 50% duty"} else {""});
+                self.shape=got;
+            },
+            Ok(reply) => {
+                self.shape_known=true;
+                eprintln!("embedding worker kept its default shape: it answered the {mode_label} mode with {}",reply.get("error").unwrap_or(&reply["throughput"]));
+                self.shape_refused=true;
+                if let Some(mut shape)=Shape::from_reply(&reply) {shape.half_duty=want.half_duty;self.shape=shape;}
+                else {self.shape.half_duty=want.half_duty;}
+            },
+            // A startup memory refusal applies to the whole request. Do not spawn another
+            // worker for the batch or its individual rows until the next pass.
+            Err(e) if memory_paused(&format!("{e:#}")) => return Err(e),
+            Err(e) => {
+                eprintln!("embedding worker mode change failed: {e:#}");
+                // The worker itself refused (an older build): stop asking until it restarts. A cancel or timeout asks
+                // again next batch.
+                if self.process.is_some() && format!("{e:#}").contains("unsupported op") {
+                    self.shape_refused=true;self.shape.half_duty=want.half_duty;
+                } else {
+                    self.shape=Shape{half_duty:want.half_duty,..Shape::DEFAULT};self.shape_known=false;
+                }
+            },
+        }
+        Ok(())
     }
     /// The running worker's pid, 0 when none. Shared so a waiting query can lift
     /// the worker out of background state while an index request is in flight.
@@ -544,7 +658,11 @@ impl MlxEmbedder {
     fn succeeded(&mut self) {
         if self.crashes.crashes>0 {self.crashes.crashes=0;self.save_crashes();}
     }
-    fn stop(&mut self) {self.pid.store(0,Ordering::SeqCst);self.process.take();self.abandoned.clear();}
+    fn stop(&mut self) {
+        self.pid.store(0,Ordering::SeqCst);self.process.take();self.abandoned.clear();
+        // The next worker starts at its default shape.
+        self.shape=Shape::DEFAULT;self.shape_known=true;self.shape_refused=false;self.ane_unavailable=false;self.next_batch_at=None;
+    }
     /// Without blocking, discard the replies to abandoned requests that have arrived.
     fn settle(&mut self) {
         let Some(p)=self.process.as_mut() else {return;};
@@ -608,7 +726,11 @@ impl MlxEmbedder {
         let mut command=Command::new(worker);
         command.arg(self.directory.join("weights")).env_remove("HEIMDALL_EMBED_STATE").env_remove("HEIMDALL_EMBED_SAFE")
             // Lab switches never reach a serving helper: no part switches, no mixed precision (serving stays BF16).
-            .env_remove("HEIMDALL_EMBED_LAB").env_remove("HEIMDALL_EMBED_QUANT");
+            .env_remove("HEIMDALL_EMBED_LAB").env_remove("HEIMDALL_EMBED_QUANT")
+            // Nor lab batch shapes or cache cap: the worker starts at `Shape::DEFAULT`, as this host assumes.
+            .env_remove("HEIMDALL_EMBED_ROWS").env_remove("HEIMDALL_EMBED_TOKENS").env_remove("HEIMDALL_EMBED_VISION_ROWS")
+            .env_remove("HEIMDALL_EMBED_PIPELINE").env_remove("HEIMDALL_EMBED_CACHE_MB")
+            .env_remove("HEIMDALL_EMBED_BACKEND").env_remove("HEIMDALL_EMBED_ANE_DIR");
         if let Some(state)=&self.state {
             match crate::private_dir(state) {
                 Ok(())=>{command.env("HEIMDALL_EMBED_STATE",state);},
@@ -647,6 +769,7 @@ impl MlxEmbedder {
         })?;
         self.pid.store(child.id() as i32,Ordering::SeqCst);
         self.fresh=true;self.spawned=Instant::now();self.abandoned.clear();
+        self.shape=Shape::DEFAULT;self.shape_known=true;self.shape_refused=false;
         self.process=Some(Process{child,requests,replies,refused,stderr});Ok(())
     }
     /// One request/reply. Only crashes, timeouts, protocol faults and cancellations of a started
@@ -705,7 +828,8 @@ impl MlxEmbedder {
         if op!="trim" {self.dirty=true;}
         self.last_crash=false;
         match result {
-            Ok(reply)=>{self.fresh=false;self.succeeded();Ok(reply)},
+            // A mode reply runs no model work: it says nothing about crashes (safe mode must still engage).
+            Ok(reply)=>{self.fresh=false;if op!="mode" {self.succeeded();}Ok(reply)},
             Err(Failure::Keep(e))=>{self.fresh=false;Err(e)},
             Err(Failure::Drop(e))=>{self.stop();Err(e)},
             Err(Failure::Abandon(e))=>{self.abandoned.push_back((id,base));Err(e)},
@@ -727,10 +851,26 @@ impl MlxEmbedder {
         if reply["model_id"]==MODEL_ID && reply["model_version"]==MODEL_VERSION {return Ok(());}
         self.stop();anyhow::bail!("embedding worker model identity mismatch")
     }
+    fn pace_background(&mut self,more:&mut (impl FnMut()->bool + ?Sized)) {
+        if let Some(until)=self.next_batch_at.take() {
+            while more() && self.waiters.load(Ordering::SeqCst)==0 {
+                let Some(left)=until.checked_duration_since(Instant::now()) else {break;};
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
+        }
+    }
+    fn record_gpu(&mut self,reply:&Value,started:Instant) {
+        if self.shape.half_duty && (self.shape.backend==Backend::Gpu || reply["backend"]=="gpu") {
+            self.next_batch_at=Some(Instant::now()+started.elapsed().min(MAX_DUTY_PAUSE));
+        }
+    }
     fn single(&mut self,inputs:&[Input],background:bool,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Embedded> {
         let mut blobs=vec![];
         let request=json!({"inputs":wire_inputs(inputs,&mut blobs),"dimensions":DIMENSIONS});
+        if background {self.pace_background(more);}
+        let started=Instant::now();
         let reply=self.exchange_media(request,&blobs,TIMEOUT,background,more)?;
+        if background {self.record_gpu(&reply,started);}
         self.identity(&reply)?;
         if background {self.stats.worker(&reply["stats"]);}
         let vector=vector(&reply["vector"]);
@@ -738,6 +878,8 @@ impl MlxEmbedder {
         Ok(Embedded{vector:vector?,runtime:runtime(&worker_runtime(&reply),1,media_path(inputs))})
     }
     pub fn inputs(&mut self,inputs:&[Input],more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Vec<f32>> {
+        self.set_bulk(false);
+        self.apply_shape(more)?;
         self.single(inputs,false,more).map(|e|e.vector)
     }
     /// One `op:"batch"` request for several prepared chunks, one result per item in order.
@@ -749,7 +891,7 @@ impl MlxEmbedder {
     /// **The batch API (embedding v2).** Embeds `items` (each item = the inputs of one thing to embed, documents with
     /// `query: false`), one result per item in order, each with the runtime string for the v2 `runtime` column.
     ///
-    /// - Up to `MAX_BATCH` (8) items go to the worker in one call; more are split into consecutive calls. Same-kind
+    /// - Up to the power mode's `rows` items (`embedding_power`; up to 128 in bulk) go to the worker in one call; more are split into consecutive calls. Same-kind
     ///   items batch best (one geometry through the vision tower, similar lengths through the trunk); mixed kinds are
     ///   allowed and grouped by the worker.
     /// - Media should be in memory: `Part::frame` for a screen frame (full-resolution RGB in, model-size RGB out),
@@ -763,14 +905,27 @@ impl MlxEmbedder {
     }
     fn embed_items(&mut self,items:Vec<Result<Vec<Input>>>,more:&mut (impl FnMut()->bool + ?Sized)) -> Vec<Result<Embedded>> {
         let mut out=Vec::with_capacity(items.len());
-        let mut items=items.into_iter().peekable();
-        while items.peek().is_some() {
-            let group:Vec<_>=items.by_ref().take(MAX_BATCH).collect();
-            out.extend(self.embed_group(group,more));
+        let mut items=items.into_iter();
+        while items.len()>0 {
+            if items.as_slice().iter().take(self.shape.rows.max(1)).any(Result::is_ok) {
+                if let Err(pause)=self.apply_shape(more) {
+                    out.extend(items.map(|item|item.and_then(|_|Err(anyhow::anyhow!("{pause:#}")))));
+                    break;
+                }
+            }
+            // The worker may have restarted (default shape) after a failed group.
+            let group:Vec<_>=items.by_ref().take(self.shape.rows.max(1)).collect();
+            let results=self.embed_group(group,more);
+            let pause=results.iter().filter_map(|r|r.as_ref().err()).map(|e|format!("{e:#}")).find(|e|memory_paused(e));
+            out.extend(results);
+            if let Some(pause)=pause {
+                out.extend(items.map(|item|item.and_then(|_|Err(anyhow::anyhow!("{pause}")))));
+                break;
+            }
         }
         out
     }
-    /// One worker call (at most `MAX_BATCH` items).
+    /// One worker call (at most the worker shape's `rows` items).
     fn embed_group(&mut self,items:Vec<Result<Vec<Input>>>,more:&mut (impl FnMut()->bool + ?Sized)) -> Vec<Result<Embedded>> {
         let (mut out,mut ready,mut inputs)=(Vec::with_capacity(items.len()),vec![],vec![]);
         for (n,item) in items.into_iter().enumerate() {
@@ -780,10 +935,14 @@ impl MlxEmbedder {
             }
         }
         let batch=if inputs.len()<2 {None} else {
+            self.pace_background(more);
             let timeout=TIMEOUT+Duration::from_secs(15)*(inputs.len() as u32-1);
             let mut blobs=vec![];
             let wired:Vec<Value>=inputs.iter().map(|i|wire_inputs(i,&mut blobs)).collect();
-            Some(self.exchange_media(json!({"op":"batch","items":wired,"dimensions":DIMENSIONS}),&blobs,timeout,true,more)
+            let started=Instant::now();
+            let call=self.exchange_media(json!({"op":"batch","items":wired,"dimensions":DIMENSIONS}),&blobs,timeout,true,more);
+            if let Ok(reply)=&call {self.record_gpu(reply,started);}
+            Some(call
                 .and_then(|reply| {
                     self.identity(&reply)?;
                     let vectors=reply["vectors"].as_array().filter(|v|v.len()==inputs.len());
@@ -799,17 +958,23 @@ impl MlxEmbedder {
         match batch {
             Some(Ok(vectors))=>{for (&n,v) in ready.iter().zip(vectors) {out[n]=v;}},
             // Paused for memory: every item would be refused the same way. Retried next pass.
-            Some(Err(error)) if format!("{error:#}").contains("embedding paused") => {
+            Some(Err(error)) if memory_paused(&format!("{error:#}")) => {
                 for &n in &ready {out[n]=Err(anyhow::anyhow!("{error:#}"));}
             },
             Some(Err(error))=> {
                 if more() {eprintln!("embedding batch of {} failed ({error:#}); embedding each item alone",ready.len());}
                 // After a crashed batch the culprit is one input: its single retry does not count again.
                 self.count_crashes=!self.last_crash;
+                let mut pause=None;
                 for (&n,i) in ready.iter().zip(&inputs) {
+                    if let Some(reason)=&pause {
+                        out[n]=Err(anyhow::anyhow!("{reason}"));
+                        continue;
+                    }
                     out[n]=if !more() {Err(anyhow::anyhow!("embedding cancelled"))}
                         else if self.waiters.load(Ordering::SeqCst)>0 {Err(anyhow::Error::new(Deferred))}
                         else {self.single(i,true,more)};
+                    pause=out[n].as_ref().err().map(|e|format!("{e:#}")).filter(|e|memory_paused(e));
                 }
                 self.count_crashes=true;
             },
@@ -867,6 +1032,7 @@ impl Embedder for MlxEmbedder {
         let started=Instant::now();
         let result=(|| {
             let inputs=prepare_chunk_while(root,c,&mut crate::video::Frames::default(),more)?;
+            self.apply_shape(more)?;
             self.single(&inputs,true,more).map(|e|e.vector)
         })();
         let results=vec![result];self.account(std::slice::from_ref(c),&results,started);

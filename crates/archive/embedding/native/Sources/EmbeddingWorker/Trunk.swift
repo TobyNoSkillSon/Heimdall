@@ -37,15 +37,18 @@ final class Trunk {
         let scalar: MLXArray
         let heads: Int, kvHeads: Int, headDim: Int, ropeBase: Float, global: Bool
         let vWeight: MLXArray
+        let qDim: Int, kDim: Int, mlpDim: Int
+        var qkv: MLXArray? = nil
+        var gateUp: MLXArray? = nil
     }
 
     let options: TrunkOptions
     let embedTokens: MLXArray, pleProjection: MLXArray, pleNorm: Norm, finalNorm: Norm, projection: MLXArray
-    let layers: [Layer]
+    var layers: [Layer]
     let hidden: Int, perLayer: Int, window: Int, eps: Float
     let softTokenIDs: [Int32]
     let tile = SmallMGEMM.tensorOpsAvailable
-
+    private var fusedBuilt = false
     init(parameters: [String: MLXArray], config: [String: Any], options: TrunkOptions) throws {
         self.options = options
         guard let text = config["text_config"] as? [String: Any],
@@ -80,11 +83,15 @@ final class Trunk {
                 throw WorkerError.invalid("missing rope parameters")
             }
             let dim = override?["head_dim"] ?? headDim
+            let qW = try p(key + "self_attn.q_proj.weight")
+            let kW = try p(key + "self_attn.k_proj.weight")
+            let vW = try p(key + "self_attn.v_proj.weight")
+            let gateW = try p(key + "mlp.gate_proj.weight")
+            let upW = try p(key + "mlp.up_proj.weight")
             built.append(Layer(
-                q: try p(key + "self_attn.q_proj.weight"), k: try p(key + "self_attn.k_proj.weight"),
-                v: try p(key + "self_attn.v_proj.weight"), o: try p(key + "self_attn.o_proj.weight"),
+                q: qW, k: kW, v: vW, o: try p(key + "self_attn.o_proj.weight"),
                 qNorm: try norm(key + "self_attn.q_norm.weight"), kNorm: try norm(key + "self_attn.k_norm.weight"),
-                gate: try p(key + "mlp.gate_proj.weight"), up: try p(key + "mlp.up_proj.weight"), down: try p(key + "mlp.down_proj.weight"),
+                gate: gateW, up: upW, down: try p(key + "mlp.down_proj.weight"),
                 pleGate: try p(key + "ple_block.per_layer_input_gate.weight"),
                 pleProjection: try p(key + "ple_block.per_layer_projection.weight"),
                 pleNorm: try norm(key + "ple_block.post_per_layer_input_norm.weight"),
@@ -93,7 +100,8 @@ final class Trunk {
                 postFeedforward: try norm(key + "post_feedforward_layernorm.weight"),
                 scalar: try p(key + "layer_scalar"),
                 heads: heads, kvHeads: override?["num_key_value_heads"] ?? kvHeads, headDim: dim, ropeBase: theta,
-                global: types[i] == "full_attention", vWeight: MLXArray.ones([dim], dtype: .float32)))
+                global: types[i] == "full_attention", vWeight: MLXArray.ones([dim], dtype: .float32),
+                qDim: qW.dim(0), kDim: kW.dim(0), mlpDim: gateW.dim(0)))
         }
         layers = built
         eval(built.flatMap { [$0.qNorm.float, $0.kNorm.float, $0.pleNorm.float, $0.inputNorm.float, $0.postAttention.float,
@@ -122,10 +130,28 @@ final class Trunk {
         return q.rows(ids).asType(embedTokens.dtype)
     }
 
+    /// Lazily build concatenated `q|k|v` and `gate|up` weights for bulk GPU GEMMs (cuts 96 dispatches/pass and widens N).
+    func ensureFusedWeights() {
+        guard !fusedBuilt else { return }
+        fusedBuilt = true
+        var toEval: [MLXArray] = []
+        for i in 0..<layers.count {
+            let qkv = concatenated([layers[i].q, layers[i].k, layers[i].v], axis: 0)
+            let gu = concatenated([layers[i].gate, layers[i].up], axis: 0)
+            layers[i].qkv = qkv
+            layers[i].gateUp = gu
+            toEval.append(qkv)
+            toEval.append(gu)
+        }
+        eval(toEval)
+    }
+
     /// `ids` [B, L]; `valid` [B, L] (nil: no padding); `soft` [Σ placeholders, hidden].
     /// Returns [B, 768] FP32 unit vectors.
-    func callAsFunction(ids: MLXArray, valid: MLXArray?, soft: MLXArray?, fast: Fast = .plain) -> MLXArray {
+    func callAsFunction(ids: MLXArray, valid: MLXArray?, soft: MLXArray?, fast: Fast = .plain, fusedBulk: Bool = false) -> MLXArray {
         let (batch, length) = (ids.dim(0), ids.dim(1))
+        let useFused = fusedBulk && quantized.isEmpty && (batch * length > 256)
+        if useFused { ensureFusedWeights() }
         let mask = valid ?? (options.contains(.noMask) ? nil : MLXArray.ones([batch, length], dtype: .int32))
         var x = embed(ids)
         x = x * MLXArray(Float(hidden).squareRoot()).asType(x.dtype)
@@ -154,11 +180,21 @@ final class Trunk {
             let span = layer.global ? global : local
             let key = "\(index)."
             let normed = layer.inputNorm(x, eps: eps)
-            let q = MLXFast.RoPE(layer.qNorm(linear(normed, layer.q, key + "q", fast).reshaped(batch, length, layer.heads, layer.headDim), eps: eps)
-                .transposed(0, 2, 1, 3), dimensions: layer.headDim, traditional: false, base: layer.ropeBase, scale: 1, offset: 0)
-            let k = MLXFast.RoPE(layer.kNorm(linear(normed, layer.k, key + "k", fast).reshaped(batch, length, layer.kvHeads, layer.headDim), eps: eps)
-                .transposed(0, 2, 1, 3), dimensions: layer.headDim, traditional: false, base: layer.ropeBase, scale: 1, offset: 0)
-            let rawValues = linear(normed, layer.v, key + "v", fast).reshaped(batch, length, layer.kvHeads, layer.headDim)
+            let q: MLXArray, k: MLXArray, rawValues: MLXArray
+            if useFused, let qkvW = layer.qkv {
+                let qkv = matmul(normed, qkvW.T)
+                q = MLXFast.RoPE(layer.qNorm(qkv[0..., 0..., ..<layer.qDim].reshaped(batch, length, layer.heads, layer.headDim), eps: eps)
+                    .transposed(0, 2, 1, 3), dimensions: layer.headDim, traditional: false, base: layer.ropeBase, scale: 1, offset: 0)
+                k = MLXFast.RoPE(layer.kNorm(qkv[0..., 0..., layer.qDim..<(layer.qDim + layer.kDim)].reshaped(batch, length, layer.kvHeads, layer.headDim), eps: eps)
+                    .transposed(0, 2, 1, 3), dimensions: layer.headDim, traditional: false, base: layer.ropeBase, scale: 1, offset: 0)
+                rawValues = qkv[0..., 0..., (layer.qDim + layer.kDim)...].reshaped(batch, length, layer.kvHeads, layer.headDim)
+            } else {
+                q = MLXFast.RoPE(layer.qNorm(linear(normed, layer.q, key + "q", fast).reshaped(batch, length, layer.heads, layer.headDim), eps: eps)
+                    .transposed(0, 2, 1, 3), dimensions: layer.headDim, traditional: false, base: layer.ropeBase, scale: 1, offset: 0)
+                k = MLXFast.RoPE(layer.kNorm(linear(normed, layer.k, key + "k", fast).reshaped(batch, length, layer.kvHeads, layer.headDim), eps: eps)
+                    .transposed(0, 2, 1, 3), dimensions: layer.headDim, traditional: false, base: layer.ropeBase, scale: 1, offset: 0)
+                rawValues = linear(normed, layer.v, key + "v", fast).reshaped(batch, length, layer.kvHeads, layer.headDim)
+            }
             let normedValues = MLXFast.rmsNorm(rawValues, weight: layer.vWeight, eps: eps).asType(rawValues.dtype)
             let attended = span.attention(queries: q, keys: k, values: normedValues.transposed(0, 2, 1, 3), fast: fast)
                 .transposed(0, 2, 1, 3).reshaped(batch, length, -1)
@@ -166,7 +202,13 @@ final class Trunk {
             if fast.compiled {
                 x = Compiled.residualNorm(x, linear(attended, layer.o, key + "o", fast), layer.postAttention.float ?? layer.postAttention.weight.asType(.float32))
                 ff = layer.preFeedforward(x, eps: eps)
-                let hidden = Compiled.geluGate(linear(ff, layer.gate, key + "gate", fast), linear(ff, layer.up, key + "up", fast))
+                let hidden: MLXArray
+                if useFused, let guW = layer.gateUp {
+                    let gu = matmul(ff, guW.T)
+                    hidden = Compiled.geluGate(gu[0..., 0..., ..<layer.mlpDim], gu[0..., 0..., layer.mlpDim...])
+                } else {
+                    hidden = Compiled.geluGate(linear(ff, layer.gate, key + "gate", fast), linear(ff, layer.up, key + "up", fast))
+                }
                 x = Compiled.residualNorm(x, linear(hidden, layer.down, key + "down", fast), layer.postFeedforward.float ?? layer.postFeedforward.weight.asType(.float32))
                 let gated = Compiled.geluGate(linear(x, layer.pleGate, key + "pleGate", fast), perLayerInputs[0..., 0..., index, 0...])
                 x = Compiled.residualNormScale(x, linear(gated, layer.pleProjection, key + "pleProjection", fast),

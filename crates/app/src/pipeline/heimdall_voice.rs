@@ -290,7 +290,7 @@ impl UserVoice {
         }
         let anchored = fits(&self.anchors, &e) && (!self.identified()
             || [&self.anchors, &self.embeddings].iter().any(|bank|
-                e.supported_cosine(bank, MIC_OTHER_MAX).is_some_and(|score| score >= MIC_USER_MIN)));
+                e.supported_cosine(bank, MIC_OTHER_MAX).is_some_and(|score| score >= MIC_PROFILE_MIN)));
         if anchored && fits(&self.embeddings, &e) {
             // Preserve a microphone-specific mode even when its exemplars
             // also qualify globally. Only supported wakes seed a new bank.
@@ -307,7 +307,7 @@ impl UserVoice {
         let device = device.trim();
         if let Some(d) = self.devices.get_mut(device).filter(|d| d.embeddings.len() >= USER_MIN_SAMPLES) {
             if fits(&d.embeddings, &e) && fits(&d.embeddings[..USER_MIN_SAMPLES], &e)
-                && e.supported_cosine(&d.embeddings, MIC_OTHER_MAX).is_some_and(|score| score >= MIC_USER_MIN) {
+                && e.supported_cosine(&d.embeddings, MIC_OTHER_MAX).is_some_and(|score| score >= MIC_PROFILE_MIN) {
                 d.embeddings.push(e);
                 if d.embeddings.len() > USER_MAX_SAMPLES {
                     // Its first samples stay: they are what later ones must match (no walk).
@@ -347,7 +347,7 @@ impl UserVoice {
         if self.devices.get(device).is_some_and(|d| d.embeddings.len() >= USER_MIN_SAMPLES) {
             return false;
         }
-        let floor = if personal_device(device) { USER_HELD_FLOOR } else { MIC_USER_MIN };
+        let floor = if personal_device(device) { USER_HELD_FLOOR } else { MIC_PROFILE_MIN };
         let supported = |sample: &Embedding| !identified ||
             sample.supported_cosine(&self.anchors, -1.0).is_some_and(|s| s >= floor);
         if !supported(&e) {
@@ -506,10 +506,14 @@ pub(crate) enum MicVoice {
     /// No verdict could be had (no profile yet, the encoder down or late, no audio): his microphone is his, as before.
     Unverified,
 }
-/// At or above against his profile, on a whole utterance: his voice (`mic_verdict`). Measured 30 Oct
+/// Normal microphone speech. The historical measurements below used the previous 0.55 floor.
+pub(crate) const MIC_USER_MIN: f32 = 0.51;
+/// Profile updates and shared-device enrollment require the original confidence.
+const MIC_PROFILE_MIN: f32 = 0.55;
+/// Retain the playback and screen-command guard. Measured 30 Oct
 /// (`lab/self-voice/REPORT.md`, whole utterances, his print from his wakes): 1,496 of his Shure lines from five days,
 /// 80.7% at or above with the margin; 510 Discord guests' lines, 0.2%; 31 echo utterances, none.
-pub(crate) const MIC_USER_MIN: f32 = 0.55;
+pub(crate) const MIC_PLAYBACK_MIN: f32 = 0.55;
 /// His score must beat Heimdall's by this much.
 pub(crate) const MIC_USER_MARGIN: f32 = 0.10;
 /// At or above against Heimdall's voices, and above his score: Heimdall's own voice (echo 0.61-0.81 tonight; none of
@@ -538,8 +542,9 @@ pub(crate) fn mic_verdict(s: &Scores, reliable: bool, heimdall_audible: bool) ->
     if heimdall.is_some_and(|h| h >= MIC_HEIMDALL_MIN && user.is_none_or(|u| h > u)) {
         return MicVoice::Heimdall;
     }
+    let floor = if heimdall_audible { MIC_PLAYBACK_MIN } else { MIC_USER_MIN };
     match user {
-        Some(u) if u >= MIC_USER_MIN && heimdall.is_none_or(|h| u - h >= MIC_USER_MARGIN) => MicVoice::Owner,
+        Some(u) if u >= floor && heimdall.is_none_or(|h| u - h >= MIC_USER_MARGIN) => MicVoice::Owner,
         Some(_) if heimdall_audible => MicVoice::Unknown,
         Some(u) if reliable && u < MIC_OTHER_MAX => MicVoice::Unknown,
         // No print of his yet (a fresh install, before three wakes), or too little to tell.

@@ -226,9 +226,10 @@ pub struct Burst {
     pub outage: Option<String>,
 }
 
-/// Whether a batch of `kind` should go now: `BATCH` due, or the oldest due waited `BATCH_WAIT_NS`.
-fn batch_ready(rows: &[&Due], now: u64, force: bool) -> bool {
-    force || rows.len() >= v2params::BATCH || rows.iter().any(|d| now.saturating_sub(d.ready_wall_ns) >= v2params::BATCH_WAIT_NS)
+/// Whether a batch of `kind` should go now: `min(limit, BATCH)` due (so audio at limit=1 goes at once and live text
+/// still fires at 8 instead of waiting for 32), or the oldest due waited `BATCH_WAIT_NS`.
+fn batch_ready(rows: &[&Due], now: u64, force: bool, limit: usize) -> bool {
+    force || rows.len() >= limit.min(v2params::BATCH) || rows.iter().any(|d| now.saturating_sub(d.ready_wall_ns) >= v2params::BATCH_WAIT_NS)
 }
 
 /// Run one warm burst: batches back to back while due work remains. `force` sends partial batches at once (the
@@ -262,14 +263,23 @@ fn burst_of(
     'burst: loop {
         if !more() { break; }
         let t = now();
-        let rows = due(db, t, 256)?;
+        use crate::embedding_power::Workload;
+        let rows = match embedder.workload() {
+            Some(Workload::Live) => due_of(db, t, 256, false)?,
+            Some(Workload::Bulk) if !embedder.bulk_allowed() => break,
+            Some(Workload::Bulk) => due_of(db, t, 256, true)?,
+            None => due(db, t, 256)?,
+        };
         let rows: Vec<Due> = rows.into_iter().filter(|d| !stuck.contains(&d.item.id)).collect();
         if rows.is_empty() { break; }
         let mut sent = false;
         for kind in Kind::ALL {
             let of_kind: Vec<&Due> = rows.iter().filter(|d| d.item.kind == kind).collect();
-            if of_kind.is_empty() || !batch_ready(&of_kind, t, force) { continue; }
-            let batch: Vec<&Due> = of_kind.into_iter().take(v2params::BATCH).collect();
+            if of_kind.is_empty() { continue; }
+            let limit = embedder.batch_limit(kind).max(1);
+            if !batch_ready(&of_kind, t, force, limit) { continue; }
+            let batch: Vec<&Due> = of_kind.into_iter().take(limit).collect();
+            if batch.iter().any(|d| d.reason == BACKFILL) && !embedder.bulk_allowed() { break 'burst; }
             // In-flight keys name the index too: two archives in one process (Heimdall's and Loki's) may share ids.
             let scope = db.path().unwrap_or("").to_owned();
             let claim = Claim::take(batch.iter().map(|d| format!("{scope}\0{}", d.item.id)));
@@ -337,7 +347,7 @@ fn burst_of(
             burst.retired += tally.retired;
             burst.vectors_replaced += tally.vectors_replaced;
             drop(claim);
-            if burst.outage.is_some() { break 'burst; }
+            if burst.outage.is_some() || !more() { break 'burst; }
         }
         if !sent { break; }
     }

@@ -216,6 +216,14 @@ pub trait Embedder {
     /// True when media reaches the worker in memory (no temporary files). Backfill and the `T_cut` flip refuse on the
     /// file path (SPEC §0, Dependencies).
     fn in_memory_media(&self) -> bool;
+    /// The queue checks AC before every backfill batch. Test embedders need no power source.
+    /// Native adapters isolate live and historical rows. Generic embedders retain mixed queue semantics.
+    fn workload(&self) -> Option<crate::embedding_power::Workload> { None }
+    fn bulk_allowed(&self) -> bool { true }
+    fn batch_limit(&mut self, _kind: Kind) -> usize { params::BATCH }
+    /// Enter or leave bulk mode (backfills, full re-indexes): enables GPU fast mode while true, returns to live ANE
+    /// when false.
+    fn set_bulk(&mut self, _bulk: bool) {}
     fn embed_batch(&mut self, kind: Kind, inputs: &[Input], more: &mut dyn FnMut() -> bool) -> Vec<Result<Vec<f32>>>;
 }
 

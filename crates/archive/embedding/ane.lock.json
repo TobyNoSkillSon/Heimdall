@@ -1,0 +1,80 @@
+{
+  "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
+  "files": [
+    {
+      "path": "embeddinggemma2/ane/audio_f2000_fp16.mlmodelc/analytics/coremldata.bin",
+      "sha256": "45f6be14df7787e4211ef2644a7d4faf4e1a3993951d4d0171a332305ce2b331",
+      "bytes": 243
+    },
+    {
+      "path": "embeddinggemma2/ane/audio_f2000_fp16.mlmodelc/coremldata.bin",
+      "sha256": "d699820180220d756ce9c28df5f3a9335964cae623e961b756141bfe53bf3906",
+      "bytes": 380
+    },
+    {
+      "path": "embeddinggemma2/ane/audio_f2000_fp16.mlmodelc/metadata.json",
+      "sha256": "6a8869d4644d3889cf3ea8da51cee8e57299843a7b6a70450dd44d987800d75d",
+      "bytes": 2202
+    },
+    {
+      "path": "embeddinggemma2/ane/audio_f2000_fp16.mlmodelc/model.mil",
+      "sha256": "f8d91a0d95fe10626856b1a86752459c855f7e598f3903f70a2bf24c337f4c98",
+      "bytes": 1012801
+    },
+    {
+      "path": "embeddinggemma2/ane/audio_f2000_fp16.mlmodelc/weights/weight.bin",
+      "sha256": "c9702b4d20ae7ee7d7c965c53230640b83ec454cc2fb6d59261b8d24cd799912",
+      "bytes": 586380736
+    },
+    {
+      "path": "embeddinggemma2/ane/trunk_multifunc_fp16.mlmodelc/analytics/coremldata.bin",
+      "sha256": "e61dcb257008c4731b1ce2dbb6ebf78eb7cf597f8efe34c0108bcf4cc6627c4b",
+      "bytes": 243
+    },
+    {
+      "path": "embeddinggemma2/ane/trunk_multifunc_fp16.mlmodelc/coremldata.bin",
+      "sha256": "87301fe9960cb1146640a209d25517b57b531ea60f4ca689969cfbc2b918ba9d",
+      "bytes": 902
+    },
+    {
+      "path": "embeddinggemma2/ane/trunk_multifunc_fp16.mlmodelc/metadata.json",
+      "sha256": "7de812af6af410f5a82439e45e9f583de2947b88805d75d878ded182b632b078",
+      "bytes": 15940
+    },
+    {
+      "path": "embeddinggemma2/ane/trunk_multifunc_fp16.mlmodelc/model.mil",
+      "sha256": "71d142fcdcc82201bedb18e1174f2840a2701632b66d59c9f109111fa117fc84",
+      "bytes": 9419535
+    },
+    {
+      "path": "embeddinggemma2/ane/trunk_multifunc_fp16.mlmodelc/weights/weight.bin",
+      "sha256": "6a7cb76958d512841e10eed1b636c011b03173f9f26a7fef6f0ecd0a8677da86",
+      "bytes": 290012160
+    },
+    {
+      "path": "embeddinggemma2/ane/vision_960x624_chunked_fp16.mlmodelc/analytics/coremldata.bin",
+      "sha256": "4420f966986211c9d1f3a21fdb3c8cd9d297285c3628e2095bdf74fc7ff33f94",
+      "bytes": 243
+    },
+    {
+      "path": "embeddinggemma2/ane/vision_960x624_chunked_fp16.mlmodelc/coremldata.bin",
+      "sha256": "daad5527996fe3e824062a4105a677985fd9d85cf47bf3ca5bebc0170e1dee36",
+      "bytes": 389
+    },
+    {
+      "path": "embeddinggemma2/ane/vision_960x624_chunked_fp16.mlmodelc/metadata.json",
+      "sha256": "4f1f2ddaaa5ae37812a0b0ef2f92245fe2092772ef759b2e6fe3dafcaa1fe032",
+      "bytes": 2072
+    },
+    {
+      "path": "embeddinggemma2/ane/vision_960x624_chunked_fp16.mlmodelc/model.mil",
+      "sha256": "e192e7556a446b46b3c9637dec72c79980b3ae24a4d05e9af5e40e2bdf98e3a1",
+      "bytes": 684394
+    },
+    {
+      "path": "embeddinggemma2/ane/vision_960x624_chunked_fp16.mlmodelc/weights/weight.bin",
+      "sha256": "6d2500c661e83f576a882c2a361b009aaa516e272d53283e1e10cdc5e841a047",
+      "bytes": 307965952
+    }
+  ]
+}
