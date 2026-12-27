@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="896" height="438" viewBox="0 0 896 438" role="img" aria-labelledby="title desc">
+  <title id="title">How Heimdall works: on-device audio pipeline, T3 Code relay and workers, and Floating Islands, Viewer, and local voice</title>
+  <desc id="desc">Left track on your Mac: Audio Capture, VAD and Smart Turn, Local ASR and Voice Match, Decider V13, and Local Archive. Text and requested or Work Screen screenshots cross to the blue T3 Code track: T3 Relay Thread delegates to Parallel Workers. Right track shows outputs: Local Spoken Reply from the relay, and Floating Islands and Viewer from workers, with ordinary report clicks returning to the relay and bound Refresh returning to the owning worker.</desc>
+  <defs>
+    <marker id="arr-n" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8e8e93"/>
+    </marker>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#0A84FF"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#30D158"/>
+    </marker>
+    <marker id="arr-o" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#FF9F0A"/>
+    </marker>
+  </defs>
+
+  <!-- Pure pitch-black Apple surface with subtle hairline border (crisp on both GitHub Dark & Light) -->
+  <rect x="0.5" y="0.5" width="895" height="437" rx="16" fill="#000000" stroke="#2c2c2e"/>
+
+  <!-- Column headers (zero boxes — clean Apple typography + colored hairlines) -->
+  <text x="28" y="34" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13" font-weight="700" letter-spacing="0.06em">ON YOUR MAC · LOCAL AUDIO</text>
+  <line x1="28" y1="44" x2="294" y2="44" stroke="#2c2c2e" stroke-width="1.5"/>
+
+  <text x="366" y="34" fill="#0A84FF" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13" font-weight="700" letter-spacing="0.06em">AGENT IN T3 CODE</text>
+  <line x1="366" y1="44" x2="582" y2="44" stroke="#0A84FF" stroke-width="2"/>
+
+  <text x="642" y="34" fill="#FF9F0A" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13" font-weight="700" letter-spacing="0.06em">ON SCREEN &amp; VOICE</text>
+  <line x1="642" y1="44" x2="868" y2="44" stroke="#FF9F0A" stroke-width="2"/>
+
+  <!-- Subtle vertical privacy hairline between Mac & T3 -->
+  <line x1="322" y1="54" x2="322" y2="404" stroke="#30D158" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="322" y="420" text-anchor="middle" fill="#30D158" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12" font-weight="700">audio stays local</text>
+
+  <!-- ================= TRACK 1: ON YOUR MAC ================= -->
+  <!-- 1. Audio Capture -->
+  <g transform="translate(28,60)">
+    <rect x="0" y="0" width="4" height="42" rx="2" fill="#ffffff"/>
+    <text x="14" y="17" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16" font-weight="700">1. Audio Capture</text>
+    <text x="14" y="37" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Mic + system audio · Core Audio</text>
+  </g>
+  <line x1="30" y1="106" x2="30" y2="124" stroke="#8e8e93" stroke-width="1.8" marker-end="url(#arr-n)"/>
+
+  <!-- 2. VAD + Smart Turn -->
+  <g transform="translate(28,130)">
+    <rect x="0" y="0" width="4" height="42" rx="2" fill="#ffffff"/>
+    <text x="14" y="17" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16" font-weight="700">2. VAD + Smart Turn</text>
+    <text x="14" y="37" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Silero VAD · end-of-turn detection</text>
+  </g>
+  <line x1="30" y1="176" x2="30" y2="194" stroke="#8e8e93" stroke-width="1.8" marker-end="url(#arr-n)"/>
+
+  <!-- 3. Local ASR & Voice Match -->
+  <g transform="translate(28,200)">
+    <rect x="0" y="0" width="4" height="42" rx="2" fill="#ffffff"/>
+    <text x="14" y="17" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16" font-weight="700">3. Local ASR &amp; Speakers</text>
+    <text x="14" y="37" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Parakeet Ultra · local voice match</text>
+  </g>
+  <line x1="30" y1="246" x2="30" y2="264" stroke="#30D158" stroke-width="2" marker-end="url(#arr-g)"/>
+
+  <!-- 4. Decider V13 -->
+  <g transform="translate(28,270)">
+    <rect x="0" y="0" width="4" height="44" rx="2" fill="#30D158"/>
+    <text x="14" y="17" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16" font-weight="700">4. Decider V13</text>
+    <text x="14" y="38" fill="#30D158" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600">No wake word · local wake routing</text>
+  </g>
+  <line x1="30" y1="318" x2="30" y2="338" stroke="#30D158" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arr-g)"/>
+
+  <!-- 5. Local Archive -->
+  <g transform="translate(28,344)">
+    <rect x="0" y="0" width="4" height="44" rx="2" fill="#30D158"/>
+    <text x="14" y="17" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16" font-weight="700">5. Local Archive</text>
+    <text x="14" y="38" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">SQLite &amp; embeddings in ~/.heimdall</text>
+  </g>
+
+  <!-- ================= TRACK 2: AGENT IN T3 CODE ================= -->
+  <!-- Blue fork: Decider V13 -> T3 Relay Thread -->
+  <path d="M 278 292 C 324 292, 324 128, 358 128" fill="none" stroke="#0A84FF" stroke-width="2.6" marker-end="url(#arr-b)"/>
+  <text x="322" y="102" text-anchor="middle" fill="#0A84FF" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700">text &amp;</text>
+  <text x="322" y="117" text-anchor="middle" fill="#0A84FF" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700">screenshots</text>
+
+  <!-- T3 Relay Thread -->
+  <g transform="translate(366,94)">
+    <rect x="0" y="0" width="4" height="66" rx="2" fill="#0A84FF"/>
+    <text x="14" y="18" fill="#0A84FF" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="17" font-weight="700">T3 Relay Thread</text>
+    <text x="14" y="40" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="500">Claude, Codex, Grok,</text>
+    <text x="14" y="59" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Antigravity or Local server</text>
+  </g>
+
+  <!-- Delegate arrow: Relay -> Workers -->
+  <line x1="368" y1="168" x2="368" y2="238" stroke="#0A84FF" stroke-width="2.4" marker-end="url(#arr-b)"/>
+  <text x="380" y="208" fill="#0A84FF" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13" font-weight="600">delegate_task</text>
+
+  <!-- Parallel Workers -->
+  <g transform="translate(366,246)">
+    <rect x="0" y="0" width="4" height="66" rx="2" fill="#0A84FF"/>
+    <text x="14" y="18" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="17" font-weight="700">Parallel Workers</text>
+    <text x="14" y="40" fill="#d1d1d6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Isolated git worktrees</text>
+    <text x="14" y="60" fill="#0A84FF" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600">Hidden Work Screen</text>
+  </g>
+
+  <!-- ================= TRACK 3: ON SCREEN & VOICE ================= -->
+  <!-- Green arrow: Relay -> Local Spoken Reply -->
+  <path d="M 556 112 L 634 112" fill="none" stroke="#30D158" stroke-width="2.4" marker-end="url(#arr-g)"/>
+  <text x="595" y="102" text-anchor="middle" fill="#30D158" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700">reply</text>
+
+  <!-- Local Spoken Reply -->
+  <g transform="translate(642,82)">
+    <rect x="0" y="0" width="4" height="64" rx="2" fill="#30D158"/>
+    <text x="14" y="18" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16.5" font-weight="700">Local Spoken Reply</text>
+    <text x="14" y="39" fill="#d1d1d6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Phonon S · Pokka optional</text>
+    <text x="14" y="59" fill="#30D158" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600">Synthesised on your Mac</text>
+  </g>
+
+  <!-- Amber arrow: Workers -> Floating Islands & Viewer -->
+  <path d="M 564 268 L 634 268" fill="none" stroke="#FF9F0A" stroke-width="2.6" marker-end="url(#arr-o)"/>
+  <text x="599" y="258" text-anchor="middle" fill="#FF9F0A" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700">reports</text>
+
+  <!-- Return route 1: Ordinary report clicks -> T3 Relay Thread -->
+  <path d="M 638 232 C 594 232, 594 148, 560 148" fill="none" stroke="#FF9F0A" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arr-o)"/>
+  <text x="612" y="184" text-anchor="middle" fill="#FF9F0A" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12" font-weight="600">clicks</text>
+
+  <!-- Return route 2: Bound Refresh -> Parallel Workers -->
+  <path d="M 638 302 L 560 302" fill="none" stroke="#FF9F0A" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arr-o)"/>
+  <text x="596" y="322" text-anchor="middle" fill="#FF9F0A" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="12" font-weight="600">bound refresh</text>
+
+  <!-- Floating Islands & Viewer -->
+  <g transform="translate(642,218)">
+    <rect x="0" y="0" width="4" height="96" rx="2" fill="#FF9F0A"/>
+    <text x="14" y="18" fill="#FF9F0A" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display',Helvetica,Arial,sans-serif" font-size="16.5" font-weight="700">Islands &amp; Viewer</text>
+    <text x="14" y="40" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="500">Live jobs &amp; HTML reports</text>
+    <text x="14" y="61" fill="#d1d1d6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Today · Goals · Scheduled</text>
+    <text x="14" y="82" fill="#a1a1a6" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,Arial,sans-serif" font-size="13.5">Auto-reload · Pinch · Share</text>
+  </g>
+</svg>
