@@ -1,6 +1,6 @@
 cask "heimdall" do
-  version "0.2.4"
-  sha256 "a7616067cd5cd72c0290e64b12375403f6dd24fbe7a67320910890af7dc122ba"
+  version "0.2.5"
+  sha256 "9278e403b488f6916de27371319b887c1c72a8872c79ce903a21ef84b4e14db2"
 
   url "https://github.com/TobyNoSkillSon/Heimdall/releases/download/v#{version}/Heimdall-Alpha-#{version}-arm64.zip"
   name "Heimdall"
