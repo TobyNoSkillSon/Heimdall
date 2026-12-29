@@ -792,7 +792,13 @@ impl super::Pipeline {
     pub(super) fn drop_listen(&mut self, e: &listen::ListenEvent) {
         use listen::ListenEvent as E;
         let source = match e {
-            E::SpeechStart { source, .. } | E::SpeechEnd { source, .. } | E::PartialTranscript { source, .. } | E::TranscriptSegment { source, .. } | E::FinalUtterance { source, .. } | E::Discontinuity { source, .. } => source,
+            E::SpeechStart { source, .. }
+            | E::SpeechEnd { source, .. }
+            | E::PartialTranscript { source, .. }
+            | E::TranscriptSegment { source, .. }
+            | E::FinalUtterance { source, .. }
+            | E::SpeculativeWords { source, .. }
+            | E::Discontinuity { source, .. } => source,
         };
         if !self.user_source(source) {
             return;
@@ -811,6 +817,7 @@ impl super::Pipeline {
             E::Discontinuity { .. } => self.drops.forget(source),
             E::PartialTranscript { words, .. } => self.drops.speech_continues(source, words.first().map_or(now, |w| at(w.start_ns)), now),
             E::TranscriptSegment { start_ns, .. } => self.drops.speech_continues(source, at(*start_ns), now),
+            E::SpeculativeWords { .. } => {}
         }
     }
 

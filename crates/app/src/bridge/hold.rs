@@ -1204,6 +1204,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert!(!tools.heimdall_speaking(), "not speaking: no barge-in arms");
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         tools.test_finish_speech()?;
         assert!(playing.recv_timeout(QUIET + Duration::from_millis(300)).is_err(), "never played, not even after him");
         let told = notices_within(&mut rx, 1, Duration::from_secs(3));
@@ -1419,6 +1420,7 @@ while True:
         // Bug note 2026-11-05T02-32-37: on the island at once, as quiet text, not when the reply is over.
         assert_eq!(tools.skipped_notice.lock().unwrap().as_ref().map(|(_, t)| t.clone()).as_deref(), Some("The build is green."));
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         std::thread::sleep(QUIET + POLL);
         // He is quiet now, but this is still the skipped reply.
         agent::mcp::ToolHost::speak(&tools, "All tests passed.", "en", &permit)?;
@@ -1468,6 +1470,7 @@ while True:
         std::thread::sleep(Duration::from_millis(300));
         assert!(notices(&mut rx).is_empty(), "the retry waits for the end of his pause");
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         std::thread::sleep(QUIET + POLL);
         agent::mcp::ToolHost::speak(&tools, "Done.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;
@@ -1603,6 +1606,7 @@ while True:
         std::thread::sleep(Duration::from_millis(400));
         assert!(notices(&mut rx).is_empty(), "nothing while he talks");
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         let ended = Instant::now();
         let told = notices_within(&mut rx, 1, Duration::from_secs(3));
         assert_eq!(told.len(), 1, "{told:?}");
@@ -1614,6 +1618,7 @@ while True:
         // The retry's answer is skipped too: told as context, no second wake.
         skip("It is set for nine.")?;
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         std::thread::sleep(Duration::from_millis(1_000));
         let told = notices(&mut rx);
         assert_eq!(told.len(), 1, "{told:?}");
@@ -1622,9 +1627,70 @@ while True:
         assert_eq!(tools.drop_held_speech(), None);
         skip("Nine it is.")?;
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         let told = notices_within(&mut rx, 1, Duration::from_secs(3));
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].0.starts_with("skipped-reply:") && wakes(&told[0]));
+        Ok(())
+    }
+
+    /// `after_skip` must wait while the user's utterance is still awaiting
+    /// Smart Turn's final or a mic decision / in-flight wake (`mic_decision`), so `drop_held_speech()` folds the
+    /// skipped-reply note into the user's single wake instead of firing a separate `skipped-reply:` wake on top of it.
+    /// If the mic decision declines to send, `after_skip` still wakes once after the reservation drops.
+    #[test]
+    fn skipped_reply_retry_yields_to_pending_final_and_mic_decision() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tools, mut rx) = tools_with_notices(dir.path())?;
+        tools.toby.set_quiet(Duration::from_millis(150));
+        let (started, _playing) = std::sync::mpsc::channel();
+        tools.test_guarded_speech_queue(
+            HeldSynth { inner: Synth, toby: tools.toby.clone() },
+            HeldOutput { inner: Blocking(started), toby: tools.toby.clone() });
+        let permit = tools.agent_enabled.permit()?;
+        // Case 1: reply skipped while user talks; his utterance ends, final arrives, decider sends wake.
+        tools.voice("mic:1", true);
+        agent::mcp::ToolHost::speak(&tools, "Yes: your Mac has the weights.", "en", &permit)?;
+        tools.test_finish_speech()?;
+        assert!(tools.skip_retry.lock().unwrap().pending.is_some());
+        tools.voice("mic:1", false);
+        // Past QUIET (150ms) + RETRY_GRACE (500ms) while Smart Turn final has not arrived yet: must not fire.
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(notices(&mut rx).is_empty(), "fired while awaiting Smart Turn final");
+        assert!(tools.skip_retry.lock().unwrap().pending.is_some());
+        // Pipeline hands off awaiting_final -> mic_decision before clearing final_arrived,
+        // then overlaps decider's reservation with WakePending's reservation before dropping the first.
+        let decision = tools.speech_policy.mic_decision();
+        tools.toby.final_arrived("mic:1");
+        let wake_reservation = tools.speech_policy.mic_decision();
+        drop(decision);
+        // Past RETRY_GRACE again while WakePending holds the reservation: must not fire.
+        std::thread::sleep(Duration::from_millis(750));
+        assert!(notices(&mut rx).is_empty(), "fired while mic decision / wake was in flight");
+        assert!(tools.skip_retry.lock().unwrap().pending.is_some());
+        // Supervisor runs drop_held_speech() before dropping the reservation: the user's wake owns the note.
+        let note = tools.drop_held_speech();
+        drop(wake_reservation);
+        assert_eq!(note, Some(crate::bridge::tools::skipped_note(&["Yes: your Mac has the weights.".into()])));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(notices(&mut rx).is_empty(), "duplicate skipped-reply notice fired after drop_held_speech");
+
+        // Case 2: decider declines to send (`wait` / not for Heimdall) and drops the reservation -> retry wakes once.
+        tools.voice("mic:1", true);
+        agent::mcp::ToolHost::speak(&tools, "The build is green.", "en", &permit)?;
+        tools.test_finish_speech()?;
+        tools.voice("mic:1", false);
+        let decision = tools.speech_policy.mic_decision();
+        tools.toby.final_arrived("mic:1");
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(notices(&mut rx).is_empty(), "fired before mic decision settled");
+        drop(decision);
+        let told = notices_within(&mut rx, 1, Duration::from_secs(2));
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].0.starts_with("skipped-reply:") && wakes(&told[0]));
+        assert_eq!(told[0].1, crate::bridge::tools::skipped_note(&["The build is green.".into()]));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(notices(&mut rx).is_empty(), "duplicate skipped-reply notice after decline retry");
         Ok(())
     }
 
@@ -1825,6 +1891,7 @@ while True:
         assert_eq!(*tools.test_island.lock().unwrap(), [ui::UiUpdate::LastReply("Want me to merge it?".into())], "not withdrawn");
         assert_eq!(heimdall(&tools), ["Want me to merge it?"], "shown as text");
         tools.voice("mic:1", false);
+        tools.toby.final_arrived("mic:1");
         std::thread::sleep(Duration::from_millis(200) + POLL * 2);
         agent::mcp::ToolHost::speak(&tools, "The T3 run finished.", "en", &permit)?;
         playing.recv_timeout(Duration::from_secs(2))?;

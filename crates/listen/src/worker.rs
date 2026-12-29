@@ -548,15 +548,21 @@ impl ListenWorker {
                             slot.closed = true;
                         }
                         for event in events {
-                            // Replace only consecutive partials; segment/final ordering
-                            // cannot be coalesced without losing transcript words.
-                            if matches!(
+                            // Replace only consecutive partials or speculative word hints;
+                            // segment/final ordering cannot be coalesced without losing transcript words.
+                            if (matches!(
                                 event,
                                 WorkerEvent::Listen(ListenEvent::PartialTranscript { .. })
                             ) && matches!(
                                 slot.events.back(),
                                 Some(WorkerEvent::Listen(ListenEvent::PartialTranscript { .. }))
-                            ) {
+                            )) || (matches!(
+                                event,
+                                WorkerEvent::Listen(ListenEvent::SpeculativeWords { .. })
+                            ) && matches!(
+                                slot.events.back(),
+                                Some(WorkerEvent::Listen(ListenEvent::SpeculativeWords { .. }))
+                            )) {
                                 slot.events.pop_back();
                             }
                             if slot.events.len() >= owner.config.events_per_source {
@@ -928,7 +934,8 @@ fn event_start(e: &WorkerEvent) -> Option<u64> {
         ) => Some(*host_time_ns),
         WorkerEvent::Listen(
             ListenEvent::FinalUtterance { start_ns, .. }
-            | ListenEvent::TranscriptSegment { start_ns, .. },
+            | ListenEvent::TranscriptSegment { start_ns, .. }
+            | ListenEvent::SpeculativeWords { start_ns, .. },
         ) => Some(*start_ns),
         WorkerEvent::Listen(ListenEvent::PartialTranscript { words, .. }) => {
             words.first().map(|w| w.start_ns)

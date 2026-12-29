@@ -1519,7 +1519,7 @@
       "readOnlyHint": false,
       "title": "View a file"
     },
-    "description": "Open a file (HTML, Markdown, image, PDF, audio, video, code) in a viewer island (auto-reloads on file change; turns Show Islands on). path (absolute), optional title (1-3 words), actions (native buttons; AI buttons take target+prompt), request+status (accepted|done|failed to ack), owner (worker threadId for direct Refresh; empty resets). Returns \"Showing\" only when visible on screen.",
+    "description": "Open a file (HTML, Markdown, image, PDF, audio, video, code) in a viewer island (auto-reloads on file change; turns Show Islands on). path (absolute), optional title (1-3 words), actions (native buttons; local takes command, AI takes target+prompt), request+status (accepted|done|failed to ack), owner (worker threadId for direct Refresh; empty resets), refresh_command/local_actions (mechanical local argv; zero LLM), refresh_prompt/background_actions (routed to Background Tasks model). Returns \"Showing\" only when visible on screen.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1531,6 +1531,16 @@
                 "maxLength": 64,
                 "minLength": 1,
                 "type": "string"
+              },
+              "command": {
+                "items": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
               },
               "label": {
                 "maxLength": 24,
@@ -1546,7 +1556,9 @@
                 "enum": [
                   "original",
                   "heimdall",
-                  "fresh"
+                  "fresh",
+                  "local",
+                  "background"
                 ],
                 "type": "string"
               }
@@ -1561,6 +1573,12 @@
           "minItems": 1,
           "type": "array"
         },
+        "background_actions": {
+          "type": "object"
+        },
+        "local_actions": {
+          "type": "object"
+        },
         "owner": {
           "maxLength": 200,
           "minLength": 0,
@@ -1569,6 +1587,21 @@
         "path": {
           "maxLength": 4096,
           "minLength": 1,
+          "type": "string"
+        },
+        "refresh_command": {
+          "items": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 0,
+          "type": "array"
+        },
+        "refresh_prompt": {
+          "maxLength": 1600,
+          "minLength": 0,
           "type": "string"
         },
         "request": {

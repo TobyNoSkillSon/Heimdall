@@ -233,7 +233,7 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     let marks: Vec<(&str, &str)> = rows.iter().map(|(id, icon, _)| (id.as_str(), icon.as_str())).collect();
     check("each harness has its own mark, Custom the generic one", marks == [("t3:claudeAgent", "anthropic"), ("t3:claudeAgent_claude_code_2", "anthropic"), ("t3:codex", "codex"),
         ("t3:grok", "grok"), ("t3:antigravity", "antigravity"), ("t3:opencode", "opencode"), ("t3:opencode#custom", "custom")], format!("{marks:?}"));
-    let drawn: Vec<&str> = ["anthropic", "codex", "grok", "gemini", "antigravity", "opencode"].into_iter().filter(|m| super::menu::provider_image(m).is_none()).collect();
+    let drawn: Vec<&str> = ["anthropic", "codex", "grok", "gemini", "antigravity", "opencode", "muse"].into_iter().filter(|m| super::menu::provider_image(m).is_none()).collect();
     check("every harness mark decodes from its asset", drawn.is_empty(), format!("{drawn:?}"));
     let custom = all.agent_rows.shape.iter().find(|p| p.id == "t3:opencode#custom");
     check("the Custom group: its title, the typed name, routed through OpenCode", custom.is_some_and(|p| p.title == CUSTOM_TITLE && p.route == "t3:opencode" && p.via.is_none()
@@ -390,29 +390,43 @@ fn glimmer_frames(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str,
         state.on_action = Box::new(move |a| log.borrow_mut().push(a));
         let menu = if main { state.api_item.as_ref().unwrap().submenu().unwrap() } else { state.background_menu.clone().unwrap() };
         let previous = super::STATE.with(|s| s.replace(Some(state)));
-        let frame = |n: usize| {
+        let capture_named = |file: &str, dark: bool| {
             let views: Vec<_> = menu.itemArray().iter().filter_map(|i| i.view().map(|v| (i, v.clone(), v.frame()))).collect();
             let width = views.iter().map(|(_, _, f)| f.size.width).fold(240.0, f64::max);
-            let panel = super::offscreen::stacked(&menu, width, (6.0, 6.0), true, mtm);
+            let panel = super::offscreen::stacked(&menu, width, (6.0, 6.0), dark, mtm);
             let canvas = NSView::initWithFrame(NSView::alloc(mtm), super::util::rect(0.0, 0.0, width, 360.0));
             panel.setFrameOrigin(objc2_foundation::NSPoint::new(0.0, 360.0 - panel.frame().size.height));
             canvas.addSubview(&panel);
-            let ok = super::offscreen::capture(&dir.join(format!("{name}-{n:03}.png")), &canvas, true);
+            let ok = super::offscreen::capture(&dir.join(file), &canvas, dark);
             for (i, v, f) in views { v.removeFromSuperview(); v.setFrame(f); i.setView(Some(&v)); }
             assert!(ok);
         };
+        let frame = |n: usize| capture_named(&format!("{name}-{n:03}.png"), true);
         let disclosure = || now(|s| rows(s, main).providers.iter().find(|p| p.id == "t3:muse").unwrap().disclosure.clone());
         let radio = || now(|s| rows(s, main).models.iter().find(|(_, p, id)| p == "t3:muse" && id == ID).unwrap().0.clone());
         let active = || now(|s| rows(s, main).models.iter().filter(|(b, ..)| b.state() == NSControlStateValueOn).map(|(_, p, _)| p.clone()).collect::<Vec<_>>());
         let button = |yes| now(|s| rows(s, main).pending.as_ref().map(|p| if yes { p.confirm.clone() } else { p.cancel.clone() }).unwrap());
-        check("unavailable providers disabled", now(|s| rows(s, main).providers.iter().filter(|p| !p.disclosure.isEnabled()).count() == 2), name.into());
+        check("unselected unavailable providers omitted", now(|s| {
+            let ids: Vec<&str> = rows(s, main).providers.iter().map(|p| p.id.as_str()).collect();
+            ids == ["t3:codex", "t3:muse"]
+        }), name.into());
+        check("Muse Code icon wired in picker", now(|s| {
+            rows(s, main).shape.iter().find(|p| p.id == "t3:muse").is_some_and(|p| p.icon == "muse")
+                && super::menu::provider_image("muse").is_some()
+        }), name.into());
         frame(0);
         unsafe { disclosure().performClick(None) };
         sent.borrow_mut().clear();
         frame(1);
         unsafe { radio().performClick(None) };
         frame(2);
+        capture_named(&format!("{name}-staged-light.png"), false);
         check("stage keeps Codex", active() == ["t3:codex"] && sent.borrow().is_empty(), name.into());
+        // Re-clicking the already-staged row is idempotent and preserves pending confirmation.
+        let staged_confirm = button(true);
+        unsafe { radio().performClick(None) };
+        check("re-clicking staged row keeps pending bar", now(|s| rows(s, main).pending.as_ref().is_some_and(|p| std::ptr::eq(&*p.confirm, &*staged_confirm)))
+            && sent.borrow().is_empty(), name.into());
         unsafe { button(false).performClick(None) };
         frame(3);
         check("cancel keeps Codex", active() == ["t3:codex"] && sent.borrow().is_empty() && now(|s| rows(s, main).pending.is_none()), name.into());
@@ -424,6 +438,9 @@ fn glimmer_frames(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str,
         let expected = if main { UiAction::SelectRelayRoute { account: "muse".into(), model: Some(ID.into()) } }
             else { UiAction::SetBackgroundModel { provider: "t3:muse".into(), id: ID.into() } };
         check("confirm sends exact route once, no optimistic change", sent.borrow().as_slice() == [expected] && active() == ["t3:codex"], name.into());
+        // Simulated switch failure: app re-publishes unchanged Codex settings; Codex stays active.
+        now(|s| { let same = s.settings_value.clone(); s.apply(UiUpdate::Settings(same)); });
+        check("failed switch preserves Codex selection", active() == ["t3:codex"] && now(|s| rows(s, main).pending.is_none()), name.into());
         sent.borrow_mut().clear();
         unsafe { radio().performClick(None) };
         let obsolete = button(true);
@@ -445,5 +462,105 @@ fn glimmer_frames(dir: &Path, mtm: MainThreadMarker, check: &mut dyn FnMut(&str,
         frame(9);
         check("only acknowledgement moves selection to Muse", active() == ["t3:muse"], name.into());
         super::STATE.with(|s| *s.borrow_mut() = previous);
+
+        // Selected unavailable provider (e.g. saved Claude while unavailable): shown disabled as "Unavailable".
+        let unavail = demo_menu(mtm, |s| {
+            setup(s, if main { MenuSection::Agent } else { MenuSection::Background });
+            s.settings_value.agent_relay_account = Some("claudeAgent".into());
+            s.settings_value.agent_relay_model = Some("claude-opus-5-5".into());
+            s.settings_value.background_model = ("t3:claudeAgent".into(), "claude-opus-5-5".into());
+            s.t3_instances = [
+                ("claudeAgent", "Claude", "", ""),
+                ("codex", "Codex", "gpt-6.3-astra", "GPT-6.3 Astra"),
+                ("muse", "Muse Code", ID, "Glimmer 1.5 · Local"),
+            ].into_iter().map(|(key, label, id, mlabel)| T3Instance {
+                instance: key.into(), driver: key.into(), name: label.into(),
+                models: (!id.is_empty()).then(|| T3Model { id: id.into(), name: mlabel.into(), efforts: vec![], default_effort: None }).into_iter().collect(),
+            }).collect();
+            s.relay_instances = Some(s.t3_instances.clone());
+        });
+        let r = rows(&unavail, main);
+        let claude = r.providers.iter().find(|p| p.id == "t3:claudeAgent");
+        check("selected unavailable provider is disabled", claude.is_some_and(|p| !p.disclosure.isEnabled() && !p.item.isEnabled())
+            && r.shape.iter().any(|p| p.id == "t3:claudeAgent" && p.reason.as_deref() == Some("Unavailable")), name.into());
+        let sub = if main { unavail.api_item.as_ref().unwrap().submenu().unwrap() } else { unavail.background_menu.clone().unwrap() };
+        let ok = stack(&dir.join(format!("{name}-unavailable-disabled.png")), &sub, true, mtm);
+        check(&format!("render {name}-unavailable-disabled.png"), ok, "not written".into());
+
+        // Main menu parent row showing Muse icon beside the selected Glimmer model.
+        let menu_ok = full_menu(&dir.join(format!("menu-{name}-muse.png")), true, mtm, |s| {
+            setup(s, if main { MenuSection::Agent } else { MenuSection::Background });
+            s.settings_value.agent_relay_account = Some("muse".into());
+            s.settings_value.agent_relay_model = Some(ID.into());
+            s.settings_value.background_model = ("t3:muse".into(), ID.into());
+            s.t3_instances = vec![
+                T3Instance { instance: "codex".into(), driver: "codex".into(), name: "Codex".into(),
+                    models: vec![T3Model { id: "gpt-6.3-astra".into(), name: "GPT-6.3 Astra".into(), efforts: vec![], default_effort: None }] },
+                T3Instance { instance: "muse".into(), driver: "muse".into(), name: "Muse Code".into(),
+                    models: vec![T3Model { id: ID.into(), name: "Glimmer 1.5 · Local".into(), efforts: vec!["low".into(), "high".into()], default_effort: Some("high".into()) }] },
+            ];
+            s.relay_instances = Some(s.t3_instances.clone());
+        });
+        check(&format!("render menu-{name}-muse.png"), menu_ok, "not written".into());
     }
+
+    // Main-thread regression check: Scope::Agent staging, confirmation, parent row label, and stale-pending
+    // dismissal when authoritative `relay_instances` differs from background `t3_instances`.
+    let relay = vec![
+        T3Instance {
+            instance: "opencode_ultra".into(), driver: "opencode".into(), name: "OpenCode Ultra".into(),
+            models: vec![T3Model { id: "google-ai-plan/gemini-4-neon".into(), name: "Gemini 4 Neon".into(), efforts: vec![], default_effort: None }],
+        },
+        T3Instance {
+            instance: "muse".into(), driver: "muse".into(), name: "Muse Code".into(),
+            models: vec![T3Model { id: ID.into(), name: "Glimmer 1.5 · Local".into(), efforts: vec![], default_effort: None }],
+        },
+    ];
+    let bg = vec![
+        T3Instance {
+            instance: "opencode_ultra".into(), driver: "opencode".into(), name: "OpenCode Ultra".into(),
+            models: vec![T3Model { id: "google-ai-plan/gemini-helium".into(), name: "Gemini Helium".into(), efforts: vec![], default_effort: None }],
+        },
+        T3Instance {
+            instance: "muse".into(), driver: "muse".into(), name: "Muse Code".into(),
+            models: vec![T3Model { id: ID.into(), name: "Glimmer 1.5 · Local".into(), efforts: vec![], default_effort: None }],
+        },
+    ];
+    let mut split = demo_menu(mtm, |s| {
+        setup(s, MenuSection::Agent);
+        s.relay_instances = Some(relay.clone());
+        s.t3_instances = bg.clone();
+        s.settings_value.agent_relay = true;
+        s.settings_value.agent_relay_account = Some("opencode_ultra".into());
+        // Saved model exists only in background catalog, not in authoritative relay catalog.
+        s.settings_value.agent_relay_model = Some("google-ai-plan/gemini-helium".into());
+    });
+    check("parent label matches relay catalog, never background-only model",
+        super::menu::agent_model_line(&split) == "Gemini 4 Neon · OpenCode Ultra",
+        super::menu::agent_model_line(&split));
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = sent.clone();
+    split.on_action = Box::new(move |a| log.borrow_mut().push(a));
+    split.menu_open = true;
+    let muse_radio = split.agent_rows.models.iter().find(|(_, p, m)| p == "t3:muse" && m == ID).unwrap().0.clone();
+    picker::stage(&mut split, &muse_radio);
+    let confirm = split.agent_rows.pending.as_ref().map(|p| p.confirm.clone());
+    check("agent stage succeeds when relay_instances differs from t3_instances",
+        confirm.is_some() && sent.borrow().is_empty(), String::new());
+    if let Some(confirm) = confirm {
+        picker::resolve(&mut split, &confirm);
+    }
+    check("agent confirm emits exact Muse route across differing catalogs",
+        sent.borrow().as_slice() == [UiAction::SelectRelayRoute { account: "muse".into(), model: Some(ID.into()) }]
+            && split.agent_rows.pending.is_none(),
+        format!("{:?}", sent.borrow()));
+    // External settings change while staged discards stale pending bar.
+    picker::stage(&mut split, &muse_radio);
+    let was_pending = split.agent_rows.pending.is_some();
+    let mut updated = split.settings_value.clone();
+    updated.agent_relay_account = Some("muse".into());
+    updated.agent_relay_model = Some(ID.into());
+    split.apply(UiUpdate::Settings(updated));
+    check("external settings update discards stale pending bar",
+        was_pending && split.agent_rows.pending.is_none(), String::new());
 }

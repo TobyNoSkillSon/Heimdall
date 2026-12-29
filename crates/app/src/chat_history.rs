@@ -2184,6 +2184,7 @@ mod leak1742_tests {
         let snap = chat_events(None, &[], day_start(T0), &relaunched_rows, 0);
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].0, "chat");
+        #[cfg(feature = "phone")]
         assert_eq!(snap[0].1["projection"], crate::remote::CHAT_PROJECTION);
         assert_eq!(snap[0].1["rows"].as_array().unwrap().len(), 5);
         let wire = snap[0].1.to_string();

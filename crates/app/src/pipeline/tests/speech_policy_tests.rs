@@ -181,6 +181,7 @@ fn cards_are_silent_and_a_call_holds_no_speech() {
 /// Mac reply speech routing (14 Dec 23:43): the presence route no longer makes a Mac line the phone's; a phone turn's
 /// line is the phone's (its exact origin), so the turn stands in for the route here.
 #[test]
+#[cfg(feature = "phone")]
 fn on_the_phone_route_a_call_at_the_mac_holds_nothing() {
     let (_t, mut a, _mic) = rig(true);
     let spoken = Arc::new(AtomicUsize::new(0));
@@ -208,6 +209,7 @@ fn on_the_phone_route_a_call_at_the_mac_holds_nothing() {
 
 /// Speaking off keeps both outputs silent even during a live phone turn.
 #[test]
+#[cfg(feature = "phone")]
 fn speaking_off_keeps_the_phone_silent_and_text_only() {
     let (_t, a, _mic) = rig(true);
     let spoken = Arc::new(AtomicUsize::new(0));

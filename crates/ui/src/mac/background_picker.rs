@@ -109,7 +109,7 @@ pub(crate) fn driver_mark(driver: &str) -> &'static str {
         "claudeagent" | "claude" => "anthropic",
         "codex" => "codex",
         "grok" => "grok",
-        "muse" | "musecode" | "muse-code" => "muse",
+        "muse" | "musecode" | "muse-code" | "muse_code" => "muse",
         "antigravity" => "antigravity",
         "gemini" => "gemini",
         "opencode" => "opencode",
@@ -326,7 +326,7 @@ pub(crate) fn agent_choice(settings: &Settings, t3: &[T3Instance]) -> Option<(St
     Some((format!("{T3_PROVIDER_PREFIX}{account}"), model))
 }
 
-fn relay_rows(state: &State) -> Vec<T3Instance> {
+pub(crate) fn relay_rows(state: &State) -> Vec<T3Instance> {
     state.relay_instances.clone().unwrap_or_else(|| agent_instances(&state.t3_instances, &state.relay_accounts))
 }
 
@@ -567,17 +567,21 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
 /// A provider's row: its mark and title (the instance, why it cannot run, in grey), and Agent ▸ Model's disclosure
 /// at the right; a press anywhere on the row opens or closes it in place (`ControlRow` clicks its one button).
 fn provider_item(p: &Provider, open: bool, tag: isize, width: f64, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<NSButton>) {
+    let usable = p.reason.is_none() && !p.models.is_empty();
     let item = menu_item(&p.title, None, None, "", None, mtm);
+    item.setEnabled(usable);
     let host = controls::ControlRow::new(rect(0.0, 0.0, width, 28.0), mtm);
     // The mark in the menu's icon column, tinted like a native item's image (a template follows the appearance).
     if let Some(image) = mark(&p.icon) {
         let view = objc2_app_kit::NSImageView::imageViewWithImage(&image, mtm);
-        view.setContentTintColor(Some(&label()));
+        let tint = if usable { label() } else { secondary() };
+        view.setContentTintColor(Some(&tint));
         view.setFrame(rect((ICON_X - 8.0).round(), 6.0, 16.0, 16.0));
         host.addSubview(&view);
     }
     let title = objc2_app_kit::NSTextField::labelWithAttributedString(&menu::model_title_via(&p.title, None, p.via.as_deref(), p.reason.as_deref()), mtm);
     title.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+    if !usable { title.setAlphaValue(0.6); }
     let height = title.intrinsicContentSize().height.ceil();
     // A label's text sits 2 pt inside its frame: the title starts in the native rows' title column.
     title.setFrame(rect(PROVIDER_X - 2.0, ((28.0 - height) / 2.0).round(), width - PROVIDER_X - DISCLOSURE_INSET - 6.0, height));
@@ -588,7 +592,7 @@ fn provider_item(p: &Provider, open: bool, tag: isize, width: f64, target: Optio
     disclosure.setButtonType(objc2_app_kit::NSButtonType::PushOnPushOff);
     disclosure.setTitle(&ns(""));
     disclosure.setState(if open { NSControlStateValueOn } else { NSControlStateValueOff });
-    disclosure.setEnabled(p.reason.is_none() && !p.models.is_empty());
+    disclosure.setEnabled(usable);
     disclosure.setTag(tag);
     disclosure.setFrame(rect(width - 26.0, 4.0, 20.0, 20.0));
     disclosure.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
@@ -660,12 +664,14 @@ pub(crate) fn sync(state: &mut State) {
         }
     } else {
         sync_rows(&state.background_rows, &state.settings_value, &state.t3_instances);
+        discard_stale_pending(&mut state.background_rows, &state.settings_value, &state.t3_instances);
     }
     for n in 0..state.task_pickers.len() {
         let scope = state.task_pickers[n].rows.scope;
         let shape = scope.shape(&state.api, &state.engine, &state.t3_instances, &state.settings_value);
         if shape == state.task_pickers[n].rows.shape {
             sync_rows(&state.task_pickers[n].rows, &state.settings_value, &state.t3_instances);
+            discard_stale_pending(&mut state.task_pickers[n].rows, &state.settings_value, &state.t3_instances);
             continue;
         }
         let rows = &mut state.task_pickers[n].rows;
@@ -700,6 +706,7 @@ fn sync_agent(state: &mut State) {
     let shape = Scope::Agent.shape(&state.api, &state.engine, &t3, &state.settings_value);
     if shape == state.agent_rows.shape {
         sync_rows(&state.agent_rows, &state.settings_value, &t3);
+        discard_stale_pending(&mut state.agent_rows, &state.settings_value, &t3);
         return;
     }
     let rows = &mut state.agent_rows;
@@ -741,6 +748,19 @@ fn discard(rows: &mut Rows) {
     }
 }
 
+/// Drop a staged confirmation row if the active selection moved or the staged model became unavailable.
+fn discard_stale_pending(rows: &mut Rows, settings: &Settings, t3: &[T3Instance]) {
+    let stale = rows.pending.as_ref().is_some_and(|p| {
+        if rows.scope.chosen(settings, t3) != p.previous { return true; }
+        match &p.choice {
+            Some((provider, id)) => !rows.shape.iter().any(|r| r.route == *provider && r.reason.is_none()
+                && r.models.iter().any(|m| m.id == *id && m.reason.is_none())),
+            None => false,
+        }
+    });
+    if stale { discard(rows); }
+}
+
 pub(crate) fn dismiss(state: &mut State) {
     discard(&mut state.agent_rows);
     discard(&mut state.background_rows);
@@ -756,30 +776,47 @@ pub(crate) fn stage(state: &mut State, sender: &AnyObject) {
     let mtm = state.mtm;
     let target = state.target();
     let settings = state.settings_value.clone();
-    let t3 = state.t3_instances.clone();
-    let rows = rows_mut(state, which);
-    sync_rows(rows, &settings, &t3);
-    let (radio, provider, id) = rows.models[index].clone();
+    let t3 = match which { Which::Agent => relay_rows(state), _ => state.t3_instances.clone() };
+    let (radio, provider, id) = {
+        let rows = rows_mut(state, which);
+        sync_rows(rows, &settings, &t3);
+        rows.models[index].clone()
+    };
     if !radio.isEnabled() { return; }
-    discard(rows);
     let choice = (!provider.is_empty()).then_some((provider, id));
-    let previous = rows.scope.chosen(&settings, &t3);
-    if previous == choice || radio.state() == NSControlStateValueOn { return; }
+    let previous = rows_mut(state, which).scope.chosen(&settings, &t3);
+    if previous == choice || radio.state() == NSControlStateValueOn {
+        discard(rows_mut(state, which));
+        return;
+    }
+    if rows_mut(state, which).pending.as_ref().is_some_and(|p| p.choice == choice && p.previous == previous) {
+        return;
+    }
+    // Keep at most one pending confirmation bar across all picker submenus.
+    dismiss(state);
+    let rows = rows_mut(state, which);
     let anchor = rows.model_items[index].clone();
     let Some(menu) = (unsafe { anchor.menu() }) else { return };
-    let width = anchor.view().map_or(menu::MIN_SUBMENU, |v| v.frame().size.width);
+    let width = anchor.view().map_or(menu::MIN_SUBMENU, |v| v.frame().size.width).max(196.0);
     let item = NSMenuItem::new(mtm);
-    let host = controls::ControlRow::new(rect(0.0, 0.0, width, 32.0), mtm);
-    let button = |title: &str, x: f64| {
+    let host = controls::ControlRow::new_exact(rect(0.0, 0.0, width, 32.0), mtm);
+    host.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
+    let button = |title: &str, x: f64, primary: bool| {
         let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(title), Some(&*target), Some(sel!(resolvePicker:)), mtm) };
         b.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
-        b.setFrame(rect(x, 1.0, 84.0, 30.0));
+        if primary {
+            b.setKeyEquivalent(&ns("\r"));
+            b.setBezelColor(Some(&objc2_app_kit::NSColor::controlAccentColor()));
+        } else {
+            b.setKeyEquivalent(&ns("\u{1b}"));
+        }
+        b.setFrame(rect(x, 1.0, 82.0, 30.0));
         b.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
         host.addSubview(&b);
         b
     };
-    let cancel = button("Cancel", width - 182.0);
-    let confirm = button("Confirm", width - 94.0);
+    let cancel = button("Cancel", width - 178.0, false);
+    let confirm = button("Confirm", width - 90.0, true);
     item.setView(Some(&host));
     menu.insertItem_atIndex(&item, menu.indexOfItem(&anchor) + 1);
     rows.pending = Some(Pending { item, confirm, cancel, choice, previous });
@@ -1389,8 +1426,30 @@ mod agent_picker_tests {
 
     #[test]
     fn each_harness_has_its_mark() {
-        let marks: Vec<&str> = ["claudeAgent", "codex", "grok", "antigravity", "opencode", "cursor"].iter().map(|d| driver_mark(d)).collect();
-        assert_eq!(marks, ["anthropic", "codex", "grok", "antigravity", "opencode", "network"]);
+        let marks: Vec<&str> = ["claudeAgent", "codex", "grok", "antigravity", "opencode", "muse", "musecode", "muse-code", "muse_code", "cursor"].iter().map(|d| driver_mark(d)).collect();
+        assert_eq!(marks, ["anthropic", "codex", "grok", "antigravity", "opencode", "muse", "muse", "muse", "muse", "network"]);
+        assert!(super::menu::provider_image("muse").is_some(), "verbatim Muse Code provider icon must decode");
+    }
+
+    #[test]
+    fn agent_choice_follows_authoritative_relay_catalog_over_background_catalog() {
+        let id = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+        let relay = vec![
+            instance("opencode_ultra", "OpenCode Ultra", "opencode", &[("google-ai-plan/gemini-4-neon", "Gemini 4 Neon")]),
+            instance("muse", "Muse Code", "muse", &[(id, "Glimmer 1.5 · Local")]),
+        ];
+        let bg = vec![
+            instance("opencode_ultra", "OpenCode Ultra", "opencode", &[("google-ai-plan/gemini-helium", "Gemini Helium")]),
+            instance("muse", "Muse Code", "muse", &[(id, "Glimmer 1.5 · Local")]),
+        ];
+        let settings = Settings {
+            agent_relay: true,
+            agent_relay_account: Some("opencode_ultra".into()),
+            agent_relay_model: None,
+            ..Default::default()
+        };
+        assert_eq!(agent_choice(&settings, &relay), Some(("t3:opencode_ultra".into(), "google-ai-plan/gemini-4-neon".into())));
+        assert_eq!(agent_choice(&settings, &bg), Some(("t3:opencode_ultra".into(), "google-ai-plan/gemini-helium".into())));
     }
 
     #[test]

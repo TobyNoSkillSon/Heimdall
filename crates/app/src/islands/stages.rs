@@ -1526,5 +1526,10 @@ pub fn with_current(mut kp: Vec<(f64, f64, String)>, at: f64, cur: &str, since: 
 }
 
 #[cfg(test)]
+#[path = "stages_shared_tests.rs"]
+mod shared_tests;
+
+// The remaining replays depend on private thread captures.
+#[cfg(all(test, not(feature = "public")))]
 #[path = "stages_tests.rs"]
 mod tests;

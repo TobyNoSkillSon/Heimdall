@@ -51,6 +51,7 @@ fn one_utterance_on_two_microphones_reaches_the_decider_and_the_agent_once() {
 /// to talk (or its turn is in flight), the Mac microphone's line is archived only, never decided on or given to the
 /// agent; once the press ends the same line wakes as before.
 #[test]
+#[cfg(feature = "phone")]
 fn the_mac_microphone_wakes_nothing_while_the_phone_holds_the_turn() {
     let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (sub, _rx) = crate::remote::HUB.subscribe(64);

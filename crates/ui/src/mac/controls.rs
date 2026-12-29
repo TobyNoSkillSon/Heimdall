@@ -942,6 +942,11 @@ pub(crate) fn menu_closed(menu: &objc2_app_kit::NSMenu) {
     }
 }
 
+pub struct ControlRowIvars {
+    /// When true, `mouseDown:` only activates a button whose frame contains the click point (no row-wide fallback).
+    exact: Cell<bool>,
+}
+
 define_class!(
     /// The host of a submenu radio/checkbox row (Vella's SettingsMenuItem): the whole row is the click target. The
     /// press is taken here, so the menu never ends tracking, and the release clicks the row's button, which flips
@@ -949,6 +954,7 @@ define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "HeimdallControlRow"]
+    #[ivars = ControlRowIvars]
     pub struct ControlRow;
 
     impl ControlRow {
@@ -979,10 +985,18 @@ define_class!(
             if p.x < 0.0 || p.y < 0.0 || p.x > b.size.width || p.y > b.size.height {
                 return;
             }
-            // A second button in the row (a model's disclosure) takes the press over it; the rest is the row's own.
             let buttons: Vec<_> = self.subviews().iter().filter_map(|v| v.downcast::<objc2_app_kit::NSButton>().ok()).collect();
-            let over = |b: &objc2_app_kit::NSButton| { let f = b.frame(); p.x >= f.origin.x && p.x <= f.origin.x + f.size.width };
-            let target = buttons.iter().skip(1).find(|b| over(b)).or(buttons.first());
+            let target = if self.ivars().exact.get() {
+                buttons.iter().find(|b| {
+                    let f = b.frame();
+                    p.x >= f.origin.x && p.x <= f.origin.x + f.size.width
+                        && p.y >= f.origin.y && p.y <= f.origin.y + f.size.height
+                })
+            } else {
+                // A second button in the row (a model's disclosure) takes the press over it; the rest is the row's own.
+                let over = |b: &objc2_app_kit::NSButton| { let f = b.frame(); p.x >= f.origin.x && p.x <= f.origin.x + f.size.width };
+                buttons.iter().skip(1).find(|b| over(b)).or(buttons.first())
+            };
             if let Some(button) = target {
                 if button.isEnabled() {
                     unsafe { button.performClick(None) };
@@ -997,7 +1011,14 @@ define_class!(
 
 impl ControlRow {
     pub fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
-        unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] }
+        let this = Self::alloc(mtm).set_ivars(ControlRowIvars { exact: Cell::new(false) });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// A button bar inside a menu item where only clicks inside a button's own frame activate that button.
+    pub fn new_exact(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ControlRowIvars { exact: Cell::new(true) });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
 

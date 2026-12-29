@@ -638,6 +638,48 @@ fn reconcile_task_background(view: &mut ThreadView, standalone: bool, pending_wo
     view.background = view.background.max(pending_work);
 }
 
+/// T3's `pendingBackgroundTasks` can carry a stale `kind == "command"`
+/// entry whose tool completion event the provider dropped (Antigravity left Run 1's command
+/// `running` across Runs 1–6). When the standalone task's current run completed and delivered its
+/// terminal notice, Heimdall's own checks show zero live work (`view.background == 0`, no working
+/// children, no unsettled supervised job on any run, no cross-project live delegated child, no live
+/// session, no lookup failure), `t3::threads::stale_command_hold` confirms every pending entry is a
+/// quiet `command`, and `command_probe` positively confirms `CommandProbe::None`, reconcile `other`
+/// to 0 so the island settles instead of hanging as a zombie.
+#[allow(clippy::too_many_arguments)]
+fn effective_pending_work(
+    t: &Value,
+    view: &ThreadView,
+    standalone: bool,
+    session_live: bool,
+    unsettled_supervised: bool,
+    has_live_delegated: bool,
+    command_probe: t3::watchers::CommandProbe,
+    now_ms: u64,
+) -> (u64, u64) {
+    let (agents, other) = own_work(t);
+    if other > 0
+        && agents == 0
+        && standalone
+        && view.status == "completed"
+        && !view.archived
+        && view.terminal
+        && !view.run.is_empty()
+        && !view.lookup_failed
+        && view.working_children == 0
+        && view.background == 0
+        && matches!(view.supervised, Supervised::Absent | Supervised::Done)
+        && !session_live
+        && !unsettled_supervised
+        && !has_live_delegated
+        && command_probe == t3::watchers::CommandProbe::None
+        && t3::threads::stale_command_hold(t, now_ms)
+    {
+        return (0, 0);
+    }
+    (agents, other)
+}
+
 /// The approval to show for `view`: the wait Heimdall's T3 pass recorded for this very run, while T3 still counts a
 /// live request on it (a wait the pass has not cleared yet is not shown once the prompt is gone).
 pub fn approval_for(view: &ThreadView, wait: Option<t3::ApprovalWait>) -> Option<Approval> {
@@ -1612,7 +1654,44 @@ impl ThreadSource for T3Source {
                 view.background = bg;
                 view.unrelated_background = unrelated;
             }
-            reconcile_task_background(&mut view, standalone, other);
+            let now_ms = (now_epoch() * 1000.0) as u64;
+            let pending_work = if standalone
+                && other > 0
+                && agents == 0
+                && view.terminal
+                && !view.run.is_empty()
+                && !view.lookup_failed
+                && view.working_children == 0
+                && view.background == 0
+                && matches!(view.supervised, Supervised::Absent | Supervised::Done)
+                && t3::threads::stale_command_hold(t, now_ms)
+            {
+                let session_live = self.workers.session_live(thread);
+                let unsettled_supervised = self.workers.has_unsettled_supervised(thread).unwrap_or(true);
+                let command_probe = self.workers.command_probe(thread, t["providerInstanceId"].as_str());
+                let has_live_delegated = if !session_live
+                    && !unsettled_supervised
+                    && command_probe == t3::watchers::CommandProbe::None
+                {
+                    self.workers.live_delegated(thread).await.map_or(true, |live| !live.is_empty())
+                } else {
+                    true
+                };
+                effective_pending_work(
+                    t,
+                    &view,
+                    true,
+                    session_live,
+                    unsettled_supervised,
+                    has_live_delegated,
+                    command_probe,
+                    now_ms,
+                )
+                .1
+            } else {
+                other
+            };
+            reconcile_task_background(&mut view, standalone, pending_work);
         }
         // While it runs, its sub-agents are the Sub-agents and Reviewing stages: listed when it moved, else every 2 min.
         if active && (moved || tr.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY)) {
@@ -4236,6 +4315,70 @@ mod tests {
             assert_eq!(case.background, pending.max(1));
             assert_eq!(case.unrelated_background, 0);
         }
+    }
+
+    /// a standalone task whose Run 6
+    /// completed and delivered its final reply stayed open as a zombie worker island for ~1.5 h
+    /// because Antigravity left Run 1's command stuck in T3's `pendingBackgroundTasks`. Once quiet
+    /// past grace AND positively confirmed dead (`CommandProbe::None`) with zero local, supervised
+    /// (any run), or cross-project delegated work, the stale `command` hold reconciles to 0 and
+    /// settles to Done. Genuine long-running commands (`Live`/`Unknown` probe), non-PR monitors,
+    /// `background_task`, unknown kinds, unsettled supervised jobs, and live cross-project delegates
+    /// remain running even hours later.
+    #[test]
+    fn dec26_stale_t3_pending_command_settles_standalone_zombie_island() {
+        use t3::watchers::CommandProbe;
+        let base_ms = chrono::DateTime::parse_from_rfc3339("2026-12-26T15:32:55.903Z").unwrap().timestamp_millis() as u64;
+        let shell = |tasks: Value| json!({
+            "status": "completed",
+            "t3Status": "waiting",
+            "activeRunId": null,
+            "latestRunId": "run:ordinal:6",
+            "pendingRequestCount": 0,
+            "updatedAt": "2026-12-26T15:32:55.903Z",
+            "pendingBackgroundTasks": tasks,
+        });
+        let superseded = shell(json!([{"taskId": "call_5697886877963570700", "runId": "run:ordinal:1", "kind": "command", "description": "Ran command"}]));
+        let (mut island, mut v) = stale_install();
+        island.insert("id".into(), json!("task-modernize-heimdallremote"));
+        v.run = "run:ordinal:6".into();
+        v.background = 0;
+        v.working_children = 0;
+        v.terminal = true;
+        v.supervised = Supervised::Absent;
+        v.ended_recently = true;
+        // Fresh (30 s quiet): still treated as live work even if probe is None.
+        assert_eq!(effective_pending_work(&superseded, &v, true, false, false, false, CommandProbe::None, base_ms + 30_000), (0, 1));
+        // Past superseded-run grace (2 min quiet) with CommandProbe::None and zero live work: reconciles to 0 -> Done.
+        let (_, pending_stale) = effective_pending_work(
+            &superseded, &v, true, false, false, false, CommandProbe::None, base_ms + t3::threads::STALE_SUPERSEDED_COMMAND_QUIET_MS,
+        );
+        assert_eq!(pending_stale, 0);
+        reconcile_task_background(&mut v, true, pending_stale);
+        let (patch, settled) = sync_patch(&island, &v);
+        island.extend(patch);
+        assert!(settled && island["state"] == "done" && island["stage"] == "Done", "{island:?}");
+        // Genuine long-running T3-only command (Live or Unknown probe) stays running even after 2 hours!
+        let long_later = base_ms + 2 * 3_600_000;
+        assert_eq!(effective_pending_work(&superseded, &v, true, false, false, false, CommandProbe::Live, long_later), (0, 1));
+        assert_eq!(effective_pending_work(&superseded, &v, true, false, false, false, CommandProbe::Unknown, long_later), (0, 1));
+        // Non-command kinds (subagent, non-PR monitor, background_task, unknown) stay running even with CommandProbe::None!
+        let subagent = shell(json!([{"taskId": "a1", "runId": "run:ordinal:1", "kind": "subagent", "description": "Review"}]));
+        let monitor = shell(json!([{"taskId": "m1", "runId": "run:ordinal:1", "kind": "monitor", "description": "watch"}]));
+        let bg_task = shell(json!([{"taskId": "b1", "runId": "run:ordinal:1", "kind": "background_task", "description": "script"}]));
+        let unknown = shell(json!([{"taskId": "u1", "runId": "run:ordinal:1", "kind": "custom"}]));
+        assert_eq!(effective_pending_work(&subagent, &v, true, false, false, false, CommandProbe::None, long_later), (1, 0));
+        for t in [&monitor, &bg_task, &unknown] {
+            assert_eq!(effective_pending_work(t, &v, true, false, false, false, CommandProbe::None, long_later), (0, 1), "{t}");
+        }
+        // Live guards still hold: real watcher/background, live session, unsettled supervised (any run),
+        // live cross-project delegate, unconfirmed terminal, or non-standalone.
+        assert_eq!(effective_pending_work(&superseded, &ThreadView { background: 1, ..v.clone() }, true, false, false, false, CommandProbe::None, long_later), (0, 1));
+        assert_eq!(effective_pending_work(&superseded, &v, true, true, false, false, CommandProbe::None, long_later), (0, 1));
+        assert_eq!(effective_pending_work(&superseded, &v, true, false, true, false, CommandProbe::None, long_later), (0, 1));
+        assert_eq!(effective_pending_work(&superseded, &v, true, false, false, true, CommandProbe::None, long_later), (0, 1));
+        assert_eq!(effective_pending_work(&superseded, &ThreadView { terminal: false, ..v.clone() }, true, false, false, false, CommandProbe::None, long_later), (0, 1));
+        assert_eq!(effective_pending_work(&superseded, &v, false, false, false, false, CommandProbe::None, long_later), (0, 1));
     }
 
     #[test]

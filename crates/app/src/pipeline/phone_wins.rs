@@ -305,6 +305,7 @@ enum MacVerdict {
 
 #[cfg(test)]
 #[path = "tests/phone_wins_tests.rs"]
+#[cfg(feature = "phone")]
 mod phone_wins_tests;
 
 /// Two finals are the same speech (`heard_twice::same_line`).

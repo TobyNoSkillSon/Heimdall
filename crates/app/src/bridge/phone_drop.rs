@@ -288,6 +288,7 @@ mod tests {
     /// refusal ends that exact turn, by its delivery, before the endpoint hears it, with one `turn_end`; a newer turn,
     /// and a turn whose delivery may have gone or went, keep their routes.
     #[test]
+    #[cfg(feature = "phone")]
     fn a_handed_answer_ends_only_its_own_refused_turn() {
         use crate::remote::{phone_turn, phone_turn_began_with, phone_turn_delivery, phone_turn_id, HUB};
         let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -337,6 +338,7 @@ mod tests {
     /// Before the hand-over the supervisor answers and nothing else: the endpoint may have stopped waiting and freed
     /// the claim, and the turn under that id may be an identical retry's, which this must never end.
     #[test]
+    #[cfg(feature = "phone")]
     fn an_unhanded_refusal_never_touches_the_phone_turn() {
         use crate::remote::{phone_turn_began_with, phone_turn_delivery, phone_turn_id, HUB};
         let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

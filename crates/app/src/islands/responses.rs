@@ -10,10 +10,8 @@ fn s<'a>(r: &'a Map<String, Value>, k: &str) -> &'a str { r.get(k).and_then(Valu
 
 pub(super) fn is_refresh(action: &str) -> bool {
     let a = action.trim().to_ascii_lowercase();
-    matches!(a.as_str(), "refresh" | "refresh_now" | "reload")
-        || a.ends_with(".refresh")
-        || a.ends_with(".refresh_now")
-        || a.ends_with(".reload")
+    let verb = a.rsplit_once('.').map_or(a.as_str(), |(_, v)| v);
+    matches!(verb, "refresh" | "refresh_now" | "reload") || verb.starts_with("refresh_")
 }
 
 /// One line of at most `n` characters.
@@ -144,6 +142,17 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             if path.is_empty() || path!=s(r,"path") {return refused()}
             let Some(binding)=card.get("actions").and_then(Value::as_array).and_then(|bs|bs.iter().find(|b|b["action"]==action)) else {return refused()};
             if r.get("binding")!=Some(binding) {return refused()}
+            match binding["target"].as_str() {
+                Some("local") => {
+                    let Ok(argv) = super::refresh::valid_command(&binding["command"]) else { return refused() };
+                    return super::refresh::clicked_bound_local(h, island_id, &title, action, path, request, argv);
+                }
+                Some("background") => {
+                    let Some(prompt) = binding["prompt"].as_str().filter(|p| !p.trim().is_empty() && p.chars().count() <= 1600) else { return refused() };
+                    return super::refresh::clicked_bound_background(h, island_id, &title, action, path, request, prompt);
+                }
+                _ => {}
+            }
             let Some(prompt)=binding["prompt"].as_str().filter(|p|!p.trim().is_empty() && p.chars().count()<=1600) else {return refused()};
             let destination=match binding["target"].as_str() {
                 Some("original")=>{
@@ -242,6 +251,23 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
         // The owner's own receipt for a direct Refresh, checked against its request and key (`refresh::receipt`).
         super::refresh::RECEIPT_KIND => super::refresh::receipt(h, r),
         "report" => {
+            // If this exact report file has a host-bound local command or background-model prompt for `action`,
+            // handle it without waking Heimdall's main relay thread ().
+            if let Some(path) = island.as_ref().and_then(|i| i.get("path")).and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                let req_id = r.get("value").and_then(Value::as_object).and_then(|o| o.get("request")).and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                            .max(1)
+                            .to_string()
+                    });
+                if let Some(handled) = super::refresh::clicked_bound_html(h, island_id, &title, action, path, &req_id) {
+                    return handled;
+                }
+            }
             let label = r.get("label").and_then(Value::as_str).filter(|l| !l.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| action.to_string());
             let value = match r.get("value") {
                 None | Some(Value::Null) => String::new(),
@@ -576,7 +602,10 @@ mod tests {
             "proposals": [{"id": "s-inv", "title": "Send the invoice", "due": 9_000_000_000_i64, "proposed": 1, "front": 1}]}))).unwrap();
         let before = std::fs::read(h.root.file("scheduled")).unwrap();
         let mac = r(json!({"island": "scheduled", "kind": "approval", "action": "yes", "value": "s-inv"}));
+        #[cfg(feature = "phone")]
         crate::remote_jobs::write_response(&h.root, &mac).unwrap();
+        #[cfg(not(feature = "phone"))]
+        crate::islands::files::write_atomic(&h.root.responses().join("scheduled-test.json"), &Value::Object(mac)).unwrap();
         let taken = h.root.take_responses();
         assert_eq!(taken.len(), 1);
         let (c, line) = anonymous(&h, &taken[0]).unwrap();
@@ -704,7 +733,10 @@ mod tests {
         assert!(is_refresh("applications.refresh"));
         assert!(is_refresh("report_stats.refresh_now"));
         assert!(is_refresh("v3_ep2.refresh_now"));
+        assert!(is_refresh("v13.refresh_full"));
+        assert!(is_refresh("refresh_logs"));
         assert!(is_refresh("report.reload"));
         assert!(!is_refresh("report.delete"));
+        assert!(!is_refresh("refreshing"));
     }
 }

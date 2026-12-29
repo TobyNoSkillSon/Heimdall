@@ -1162,6 +1162,11 @@ impl SpeechPolicy {
         let _held = self.held.lock().unwrap();
         self.mic_decisions.clone()
     }
+    /// Weak watcher for `mic_decisions` so `Tools::after_skip` can yield to an in-flight mic decision or wake
+    /// (`strong_count() > 1`) without holding a strong claim itself ().
+    pub(crate) fn mic_decisions_watcher(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.mic_decisions)
+    }
     /// The current run has no words of Toby's in it: a task result, a notice, a T3 completion or a scheduled wake woke
     /// it, and neither his microphone, his typing, a guest nor his address by name steered it since.
     pub(crate) fn notice_run(&self) -> bool {

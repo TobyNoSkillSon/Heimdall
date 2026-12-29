@@ -195,11 +195,12 @@ fn an_unheld_final_undoes_an_early_verification() {
 /// guard moved). Someone else's span loses the line; a doubt leaves it his to claim with his wake key.
 #[test]
 fn a_span_verdict_on_the_final_undoes_an_early_verification() {
-    let cases: [(&str, Vec<(u64, u64)>, Vec<(Option<f32>, Option<f32>)>); 4] = [
+    let cases: [(&str, Vec<(u64, u64)>, Vec<(Option<f32>, Option<f32>)>); 5] = [
         ("mixed", guest_tail(), vec![OWNER, GUEST]),
         ("span_unclear", guest_tail(), vec![OWNER, (Some(0.47), Some(0.1))]),
         ("span_unchecked", guest_tail(), vec![OWNER]),
         ("fragment", vec![(7300, 7600)], vec![OWNER]),
+        ("fragment", vec![(7300, 7650), (8700, 9050)], vec![OWNER]),
     ];
     for (want, tail, verdicts) in cases {
         let (_t, mut a, mic) = rig(false);

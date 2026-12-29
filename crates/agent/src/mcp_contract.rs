@@ -365,15 +365,17 @@ fn plan_refresher_tools() -> [Value; 1] {
 // islands/docs/island-style.md.
 const ISLANDS_PUT: &str = "Show/update a floating island by id (merges; empty list clears): title (1-3 words), state (running|waiting|done|failed), stage, summary, steps, items, kv, image, open, parts, icon (SF Symbol or tiny SVG), thread (syncs T3 thread), sent, goal, pin_title.";
 // ---- night1201 viewer: the answer names on-screen visibility (bug note 2026-11-30T18-23-55) ----
-const ISLANDS_VIEW: &str = "Open a file (HTML, Markdown, image, PDF, audio, video, code) in a viewer island (auto-reloads on file change; turns Show Islands on). path (absolute), optional title (1-3 words), actions (native buttons; AI buttons take target+prompt), request+status (accepted|done|failed to ack), owner (worker threadId for direct Refresh; empty resets). Returns \"Showing\" only when visible on screen.";
+const ISLANDS_VIEW: &str = "Open a file (HTML, Markdown, image, PDF, audio, video, code) in a viewer island (auto-reloads on file change; turns Show Islands on). path (absolute), optional title (1-3 words), actions (native buttons; local takes command, AI takes target+prompt), request+status (accepted|done|failed to ack), owner (worker threadId for direct Refresh; empty resets), refresh_command/local_actions (mechanical local argv; zero LLM), refresh_prompt/background_actions (routed to Background Tasks model). Returns \"Showing\" only when visible on screen.";
 const ISLANDS_REMOVE: &str = "Remove floating islands by ids once done and seen.";
 const PLAN_EDIT: &str = "Edit plan islands (goals, scheduled, settled): add, move, tick, undo, remove, complete, show. Adding a goal/scheduled promise requires {user}'s words in quote (scheduled also takes due; never propose). Settled requires verified proof (and scheduled_id to close a promise). item: project-first title or existing id.";
 // ---- plan_edit: goals and their steps (bug note 2026-11-06T11-42-43; reworked 15 Nov) ----
 const PLAN_EDIT_GOALS: &str = "Goal ids come from show; complete needs quote; goals are never removed; ongoing marks open-ended goals.";
 // ---- end plan_edit: goals and their steps ----
 fn islands_tools() -> [Value; 4] {
+    let cmd = json!({"type":"array","minItems":1,"maxItems":32,"items":string(1,2048)});
+    let opt_cmd = json!({"type":"array","minItems":0,"maxItems":32,"items":string(1,2048)});
     let action = object(json!({"label":string(1,OPTION_CHARS),"action":string(1,64)}), &["label","action"]);
-    let button = object(json!({"label":string(1,OPTION_CHARS),"action":string(1,64),"target":choice(&["original","heimdall","fresh"]),"prompt":string(1,1600)}), &["label","action"]);
+    let button = object(json!({"label":string(1,OPTION_CHARS),"action":string(1,64),"target":choice(&["original","heimdall","fresh","local","background"]),"prompt":string(1,1600),"command":cmd}), &["label","action"]);
     let buttons = json!({"type":"array","minItems":1,"maxItems":4,"items":button});
     let actions = json!({"type":"array","minItems":1,"maxItems":4,"items":action});
     let path = string(1, 4096);
@@ -387,7 +389,10 @@ fn islands_tools() -> [Value; 4] {
             "icon":string(0,2048),
             "side":choice(&["left","right","top"]),"thread":string(1,512),"expanded":{"type":"boolean"},
             "sent":string(1,110),"goal":string(0,64),"pin_title":{"type":"boolean"}}), &["id"]),false),
-        tool("islands_view",ISLANDS_VIEW,object(json!({"path":path,"title":string(1,40),"actions":buttons,"request":string(1,40),"status":choice(&["accepted","done","failed"]),"owner":string(0,200)}), &["path"]),false),
+        tool("islands_view",ISLANDS_VIEW,object(json!({
+            "path":path,"title":string(1,40),"actions":buttons,"request":string(1,40),"status":choice(&["accepted","done","failed"]),"owner":string(0,200),
+            "refresh_command":opt_cmd,"local_actions":{"type":"object"},"refresh_prompt":string(0,1600),"background_actions":{"type":"object"}
+        }), &["path"]),false),
         tool("islands_remove",ISLANDS_REMOVE,object(json!({"ids":{"type":"array","minItems":1,"maxItems":20,"items":string(1,64)}}), &["ids"]),false),
         tool("plan_edit",&format!("{PLAN_EDIT} {PLAN_EDIT_GOALS}"),object(json!({
             "action":choice(&["add","move","tick","undo","remove","complete","show"]),"ongoing":{"type":"boolean"},"item":string(1,100),"list":choice(&["goals","scheduled","settled"]),

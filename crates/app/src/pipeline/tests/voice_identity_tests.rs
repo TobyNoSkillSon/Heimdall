@@ -108,6 +108,7 @@ fn an_unverified_mac_line_cannot_interrupt_or_wake() {
 /// an unverified voice never stops it. Phone first (the phone's final before the Mac's, the case older than cebb2070):
 /// a phone line with no verdict waits for the Mac's copy; a Mac copy judged not his leaves it not his.
 #[test]
+#[cfg(feature = "phone")]
 fn an_unverified_phone_line_cannot_interrupt_or_wake() {
     let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Talking over Heimdall's voice on the phone with a voice the check is unsure of: it talks on.

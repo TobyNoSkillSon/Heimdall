@@ -969,6 +969,12 @@ fn an_earlier_answer_or_verdict_never_carries_to_another_voice() {
     ask(&mut a, his[0].start_ns, his[1].end_ns);
     let grown = words_at(base, &[(2000, 2600), (2700, 3800), (4000, 5000)]);
     assert_eq!(check(&mut a, &grown, 0.24), (Unknown, false, false));
+    // A continuous final can grow across the short-voice threshold without
+    // exceeding the old 400 ms prefetch slack. Recheck the whole 900 ms.
+    ask(&mut a, base + 14 * S, base + 14 * S + 650 * MS);
+    let tail = words_at(base + 14 * S, &[(0, 900)]);
+    // Short, inconclusive speech is unverified. It cannot inherit the prior answer.
+    assert_eq!(check(&mut a, &tail, 0.24), (heimdall_voice::MicVoice::Unverified, false, false));
     // The control: the same utterance, as asked, uses the answer.
     let his_too = words_at(base + 20 * S, &[(0, 600), (700, 1800)]);
     ask(&mut a, his_too[0].start_ns, his_too[1].end_ns);
@@ -1031,8 +1037,12 @@ fn speech_spans_split_at_pauses_and_spans_decide_together() {
         assert_eq!(spans_verdict(&[(5 * s, His), (2 * s, His), (2 * s, His), (2 * s, His), (2 * s, Over)], complete), Some(("span_over", MicVoice::Unverified)));
         assert_eq!(spans_verdict(&[(2 * s, His), (s / 2, Fragment), (s / 2, Fragment), (s / 2, Fragment), (s, Fragment)], complete).map(|v| v.1), Some(MicVoice::Unverified));
     }
-    // A line the microphone holds whole: any separated fragment is too short to check, so it is a doubt.
-    assert_eq!(spans_verdict(&[(5 * s, His), (s / 3, Fragment), (3 * s, His)], true), Some(("fragment", MicVoice::Unverified)), "a short interjection never rides along");
+    for fragment in [s / 3, s / 2] {
+        assert_eq!(spans_verdict(&[(5 * s, His), (fragment, Fragment), (3 * s, His)], true), Some(("fragment", MicVoice::Unverified)));
+    }
+    assert_eq!(spans_verdict(&[(5 * s, His), (s / 5, Fragment), (s / 5, Fragment)], true), Some(("fragment", MicVoice::Unverified)));
+    assert_eq!(spans_verdict(&[(s, His), (s / 3, Fragment)], true), Some(("fragment", MicVoice::Unverified)), "short owner speech stays strict");
+    assert_eq!(spans_verdict(&[(5 * s, His), (s / 3, Fragment), (s / 3, Fragment), (3 * s, His)], true), Some(("fragment", MicVoice::Unverified)), "multiple fragments over 0.5 s stay Unverified");
     assert_eq!(spans_verdict(&[(s / 2, Fragment), (s / 2, Fragment)], true), Some(("fragment", MicVoice::Unverified)), "short replies only");
     // Held only in part (the 18:05 rule): fragments ride with his verified speech while they are less of it.
     assert_eq!(spans_verdict(&[(5 * s, His), (s / 3, Fragment), (3 * s, His)], false), None);
@@ -1197,23 +1207,29 @@ fn a_short_separated_fragment_never_inherits_his_verdict() {
     let heard = judge(&mut a, &mic, &line, None);
     assert_eq!((heard.voice, heard.reason), (heimdall_voice::MicVoice::Unverified, "fragment"));
     assert!(heard.embedding.is_none() && !heard.codable);
-    assert_eq!(a.mic_voices.probe.spans.len(), 1, "the interjection is never checked");
+    assert_eq!(a.mic_voices.probe.spans.len(), 1, "the unembeddable interjections are never checked");
     assert_eq!(span_voices(&a), ["his", "fragment", "his"]);
-    // His six seconds, then a 0.5 s "yeah" 1.2 s later.
+    a.note_verified("u");
+    a.final_doubts_early_verdict("u", Some(&heard), false);
+    assert!(!a.voice_verified("u"));
+    // A 0.5 s span (at MIC_MIN_SAMPLES) is now checked independently: a guest voice there is caught.
     let (_t, mut a, mic) = identified(base);
-    let line = joined(&[run(base, 0, 20), words_at(base, &[(7150, 7400), (7400, 7650)])]);
-    a.hooks.mic_voice.push_back((Some(0.8), Some(0.1)));
-    assert_eq!(judge(&mut a, &mic, &line, None).reason, "fragment");
-    assert!(a.mic_voices.probe.spans.is_empty());
-    // End to end: held, no wake, no room guest.
-    let (_t, mut a, mic) = rig(false);
-    a.hooks.voice_identity = true;
-    a.hooks.mic_voice.push_back((Some(0.8), Some(0.1)));
-    a.hooks.mic_embedding.push_back(unit_embedding());
-    final_on(&mut a, &mic, Some(marked_ring(base, 30)), &line, 0.99);
-    assert_eq!(records(&a, "mic_voice")[0]["voice"].as_str(), Some("unverified"));
-    assert_eq!(outcomes(&a), [("held_not_user".to_string(), None)]);
-    assert!(records(&a, "room_voice").is_empty() && records(&a, "agent_wake").is_empty());
+    let checked_tail = joined(&[run(base, 0, 20), words_at(base, &[(7150, 7400), (7400, 7650)])]);
+    a.hooks.mic_voice.extend([(Some(0.8), Some(0.1)), (Some(0.2), Some(0.1))]);
+    assert_eq!(judge(&mut a, &mic, &checked_tail, None).reason, "span_unclear");
+    assert_eq!(a.mic_voices.probe.spans.len(), 1);
+    // Two 200 ms interjections cannot ride on the surrounding verified speech either.
+    let pair = joined(&[run(base, 0, 20), words_at(base, &[(7100, 7300), (8500, 8700)]), run(base, 10000, 11)]);
+    for line in [line, pair] {
+        let (_t, mut a, mic) = rig(false);
+        a.hooks.voice_identity = true;
+        a.hooks.mic_voice.extend([(Some(0.8), Some(0.1)), (Some(0.8), Some(0.1))]);
+        a.hooks.mic_embedding.push_back(unit_embedding());
+        final_on(&mut a, &mic, Some(marked_ring(base, 30)), &line, 0.99);
+        assert_eq!(records(&a, "mic_voice")[0]["voice"].as_str(), Some("unverified"));
+        assert_eq!(outcomes(&a), [("held_not_user".to_string(), None)]);
+        assert!(records(&a, "room_voice").is_empty() && records(&a, "agent_wake").is_empty());
+    }
 }
 
 /// Short replies only ("Yes." ... "Okay." ... "Sure."): nothing is long enough to check on its own, and the whole-line
@@ -1828,7 +1844,7 @@ fn his_verified_voice_revokes_the_indexing_sleep_on_both_microphones() {
         final_on(a, src, Some(marked_ring(base, 30)), &line, 0.0);
         assert_eq!(records(a, "mic_voice")[0]["voice"].as_str(), Some("toby"), "{kind}");
         assert!(records(a, "agent_wake").is_empty(), "{kind}: the decider did not wake");
-        assert_eq!(a.mic_voices.probe.revoked, [a.data.clone()], "{kind}");
+        assert_eq!(a.mic_voices.probe.revoked, vec![a.data.clone(); expected_revocations(1)], "{kind}");
         assert!(a.data.starts_with(std::env::temp_dir()), "{kind}: never a live profile");
     });
     on_each_source(base, |a, src, kind| {
@@ -1836,7 +1852,7 @@ fn his_verified_voice_revokes_the_indexing_sleep_on_both_microphones() {
         a.hooks.mic_voice.push_back(OTHER);
         final_on(a, src, Some(marked_ring(base, 30)), &line, 0.0);
         assert_eq!(records(a, "mic_voice")[0]["voice"].as_str(), Some("unknown"), "{kind}");
-        assert_eq!(a.mic_voices.probe.revoked, [a.data.clone()], "{kind}: another voice is someone up at the Mac");
+        assert_eq!(a.mic_voices.probe.revoked, vec![a.data.clone(); expected_revocations(1)], "{kind}: another voice is someone up at the Mac");
     });
     on_each_source(base, |a, src, kind| {
         a.hooks.mic_voice.push_back(HIS);
@@ -1848,7 +1864,7 @@ fn his_verified_voice_revokes_the_indexing_sleep_on_both_microphones() {
     a.mic_voices.probe.live = true;
     a.note_verified("line-1");
     a.note_verified("line-1");
-    assert_eq!(a.mic_voices.probe.revoked.len(), 1, "an early send, then the final: once");
+    assert_eq!(a.mic_voices.probe.revoked.len(), expected_revocations(1), "an early send, then the final: once");
 }
 
 /// Independent review 14 Dec: Toby back at his Mac stops the indexing at once even when his print cannot vouch for him.
@@ -1866,16 +1882,16 @@ fn any_live_speech_revokes_the_indexing_sleep_without_his_authority() {
         let reasons = |a: &Pipeline| records(a, "mic_voice").iter().map(|r| r["reason"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         // No audio, then a 0.3 s line the ring holds whole (too short to check).
         final_on(a, src, None, &line(10_000), 0.99);
-        assert_eq!(a.mic_voices.probe.revoked.len(), 1, "{kind}: no audio");
+        assert_eq!(a.mic_voices.probe.revoked.len(), expected_revocations(1), "{kind}: no audio");
         final_on(a, src, ring(20), &words_at(base, &[(30_000, 30_300)]), 0.99);
-        assert_eq!(a.mic_voices.probe.revoked.len(), 2, "{kind}: too short");
+        assert_eq!(a.mic_voices.probe.revoked.len(), expected_revocations(2), "{kind}: too short");
         // The answer comes after the final's wait (the encoder slow or busy): no verdict on record, revoked all the same.
         a.mic_voices.probe.late = 1;
         final_on(a, src, ring(40), &line(50_000), 0.99);
-        assert_eq!(a.mic_voices.probe.revoked.len(), 3, "{kind}: late");
+        assert_eq!(a.mic_voices.probe.revoked.len(), expected_revocations(3), "{kind}: late");
         // No answer at all (the encoder down).
         final_on(a, src, ring(60), &line(70_000), 0.99);
-        assert_eq!(a.mic_voices.probe.revoked.len(), 4, "{kind}: no check");
+        assert_eq!(a.mic_voices.probe.revoked.len(), expected_revocations(4), "{kind}: no check");
         assert_eq!(reasons(a), ["no_audio", "too_short", "no_check"], "{kind}");
         assert!(a.mic_voices.probe.revoked.iter().all(|d| *d == a.data), "{kind}: only the rig's own folder");
         // Authority unchanged: every line held as not his, nothing woke.
@@ -1887,7 +1903,7 @@ fn any_live_speech_revokes_the_indexing_sleep_without_his_authority() {
         a.hooks.mic_voice.push_back(OTHER);
         a.mic_voice(src, "line-u", w[0].start_ns, w[2].end_ns, &w, None);
         a.mic_voice(src, "line-u", w[0].start_ns, w[2].end_ns, &w, None);
-        assert_eq!(a.mic_voices.probe.revoked.len(), 5, "{kind}: once per line");
+        assert_eq!(a.mic_voices.probe.revoked.len(), expected_revocations(5), "{kind}: once per line");
     });
     // A print that has not identified anyone yet (a fresh install): its lines revoke too.
     let (_t, mut a, mic) = rig(false);
@@ -1896,7 +1912,7 @@ fn any_live_speech_revokes_the_indexing_sleep_without_his_authority() {
     a.hooks.mic_voice.push_back(OTHER);
     final_on(&mut a, &mic, Some(marked_ring(base, 30)), &run(base, 0, 12), 0.0);
     assert_eq!(records(&a, "mic_voice")[0]["reason"].as_str(), Some("unidentified"));
-    assert_eq!(a.mic_voices.probe.revoked, [a.data.clone()]);
+    assert_eq!(a.mic_voices.probe.revoked, vec![a.data.clone(); expected_revocations(1)]);
 }
 
 /// What the Mac itself played is not someone up at the Mac: Heimdall's own voice on either microphone, an app's words
@@ -1925,7 +1941,7 @@ fn the_macs_own_playback_never_revokes_the_indexing_sleep() {
     a.hooks.mic_voice.push_back((Some(0.83), Some(0.27)));
     turn(&mut a, &mic, 60 * S, "Heimdall, that wasn't me by the way, that was the YouTube thing.", Detect::Final, 0, Some(0.95), S / 2, |_| {});
     assert_eq!(mic_row(&a, 60 * S), "User");
-    assert_eq!(a.mic_voices.probe.revoked, [a.data.clone()], "his line after it");
+    assert_eq!(a.mic_voices.probe.revoked, vec![a.data.clone(); expected_revocations(1)], "his line after it");
     // A quiet voice unlike his while an app talks (`app_audible`).
     let (_t, mut a, mic) = rig(false);
     a.mic_voices.probe.live = true;
@@ -2525,16 +2541,16 @@ fn the_73_s_line_with_a_fragment_stays_unverified_and_the_8_s_line_is_his() {
     let v = records(&a, "mic_voice");
     assert_eq!((heard.voice, heard.reason, v[0]["unheld_words"].as_u64()), (Unverified, "unheld", Some(35)), "{}", v[0]);
     assert!(a.mic_voices.probe.spans.is_empty());
-    // Held whole, every checked part his.
+    // Held whole, every checked part his: the 0.875 s span is now checked (above 0.5 s), while the 73 s line still
+    // exceeds the non-rolling cap (span_over) and stays Unverified.
     let (_t, mut a, mic) = identified(base);
     a.audio.insert(mic.clone(), marked_ring(base, 90));
     a.hooks.mic_voice.extend([HIS; 7]);
     let heard = judge(&mut a, &mic, &line, None);
     let v = records(&a, "mic_voice");
     assert_eq!(heard.voice, Unverified, "{}", v[0]);
-    assert_eq!(span_voices(&a)[2], "fragment", "{}", v[0]);
+    assert_eq!(span_voices(&a)[2], "his", "{}", v[0]);
     assert!(a.mic_voices.probe.spans.len() <= super::mic_voice::SPANS_MAX);
-    assert!(a.mic_voices.probe.spans.iter().all(|c| instants(base, &c[..1])[0] != base + 24_955 * MS), "the fragment never checked");
     // On the encoder at 500 ms a clip: the short wait only.
     let (_t, mut a, mic) = printed(base, base, 90);
     let (enc, _started, _go) = parts_encoder(base, 500, u64::MAX);
@@ -2755,14 +2771,17 @@ fn every_word_is_in_one_piece_and_capture_never_asks_a_piece_the_final_changes()
 fn a_piece_is_judged_on_its_own_audio_and_a_short_one_needs_the_short_audio_bar() {
     use super::mic_voice::{piece_voice, SpanVoice::{His, Other, Unclear}};
     let sc = |u: f32| heimdall_voice::Scores { user: Some(u), heimdall: None, room: None };
-    let (long, short, loud, quiet) = (3 * S, 945 * MS, 0.1, 0.001);
+    let (long, mid_short, ultra_short, loud, quiet) = (3 * S, 945 * MS, 650 * MS, 0.1, 0.001);
     assert_eq!(piece_voice(&sc(0.56), long, loud, false), His, "a reliable piece: the whole-line bar");
-    assert_eq!(piece_voice(&sc(0.56), short, loud, false), Unclear, "a short piece under the short-audio bar");
-    assert_eq!(piece_voice(&sc(0.62), short, loud, false), His);
-    assert_eq!(piece_voice(&sc(0.9), short, quiet, false), Unclear, "a near-silent clip scores like him");
+    assert_eq!(piece_voice(&sc(0.56), mid_short, loud, false), His, "0.8-1.5 s at speaking level uses MIC_USER_MIN");
+    assert_eq!(piece_voice(&sc(0.56), mid_short, loud, true), Other, "Heimdall audible keeps the strict bar");
+    assert_eq!(piece_voice(&sc(0.48), mid_short, loud, false), Unclear, "below MIC_USER_MIN stays unclear");
+    assert_eq!(piece_voice(&sc(0.56), ultra_short, loud, false), Unclear, "under 0.8 s still needs USER_MIN");
+    assert_eq!(piece_voice(&sc(0.62), ultra_short, loud, false), His);
+    assert_eq!(piece_voice(&sc(0.9), mid_short, quiet, false), Unclear, "a near-silent clip scores like him");
     assert_eq!(piece_voice(&sc(0.2), long, loud, false), Other);
-    assert_eq!(piece_voice(&sc(0.2), short, loud, false), Unclear, "too short to call someone else's");
-    assert_eq!(piece_voice(&sc(0.2), short, loud, true), Other, "Heimdall audible: anything not his");
+    assert_eq!(piece_voice(&sc(0.2), mid_short, loud, false), Unclear, "too short to call someone else's");
+    assert_eq!(piece_voice(&sc(0.2), mid_short, loud, true), Other, "Heimdall audible: anything not his");
 }
 
 /// Rolling checks have their own queue on the encoder, behind every part of a finished line and before enrolment: a
@@ -2868,7 +2887,12 @@ fn a_guest_anywhere_in_the_00_51_line_is_never_his() {
         ("guest fragment", fragment.clone(), vec![], "unverified", "span_unclear", "Unverified"),
         ("his fragment under the bar", vec![], fragment.clone(), "unverified", "span_unclear", "Unverified"),
     ] {
-        let (_t, mut a, mic, live) = rolling_rig(base, guests, near);
+        let (_t, mut a, mic, live) = if what == "his fragment under the bar" {
+            let frag = fragment.clone();
+            rolling_rig_on(base, line_encoder_with(base, move |hit| if hit(&frag) { voice_at(0.47) } else { unit_embedding() }))
+        } else {
+            rolling_rig(base, guests, near)
+        };
         let rest = roll_capture(&mut a, &mic, base, &line, Duration::from_secs(10));
         a.hooks.mic_voice.push_back(HIS);
         a.hooks.mic_embedding.push_back(unit_embedding());
@@ -3341,6 +3365,35 @@ fn a_lone_word_under_half_a_second_leaves_a_rolled_line_unverified() {
         assert_eq!(mic_display_labels(&a), ["User", "Unverified", "User"], "{what}");
         let voices = piece_voices(&a);
         assert_eq!(voices.iter().map(String::as_str).filter(|v| *v != "his").collect::<Vec<_>>(), [reason], "{what}: only the lone word in doubt: {voices:?}");
+        assert_eq!(outcomes(&a), [("held_not_user".to_string(), None)], "{what}");
+        assert_eq!(row(&a, line[0].start_ns).0, "Unverified", "{what}");
+    }
+}
+
+#[test]
+fn two_200ms_interjections_never_authorize_a_rolled_line() {
+    use std::time::Duration;
+    let base = capture::host_now_ns() - 600 * S;
+    let run = |from: u64, n: u64| (0..n).map(move |i| (from + i * 300, from + i * 300 + 260));
+    // Two 200 ms fragments stay unverified even when their combined duration is under half a second.
+    for (what, before, reason) in [("held at the final", 300u64, "fragment"), ("gone from the ring", 60, "unheld")] {
+        let lone = 1_000 + before * 300 + 1_500;
+        let mut at: Vec<(u64, u64)> = run(1_000, before).collect();
+        at.push((lone, lone + 200));
+        at.push((lone + 1_500, lone + 1_700));
+        at.extend(run(lone + 3_500, 400 - before));
+        let line = words_at(base, &at);
+        let spans = super::mic_voice::speech_spans(&line);
+        assert_eq!((spans.len(), spans[1].len(), spans[2].len()), (4, 1, 1), "{what}: two lone words between pauses");
+        let (_t, mut a, mic, _live) = rolling_rig(base, vec![], vec![]);
+        let rest = roll_capture(&mut a, &mic, base, &line, Duration::from_secs(10));
+        a.hooks.mic_voice.push_back(HIS);
+        roll_final(&mut a, &mic, &rest, &line, 0.99);
+        let last = records(&a, "mic_voice").last().unwrap().clone();
+        assert_eq!((last["voice"].as_str(), last["reason"].as_str(), last["rolling"].as_bool()), (Some("unverified"), Some(reason), Some(true)), "{what}: {last}");
+        assert_eq!(mic_display_labels(&a), ["User", "Unverified", "User"], "{what}");
+        let voices = piece_voices(&a);
+        assert_eq!(voices.iter().map(String::as_str).filter(|v| *v != "his").collect::<Vec<_>>(), [reason, reason], "{what}: only the lone words in doubt: {voices:?}");
         assert_eq!(outcomes(&a), [("held_not_user".to_string(), None)], "{what}");
         assert_eq!(row(&a, line[0].start_ns).0, "Unverified", "{what}");
     }
@@ -3869,7 +3922,8 @@ fn shared_mic_checks_each_short_turn_even_when_the_pooled_voice_is_clear() {
 
 #[test]
 fn short_standalone_and_short_span_require_the_same_strong_match() {
-    for timing in [vec![(0, 1100)], vec![(0, 1800), (3000, 4100)]] {
+    // Ultra-short (<0.8 s) standalone and span clips still require USER_MIN (0.60).
+    for timing in [vec![(1000, 1650)], vec![(1000, 2800), (4000, 4650)]] {
         let base = capture::host_now_ns() - 200 * S;
         let (_t, mut a, mic) = identified(base);
         if timing.len() == 2 {
@@ -3882,6 +3936,46 @@ fn short_standalone_and_short_span_require_the_same_strong_match() {
         a.final_doubts_early_verdict("u", Some(&heard), false);
         assert!(!a.voice_verified("u"));
     }
+    // Normal short sentences (0.8-1.5 s) at speaking level when Heimdall is silent verify at MIC_USER_MIN (0.51)
+    // (Dec 28 regression: "Not so much noise." 1.43 s u=0.580, "It's so dumb." 1.33 s u=0.552).
+    for (dur_ms, score) in [(1430, 0.580), (1330, 0.552), (1002, 0.518)] {
+        let base = capture::host_now_ns() - 200 * S;
+        let (_t, mut a, mic) = identified(base);
+        a.hooks.mic_voice.push_back((Some(score), Some(0.20)));
+        let heard = judge(&mut a, &mic, &words_at(base, &[(1000, 1000 + dur_ms)]), None);
+        assert_eq!(heard.voice, heimdall_voice::MicVoice::Owner, "dur={dur_ms}ms score={score}");
+    }
+}
+
+#[test]
+fn dec28_stretched_trailing_silence_is_trimmed_and_never_marks_owner_unknown() {
+    // Reproduces Dec 28 21:29:01 ("know." 2.80 s) & 21:59:22 ("so." 2.50 s): 200 ms of speech followed by 2.5 s of
+    // dead trailing silence must be trimmed by trim_trailing_silence so the clip cannot fake reliable=true or trigger
+    // a false Unknown ("mixed") verdict on the user's own speech.
+    let mut pcm = vec![0.05f32; 3_200]; // 200 ms of speaking-level audio
+    pcm.extend(vec![0.0002f32; 40_000]); // 2.5 s of dead trailing silence
+    let trimmed = mic_voice::trim_trailing_silence(&pcm);
+    assert!(trimmed.len() < heimdall_voice::MIC_MIN_SAMPLES, "200 ms speech + 2.5 s silence trims under 0.5 s: len={}", trimmed.len());
+    // Uniformly quiet distant speech (< SPEECH_RMS * 0.5) is never trimmed away.
+    let quiet = vec![0.003f32; 32_000];
+    assert_eq!(mic_voice::trim_trailing_silence(&quiet).len(), quiet.len());
+
+    // End-to-end: 3 s user speech + 0.6 s pause + stretched 2.8 s final word containing only 200 ms of audio + silence.
+    let base = capture::host_now_ns() - 200 * S;
+    let (_t, mut a, mic) = identified(base);
+    let mut samples = vec![0.0002f32; (10 * S / 62_500) as usize];
+    for s in &mut samples[0..(3 * S / 62_500) as usize] { *s = 0.05; }
+    let tail_start = (3_600 * MS / 62_500) as usize;
+    for s in &mut samples[tail_start..tail_start + 3_200] { *s = 0.05; }
+    a.audio.insert(mic.clone(), AudioRing { start: base, samples: samples.into() });
+    let words = words_at(base, &[(0, 1500), (1500, 3000), (3600, 6400)]);
+    a.hooks.mic_voice.extend([HIS, HIS]);
+    let heard = judge(&mut a, &mic, &words, None);
+    assert_eq!((heard.voice, heard.reason), (heimdall_voice::MicVoice::Unverified, "fragment"));
+    let runs = heard.display_runs(&words).unwrap();
+    assert_eq!(runs[0].speaker, "User");
+    assert_eq!(runs[1].speaker, "Unverified");
+    assert!(heard.embedding.is_none() && !heard.codable);
 }
 
 #[test]
@@ -3965,4 +4059,241 @@ fn named_guest_veto_never_enables_listening() {
     assert_eq!(mic_voice::piece_voice(&mic, 2 * S, 0.02, false), SpanVoice::Other);
     assert_eq!(mic_voice::piece_voice(&mic, S, 0.02, false), SpanVoice::Unclear);
     assert!(state.scores_on(&query, "").room.is_none());
+}
+
+#[test]
+fn noisy_preroll_trim_and_speculative_words_eliminate_sync_encode() {
+    // Real microphone pre-roll carries room noise (~0.006 RMS > old SPEECH_RMS*0.5=0.00475)
+    // and occasional clicks, which caused the old trim_leading_silence to stop at offset 0 and miss
+    // PREFETCH_SLACK_NS=400ms on ~100% of live turns.
+    let base = capture::host_now_ns() - 200 * S;
+    let mut pcm = vec![0.006f32; 16_000]; // 1.0 s ambient pre-roll above old 0.00475 bar
+    // Single 32 ms click at 160 ms must not anchor clip_start early.
+    for s in &mut pcm[2560..3072] {
+        *s = 0.014;
+    }
+    pcm.extend(vec![0.09f32; 2 * 16_000]); // 2.0 s of voiced speech
+    let (trimmed_start, trimmed) = mic_voice::trim_leading_silence(&pcm, base);
+    assert!(
+        trimmed_start >= base + 900_000_000 && trimmed_start <= base + 1_000_000_000,
+        "adaptive noise-floor trim must skip noisy 1 s pre-roll and click, got {} ms",
+        (trimmed_start - base) / 1_000_000
+    );
+    assert!(trimmed.len() >= 2 * 16_000);
+
+    // End-to-end live encoder overlap: SpeculativeWords starts exact word-aligned prefetch + multi-span
+    // prefetch during silence (~64 ms), SpeechEnd does not clobber it, and FinalUtterance hits with
+    // zero fresh encode wait and zero extra encoder calls.
+    let (_t, mut a, mic, live) = rolling_rig(base, vec![], vec![]);
+    live.delay.store(60, std::sync::atomic::Ordering::SeqCst);
+    // Two spans separated by a >1.2 s pause (both >= 1.5 s) plus 1 s pre-roll before the first word.
+    let words = words_at(base, &[(1000, 2800), (4500, 6400)]);
+    let utt_start = base;
+    let utt_end = base + 6500 * 1_000_000;
+    a.audio.insert(mic.clone(), timeline(base, utt_start, utt_end + S));
+    a.replay = false;
+    a.primary_reported = true;
+    if let Some(capture::SourceKind::InputDevice { uid, .. }) = a.sources.get(&mic).map(|s| &s.kind) {
+        a.effective_primary_uid = Some(uid.clone());
+    }
+    a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: utt_start }).unwrap();
+    // SpeculativeWords arrives at 64 ms silence -> kicks off whole-line + second-span prefetches in parallel.
+    a.listen(ListenEvent::SpeculativeWords { source: mic.clone(), start_ns: utt_start, words: words.clone() }).unwrap();
+    assert!(
+        a.mic_voices.pending_exact_words.get(&mic).copied().unwrap_or(false),
+        "SpeculativeWords must record an exact word-aligned prefetch"
+    );
+    assert_eq!(
+        a.mic_voices.pending_clip_start.get(&mic).copied(),
+        Some(words[0].start_ns),
+        "SpeculativeWords must anchor clip_start bit-for-bit to first_word.start_ns"
+    );
+    assert!(
+        !a.mic_voices.pending_spans.is_empty(),
+        "SpeculativeWords on a multi-span utterance must pre-submit non-main span checks"
+    );
+    // SpeechEnd arriving right after must NOT clobber the exact word-aligned prefetch.
+    a.listen(ListenEvent::SpeechEnd { source: mic.clone(), host_time_ns: utt_end }).unwrap();
+    assert!(
+        a.mic_voices.pending_exact_words.get(&mic).copied().unwrap_or(false),
+        "SpeechEnd must preserve the exact word-aligned prefetch"
+    );
+    // Simulate SmartTurn waiting ~240 ms while the encoder finishes whole-line + both spans (3 × 60 ms = 180 ms) in parallel.
+    std::thread::sleep(std::time::Duration::from_millis(240));
+    let prefetched_clips = live.started.try_iter().count();
+    assert_eq!(
+        prefetched_clips, 3,
+        "expected whole-line + both individual span clips to run during silence, got {prefetched_clips}"
+    );
+    a.hooks.mic_voice.push_back(HIS);
+    let before_judge = std::time::Instant::now();
+    let heard = a.mic_voice(&mic, "u_spec_overlap", utt_start, utt_end, &words, None);
+    let elapsed_ms = before_judge.elapsed().as_millis();
+    assert_eq!(heard.voice, heimdall_voice::MicVoice::Owner);
+    assert!(
+        a.mic_voices.probe.asked.last().unwrap().1,
+        "judge_mic_voice must HIT the exact word-aligned prefetch"
+    );
+    assert!(
+        elapsed_ms < 50,
+        "FinalUtterance mic_voice must complete immediately from prefetched whole+span answers (took {elapsed_ms} ms vs 120 ms synchronous)"
+    );
+    assert_eq!(
+        live.started.try_iter().count(),
+        0,
+        "must not re-encode whole line or span synchronously at FinalUtterance"
+    );
+    a.mic_voice_roll_end(&mic);
+    assert!(a.mic_voices.pending_spans.is_empty(), "mic_voice_roll_end must clear pending spans");
+}
+
+fn start_speculative_check(a: &mut Pipeline, mic: &str, start: u64) {
+    a.replay = false;
+    a.primary_reported = true;
+    if let Some(capture::SourceKind::InputDevice { uid, .. }) = a.sources.get(mic).map(|s| &s.kind) {
+        a.effective_primary_uid = Some(uid.clone());
+    }
+    a.listen(ListenEvent::SpeechStart { source: mic.into(), host_time_ns: start }).unwrap();
+}
+
+#[test]
+fn stretched_short_audio_never_uses_an_oversized_prefetch() {
+    let base = capture::host_now_ns() - 200 * S;
+    for exact in [false, true] {
+        for duration in [200usize, 650] {
+            let (_t, mut a, mic) = printed(base, base, 3);
+            let (encoder, started) = fake_encoder(|_| Ok(unit_embedding()));
+            a.heimdall_voice.encoder = Some(encoder);
+            let words = words_at(base, &[(0, 1200)]);
+            let mut samples = vec![0.0002; 32_000];
+            samples[..duration * 16].fill(0.08);
+            a.audio.insert(mic.clone(), AudioRing { start: base, samples: samples.into() });
+            start_speculative_check(&mut a, &mic, base);
+            if exact {
+                a.mic_voice_prefetch_words(&mic, base, &words);
+            } else {
+                a.mic_voice_prefetch(&mic, base + 1200 * MS);
+            }
+            if duration == 200 {
+                assert!(!a.mic_voices.pending.contains_key(&mic));
+                // Even a previous covering answer cannot rescue a too-short final clip.
+                a.mic_voices.pending.insert(mic.clone(), (base, base + 1200 * MS, crossbeam_channel::bounded(1).1));
+            } else {
+                let clip = started.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                assert!((10_400..12_800).contains(&clip.len()));
+            }
+            a.mic_voices.probe.audio_checked = true;
+            a.hooks.mic_voice.push_back((Some(0.56), Some(0.1)));
+            let h = judge(&mut a, &mic, &words, None);
+            assert_eq!(h.voice, heimdall_voice::MicVoice::Unverified);
+            assert_eq!(a.mic_voices.probe.asked.last().unwrap().1, duration == 650);
+            assert!(started.is_empty());
+        }
+    }
+}
+
+#[test]
+fn speculative_spans_trim_stretched_audio_before_encoding_and_reuse() {
+    let base = capture::host_now_ns() - 200 * S;
+    for duration in [200usize, 650] {
+        let (_t, mut a, mic) = printed(base, base, 6);
+        let (encoder, started) = fake_encoder(|c| Ok(if c.len() < 16_000 { voice_at(0.56) } else { unit_embedding() }));
+        a.heimdall_voice.encoder = Some(encoder);
+        let words = words_at(base, &[(0, 2000), (3200, 4400)]);
+        let mut samples = vec![0.0002; 96_000];
+        samples[..32_000].fill(0.08);
+        samples[51_200..51_200 + duration * 16].fill(0.08);
+        a.audio.insert(mic.clone(), AudioRing { start: base, samples: samples.into() });
+        start_speculative_check(&mut a, &mic, base);
+        a.mic_voice_prefetch_words(&mic, base, &words);
+        assert_eq!(a.mic_voices.pending_spans.len(), if duration == 200 { 1 } else { 2 });
+        a.hooks.mic_voice.push_back(HIS);
+        let h = judge(&mut a, &mic, &words, None);
+        assert_eq!(h.voice, heimdall_voice::MicVoice::Unverified);
+        assert_eq!(h.reason, if duration == 200 { "fragment" } else { "span_unclear" });
+        let mut lengths: Vec<_> = started.try_iter().map(|c| c.len()).collect();
+        lengths.sort_unstable();
+        assert_eq!(lengths.len(), if duration == 200 { 2 } else { 3 });
+        assert!(lengths.last().copied().unwrap() < 64_000);
+        if duration == 650 { assert!((10_400..12_800).contains(&lengths[0])); }
+    }
+}
+
+#[test]
+fn rolling_pending_and_cached_keep_the_trimmed_short_audio_bar() {
+    let base = capture::host_now_ns() - 200 * S;
+    for cached in [false, true] {
+        let (_t, mut a, mic) = printed(base, base, 6);
+        let (encoder, started) = fake_encoder(|c| Ok(if c.len() < 16_000 { voice_at(0.56) } else { unit_embedding() }));
+        a.heimdall_voice.encoder = Some(encoder);
+        let words = words_at(base, &[(0, 1200), (2400, 4400)]);
+        let mut samples = vec![0.0002; 96_000];
+        samples[..10_400].fill(0.08);
+        samples[38_400..70_400].fill(0.08);
+        a.audio.insert(mic.clone(), AudioRing { start: base, samples: samples.into() });
+        start_speculative_check(&mut a, &mic, base);
+        a.active.get_mut(&mic).unwrap().prefix = words.clone();
+        a.mic_voice_roll(&mic);
+        if cached { roll_settle(&mut a, &mic, std::time::Duration::from_secs(2)); }
+        a.hooks.mic_voice.push_back(HIS);
+        let h = judge(&mut a, &mic, &words, None);
+        assert_eq!((h.voice, h.reason), (heimdall_voice::MicVoice::Unverified, "span_unclear"));
+        assert_eq!(piece_voices(&a), ["unclear", "his"]);
+        let first = &records(&a, "mic_voice")[0]["rolled"]["pieces"][0];
+        assert_eq!(first["how"], if cached { "rolled" } else { "pending" });
+        assert!(first["voiced_s"].as_f64().unwrap() < 0.8);
+        assert_eq!(started.try_iter().count(), 2);
+    }
+}
+
+#[test]
+fn forced_final_retries_expired_speculative_parts_within_six_part_budget() {
+    use std::time::{Duration, Instant};
+    let base = capture::host_now_ns() - 200 * S;
+    let words = line_69s(base);
+    let start = words[0].start_ns;
+    let (_t, mut a, mic) = printed(base, base, 90);
+    // Slow first encode followed by warm 400 ms checks.
+    let mut cold = true;
+    let (encoder, started) = fake_encoder(move |_| {
+        std::thread::sleep(Duration::from_millis(if cold { 850 } else { 400 }));
+        cold = false;
+        Ok(unit_embedding())
+    });
+    a.heimdall_voice.encoder = Some(encoder);
+    start_speculative_check(&mut a, &mic, start);
+    a.mic_voice_prefetch_words(&mic, start, &words);
+    assert_eq!(a.mic_voices.pending_spans.len(), 6);
+    // A forced endpoint arrives after the 1.4 s speculation budget expired.
+    std::thread::sleep(Duration::from_millis(1550));
+    let before = started.try_iter().count();
+    assert!((1..7).contains(&before));
+    a.hooks.mic_voice.push_back(HIS);
+    let began = Instant::now();
+    let h = judge(&mut a, &mic, &words, None);
+    assert_eq!(h.voice, heimdall_voice::MicVoice::Owner);
+    assert!(began.elapsed() < Duration::from_millis(3700));
+    assert_eq!(check_voices(&a), ["his"; 6]);
+    assert_eq!(before + started.try_iter().count(), 7, "only parts skipped by the encoder are retried");
+}
+
+#[test]
+fn a_trimmed_first_half_cannot_inherit_the_verified_second_half() {
+    let base = capture::host_now_ns() - 200 * S;
+    let (_t, mut a, mic) = identified(base);
+    let words = words_at(base, &[(0, 3000), (3000, 6000)]);
+    let mut samples = vec![0.08; 96_000];
+    samples[3200..48_000].fill(0.0002);
+    a.audio.insert(mic.clone(), AudioRing { start: base, samples: samples.into() });
+    a.hooks.mic_voice.extend([HIS, HIS]);
+    let h = judge(&mut a, &mic, &words, None);
+    assert_eq!((h.voice, h.reason), (heimdall_voice::MicVoice::Unverified, "fragment"));
+    let runs = h.display_runs(&words).unwrap();
+    assert_eq!(runs[0].speaker, "Unverified");
+    assert_eq!(runs[1].speaker, "User");
+}
+
+// Only private editions run the sleep-gated indexer. Keep all speech cases in both builds.
+fn expected_revocations(private_count: usize) -> usize {
+    if cfg!(feature = "public") { 0 } else { private_count }
 }

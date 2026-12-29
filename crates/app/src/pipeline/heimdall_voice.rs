@@ -508,6 +508,9 @@ pub(crate) enum MicVoice {
 }
 /// Normal microphone speech. The historical measurements below used the previous 0.55 floor.
 pub(crate) const MIC_USER_MIN: f32 = 0.51;
+/// Ultra-short utterances (under 0.8 s, e.g. single-syllable replies) still require `USER_MIN` at speaking level.
+/// Clips of 0.8–1.5 s at speaking level when Heimdall is silent use `MIC_USER_MIN` (`lab/self-voice/REPORT.md`, Dec 28 live data).
+pub(crate) const MIC_SHORT_NS: u64 = 800_000_000;
 /// Profile updates and shared-device enrollment require the original confidence.
 const MIC_PROFILE_MIN: f32 = 0.55;
 /// Retain the playback and screen-command guard. Measured 30 Oct

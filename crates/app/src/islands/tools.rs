@@ -272,7 +272,12 @@ pub fn view_with(h: &super::Host, a: &Value, wait: &LoadWait) -> Result<String> 
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     // Report Refresh (15 Dec): `owner` binds this exact file's Refresh to its owner and opens nothing (`refresh::bind`).
     if a.get("owner").is_some() { return super::refresh::bind(h, a) }
+    let has_action_bindings = a.get("refresh_command").is_some()
+        || a.get("local_actions").is_some()
+        || a.get("refresh_prompt").is_some()
+        || a.get("background_actions").is_some();
     if a.get("status").is_some() || a.get("request").is_some() {
+        ensure!(!has_action_bindings, "cannot combine action bindings with request/status acknowledgement");
         let request=a["request"].as_str().context("missing request id")?;
         let status=a["status"].as_str().context("missing status")?;
         ensure!(matches!(status,"accepted"|"failed"|"done"),"unknown report status");
@@ -298,15 +303,31 @@ pub fn view_with(h: &super::Host, a: &Value, wait: &LoadWait) -> Result<String> 
         })?;
         return Ok(format!("Report action {request} marked {status}"))
     }
+    if has_action_bindings {
+        let msg = super::refresh::bind_actions(h, a)?;
+        if a.get("title").is_none() && a.get("actions").is_none() {
+            return Ok(msg);
+        }
+    }
     let title = a["title"].as_str().map(str::to_owned)
         .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string());
     let mut over = json!({"preset": "viewer", "path": path.to_string_lossy(), "title": title, "expanded": true, "hidden": false});
     let mut ids = std::collections::BTreeSet::new();
     for button in a["actions"].as_array().into_iter().flatten() {
         ensure!(ids.insert(button["action"].as_str().context("missing action")?), "Duplicate action");
-        if button.get("target").is_some() || button.get("prompt").is_some() {
-            ensure!(matches!(button["target"].as_str(),Some("original"|"heimdall"|"fresh")) &&
-                button["prompt"].as_str().is_some_and(|p| !p.trim().is_empty() && p.chars().count()<=1600), "An AI button needs a target and a scoped prompt");
+        if button.get("target").is_some() || button.get("prompt").is_some() || button.get("command").is_some() {
+            match button["target"].as_str() {
+                Some("local") => {
+                    super::refresh::valid_command(&button["command"]).context("A local action button needs a valid command array")?;
+                }
+                Some("original" | "heimdall" | "fresh" | "background") => {
+                    ensure!(
+                        button["prompt"].as_str().is_some_and(|p| !p.trim().is_empty() && p.chars().count() <= 1600),
+                        "An AI button needs a target and a scoped prompt"
+                    );
+                }
+                _ => bail!("An AI button needs a target and a scoped prompt"),
+            }
         }
     }
     over["actions"] = a.get("actions").filter(|v| v.as_array().is_some_and(|l| !l.is_empty())).cloned().unwrap_or(Value::Null);

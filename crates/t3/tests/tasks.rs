@@ -88,6 +88,8 @@ fn iso(offset_s: i64) -> String {
 #[derive(Default)]
 struct Fake {
     without_queue: std::sync::atomic::AtomicBool,
+    lose_launch_reply: std::sync::atomic::AtomicBool,
+    omit_launch_run: std::sync::atomic::AtomicBool,
     threads: Mutex<Vec<Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     root: Mutex<String>,
@@ -216,8 +218,11 @@ async fn mcp(State(s): State<Arc<Fake>>, _h: HeaderMap, Json(v): Json<Value>) ->
                 .collect();
             rows.sort_by(|x, y| y["updatedAt"].as_str().cmp(&x["updatedAt"].as_str()));
             let total = rows.len();
-            rows.truncate(a["limit"].as_u64().unwrap_or(50) as usize);
-            json!({"projectId":a["projectId"],"threads":rows,"nextCursor":null,"total":total})
+            let offset = a["cursor"].as_u64().unwrap_or(0) as usize;
+            let limit = a["limit"].as_u64().unwrap_or(50) as usize;
+            let page: Vec<Value> = rows.into_iter().skip(offset).take(limit).collect();
+            let next = if offset + page.len() < total { json!(offset + page.len()) } else { Value::Null };
+            json!({"projectId":a["projectId"],"threads":page,"nextCursor":next,"total":total})
         }
         "t3_thread_read" => {
             let threads = s.threads.lock().unwrap();
@@ -267,7 +272,14 @@ async fn mcp(State(s): State<Arc<Fake>>, _h: HeaderMap, Json(v): Json<Value>) ->
             threads.push(json!({"threadId":tid,"projectId":a["projectId"],"title":a["title"],"model":a["modelSelection"]["model"],"provider":a["modelSelection"]["instanceId"],"archived":false,"pending":[],"relationshipToParent":null,"updatedAt":iso(0),
                 "runs":[{"runId":run,"ordinal":1,"status":"running","model":a["modelSelection"]["model"],"requestedAt":iso(0),"startedAt":iso(0),"completedAt":null}],
                 "items":[{"position":0,"itemId":format!("{tid}:brief"),"runId":run,"type":"user_message","status":"completed","text":a["message"],"createdBy":"agent","creationSource":"mcp","visibility":"local","updatedAt":iso(0)}]}));
-            json!({"threadId":tid,"projectId":a["projectId"],"runId":run,"status":"running","modelSelection":a["modelSelection"]})
+            if s.lose_launch_reply.load(std::sync::atomic::Ordering::Acquire) {
+                return fail("launch response lost after thread creation");
+            }
+            let mut reply = json!({"threadId":tid,"projectId":a["projectId"],"runId":run,"status":"running","modelSelection":a["modelSelection"]});
+            if s.omit_launch_run.load(std::sync::atomic::Ordering::Acquire) {
+                reply.as_object_mut().unwrap().remove("runId");
+            }
+            reply
         }
         "t3_thread_send" => {
             let mut threads = s.threads.lock().unwrap();
@@ -468,6 +480,8 @@ impl Lab {
         let w = Arc::new(Workers::open(&dir.path().join("workers.db"), client, actions).unwrap());
         // No waiting in tests: children closed or background left running are judged on the next pass.
         w.set_hold_timing(0, 60 * 60 * 1000);
+        // Fake T3 tests have no real OS provider processes; default probe to Unknown so quiet time alone never overrides.
+        w.set_command_probe(Arc::new(|_, _| t3::watchers::CommandProbe::Unknown));
         Self { dir, s, server, sink, w, gate: Arc::new(DeliveryGate::new(true)) }
     }
     fn p(&self) -> DeliveryPermit {
@@ -5593,6 +5607,144 @@ async fn work_only_t3_knows_of_keeps_a_task_from_closing_archiving_and_moving() 
     assert_eq!(l.w.archive_cleared().await.unwrap(), vec!["Crew chart".to_string()]);
 }
 
+/// a finished task whose provider
+/// dropped a tool completion event kept a `kind == "command"` entry from an earlier run in T3's
+/// `pendingBackgroundTasks`. Quiet time alone NEVER overrides live/unverified T3-only work (even
+/// after 2 hours), nor non-PR monitors, `background_task`, unknown kinds, subagents, earlier-run
+/// or unreadable supervised jobs, live watchers, or active cross-project delegated children. Once
+/// positively confirmed dead (`CommandProbe::None`) past grace with zero live work, `task_status`
+/// reports `done` and `archive_cleared` archives it cleanly.
+#[tokio::test]
+async fn stale_t3_pending_background_task_archives_and_clears_status_after_quiet_cap() {
+    use t3::watchers::{CommandProbe, Watcher};
+    let l = Lab::new().await;
+    let task = l.delegate("Modernize HeimdallRemote UI").await;
+    l.item(&task, "assistant_message", "completed", "Done: Fixed the opaque black strip.", json!({}));
+    l.with(&task, |t| {
+        t["holds"] = json!([{"taskId": "call_5697886877963570700", "runId": "run:earlier:ordinal:1", "kind": "command", "description": "Ran command"}]);
+    });
+    l.end_run(&task, "completed");
+    l.pass().await;
+    assert!(!closed(&l, &task), "fresh T3 hold keeps it open at first");
+
+    // 1. Quiet time alone NEVER overrides genuine long-running T3-only commands: even 2 hours quiet,
+    //    both `CommandProbe::Unknown` (default) and `CommandProbe::Live` keep it open and waiting.
+    l.with(&task, |t| t["updatedAt"] = json!(iso(-7200)));
+    for probe in [CommandProbe::Unknown, CommandProbe::Live] {
+        l.w.set_command_probe(Arc::new(move |_, _| probe));
+        let st = l.call("task_status", json!({"taskId": task})).await.unwrap();
+        assert!(st.contains("waiting on 1 background task"), "{probe:?}: {st}");
+        assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task), "{probe:?}");
+    }
+
+    // 2. With `CommandProbe::None`, still respects grace while fresh (30 s quiet).
+    l.w.set_command_probe(Arc::new(|_, _| CommandProbe::None));
+    l.with(&task, |t| t["updatedAt"] = json!(iso(-30)));
+    let status_fresh = l.call("task_status", json!({"taskId": task})).await.unwrap();
+    assert!(status_fresh.contains("waiting on 1 background task"), "{status_fresh}");
+    assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task));
+
+    // 3. Past grace (5 min quiet) with `CommandProbe::None`, a live watcher still holds it open.
+    let now = agent::now_ms();
+    l.w.set_watchers(Arc::new(move |_| vec![Watcher { pid: 9999, start_ms: now - 60_000, name: "python3".into(), app: None }]));
+    l.with(&task, |t| t["updatedAt"] = json!(iso(-300)));
+    let status_watcher = l.call("task_status", json!({"taskId": task})).await.unwrap();
+    assert!(status_watcher.contains("waiting on 1 background task"), "{status_watcher}");
+    assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task));
+    l.w.set_watchers(Arc::new(|_| Vec::new()));
+
+    // 4. An active cross-project delegated child blocks BOTH `task_status` override and archival.
+    let xproj = "thread:delegated-task:cross-proj-child";
+    l.s.threads.lock().unwrap().push(json!({
+        "threadId": xproj,
+        "projectId": "other-project",
+        "title": "Cross-project child",
+        "parentThreadId": task,
+        "relationshipToParent": "subagent",
+        "creationSource": "mcp",
+        "provider": "codex",
+        "model": "gpt-6.3-astra",
+        "archived": false,
+        "pending": [],
+        "runs": [{"runId": "r-child-1", "ordinal": 1, "status": "running", "startedAt": iso(-10), "completedAt": null}],
+        "items": [],
+        "updatedAt": iso(-5),
+    }));
+    let status_child = l.call("task_status", json!({"taskId": task})).await.unwrap();
+    assert!(status_child.contains("waiting on 1 background task"), "cross-project child must keep status waiting: {status_child}");
+    assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task));
+    // End the cross-project child.
+    l.s.threads.lock().unwrap().retain(|t| t["threadId"] != xproj);
+
+    // 5. An earlier-run supervised job with missing/unreadable output (unproved) blocks BOTH `task_status` and archival.
+    let tasks_dir = l.dir.path().join("tasks");
+    std::fs::create_dir_all(&tasks_dir).unwrap();
+    let missing_out = tasks_dir.join("sup-old.output");
+    {
+        let db = rusqlite::Connection::open(l.dir.path().join("workers.db")).unwrap();
+        db.execute(
+            "INSERT INTO supervised(thread,run,id,name,output,log,since_ms) VALUES(?1,'run:earlier:ordinal:1','sup-old','earlier job',?2,NULL,?3)",
+            rusqlite::params![task, missing_out.to_string_lossy().as_ref(), agent::now_ms() as i64 - 60_000],
+        )
+        .unwrap();
+    }
+    let status_sup = l.call("task_status", json!({"taskId": task})).await.unwrap();
+    assert!(status_sup.contains("waiting on 1 background task"), "unproved earlier-run supervised job must hold: {status_sup}");
+    assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task));
+    // Prove the supervised job done: now zero live work remains.
+    std::fs::write(&missing_out, "exit=0\n").unwrap();
+
+    // 5b. Incomplete pagination in `live_delegated` (>500 active rows) is treated as unknown (never empty).
+    {
+        let mut threads = l.s.threads.lock().unwrap();
+        for i in 0..501 {
+            threads.push(json!({
+                "threadId": format!("mcp:filler-{i}"),
+                "projectId": "other-project",
+                "title": format!("Filler {i}"),
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "archived": false,
+                "pending": [],
+                "runs": [{"runId": format!("r-fill-{i}"), "ordinal": 1, "status": "running", "startedAt": iso(-10), "completedAt": null}],
+                "items": [],
+                "updatedAt": iso(-5),
+            }));
+        }
+    }
+    assert!(l.w.live_delegated(&task).await.is_err(), "truncated 5-page active list must fail closed");
+    let status_trunc = l.call("task_status", json!({"taskId": task})).await.unwrap();
+    assert!(status_trunc.contains("waiting on 1 background task"), "truncated delegate list must keep waiting: {status_trunc}");
+    assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &task));
+    l.s.threads.lock().unwrap().retain(|t| !t["threadId"].as_str().unwrap_or("").starts_with("mcp:filler-"));
+
+    // 6. Now `CommandProbe::None`, past grace, zero watchers, zero delegates, supervised proved done:
+    //    `task_status` reports `done` and `archive_cleared` archives it cleanly!
+    let status_stale = l.call("task_status", json!({"taskId": task})).await.unwrap();
+    assert!(status_stale.contains("· done ·") && !status_stale.contains("waiting on 1 background task"), "{status_stale}");
+    assert_eq!(l.w.archive_cleared().await.unwrap(), vec!["Modernize HeimdallRemote UI".to_string()]);
+    assert!(closed(&l, &task));
+
+    // 7. Non-command kinds (subagent, non-PR monitor, background_task, unknown kind) are NEVER overridden
+    //    even with `CommandProbe::None` and 2 hours of quiet.
+    for (name, hold) in [
+        ("Subagent waiter", json!([{"taskId": "sub-1", "runId": "run:earlier:ordinal:1", "kind": "subagent", "description": "Review"}])),
+        ("Monitor waiter", json!([{"taskId": "mon-1", "runId": "run:earlier:ordinal:1", "kind": "monitor", "description": "watch deploy"}])),
+        ("BgTask waiter", json!([{"taskId": "bg-1", "runId": "run:earlier:ordinal:1", "kind": "background_task", "description": "Code Mode"}])),
+        ("Unknown waiter", json!([{"taskId": "unk-1", "runId": "run:earlier:ordinal:1", "kind": "future_kind", "description": "Future"}])),
+    ] {
+        let t = l.delegate(name).await;
+        l.item(&t, "assistant_message", "completed", "Waiting on work.", json!({}));
+        l.with(&t, |row| row["holds"] = hold);
+        l.end_run(&t, "completed");
+        l.pass().await;
+        l.with(&t, |row| row["updatedAt"] = json!(iso(-7200)));
+        let st = l.call("task_status", json!({"taskId": t})).await.unwrap();
+        assert!(st.contains("waiting on 1 "), "{name}: {st}");
+        assert!(l.w.archive_cleared().await.unwrap().is_empty() && !closed(&l, &t), "{name} must not archive");
+    }
+}
+
 /// S5: the harness engine's guard reads T3's word for a crew or relay thread too.
 #[tokio::test]
 async fn the_engines_guard_sees_work_only_t3_knows_of() {
@@ -7031,6 +7183,60 @@ async fn a_report_refresh_turn_is_never_a_worker_completion_to_say() {
     assert_eq!(l.w.told_state(&result).unwrap().as_deref(), Some("pending"), "the earlier result is untouched");
     l.pass().await;
     assert_eq!(l.deliveries().len(), 2, "once: {:?}", l.deliveries());
+}
+
+/// a background-model report action worker launched via `delegate_task` under a
+/// `report-refresh:` op ends as quiet `refresh-turn:` context (`NoticeKind::Context`), never waking Heimdall's main relay.
+#[tokio::test]
+async fn a_background_report_refresh_delegate_ends_as_quiet_context() {
+    use agent::notice::NoticeKind;
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    let out = l.w.execute(
+        "delegate_task",
+        json!({"title":"Refresh V13 Live","path":l.dir.path(),"target":{"model":"claude-opus-5-5","options":{"effort":"high"}},"task":"Refresh the V13 report in place."}),
+        "report-refresh:view-v13:99",
+        &l.p(),
+    ).await.unwrap();
+    let task = out.split(" as task ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
+    let run = last_run(&l, &task);
+    l.reply(&task, "Done: refreshed report in place and wrote receipt.", "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("refresh-turn:{task}:{run}:completed"));
+    assert_eq!(NoticeKind::classify(&got[0].0, &got[0].1), NoticeKind::Context, "must not wake main relay");
+    assert_eq!(l.w.told_state(&format!("terminal:{task}:{run}:completed")).unwrap(), None);
+}
+
+#[tokio::test]
+async fn recovered_and_runless_report_launches_never_emit_terminal_notices() {
+    use std::sync::atomic::Ordering;
+    for lost in [true, false] {
+        let l = Lab::new().await;
+        l.w.set_self_close(false);
+        l.s.lose_launch_reply.store(lost, Ordering::Release);
+        l.s.omit_launch_run.store(!lost, Ordering::Release);
+        let result = l.w.execute(
+            "delegate_task",
+            json!({"title":"Report","path":l.dir.path(),"target":{"model":"claude-opus-5-5","options":{"effort":"high"}},"task":"Update the report."}),
+            "report-refresh:view-report:42", &l.p(),
+        ).await;
+        assert_eq!(result.is_err(), lost, "{result:?}");
+        let task = l.s.threads.lock().unwrap()[0]["threadId"].as_str().unwrap().to_owned();
+        let run = last_run(&l, &task);
+        l.w.reconcile_launches(&l.p()).await.unwrap();
+        l.reply(&task, "Done: report updated.", "completed");
+        l.pass().await;
+        l.pass().await;
+        assert_eq!(l.calls("t3_thread_launch").len(), 1);
+        let got = l.deliveries();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, format!("refresh-turn:{task}:{run}:completed"));
+        assert_eq!(agent::notice::NoticeKind::classify(&got[0].0, &got[0].1), agent::notice::NoticeKind::Context);
+        assert_eq!(l.w.told_state(&format!("terminal:{task}:{run}:completed")).unwrap(), None);
+    }
 }
 
 /// Integrated review, 15 Dec (Report Refresh into a crewmate's body, `Crew::deliver_exact`): never an assignment. A

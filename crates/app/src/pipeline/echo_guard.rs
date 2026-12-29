@@ -866,6 +866,7 @@ mod tests {
     /// fix1214 phone echo through the real pipeline (remote/phone_echo.rs): the phone's reply on its speaker, heard by
     /// the Mac microphone, is Heimdall's own voice (archived only, no decision, no wake); his words after it stay his
     /// in the archive; the phone's own microphone and a call app's audio are never compared with it.
+    #[cfg(feature = "phone")]
     mod phone_echo_through_the_pipeline {
         use crate::pipeline::plumbing_tests::{rig, turn, Detect};
         use crate::pipeline::{AudioRing, Pipeline};

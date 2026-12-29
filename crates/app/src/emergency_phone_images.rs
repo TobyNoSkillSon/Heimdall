@@ -423,6 +423,7 @@ mod tests {
     const MAC: &str = "4a1d6c3e-2b9f-4e70-8a15-93c0d2e7f681";
     /// A phone attachment turn as the endpoint composes it (`compose`) and the bridge hands it over (`send_dropped`'s
     /// envelope): one real PNG uploaded at the store's own path for `turn`.
+    #[cfg(feature = "phone")]
     fn phone_turn(data: &Path, turn: &str, seed: u8) -> (String, Vec<Attachment>) {
         let dir = data.join(UPLOADS).join(PAIRING).join(turn).join("f").join(FILE);
         std::fs::create_dir_all(&dir).unwrap();
@@ -438,6 +439,7 @@ mod tests {
     /// folder, kept until the relay ends (never, in relay-only builds). Without a valid record the endpoint's own block
     /// and upload path make every image of Toby's input private; the same bytes in a Mac message stay ordinary.
     #[test]
+    #[cfg(feature = "phone")]
     fn a_phone_drop_with_no_valid_record_goes_private_by_its_text() {
         let t = tempfile::tempdir().unwrap();
         let (text, images) = phone_turn(t.path(), TURN, 1);
@@ -478,6 +480,7 @@ mod tests {
     /// with the phone's bytes stays ordinary, and a fold of both carries each position; with the fold's record lost,
     /// the fold's text makes all of it private.
     #[test]
+    #[cfg(feature = "phone")]
     fn a_turn_the_agent_refiled_as_held_goes_private_by_its_text() {
         let t = tempfile::tempdir().unwrap();
         let (text, images) = phone_turn(t.path(), TURN, 3);
@@ -532,6 +535,7 @@ mod tests {
     /// phone's own record was gone (its part counts by its text). A fold left without a valid record (the carry could
     /// not write, or a damaged one) falls to its text: all private.
     #[test]
+    #[cfg(feature = "phone")]
     fn a_folds_whole_record_decides_and_a_failed_carry_falls_to_the_folds_text() {
         let t = tempfile::tempdir().unwrap();
         let (text, images) = phone_turn(t.path(), TURN, 2);

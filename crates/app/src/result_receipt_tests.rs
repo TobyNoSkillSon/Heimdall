@@ -275,6 +275,7 @@ fn a_held_reply_is_told_when_its_replay_plays_and_missed_when_it_is_dropped() {
 /// turn's end too early to be this line's attest nothing. Talked over on the phone: a miss, once. His Stop on the
 /// phone: quiet.
 #[test]
+#[cfg(feature = "phone")]
 fn the_phone_tells_a_result_only_when_it_finished_that_reply_for_its_turn() {
     const TURN_NEON: &str = "aaaa1111-0001";
     const TURN_BUG: &str = "bbbb2222-0002";

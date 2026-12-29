@@ -592,10 +592,12 @@ fn a_final_waits_parked_for_a_reserved_drop_and_goes_once_it_resolves() {
 // ---- The phone's microphone beside the Mac's (phone_wins.rs), with a drop. ----
 
 /// His live-mic toggle (phone_wins_tests.rs): one open stream whose voiced chunks make the phone hear him.
+#[cfg(feature = "phone")]
 struct PhoneStream {
     id: String,
     seq: u64,
 }
+#[cfg(feature = "phone")]
 impl PhoneStream {
     fn route(path: &str, body: &[u8]) -> crate::remote::Response {
         let (what, query) = path.split_once('?').unwrap_or((path, ""));
@@ -635,6 +637,7 @@ fn room_phone(a: &mut Pipeline) -> String {
 /// on (a promise, a QR read) and still screened. Its wait for the phone ends, but the line keeps its place until the
 /// drop is written, then goes with it, once: never with the stand-in, never the drop alone.
 #[test]
+#[cfg(feature = "phone")]
 fn a_mac_line_waiting_for_the_phone_keeps_its_place_for_a_reserved_drop() {
     let _g = crate::remote::tests::ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_t, mut a, mac) = rig(false);

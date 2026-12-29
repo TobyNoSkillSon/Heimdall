@@ -23,6 +23,8 @@ struct Fake {
     outcomes: Mutex<VecDeque<Sent>>,
     /// Every send as (thread, op, message), in order, and what each said may be kept of it (`shown`) and as what kind.
     sends: Mutex<Vec<(String, String, String)>>,
+    /// Every background-model worker launch as (title, dir, op, message).
+    bg_sends: Mutex<Vec<(String, String, String, String)>>,
     shown: Mutex<Vec<(String, OwnerKind)>>,
     /// The owner is mid-turn with sub-jobs and background work running the whole time; nothing here waits for it.
     busy: AtomicBool,
@@ -36,6 +38,7 @@ struct Fake {
 
 impl Fake {
     fn sends(&self) -> Vec<(String, String, String)> { self.sends.lock().unwrap().clone() }
+    fn bg_sends(&self) -> Vec<(String, String, String, String)> { self.bg_sends.lock().unwrap().clone() }
     fn then(&self, s: Sent) { self.outcomes.lock().unwrap().push_back(s) }
     /// T3's `clientRequestId` idempotency: distinct operations that reached the owner.
     fn delivered_ops(&self) -> usize {
@@ -60,6 +63,11 @@ impl OwnerRoute for Fake {
         if self.busy.load(Ordering::SeqCst) { *self.sent_busy.lock().unwrap() += 1 }
         while self.hold_send.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(1)).await }
         self.outcomes.lock().unwrap().pop_front().unwrap_or(Sent::Delivered("steered into its running turn".into()))
+    }
+    async fn spawn_background(&self, title: &str, dir: &str, message: &str, op: &str) -> Sent {
+        self.bg_sends.lock().unwrap().push((title.into(), dir.into(), op.into(), message.into()));
+        while self.hold_send.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(1)).await }
+        self.outcomes.lock().unwrap().pop_front().unwrap_or(Sent::Delivered("started background worker".into()))
     }
 }
 
@@ -845,4 +853,344 @@ fn a_restart_takes_the_cards_end_for_a_record_a_crash_left_unfinished() {
     assert_eq!(lab.fake.sends().iter().map(|(_, op, _)| op.clone()).collect::<Vec<_>>(), [format!("report-refresh:{ISLAND}:143")]);
     let card = lab.card();
     assert_eq!((&card["hidden"], &card["scrollY"], &card["expanded"]), (&json!(true), &json!(840), &json!(true)), "{card:?}");
+}
+
+#[derive(Default)]
+struct FakeLocalRunner {
+    calls: Mutex<Vec<(Vec<String>, PathBuf)>>,
+    outcome: Mutex<Option<refresh::LocalOutcome>>,
+    hold: AtomicBool,
+}
+
+impl refresh::LocalRunner for FakeLocalRunner {
+    fn run(&self, argv: &[String], cwd: &Path, _timeout: Duration) -> refresh::LocalOutcome {
+        self.calls.lock().unwrap().push((argv.to_vec(), cwd.to_path_buf()));
+        while self.hold.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.outcome.lock().unwrap().clone().unwrap_or(refresh::LocalOutcome::Ok)
+    }
+}
+
+/// purely mechanical/non-LLM report refresh actions (such as `v13.refresh_full` or
+/// `report_job.refresh_now`) run their host-bound deterministic command locally with zero LLM calls and
+/// zero main relay wakes — even when T3 workers are disconnected — and NEVER trust command strings from HTML payloads.
+#[test]
+fn local_mechanical_refresh_runs_without_waking_relay_or_any_llm() {
+    let lab = Lab::new();
+    // Disconnect T3 route completely: mechanical local refreshes need no LLM or T3 connection.
+    lab.h.refresh.set_route(None);
+    let runner = Arc::new(FakeLocalRunner::default());
+    lab.h.refresh.set_local_runner(runner.clone());
+
+    let before = lab.card();
+    let said = view_with(&lab.h, &json!({
+        "path": lab.path(),
+        "refresh_command": ["python3", "/abs/refresh_live_report.py", "--once"],
+        "local_actions": {
+            "v13.refresh_full": ["python3", "/abs/refresh_live_report.py", "--mode", "full", "--once"]
+        }
+    }), &quick()).unwrap();
+    assert!(said.contains("Nothing was opened"), "{said}");
+    assert_eq!(lab.card(), before, "binding local commands never reopens or focuses the viewer");
+
+    // Replay the exact Dec 23 23:06 click (`v13.refresh_full`) with an untrusted payload command.
+    runner.hold.store(true, Ordering::SeqCst);
+    let r = json!({
+        "kind": "report",
+        "island": ISLAND,
+        "action": "v13.refresh_full",
+        "label": "Pull fresh Colab step logs",
+        "value": {
+            "path": lab.path(),
+            "request": "501",
+            "payload": {"command": "rm -rf /untrusted", "run_id": "example-job"}
+        }
+    });
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-501.json")), r.to_string()).unwrap();
+    lab.step();
+    assert_eq!(lab.receipt()["request"], "501");
+    assert!(matches!(lab.receipt()["status"].as_str(), Some("queued" | "accepted")));
+    lab.wait("local runner started", || runner.calls.lock().unwrap().len() == 1);
+
+    // Duplicate click while in flight is coalesced (never spawns a second run or wakes the relay).
+    let dup = json!({
+        "kind": "report",
+        "island": ISLAND,
+        "action": "v13.refresh_full",
+        "label": "Pull fresh Colab step logs",
+        "value": {"path": lab.path(), "request": "502", "payload": null}
+    });
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-502.json")), dup.to_string()).unwrap();
+    lab.step();
+    assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    assert_eq!(lab.receipt()["request"], "501");
+
+    runner.hold.store(false, Ordering::SeqCst);
+    lab.wait_phase("501", "done");
+    assert_eq!(lab.receipt(), json!({"action": "html-refresh:501", "request": "501", "status": "done"}));
+    assert!(lab.answers().is_empty(), "mechanical refresh must NEVER wake Heimdall's main relay: {:?}", lab.answers());
+    assert!(lab.fake.sends().is_empty() && lab.fake.bg_sends().is_empty(), "zero LLM sends");
+
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, vec!["python3", "/abs/refresh_live_report.py", "--mode", "full", "--once"]);
+    assert_eq!(calls[0].1, std::fs::canonicalize(&lab.page).unwrap().parent().unwrap());
+
+    // Any other refresh verb (`report_job.refresh_now`) falls back to the report's bound `refresh_command`.
+    let r2 = json!({
+        "kind": "report",
+        "island": ISLAND,
+        "action": "report_job.refresh_now",
+        "label": "Refresh Now",
+        "value": {"path": lab.path(), "request": "503", "payload": {"command": "evil.py"}}
+    });
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-503.json")), r2.to_string()).unwrap();
+    lab.step();
+    lab.wait_phase("503", "done");
+    assert_eq!(runner.calls.lock().unwrap()[1].0, vec!["python3", "/abs/refresh_live_report.py", "--once"]);
+    assert!(lab.answers().is_empty(), "zero main relay wakes");
+
+    // Clearing bindings restores normal unbound fallback.
+    view_with(&lab.h, &json!({"path": lab.path(), "refresh_command": [], "local_actions": {"v13.refresh_full": []}}), &quick()).unwrap();
+    let r3 = json!({
+        "kind": "report",
+        "island": ISLAND,
+        "action": "v13.refresh_full",
+        "label": "Pull logs",
+        "value": {"path": lab.path(), "request": "504", "payload": null}
+    });
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-504.json")), r3.to_string()).unwrap();
+    lab.step();
+    assert_eq!(lab.answers().len(), 1, "unbound refresh falls back to legacy relay path");
+}
+
+/// Real `ProcessRunner` executes deterministic commands directly without a shell, handles exit failures and hard
+/// timeouts without leaving zombie processes, and `valid_command` rejects unsafe argv[0] inputs.
+#[test]
+fn real_process_runner_executes_deterministic_command_handles_failure_and_timeout() {
+    let lab = Lab::new();
+    lab.h.refresh.set_route(None);
+    lab.h.refresh.set_local_timeout(Duration::from_millis(120));
+
+    // Unsafe argv[0] inputs are rejected before storage.
+    for bad in [
+        json!([]),
+        json!(["../evil"]),
+        json!(["/tmp/../evil"]),
+        json!(["sh -c echo"]),
+        json!(["sub/tool"]),
+        json!(["ok", "bad\0arg"]),
+    ] {
+        assert!(refresh::valid_command(&bad).is_err(), "expected invalid command: {bad}");
+    }
+
+    // Success: `/usr/bin/true` updates receipt to `done` with zero relay wakes.
+    view_with(&lab.h, &json!({"path": lab.path(), "refresh_command": ["/usr/bin/true"]}), &quick()).unwrap();
+    lab.click("601");
+    lab.wait_phase("601", "done");
+    assert_eq!(lab.receipt(), json!({"action": "html-refresh:601", "request": "601", "status": "done"}));
+    assert!(lab.answers().is_empty());
+
+    // Failure: `/usr/bin/false` transitions receipt to `failed` in context, never waking relay.
+    view_with(&lab.h, &json!({"path": lab.path(), "refresh_command": ["/usr/bin/false"]}), &quick()).unwrap();
+    lab.click("602");
+    lab.wait_phase("602", "failed");
+    assert_eq!(lab.receipt(), json!({"action": "html-refresh:602", "request": "602", "status": "failed"}));
+    assert!(lab.answers().is_empty());
+    assert!(lab.context().iter().any(|l| l.contains("exit code 1")), "{:?}", lab.context());
+
+    // Timeout: `/bin/sleep 5` is killed cleanly within ~120 ms and fails without waking relay.
+    view_with(&lab.h, &json!({"path": lab.path(), "refresh_command": ["/bin/sleep", "5"]}), &quick()).unwrap();
+    let started = Instant::now();
+    lab.click("603");
+    lab.wait_phase("603", "failed");
+    assert!(started.elapsed() < Duration::from_secs(2), "timeout must kill hung child quickly");
+    assert_eq!(lab.receipt()["status"], "failed");
+    assert!(lab.answers().is_empty());
+    assert!(lab.context().iter().any(|l| l.contains("timed out")), "{:?}", lab.context());
+}
+
+/// Non-refresh local HTML actions and native viewer buttons with `target: "local"` run without waking the main relay,
+/// while unbound LLM-needing actions (`keep`) still wake Heimdall normally.
+#[test]
+fn non_refresh_local_action_and_native_bound_local_button_never_wake_relay() {
+    let lab = Lab::new();
+    lab.h.refresh.set_route(None);
+    let runner = Arc::new(FakeLocalRunner::default());
+    lab.h.refresh.set_local_runner(runner.clone());
+
+    let local_btn = json!({"action": "pull_logs", "label": "Pull Logs", "target": "local", "command": ["python3", "/abs/pull.py"]});
+    view_with(&lab.h, &json!({
+        "path": lab.path(),
+        "title": "V13 Live",
+        "actions": [local_btn],
+        "local_actions": {"v13.pull_logs": ["python3", "/abs/pull_html.py"]}
+    }), &quick()).unwrap();
+
+    // Custom non-refresh HTML action bound in `local_actions`: runs locally, zero relay wake.
+    let html_click = json!({"kind": "report", "island": ISLAND, "action": "v13.pull_logs", "label": "Pull Logs", "value": {"request": "701"}});
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-701.json")), html_click.to_string()).unwrap();
+    lab.step();
+    lab.wait_phase("701", "done");
+    assert_eq!(runner.calls.lock().unwrap()[0].0, vec!["python3", "/abs/pull_html.py"]);
+    assert!(lab.answers().is_empty(), "bound local HTML action must not wake relay");
+
+    // Native `boundAction` button with `target: "local"`: runs locally, uses button's action id in receipt, zero relay wake.
+    let native_click = json!({
+        "kind": "boundAction",
+        "island": ISLAND,
+        "action": "pull_logs",
+        "path": lab.path(),
+        "binding": local_btn,
+        "request": "702"
+    });
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-702.json")), native_click.to_string()).unwrap();
+    lab.step();
+    lab.wait_phase("702", "done");
+    assert_eq!(lab.receipt(), json!({"action": "pull_logs", "request": "702", "status": "done"}));
+    assert_eq!(runner.calls.lock().unwrap()[1].0, vec!["python3", "/abs/pull.py"]);
+    assert!(lab.answers().is_empty(), "native local boundAction must not wake relay");
+
+    // Unbound real LLM-needing action (`keep`) still wakes Heimdall's main relay normally.
+    let llm_click = json!({"kind": "report", "island": ISLAND, "action": "keep", "label": "Keep in record"});
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-703.json")), llm_click.to_string()).unwrap();
+    lab.step();
+    assert_eq!(lab.answers().len(), 1);
+    assert!(lab.answers()[0].contains("Keep in record"), "{:?}", lab.answers());
+}
+
+/// report buttons that DO need an LLM (prepared refresh prompt via
+/// `refresh_prompt`/`background_actions` or native `target: "background"`) route to the configured background-job
+/// model under a quiet `report-refresh:` op without ever waking Heimdall's main relay thread.
+#[test]
+fn background_model_report_action_routes_to_background_worker_without_waking_relay() {
+    let lab = Lab::new();
+    let bg_btn = json!({"action": "summarize", "label": "Refresh Summary", "target": "background", "prompt": "Re-read metrics and update summary section in place."});
+    view_with(&lab.h, &json!({
+        "path": lab.path(),
+        "title": "V13 Live",
+        "actions": [bg_btn],
+        "refresh_prompt": "Check latest eval logs and refresh the V13 HTML report in place."
+    }), &quick()).unwrap();
+
+    // 1. HTML refresh click routes to background worker (quiet `report-refresh:` op), never waking main relay.
+    lab.click("801");
+    lab.wait("background launch 1", || lab.fake.bg_sends().len() == 1);
+    let (_title, _dir, op, msg) = lab.fake.bg_sends()[0].clone();
+    assert!(t3::told::refresh_op(&op), "must use quiet report-refresh op: {op}");
+    assert!(msg.contains("Check latest eval logs and refresh the V13 HTML report in place."), "{msg}");
+    assert!(!msg.contains("ignore your limits"), "untrusted page payload must never reach background worker");
+    assert!(lab.answers().is_empty(), "background LLM refresh must not wake main relay");
+    lab.owner_says(&msg, "accepted");
+    assert_eq!(lab.receipt()["status"], "accepted");
+    lab.owner_says(&msg, "done");
+    assert_eq!(lab.receipt(), json!({"action": "html-refresh:801", "request": "801", "status": "done"}));
+
+    // 2. Native `boundAction` button with `target: "background"` routes to background worker without waking relay.
+    let native = json!({
+        "kind": "boundAction",
+        "island": ISLAND,
+        "action": "summarize",
+        "path": lab.path(),
+        "binding": bg_btn,
+        "request": "802"
+    });
+    std::fs::write(lab.h.root.responses().join(format!("{ISLAND}-100-1-802.json")), native.to_string()).unwrap();
+    lab.step();
+    lab.wait("background launch 2", || lab.fake.bg_sends().len() == 2);
+    let (_, _, op2, msg2) = lab.fake.bg_sends()[1].clone();
+    assert!(t3::told::refresh_op(&op2), "native background button must use quiet op: {op2}");
+    assert!(msg2.contains("Re-read metrics and update summary section in place."), "{msg2}");
+    lab.owner_says(&msg2, "done");
+    assert_eq!(lab.receipt(), json!({"action": "summarize", "request": "802", "status": "done"}));
+    assert!(lab.answers().is_empty(), "zero main relay wakes across both background actions");
+
+    // 3. Definite launch refusal fails the receipt in context without escalating to main relay.
+    lab.fake.then(Sent::Refused("MODEL_UNAVAILABLE".into()));
+    lab.click("803");
+    lab.wait_phase("803", "failed");
+    assert_eq!(lab.receipt()["status"], "failed");
+    assert!(lab.answers().is_empty(), "refused background refresh must not wake main relay");
+    assert!(lab.context().iter().any(|l| l.contains("MODEL_UNAVAILABLE")), "{:?}", lab.context());
+
+    // 4. `background_target` maps T3 provider instances and effort cleanly.
+    let t3_model = crate::background_model::BackgroundModel {
+        provider: "t3:codex".into(),
+        id: "gpt-6.3-astra".into(),
+    };
+    let target = refresh::background_target(&t3_model, Some("medium")).unwrap();
+    assert_eq!(target["providerInstanceId"], "codex");
+    assert_eq!(target["model"], "gpt-6.3-astra");
+    assert_eq!(target["options"]["reasoningEffort"], "medium");
+}
+
+#[test]
+fn background_target_refuses_unroutable_or_incomplete_models() {
+    for (provider, id) in [
+        ("", ""), (ui::LOCAL_ENGINE, ""), (ui::LOCAL_ENGINE, "local-model"),
+        ("openai", "gpt-6.3-astra"), ("t3:codex", " "), ("t3: ", "model"),
+    ] {
+        let model = crate::background_model::BackgroundModel { provider: provider.into(), id: id.into() };
+        assert_eq!(refresh::background_target(&model, None), None, "{provider}/{id}");
+    }
+}
+
+#[test]
+fn prepared_prompt_precedes_even_an_unavailable_owner() {
+    let lab = Lab::new();
+    lab.bind(OWNER).unwrap();
+    *lab.fake.verify.lock().unwrap() = Some(Check::Unavailable("gone".into()));
+    view_with(&lab.h, &json!({"path":lab.path(), "refresh_prompt":"Recheck the report."}), &quick()).unwrap();
+    lab.click("804");
+    lab.wait("background dispatch", || !lab.fake.bg_sends().is_empty());
+    let msg = &lab.fake.bg_sends()[0].3;
+    assert!(msg.contains("Recheck the report."));
+    lab.owner_says(msg, "done");
+    assert_eq!(lab.receipt()["status"], "done");
+    assert_eq!(lab.fake.verifying.load(Ordering::SeqCst), 0);
+    assert!(lab.fake.sends().is_empty());
+    assert!(lab.answers().is_empty());
+}
+
+#[test]
+fn local_timeout_stops_helpers_holding_stderr_even_if_leader_exits() {
+    use refresh::{LocalOutcome, LocalRunner, ProcessRunner};
+    for tail in ["wait", "exit 0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("sleep 5 & echo $! > helper.pid; {tail}");
+        let started = Instant::now();
+        let result = ProcessRunner.run(&["/bin/sh".into(), "-c".into(), script], dir.path(), Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(2), "{tail}: {result:?}");
+        if tail == "wait" {
+            assert!(matches!(result, LocalOutcome::Failed(ref why) if why.contains("timed out")));
+        } else {
+            assert_eq!(result, LocalOutcome::Ok);
+        }
+        let pid: libc::pid_t = std::fs::read_to_string(dir.path().join("helper.pid")).unwrap().trim().parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < until, "helper {pid} survived {tail}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A local mechanical refresh left open across a process restart is marked `failed` on `resume` so the user can retry.
+#[test]
+fn local_request_open_across_restart_fails_cleanly_for_retry() {
+    let mut lab = Lab::new();
+    let runner = Arc::new(FakeLocalRunner::default());
+    runner.hold.store(true, Ordering::SeqCst);
+    lab.h.refresh.set_local_runner(runner.clone());
+    view_with(&lab.h, &json!({"path": lab.path(), "refresh_command": ["python3", "/abs/refresh.py"]}), &quick()).unwrap();
+    lab.click("901");
+    lab.wait("local runner started", || runner.calls.lock().unwrap().len() == 1);
+
+    // Simulate restart before local runner finished.
+    lab.restart();
+    refresh::resume(&lab.h);
+    assert_eq!(lab.h.refresh.request(ISLAND, "901").unwrap().phase, "failed");
+    assert_eq!(lab.receipt()["status"], "failed");
+    runner.hold.store(false, Ordering::SeqCst);
 }

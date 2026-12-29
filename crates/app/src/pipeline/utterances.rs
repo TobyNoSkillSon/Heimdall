@@ -47,6 +47,22 @@ fn dec14_self_voice_scores_never_authorize_enrolled_screen_commands() {
 
 impl Pipeline {
     pub(super) fn listen(&mut self, e: ListenEvent) -> Result<()> {
+        // Speculative word hints emitted during silence (~64 ms) carry zero UI, archive, drop, or
+        // command side effects: use them strictly to pre-align and run speaker verification in
+        // parallel with SmartTurn endpointing.
+        if let ListenEvent::SpeculativeWords {
+            source,
+            start_ns,
+            words,
+        } = e
+        {
+            let obsolete = !self.sources.contains_key(&source)
+                || self.source_cutoffs.get(&source).is_some_and(|cutoff| start_ns < *cutoff);
+            if !obsolete {
+                self.mic_voice_prefetch_words(&source, start_ns, &words);
+            }
+            return Ok(());
+        }
         let (source, ns) = match &e {
             ListenEvent::SpeechStart {
                 source,
@@ -69,6 +85,7 @@ impl Pipeline {
             | ListenEvent::FinalUtterance {
                 source, start_ns, ..
             } => (source, *start_ns),
+            ListenEvent::SpeculativeWords { .. } => unreachable!(),
         };
         let event_end = match &e {
             ListenEvent::FinalUtterance { end_ns, .. } | ListenEvent::TranscriptSegment { end_ns, .. } => *end_ns,
@@ -207,6 +224,7 @@ impl Pipeline {
                 #[cfg(feature = "t3native")]
                 self.hand_talking(&source, &all); // hands (re-review R1)
             }
+            ListenEvent::SpeculativeWords { .. } => unreachable!(),
             ListenEvent::FinalUtterance {
                 source,
                 words,

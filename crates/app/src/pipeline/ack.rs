@@ -431,6 +431,7 @@ mod tests {
     /// 13 Nov (the phone is a full microphone): Toby's line on the phone's live microphone gets its ack too, and it is
     /// said on the phone (its wake made it a phone turn), not on the Mac.
     #[test]
+    #[cfg(feature = "phone")]
     fn a_phone_mic_line_gets_its_ack_on_the_phone() {
         let (_t, mut a, _mic) = rig();
         jarvis(&a, "on_it", "On it.", "en", 900);

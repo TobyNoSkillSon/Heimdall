@@ -54,6 +54,8 @@ enum FailStep {
 /// `Err(ACCOUNTS_OFF)`: Toby turned the failover off; any other `Err`: no reading, said in the notice.
 /// Bug note 2026-12-09T22-56-58: the watchers a thread left running (`watchers::cached`; tests give fake processes).
 pub type WatchersHook = Arc<dyn Fn(&str) -> Vec<crate::watchers::Watcher> + Send + Sync>;
+/// positive OS process probe for live local commands of a thread (`watchers::probe_live_commands_live`).
+pub type CommandProbeHook = Arc<dyn Fn(&str, Option<&str>) -> crate::watchers::CommandProbe + Send + Sync>;
 pub type AccountsHook = Arc<dyn Fn(bool) -> std::result::Result<Vec<agent::accounts::AccountQuota>, String> + Send + Sync>;
 /// The accounts hook's answer when the failover is turned off.
 pub const ACCOUNTS_OFF: &str = "off";
@@ -218,6 +220,8 @@ pub struct Workers {
     live_logged: Mutex<std::collections::HashSet<String>>,
     /// Bug note 2026-12-09T22-56-58: how a thread's watchers are found (`set_watchers`).
     watchers: Mutex<WatchersHook>,
+    /// positive local command process probe (`set_command_probe`).
+    command_probe: Mutex<CommandProbeHook>,
     /// Told of each task `archive_if_finished` archived (`output_cleanup`); none: off.
     output_cleanup: Mutex<Option<output_cleanup::Hook>>,
     /// bed-1215 (bug note 2026-12-15T00-44-34): per thread, the held run whose reply was read for a finished part, and
@@ -510,6 +514,7 @@ impl Workers {
             settled: Mutex::new(Default::default()),
             live_logged: Mutex::new(Default::default()),
             watchers: Mutex::new(Arc::new(crate::watchers::cached)),
+            command_probe: Mutex::new(Arc::new(crate::watchers::probe_live_commands_live)),
             output_cleanup: Mutex::new(None),
             held_reports: Mutex::new(Default::default()),
         })
@@ -517,6 +522,15 @@ impl Workers {
     /// Bug note 2026-12-09T22-56-58: how a thread's watchers are found; tests give fake processes.
     pub fn set_watchers(&self, hook: WatchersHook) {
         *self.watchers.lock().unwrap() = hook;
+    }
+    /// how a thread's live local command processes are probed; tests inject fake probes.
+    pub fn set_command_probe(&self, hook: CommandProbeHook) {
+        *self.command_probe.lock().unwrap() = hook;
+    }
+    /// Positive OS probe for whether `thread` still has any live local command process.
+    pub fn command_probe(&self, thread: &str, provider: Option<&str>) -> crate::watchers::CommandProbe {
+        let hook = self.command_probe.lock().unwrap().clone();
+        hook(thread, provider)
     }
     /// The processes `thread` left running after its turn (`watchers`) that are its jobs: those that still hold it
     /// open, and those past `watchers::WATCHER_CAP_MS`, which no longer do. The apps it opened are not among them
@@ -1444,9 +1458,11 @@ impl Workers {
         let r = self.client.call("t3_thread_launch", args).await?;
         let thread = r["threadId"].as_str().context("T3 launch lacks thread ID")?;
         let status = r["status"].as_str().unwrap_or("preparing");
+        let run = r["runId"].as_str().filter(|id| !id.is_empty());
+        self.mark_refresh_launch(op, thread, run)?;
         self.db.lock().unwrap().execute(
             "INSERT OR REPLACE INTO workers(thread,run,status,provider,family,model,project,path,title,kind,archived) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'task',0)",
-            params![thread, r["runId"].as_str(), status, provider, family, model, project["id"].as_str(), path.to_string_lossy(), title],
+            params![thread, run, status, provider, family, model, project["id"].as_str(), path.to_string_lossy(), title],
         )?;
         let mut result = json!({"task_id":thread,"status":status,"title":title,"model":model,"options":selection["options"]});
         if let Some((folder, branch)) = &made {
@@ -1455,9 +1471,18 @@ impl Workers {
         }
         self.finish(op, &result)?;
         self.changed.notify_one();
-        let note = self.run_started(thread, r["runId"].as_str(), &title, a["task"].as_str().unwrap_or(""))?;
+        let note = self.run_started(thread, run, &title, a["task"].as_str().unwrap_or(""))?;
         permit.check()?;
         Ok(started_line(&result) + &routed + &note)
+    }
+    /// record the quiet turn before making the worker
+    /// visible to the observer. An empty run reserves its first run until T3
+    /// supplies the ID, including across restart or a lost launch response.
+    fn mark_refresh_launch(&self, op: &str, thread: &str, run: Option<&str>) -> Result<()> {
+        if crate::told::refresh_op(op) {
+            self.told_refresh_mark(thread, run.unwrap_or_default())?;
+        }
+        Ok(())
     }
     /// Recover a lost launch response without reissuing the non-idempotent launch.
     pub async fn reconcile_launches(&self, permit: &DeliveryPermit) -> Result<()> {
@@ -1486,7 +1511,9 @@ impl Workers {
             if let Some(t) = candidates.first() {
                 let id = t["threadId"].as_str().context("T3 launch recovery thread ID missing")?;
                 let status = t["status"].as_str().context("T3 launch recovery status missing")?;
-                self.db.lock().unwrap().execute("INSERT OR IGNORE INTO workers(thread,run,status,provider,family,model,project,path,title,kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'task')",params![id,t["latestRunId"].as_str(),status,provider,intent["family"].as_str(),model,intent["project"].as_str(),intent["path"].as_str(),title])?;
+                let run = t["latestRunId"].as_str().filter(|id| !id.is_empty());
+                self.mark_refresh_launch(&op, id, run)?;
+                self.db.lock().unwrap().execute("INSERT OR IGNORE INTO workers(thread,run,status,provider,family,model,project,path,title,kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'task')",params![id,run,status,provider,intent["family"].as_str(),model,intent["project"].as_str(),intent["path"].as_str(),title])?;
                 self.finish(&op,&json!({"task_id":id,"status":status,"title":title,"model":model,"recovered":true}))?;
             }
         }
@@ -1774,6 +1801,37 @@ impl Workers {
             None
         })
     }
+    /// Whether `thread` has ANY supervised job across ALL runs that is not positively proved
+    /// terminal (`done` or `failed`) — including still-running earlier-run jobs AND jobs whose
+    /// output file is missing, unreadable, or unproved (`supervised_probe == None`).
+    pub fn has_unsettled_supervised(&self, thread: &str) -> Result<bool> {
+        type Row = (String, String, String, Option<String>, i64, Option<String>, Option<String>, Option<i64>);
+        let rows: Vec<Row> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT run,id,output,log,since_ms,state,probe,probe_ms FROM supervised WHERE thread=?1 AND (state IS NULL OR state NOT IN ('done','failed')) ORDER BY since_ms,id")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let now = crate::now_ms();
+        for (run, id, output, log, since, stored, probe, probe_ms) in rows {
+            if matches!(stored.as_deref(), Some("done" | "failed")) {
+                continue;
+            }
+            let probe = probe.as_deref().zip(probe_ms.map(|m| m.max(0) as u64));
+            match supervised_probe(&id, &output, log.as_deref(), since.max(0) as u64, probe, now) {
+                Some(end @ ("done" | "failed")) => {
+                    self.supervised_settled(thread, &run, &id, end)?;
+                }
+                // Running OR None (unproved/unreadable output): still unsettled.
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
     /// Keep supervised job `id`'s proved end; a stored end is never replaced.
     fn supervised_settled(&self, thread: &str, run: &str, id: &str, end: &str) -> Result<()> {
         self.db.lock().unwrap().execute(
@@ -1993,16 +2051,31 @@ impl Workers {
         let recorded = recorded.as_ref().and_then(|(r, s)| Some((r.as_deref()?, s.as_str())));
         let (_, status) = self.followed_run(id, &l.thread, l.runs.as_array().map(Vec::as_slice).unwrap_or_default(), recorded)?;
         // islands1204: a run T3 ended while its Claude session still works is still working (`session_live`).
-        let status = if status == "completed" && l.thread["archived"] != true && self.session_live(id) { "running".to_owned() } else { status };
+        let session_live = l.thread["archived"] != true && self.session_live(id);
+        let status = if status == "completed" && session_live { "running".to_owned() } else { status };
         let status = status.as_str();
         let open = self.open_children(id)?;
         let labels = open.commands;
         let state = crate::text::task_state(status, open.agents.len(), labels.len());
         let t = &l.thread;
         // ---- bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: T3's own count of the work a finished turn waits on,
-        // when Heimdall's record has none of it (work started before Heimdall followed the thread). ----
+        // when Heimdall's record has none of it (work started before Heimdall followed the thread).
+        // reconcile a stale T3 `command` hold only when positively confirmed dead by
+        // OS process probe (`CommandProbe::None`), quiet past grace, and with zero local, supervised (any run,
+        // including unproved), or cross-project delegated work. ----
         let state = match crate::threads::own_work_words(t) {
-            Some(w) if status == "completed" && open.agents.is_empty() && labels.is_empty() => w,
+            Some(w) if status == "completed" && open.agents.is_empty() && labels.is_empty() => {
+                let stale_cmd = open.stale_live == 0
+                    && !open.monitors
+                    && !open.recent_unchecked
+                    && !session_live
+                    && self.watchers_of(id).0.is_empty()
+                    && matches!(self.has_unsettled_supervised(id), Ok(false))
+                    && crate::threads::stale_command_hold(t, crate::now_ms())
+                    && self.command_probe(id, t["providerInstanceId"].as_str()) == crate::watchers::CommandProbe::None
+                    && self.live_delegated(id).await.is_ok_and(|live| live.is_empty());
+                if stale_cmd { state } else { w }
+            }
             _ => state,
         };
         // ---- end own work ----
@@ -2170,9 +2243,25 @@ impl Workers {
         let recorded: Option<String> = self.db.lock().unwrap().query_row("SELECT status FROM workers WHERE thread=?", [thread], |r| r.get(0)).optional()?;
         let (current, status) = self.followed_run(thread, t, r["recentRuns"].as_array().map(Vec::as_slice).unwrap_or_default(), run.zip(recorded.as_deref()))?;
         let newer = current.as_deref().is_some_and(|l| Some(l) != run);
-        if !t["activeRunId"].is_null() || crate::threads::ACTIVE.contains(&status.as_str()) || newer || crate::threads::holds_work(t).is_some() {
+        if !t["activeRunId"].is_null() || crate::threads::ACTIVE.contains(&status.as_str()) || newer {
             return Ok(None);
         }
+        // a positively verified dead `kind == "command"` hold (dropped provider tool
+        // completion) no longer blocks archival forever once quiet past grace, OS process probe confirms `None`, and
+        // no supervised job of any run (running or unproved) exists. All guards below — questions, cross-project
+        // delegated children, watchers, apps, live session — still run in full.
+        let t3_held = crate::threads::holds_work(t);
+        let stale_hold = if t3_held.is_some() {
+            if !crate::threads::stale_command_hold(t, crate::now_ms())
+                || !matches!(self.has_unsettled_supervised(thread), Ok(false))
+                || self.command_probe(thread, t["providerInstanceId"].as_str()) != crate::watchers::CommandProbe::None
+            {
+                return Ok(None);
+            }
+            t3_held
+        } else {
+            None
+        };
         // A question T3 still lists keeps it open; a finished run's leftover approval does not (bug note
         // 2026-11-02T14-56-51: the hook answered it, T3 never closed it).
         if t["pendingRequestCount"].as_u64().unwrap_or(0) > 0 && !crate::question_ids(&self.client, thread).await?.is_empty() {
@@ -2228,6 +2317,9 @@ impl Workers {
         db.execute("DELETE FROM cleared WHERE thread=?", [thread])?;
         db.execute("DELETE FROM kept_for_children WHERE thread=?", [thread])?;
         let title = crate::text::title(t["title"].as_str().unwrap_or(thread));
+        if let Some(reason) = stale_hold {
+            eprintln!("t3: cleared task '{title}' ({thread}) archived past stale T3 hold ({reason}): quiet with nothing live");
+        }
         if !outlived.is_empty() {
             let line = crate::text::watcher_outlived(&title, &crate::watchers::names(&outlived));
             eprintln!("t3: {line}");
@@ -2871,7 +2963,7 @@ impl Workers {
     /// project, sub-agents included). T3 delivers a child's completion to its parent as a new turn only while the
     /// parent is not archived (`planDelegatedCompletionDelivery` disposes it otherwise; checked in T3's server, 12
     /// Nov): the integrator archived by its self-close at 23:04 was never woken when its lane finished at 00:01.
-    async fn live_delegated(&self, thread: &str) -> Result<Vec<String>> {
+    pub async fn live_delegated(&self, thread: &str) -> Result<Vec<String>> {
         // Every project: delegate_task may start a child in another project than its parent's (`target.projectId`).
         let mut rows = vec![];
         let mut cursor = Value::Null;
@@ -2887,11 +2979,15 @@ impl Workers {
                 break;
             }
         }
-        Ok(rows
+        let found: Vec<String> = rows
             .iter()
             .filter(|r| r["parentThreadId"] == thread && r["archived"] != true && crate::observer::delegated_child(r))
             .map(|r| crate::text::title(r["title"].as_str().unwrap_or("delegated task")))
-            .collect())
+            .collect();
+        if found.is_empty() && !cursor.is_null() {
+            anyhow::bail!("T3 active thread list truncated before checking all delegated children of {thread}");
+        }
+        Ok(found)
     }
     /// The delivered half of `closes_itself`: the cleared mark, then the archive if nothing of it runs now.
     async fn close_delivered(&self, thread: &str, run: &str) {
@@ -4103,6 +4199,16 @@ impl Workers {
         let runs = r["recentRuns"].as_array().cloned().unwrap_or_default();
         // The run the thread is on: a run T3 cancelled before it started is not its state (bug note 2026-11-04T22-25-15).
         let (run, state) = self.followed_run(&w.thread, t, &runs, w.run.as_deref().map(|r| (r, w.status.as_str())))?;
+        if w.run.is_none() {
+            if let Some(first) = runs.iter().find(|r| r["ordinal"] == 1).and_then(|r| r["runId"].as_str()).or(run.as_deref()) {
+                // Consume the pending launch once, before any completion can
+                // be reported. Later ordinary turns keep their own notices.
+                self.db.lock().unwrap().execute(
+                    "UPDATE OR REPLACE told_refresh SET run=? WHERE thread=? AND run=''",
+                    params![first, w.thread],
+                )?;
+            }
+        }
         // islands1204: T3 ended the run while the Claude session behind it still works (a turn T3 opened no run for,
         // or background tasks the SDK holds). The Konin task was reported, closed and archived mid-turn twice on 4 Dec.
         // It reads as running until the session's turn ends; that turn's own final words then come with its notice

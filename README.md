@@ -154,7 +154,9 @@ Disabled by default in this alpha: in-app auto-updater (update with your agent, 
 
 ## Feedback and pull requests
 
-Bugs and ideas: [GitHub Issues](https://github.com/TobyNoSkillSon/Heimdall/issues).
+Report bugs or suggest features on [GitHub Issues](https://github.com/TobyNoSkillSon/Heimdall/issues). Include the Heimdall version, steps to reproduce, what you expected and what happened. Leave out personal data.
+
+Pull requests are welcome — see [docs/contributing.md](docs/contributing.md) to contribute and [docs/install.md](docs/install.md) to build from source.
 
 ## License
 

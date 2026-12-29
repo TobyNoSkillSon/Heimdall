@@ -574,6 +574,9 @@ fn a_row_rolled_out_of_the_window_is_not_removed_and_the_live_chat_is_capped() {
     let many: Vec<ChatRow> = (0..300).map(|k| row(&format!("r{k}"), k, &big)).collect();
     let snap = &chat_events(None, &[], DAY, &many, 2)[0].1;
     let kept = snap["rows"].as_array().unwrap().len();
+    #[cfg(not(feature = "phone"))]
+    assert_eq!(kept, 300, "the offline projection keeps every row");
+    #[cfg(feature = "phone")]
     assert!(kept < 300 && snap.to_string().len() <= crate::remote::CHAT_BYTES + 4_096, "{kept} rows, {} bytes", snap.to_string().len());
     assert_eq!(snap["older"].as_u64(), Some((300 - kept) as u64 + 2));
 }
@@ -768,6 +771,7 @@ fn identical_typed_sends_keep_their_own_ids() {
 /// The phone's validated turn id is the typed message's delivery id (`remote::phone_echo`): its row is `t<turn>` and
 /// says `phone_typed`; an invalid or missing id gets a fresh one, as before.
 #[test]
+#[cfg(feature = "phone")]
 fn a_phone_typed_send_is_its_turns_row() {
     let turn = "6F1C2A90-dup1214-turn";
     assert_eq!(crate::remote::phone_echo(Some(turn)), turn);

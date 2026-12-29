@@ -134,9 +134,13 @@ fn words_from_tokens_with_vocabulary(
             });
         } else {
             let word = words.last_mut().unwrap();
+            let punct_after_gap = text.chars().all(|c| !c.is_alphanumeric())
+                && begin > word.end_ns.saturating_add(160_000_000);
             word.text.push_str(text);
-            word.end_ns = word.end_ns.max(end);
-            word.confidence = word.confidence.min(confidence);
+            if !punct_after_gap {
+                word.end_ns = word.end_ns.max(end);
+                word.confidence = word.confidence.min(confidence);
+            }
         }
     }
     // A completed phrase ("T3 Code") is one decoder span; consumers get one word per phrase
@@ -1011,6 +1015,22 @@ mod tests {
         let w = words_from_tokens(&tokens, &vocab, 1_000_000_000, 16000);
         assert_eq!(w[2].text, "this!");
         assert_eq!(w[0].start_ns, 1_000_000_000);
+    }
+    #[test]
+    fn late_trailing_punctuation_does_not_stretch_word_end_across_silence() {
+        // Parakeet TDT often emits a trailing '.' seconds into post-speech silence (Dec 16 & Dec 28).
+        let vocab = vec!["▁you".into(), "▁know".into(), ".".into()];
+        let tokens = vec![
+            Token { id: 0, frame: 1, duration: 2, probability: 0.99 },
+            Token { id: 1, frame: 4, duration: 3, probability: 0.95 },
+            Token { id: 2, frame: 38, duration: 1, probability: 0.55 },
+        ];
+        let w = words_from_tokens(&tokens, &vocab, 0, 16000 * 4);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[1].text, "know.");
+        assert_eq!(w[1].start_ns, 240_000_000);
+        assert_eq!(w[1].end_ns, 480_000_000, "trailing silence punctuation must not stretch word end");
+        assert!((w[1].confidence - 0.95).abs() < 1e-6, "trailing punctuation must not degrade confidence");
     }
     #[test]
     fn zero_duration_at_first_frame_uses_corrected_next_boundary() {

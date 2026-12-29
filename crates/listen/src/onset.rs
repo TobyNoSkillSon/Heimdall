@@ -47,7 +47,22 @@ impl VoicedHistory {
             .find(|(i, _)| self.voiced[*i])
             .map(|(_, begin)| begin.max(t))
     }
-    /// Move each word's start forward to the first voiced block at or after it, within the word. Words are in time
+    /// End of the last voiced block intersecting `[from, to)`, clamped to `to`. `None` when the history does not cover
+    /// `[from, to)` or no voiced block falls inside it.
+    fn last_voiced(&self, from: u64, to: u64) -> Option<u64> {
+        let hist_end = self.origin_ns + self.voiced.len() as u64 * BLOCK_NS;
+        if from < self.origin_ns || to > hist_end || to <= from {
+            return None;
+        }
+        let first = ((from - self.origin_ns) / BLOCK_NS) as usize;
+        let last = ((to - 1 - self.origin_ns) / BLOCK_NS) as usize;
+        (first..=last.min(self.voiced.len().saturating_sub(1)))
+            .rev()
+            .find(|&i| self.voiced[i])
+            .map(|i| (self.origin_ns + (i as u64 + 1) * BLOCK_NS).min(to))
+    }
+    /// Move each word's start forward to the first voiced block at or after it, within the word, and trim excessive
+    /// trailing silence off word ends (`> MAX_PAST_END_NS` past the last voiced block inside the word). Words are in time
     /// order and stay in order: a word never starts after the next one.
     ///
     /// A word that lies wholly in non-speech just before the next word's speech (within `MAX_PAST_END_NS` of its end)
@@ -85,6 +100,20 @@ impl VoicedHistory {
                     }
                 }
                 _ => words[i].start_ns = onset.min(next.map_or(u64::MAX, |n| n.0)).max(w.start_ns),
+            }
+        }
+        // Parakeet TDT frequently stretches the final word's end across 1.5–3.5 s of post-speech silence (Dec 16 &
+        // Dec 28 incidents), causing speaker verification to embed mostly silence or split off the trailing word as a
+        // separate turn. Trim trailing non-speech longer than `MAX_PAST_END_NS` back to 2 blocks (64 ms) past the last
+        // Silero-voiced block inside the word.
+        for w in words.iter_mut() {
+            if let Some(last_end) = self.last_voiced(w.start_ns, w.end_ns) {
+                if w.end_ns.saturating_sub(last_end) > MAX_PAST_END_NS {
+                    w.end_ns = last_end
+                        .saturating_add(2 * BLOCK_NS)
+                        .min(w.end_ns)
+                        .max(w.start_ns.saturating_add(BLOCK_NS));
+                }
             }
         }
     }
@@ -228,6 +257,21 @@ mod tests {
         h.snap(&mut w);
         assert_eq!(starts(&w), [320, 500, 600]);
         assert_eq!(w[0].end_ns, 500 * MS);
+    }
+
+    #[test]
+    fn stretched_trailing_word_end_trims_back_to_last_voiced_block() {
+        // Real Dec 28 failure mode: "know." spoken at 200..448 ms (blocks 6..14), but Parakeet stretched end to 3000 ms.
+        let h = history(0, 100, &[(6, 14)]);
+        let mut w = vec![word("know.", 200, 3000)];
+        h.snap(&mut w);
+        assert_eq!(w[0].start_ns, 200 * MS);
+        // Last voiced block ends at 14 * 32 = 448 ms, plus 2-block (64 ms) release tail = 512 ms.
+        assert_eq!(w[0].end_ns, 512 * MS);
+        // A short natural release tail (<= 160 ms past last voiced block) stays untouched.
+        let mut short_tail = vec![word("know.", 200, 560)];
+        h.snap(&mut short_tail);
+        assert_eq!(short_tail[0].end_ns, 560 * MS);
     }
 
     #[test]

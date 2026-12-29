@@ -136,12 +136,12 @@ pub fn agent_model_line(state: &State) -> String {
     // ---- t3native ---- The agent is always T3's: its model and account, never an engine fallback.
     #[cfg(feature = "relay-only")]
     {
-        // The global model list deduplicates IDs. Preserve the label of the selected instance.
-        if let Some(instance) = state.t3_instances.iter().find(|i| Some(&i.instance) == state.settings_value.agent_relay_account.as_ref()) {
-            let model = match &state.settings_value.agent_relay_model {
-                Some(id) => instance.models.iter().find(|m| m.id == *id),
-                None => instance.models.first(),
-            };
+        // Use the same authoritative relay catalog and fallback-to-first-model selection as `agent_choice`.
+        let relay = super::background_picker::relay_rows(state);
+        if let Some(instance) = relay.iter().find(|i| Some(&i.instance) == state.settings_value.agent_relay_account.as_ref()) {
+            let model = state.settings_value.agent_relay_model.as_deref()
+                .and_then(|id| instance.models.iter().find(|m| m.id == id))
+                .or_else(|| instance.models.first());
             if let Some(m) = model { return format!("{} · {}", m.name, instance.name); }
         }
         return super::t3native_menu::caption(&state.settings_value, &state.relay_models, &state.relay_accounts);

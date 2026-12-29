@@ -121,8 +121,8 @@
 //! someone else's piece makes it `Unknown` (`mixed`), every doubt `Unverified`. Its pieces are judged whatever its
 //! whole-line check says short of another voice (review 15 Dec, `rolled_doubt`): late, failed, busy or unclear, the
 //! line's speech no check heard is a span doubt, so an early send's verification of its first minutes never outlives
-//! it; every piece his leaves the plain doubt. A piece under `MIC_RELIABLE_NS` of
-//! speech (the 0.945 s fragment) is checked on its own audio too and is his only at the barge-in's short-window bar
+//! it; every piece his leaves the plain doubt. A piece under `MIC_SHORT_NS` of
+//! speech is checked on its own audio too and is his only at the barge-in's short-window bar
 //! (`piece_voice`); one too short to embed stays a `fragment`; no piece takes its neighbours' verdict. Over the echo,
 //! the pieces keep the boundaries its capture asked on (cut from every word, the left-out ones included), and only
 //! then are the left-out words taken out of each: a piece that held one is judged on its kept words' audio only and
@@ -172,8 +172,9 @@ const WINDOW_NS: u64 = 6_000_000_000;
 /// A pause this long or longer between two words starts another speech span (the four mixed finals of 14 Dec had
 /// pauses of 1.05-3.34 s between voices).
 const SPAN_GAP_NS: u64 = 900_000_000;
-/// A span with this much word time is checked on its own; a shorter one is a fragment, never checked.
-const SPAN_CHECKED_NS: u64 = 1_000_000_000;
+/// A span with this much word time is checked on its own (matching `MIC_MIN_SAMPLES` and rolling pieces); a shorter
+/// one cannot be embedded on its own and stays a fragment.
+const SPAN_CHECKED_NS: u64 = heimdall_voice::MIC_MIN_SAMPLES as u64 * 62_500;
 /// At most this many checks are asked per line besides the whole-line one, spans and halves together (the encoder holds
 /// two lines' worth, heimdall_voice.rs `PARTS`); a span that needs one past them is never his. Six (15 Dec): a 69 s
 /// line of two long spans, each with a short one after it, needs both long spans halved and both short ones checked;
@@ -350,6 +351,8 @@ pub(super) struct RollPiece {
     pub(super) cut: Vec<(u64, u64)>,
     /// Its audio's level when asked, for its verdict at the line's check (the audio may be gone by then).
     level: f32,
+    /// Duration after trimming, retained even after the audio leaves the ring.
+    effective_ns: u64,
     /// Heimdall was audible through speakers around it when it was asked.
     audible: bool,
     pub(super) state: RollState,
@@ -373,8 +376,8 @@ fn word_times(words: &[Word]) -> Vec<(u64, u64)> {
     words.iter().map(|w| (w.start_ns, w.end_ns)).collect()
 }
 impl RollPiece {
-    fn new(ranges: Vec<(u64, u64)>, words: Vec<(u64, u64)>, cut: Vec<(u64, u64)>, level: f32, audible: bool, state: RollState) -> Self {
-        Self { ranges, words, cut, level, audible, state, tries: 0, skips: 0, retry_at: None }
+    fn new(ranges: Vec<(u64, u64)>, words: Vec<(u64, u64)>, cut: Vec<(u64, u64)>, level: f32, effective_ns: u64, audible: bool, state: RollState) -> Self {
+        Self { ranges, words, cut, level, effective_ns, audible, state, tries: 0, skips: 0, retry_at: None }
     }
     /// The answer for exactly this audio: the same instants, words and left-out words.
     fn is(&self, ranges: &[(u64, u64)], words: &[(u64, u64)], cut: &[(u64, u64)]) -> bool {
@@ -447,6 +450,8 @@ enum Ask {
     Line((Scores, Option<Embedding>)),
     /// The line's earlier check heard it.
     Kept(Kept),
+    /// Already submitted to the encoder during silence (`SpeculativeWords` span prefetch).
+    Pending(heimdall_voice::Part, Vec<f32>),
     /// Asked now.
     Fresh(Vec<f32>),
 }
@@ -465,10 +470,14 @@ impl PartAnswer {
 
 #[derive(Default)]
 pub(super) struct MicVoices {
-    /// Asked at speech end, per source: the utterance's start, the clip's end and the encoder's answer.
+    /// Asked at speech end or speculative silence, per source: the utterance's start, the clip's end and the encoder's answer.
     pub(super) pending: HashMap<String, (u64, u64, crossbeam_channel::Receiver<Result<Embedding>>)>,
-    /// Voiced clip start for each pending prefetch (trimmed past engine pre-roll silence).
+    /// Voiced clip start for each pending prefetch (exact word start or trimmed past engine pre-roll silence).
     pub(super) pending_clip_start: HashMap<String, u64>,
+    /// Whether the current `pending` prefetch for `source` came from exact word-aligned `SpeculativeWords`.
+    pub(super) pending_exact_words: HashMap<String, bool>,
+    /// Span/half checks proactively submitted during silence from `SpeculativeWords`, keyed by exact `(source, start, ranges)`.
+    pub(super) pending_spans: HashMap<Clip, heimdall_voice::Part>,
     /// Last speculative mid-speech prefetch end per source, so rolling voice ID runs during speech without spamming.
     pub(super) speculative_end: HashMap<String, (u64, u64)>,
     /// Verdicts by (source, utterance start, judged stretch, `line_print`: a line whose words, pauses or echo mask
@@ -846,7 +855,7 @@ pub(super) fn piece_ranges(piece: &[Word], left_out: &[Word]) -> Vec<(u64, u64)>
 }
 
 /// A piece's standing from its own scores (`mic_verdict`, as the whole-line check). A piece with less than
-/// `MIC_RELIABLE_NS` of speech (a 0.9 s fragment between pauses) is his only at the barge-in's bar for short audio
+/// `MIC_SHORT_NS` of speech is his only at the barge-in's bar for short audio
 /// (`USER_MIN`, 0.60, measured 29 Oct on 1.5 s windows: his own p5, guests' p95 0.39, media 0.41) and at speaking level
 /// (a near-silent clip scores like him on his microphone's noise floor); anything less is not clearly his. Its own
 /// audio alone is judged: no piece ever takes its neighbours' verdict.
@@ -864,9 +873,20 @@ fn clip_verdict(s: &Scores, voiced: u64, level: f32, audible: bool) -> MicVoice 
                 MicVoice::Unverified
             }
         }
-        MicVoice::Owner if short && !(level >= heimdall_voice::SPEECH_RMS
-            && s.user.is_some_and(|u| u >= heimdall_voice::USER_MIN)) => {
-            if audible { MicVoice::Unknown } else { MicVoice::Unverified }
+        MicVoice::Owner if short => {
+            let ultra_short = voiced < heimdall_voice::MIC_SHORT_NS;
+            let floor = if ultra_short || audible {
+                heimdall_voice::USER_MIN
+            } else {
+                heimdall_voice::MIC_USER_MIN
+            };
+            if level >= heimdall_voice::SPEECH_RMS && s.user.is_some_and(|u| u >= floor) {
+                MicVoice::Owner
+            } else if audible {
+                MicVoice::Unknown
+            } else {
+                MicVoice::Unverified
+            }
         }
         verdict => verdict,
     }
@@ -881,22 +901,49 @@ pub(super) fn piece_voice(s: &Scores, voiced: u64, level: f32, audible: bool) ->
 }
 
 /// Trim leading pre-roll silence (up to `engine.rs`'s 1 s `s.pre`) so `mic_voice_prefetch` anchors to the first
-/// voiced speech frame rather than silence. Keeps 1 frame (32 ms) of lead-in margin and never trims below
-/// `MIC_MIN_SAMPLES`.
+/// voiced speech frame rather than ambient room/mic floor. Uses an adaptive noise-floor estimate from the quietest
+/// quartile of frames in the first second (`SPEECH_RMS.max(noise_floor * 2.5)`) and requires two consecutive voiced
+/// frames or one strong frame (`>= threshold * 1.5`) so a single click or breath never anchors 1 s early. Keeps 1
+/// frame (32 ms) of lead-in margin and never trims below `MIC_MIN_SAMPLES`.
 pub(super) fn trim_leading_silence(audio: &[f32], start_ns: u64) -> (u64, &[f32]) {
     const FRAME: usize = 512; // 32 ms at 16 kHz
     const NS_PER_SAMPLE: u64 = 62_500;
-    let threshold = heimdall_voice::SPEECH_RMS * 0.5;
+    const PREROLL_MAX_SAMPLES: usize = 16_000; // 1 s engine pre-roll
     if audio.len() <= heimdall_voice::MIC_MIN_SAMPLES + FRAME {
         return (start_ns, audio);
     }
     let max_trim = audio.len().saturating_sub(heimdall_voice::MIC_MIN_SAMPLES);
+    let scan_end = max_trim.min(PREROLL_MAX_SAMPLES);
+    let mut pre_rms: Vec<f32> = (0..scan_end)
+        .step_by(FRAME)
+        .take_while(|&off| off + FRAME <= scan_end)
+        .map(|off| heimdall_voice::rms(&audio[off..off + FRAME]))
+        .collect();
+    let noise_floor = if pre_rms.len() >= 4 {
+        pre_rms.sort_by(f32::total_cmp);
+        pre_rms[pre_rms.len() / 4]
+    } else {
+        0.0
+    };
+    let threshold = heimdall_voice::SPEECH_RMS.max(noise_floor * 2.5);
+    let strong = threshold * 1.5;
     let mut first_voiced = None;
     let mut offset = 0usize;
+    let mut prev_above = false;
     while offset + FRAME <= max_trim {
-        if heimdall_voice::rms(&audio[offset..offset + FRAME]) >= threshold {
+        let level = heimdall_voice::rms(&audio[offset..offset + FRAME]);
+        if level >= strong {
             first_voiced = Some(offset);
             break;
+        }
+        if level >= threshold {
+            if prev_above {
+                first_voiced = Some(offset.saturating_sub(FRAME));
+                break;
+            }
+            prev_above = true;
+        } else {
+            prev_above = false;
         }
         offset += FRAME;
     }
@@ -908,6 +955,39 @@ pub(super) fn trim_leading_silence(audio: &[f32], start_ns: u64) -> (u64, &[f32]
     }
 }
 
+/// Trim dead trailing silence (e.g., from a stretched final-word ASR timestamp) so ReDimNet embeds real speech rather
+/// than seconds of trailing silence. Only trims when the clip contains speaking-level audio (`>= SPEECH_RMS * 0.5`) so
+/// uniformly quiet distant voices are left untouched. Keeps 1 frame (32 ms) of trailing margin.
+pub(super) fn trim_trailing_silence(audio: &[f32]) -> &[f32] {
+    const FRAME: usize = 512; // 32 ms at 16 kHz
+    if audio.len() <= FRAME * 2 {
+        return audio;
+    }
+    let min_peak = heimdall_voice::SPEECH_RMS * 0.5;
+    let mut peak = 0.0f32;
+    let mut off = 0usize;
+    while off + FRAME <= audio.len() {
+        peak = peak.max(heimdall_voice::rms(&audio[off..off + FRAME]));
+        off += FRAME;
+    }
+    if peak < min_peak {
+        return audio;
+    }
+    let threshold = (peak * 0.10).max(0.001).min(min_peak);
+    let mut last_end = audio.len();
+    let mut end = (audio.len() / FRAME) * FRAME;
+    while end >= FRAME {
+        let start = end - FRAME;
+        if heimdall_voice::rms(&audio[start..end]) >= threshold {
+            last_end = end;
+            break;
+        }
+        end = start;
+    }
+    let keep = last_end.saturating_add(FRAME).min(audio.len());
+    &audio[..keep]
+}
+
 impl Pipeline {
     /// His microphone's speech started: the encoder's helper starts now if it was idle, so its answer is ready at the
     /// final (a cold start takes longer than the final waits).
@@ -916,19 +996,148 @@ impl Pipeline {
             self.warm_voice_check();
         }
     }
+    /// Speculative word-timed transcript arrived during silence (~64 ms after `voice_end`): pre-align and submit
+    /// speaker verification on the EXACT `held_stretch` window (`(from, to)`) that `judge_mic_voice` will judge at
+    /// `FinalUtterance`, eliminating the pre-roll `PREFETCH_SLACK_NS` mismatch (0 ns error) and overlapping the
+    /// ~135 ms ReDimNet encode with SmartTurn endpointing. For multi-span, halved, or rolled long turns, also
+    /// proactively starts span/piece verification in parallel so `admit - final` drops to ~0 ms.
+    pub(super) fn mic_voice_prefetch_words(&mut self, source: &str, start_ns: u64, words: &[Word]) {
+        if self.replay || !self.voice_judged(source) || words.is_empty() {
+            return;
+        }
+        let Some((start, mut all)) = self
+            .active
+            .get(source)
+            .filter(|u| start_ns >= u.start)
+            .map(|u| (u.start, u.prefix.clone()))
+        else {
+            return;
+        };
+        all.extend_from_slice(words);
+        let end_ns = all.iter().map(|w| w.end_ns).max().unwrap_or(start);
+        let ring = self.audio.get(source).map(|r| (r.start, r.end()));
+        let (judged, (from, to), held) = held_stretch(all.clone(), start, end_ns, ring);
+        if held == Held::Lost {
+            return;
+        }
+        let Some(encoder) = self.heimdall_voice.encoder.clone().filter(|e| e.available()) else {
+            return;
+        };
+        // Avoid duplicating an already-covering prefetch for the same utterance window.
+        let already_covered = self.mic_voices.pending.get(source).is_some_and(|(s, e, _)| {
+            let cs = self.mic_voices.pending_clip_start.get(source).copied().unwrap_or(*s);
+            *s == start
+                && from.abs_diff(cs) <= PREFETCH_SLACK_NS
+                && to.abs_diff(*e) <= PREFETCH_SLACK_NS
+                && to <= *e
+        });
+        if !already_covered {
+            if let Some(mut clip) = self.audio.get(source).and_then(|r| r.clip(from, to).ok()) {
+                clip.truncate(trim_trailing_silence(&clip).len());
+                if clip.len() >= heimdall_voice::MIC_MIN_SAMPLES {
+                    let encoded_end = from.saturating_add(clip.len() as u64 * 62_500);
+                    if let Some(rx) = encoder.identify(clip) {
+                        self.mic_voices.pending.insert(source.to_owned(), (start, encoded_end, rx));
+                        self.mic_voices.pending_clip_start.insert(source.to_owned(), from);
+                        self.mic_voices.pending_exact_words.insert(source.to_owned(), true);
+                        self.mic_voices.speculative_end.insert(source.to_owned(), (start, to));
+                    }
+                }
+            }
+        }
+        // Proactively overlap multi-span / halved / rolled-piece speaker verification with silence.
+        if !self.spans_judged(source) {
+            return;
+        }
+        if self.mic_voices.rolling.get(source).is_some_and(|r| r.start == start && !r.pieces.is_empty()) {
+            self.mic_voice_roll_pieces(source, start, &line_pieces(&all));
+            return;
+        }
+        let Some((ring_from, ring_to)) = ring else { return };
+        let complete = held == Held::Whole && all.iter().all(|w| held_word(w, (ring_from, ring_to)));
+        if !complete {
+            return;
+        }
+        let spans = turn_spans(&judged);
+        let halves: Vec<_> = spans.iter().map(|s| span_halves(s)).collect();
+        if spans.len() < 2 && halves.iter().all(Option::is_none) {
+            return;
+        }
+        let in_main: Vec<u64> = judged.iter().filter(|w| w.end_ns > from && w.start_ns < to).map(|w| w.start_ns).collect();
+        let windows: Vec<(u64, u64)> = spans.iter().map(|s| spoken_window(s).unwrap()).collect();
+        let voices: Vec<SpanVoice> = spans.iter().map(|s| {
+            let main_span = !in_main.is_empty() && in_main.iter().all(|t| s.iter().any(|w| w.start_ns == *t));
+            if main_span { SpanVoice::His }
+            else if voiced_in(s, 0, u64::MAX) < SPAN_CHECKED_NS { SpanVoice::Fragment }
+            else { SpanVoice::Unchecked }
+        }).collect();
+        let mut asked: Vec<usize> = (0..spans.len()).filter(|i| voices[*i] == SpanVoice::Unchecked).collect();
+        asked.sort_by_key(|i| std::cmp::Reverse(voiced_in(&spans[*i], windows[*i].0, windows[*i].1)));
+        asked.truncate(SPANS_MAX);
+        let mut left = SPANS_MAX - asked.len();
+        let mut halved = vec![false; spans.len()];
+        let mut long: Vec<usize> = (0..spans.len()).filter(|i| halves[*i].is_some() && (voices[*i] == SpanVoice::His || asked.contains(i))).collect();
+        long.sort_by_key(|i| (std::cmp::Reverse(voiced_in(&spans[*i], 0, u64::MAX)), *i));
+        for &i in &long {
+            let cost = if voices[i] == SpanVoice::His { 2 } else { 1 };
+            if cost <= left {
+                halved[i] = true;
+                left -= cost;
+            }
+        }
+        let main_ranges = vec![(from, to)];
+        let now = std::time::Instant::now();
+        let deadline = now + WAIT + PARTS_WAIT;
+        for i in 0..spans.len() {
+            let targets: Vec<(u64, u64)> = match &halves[i] {
+                Some(h) if halved[i] => h.iter().map(|(_, at)| *at).collect(),
+                _ if asked.contains(&i) => vec![windows[i]],
+                _ => vec![],
+            };
+            for at in targets {
+                let rs = vec![at];
+                if rs == main_ranges {
+                    continue;
+                }
+                let key = (source.to_owned(), start, rs.clone());
+                if self.mic_voices.pending_spans.contains_key(&key) {
+                    continue;
+                }
+                let Some(mut clip) = self.audio.get(source).and_then(|r| r.clip(at.0, at.1).ok()) else { continue };
+                clip.truncate(trim_trailing_silence(&clip).len());
+                if clip.len() < heimdall_voice::MIC_MIN_SAMPLES {
+                    continue;
+                }
+                if let Some(part) = encoder.identify_part_until(clip, deadline, deadline) {
+                    self.mic_voices.pending_spans.insert(key, part);
+                }
+            }
+        }
+    }
     /// His microphone's speech ended (or a rolling mid-speech checkpoint): ask the encoder for the utterance's voice
     /// now, ahead of its final. Anchors past leading pre-roll silence so `PREFETCH_SLACK_NS` matches `first_word.start_ns`,
-    /// and for utterances longer than `WINDOW_NS` prefetches the latest 6 s window instead of skipping.
+    /// and for utterances longer than `WINDOW_NS` prefetches the latest 6 s window instead of skipping. Never clobbers
+    /// an already-covering word-aligned prefetch from `SpeculativeWords`.
     pub(super) fn mic_voice_prefetch(&mut self, source: &str, end_ns: u64) {
         if self.replay || !self.voice_judged(source) {
             return;
         }
         let Some(start) = self.active.get(source).map(|u| u.start) else { return };
+        if self.mic_voices.pending_exact_words.get(source).copied().unwrap_or(false)
+            && self
+                .mic_voices
+                .pending
+                .get(source)
+                .is_some_and(|(s, e, _)| *s == start && end_ns.abs_diff(*e) <= PREFETCH_SLACK_NS)
+        {
+            return;
+        }
         let Some(encoder) = self.heimdall_voice.encoder.clone().filter(|e| e.available()) else { return };
         // Fetch up to WINDOW_NS + 1 s of pre-roll so trimming silence still leaves a full 6 s window.
         let fetch_from = start.max(end_ns.saturating_sub(WINDOW_NS + 1_000_000_000));
         let Some(raw_audio) = self.audio.get(source).and_then(|r| r.clip(fetch_from, end_ns).ok()) else { return };
         let (mut clip_start, trimmed) = trim_leading_silence(&raw_audio, fetch_from);
+        let trimmed = trim_trailing_silence(trimmed);
         let max_samples = speakers::embedding::WINDOW_SAMPLES;
         let audio = if trimmed.len() > max_samples {
             let skip = trimmed.len() - max_samples;
@@ -940,9 +1149,11 @@ impl Pipeline {
         if audio.len() < heimdall_voice::MIC_MIN_SAMPLES {
             return;
         }
+        let encoded_end = clip_start.saturating_add(audio.len() as u64 * 62_500);
         if let Some(rx) = encoder.identify(audio) {
-            self.mic_voices.pending.insert(source.to_owned(), (start, end_ns, rx));
+            self.mic_voices.pending.insert(source.to_owned(), (start, encoded_end, rx));
             self.mic_voices.pending_clip_start.insert(source.to_owned(), clip_start);
+            self.mic_voices.pending_exact_words.insert(source.to_owned(), false);
             self.mic_voices.speculative_end.insert(source.to_owned(), (start, end_ns));
         }
     }
@@ -1001,11 +1212,11 @@ impl Pipeline {
             }
             return h;
         }
-        let voiced_ns: u64 = voiced_in(&judged, from, to);
+        let mut voiced_ns: u64 = voiced_in(&judged, from, to);
         // Over the echo: only his kept words' own audio, joined (the echo between them would pull it to Heimdall's),
         // padded, but never into a word the guard left out, and no instant twice (`kept_ranges`).
         let main_ranges: Vec<(u64, u64)> = if stretch { kept_ranges(&judged, &left_out, (from, to)) } else { vec![(from, to)] };
-        let clip = match self.audio.get(source) {
+        let mut clip = match self.audio.get(source) {
             _ if held == Held::Lost => None,
             Some(r) if stretch => {
                 let parts: Vec<f32> = main_ranges.iter().filter_map(|(lo, hi)| r.clip(*lo, *hi).ok()).flatten().collect();
@@ -1014,6 +1225,13 @@ impl Pipeline {
             Some(r) => r.clip(from, to).ok(),
             None => None,
         };
+        if let Some(c) = clip.as_mut() {
+            let trimmed_len = trim_trailing_silence(c).len();
+            if trimmed_len < c.len() {
+                c.truncate(trimmed_len);
+                voiced_ns = voiced_ns.min(trimmed_len as u64 * 62_500);
+            }
+        }
         let level = clip.as_deref().map_or(0., heimdall_voice::rms);
         let reliable = voiced_ns >= heimdall_voice::MIC_RELIABLE_NS && level >= heimdall_voice::SPEECH_RMS;
         // Heimdall audible through speakers around it: no benefit of the doubt (its echo can be quiet and short).
@@ -1023,26 +1241,27 @@ impl Pipeline {
         // available so 1 s engine pre-roll never invalidates a valid prefetch.
         let pending = self.mic_voices.pending.remove(source);
         let clip_start = self.mic_voices.pending_clip_start.remove(source);
+        self.mic_voices.pending_exact_words.remove(source);
+        // A prefetch may include pre-roll, but never borrow the duration or
+        // authority of speech it did not encode. Compare sample-aligned bounds
+        // after removing trailing silence on both paths.
+        let encoded_to = clip.as_ref().map_or(to, |c| from.saturating_add(c.len() as u64 * 62_500));
         let prefetched = pending.filter(|(s, e, _)| {
             let cs = clip_start.unwrap_or(*s);
             !stretch
+                && clip.as_ref().is_none_or(|c| c.len() >= heimdall_voice::MIC_MIN_SAMPLES)
                 && *s == start
-                && from.abs_diff(cs) <= PREFETCH_SLACK_NS
-                && to.abs_diff(*e) <= PREFETCH_SLACK_NS
-        });
-        let prefetch_covers_end = prefetched.as_ref().is_some_and(|(_, e, _)| to <= *e);
-        let prefetched = prefetched.map(|(_, _, rx)| rx);
+                && cs <= from && from - cs <= PREFETCH_SLACK_NS
+                && *e >= encoded_to && *e - encoded_to <= PREFETCH_SLACK_NS
+        }).map(|(_, _, rx)| rx);
         let device = self.sources.get(source).map(|i| i.label.clone()).unwrap_or_default();
         // One wait for the line: the whole-line check's, and its span checks' a little longer (`PARTS_WAIT`).
         let began = std::time::Instant::now();
         let deadline = began + WAIT;
         // This line's earlier check already heard this very audio (`keep_for_next_check`): not asked again. Only on a
         // line the microphone holds whole; never a line it holds in part (review 14 Dec: that must stay as it was).
-        let kept_line = if reuse { self.kept_line(source, start, &main_ranges, &device) } else { None };
+        let kept_line = if reuse && clip.as_ref().is_some_and(|c| c.len() >= heimdall_voice::MIC_MIN_SAMPLES) { self.kept_line(source, start, &main_ranges, &device) } else { None };
         let line_kept = kept_line.is_some();
-        // Only treat a prefetched embedding as exact when its clip covered the full end of the judged stretch
-        // (within `PREFETCH_SLACK_NS` at both ends), so a prefetch that ended early never skips span verification.
-        let line_exact = prefetched.is_none() || prefetch_covers_end;
         // Speech of the line the microphone no longer holds, on a microphone his identified print judges: never his
         // (module docs, fail closed), whatever the whole-line check says short of someone else's. A microphone with no
         // audio at all (none yet, or closed) has no clip to verify on (`no_audio`), only an answer asked at its speech
@@ -1057,7 +1276,7 @@ impl Pipeline {
         // ---- night1130 voice-identity: an answer still on its way is waited for again at the final (an unverified
         // line has no authority now, so a slow encoder must not cost him the line). Not remembered as a verdict. ----
         if let Some(rx) = self.mic_voices.late.take() {
-            self.mic_voices.pending.insert(source.to_owned(), (start, to, rx));
+            self.mic_voices.pending.insert(source.to_owned(), (start, encoded_to, rx));
             self.mic_voices.pending_clip_start.insert(source.to_owned(), from);
             let mut heard = Heard::unverified(if unheld_doubt { "unheld" } else { "late" });
             heard.last_start = last_start;
@@ -1085,7 +1304,7 @@ impl Pipeline {
         }
         // What the whole-line check heard, for a span check of the very same audio and the line's next check: only its
         // exact audio, on a line the microphone holds whole.
-        let line_answer = heard.scores.clone().filter(|_| reuse && line_exact).map(|s| (s, heard.embedding.clone()));
+        let line_answer = heard.scores.clone().filter(|_| reuse).map(|s| (s, heard.embedding.clone()));
         let mut parts = vec![];
         if unheld_doubt && heard.voice != MicVoice::Heimdall {
             // ---- Fail closed (15 Dec): speech of the line the microphone no longer holds (older than its ring, or
@@ -1292,17 +1511,30 @@ impl Pipeline {
         }
         // Each check's audio by its instants: its stretch, or over the echo its kept words' own (`kept_ranges`).
         let ranges: Vec<Vec<(u64, u64)>> = checks.iter().map(|(_, _, words, at)| if stretch { kept_ranges(words, left_out, *at) } else { vec![*at] }).collect();
-        let clips: Vec<Vec<f32>> = ranges.iter().map(|rs| match self.audio.get(source) {
-            Some(r) => rs.iter().filter_map(|(lo, hi)| r.clip(*lo, *hi).ok()).flatten().collect(),
-            None => vec![],
-        }).collect();
+        let (clips, trimmed_ns): (Vec<Vec<f32>>, Vec<Option<u64>>) = ranges.iter().map(|rs| match self.audio.get(source) {
+            Some(r) => {
+                let mut c: Vec<f32> = rs.iter().filter_map(|(lo, hi)| r.clip(*lo, *hi).ok()).flatten().collect();
+                let tl = trim_trailing_silence(&c).len();
+                if tl < c.len() {
+                    c.truncate(tl);
+                    (c, Some(tl as u64 * 62_500))
+                } else {
+                    (c, None)
+                }
+            }
+            None => (vec![], None),
+        }).unzip();
         let levels: Vec<f32> = clips.iter().map(|c| heimdall_voice::rms(c)).collect();
         // Never the same audio twice (live 14 Dec 23:48: a moved 44 s line's whole-line stretch was its tail).
         let asks: Vec<Ask> = ranges.iter().zip(clips).map(|(rs, clip)| match line {
+            _ if clip.len() < heimdall_voice::MIC_MIN_SAMPLES => Ask::Fresh(clip),
             (main_ranges, Some(answer)) if rs.as_slice() == main_ranges => Ask::Line(answer.clone()),
             _ => match (complete && main_voice != SpanVoice::Unclear).then(|| self.take_kept(source, start, rs)).flatten() {
                 Some(kept) => Ask::Kept(kept),
-                None => Ask::Fresh(clip),
+                None => match (!stretch).then(|| self.mic_voices.pending_spans.remove(&(source.to_owned(), start, rs.clone()))).flatten() {
+                    Some(part) => Ask::Pending(part, clip),
+                    None => Ask::Fresh(clip),
+                },
             },
         }).collect();
         // The line's wait by its work: what the encoder is asked now (a line held in part, never reached on his identified
@@ -1313,23 +1545,36 @@ impl Pipeline {
         // checks can still find someone else's voice, within the wait as before.
         let unsplit = (0..spans.len()).any(|i| halves[i].is_some() && long.contains(&i) && !halved[i]);
         let can_be_his = !unsplit && !voices.contains(&SpanVoice::Over) && !(complete && voices.contains(&SpanVoice::Fragment));
-        let fresh = asks.iter().filter(|a| matches!(a, Ask::Fresh(c) if c.len() >= heimdall_voice::MIC_MIN_SAMPLES)).count();
+        let fresh = asks.iter().filter(|a| matches!(a, Ask::Pending(..) | Ask::Fresh(_)) && !matches!(a, Ask::Fresh(c) if c.len() < heimdall_voice::MIC_MIN_SAMPLES)).count();
         let (deadline, short) = match complete {
             true if can_be_his => (began + parts_wait(fresh), began + WAIT + PARTS_WAIT),
             true => (began + WAIT + PARTS_WAIT, began + WAIT + PARTS_WAIT),
             false => (began + WAIT, began + WAIT),
         };
         let answers = self.span_scores(asks, device, deadline, short);
-        // Each check's standing and score; a check with no answer is `Unchecked`.
+        // Each check's standing and score; a check with too little audio after silence trim is `Fragment`, any other miss is `Unchecked`.
         let mut verdicts: Vec<(SpanVoice, Option<f32>)> = vec![(SpanVoice::Unchecked, None); checks.len()];
-        for (((_, _, words, (from, to)), answer), (level, out)) in checks.iter().zip(&answers).zip(levels.into_iter().zip(verdicts.iter_mut())) {
-            let Ok(s) = &answer.scores else { continue };
-            let audible = !self.tools.speech_policy.played_around(*from, *to).is_empty();
-            *out = (piece_voice(s, voiced_in(words, *from, *to), level, audible), s.user);
+        let mut span_voiced: Vec<u64> = spans.iter().map(|s| voiced_in(s, 0, u64::MAX)).collect();
+        for (((&(span_idx, half, words, (from, to)), answer), (level, trim_ns)), out) in checks.iter().zip(&answers).zip(levels.into_iter().zip(trimmed_ns)).zip(verdicts.iter_mut()) {
+            if let Some(t) = trim_ns {
+                if half.is_none() {
+                    span_voiced[span_idx] = span_voiced[span_idx].min(t);
+                }
+            }
+            match &answer.scores {
+                Ok(s) => {
+                    let audible = !self.tools.speech_policy.played_around(from, to).is_empty();
+                    let v_ns = voiced_in(words, from, to);
+                    let v_ns = trim_ns.map_or(v_ns, |t| v_ns.min(t));
+                    *out = (piece_voice(s, v_ns, level, audible), s.user);
+                }
+                Err(Miss::TooShort) => *out = (SpanVoice::Fragment, None),
+                Err(_) => {}
+            }
         }
         // A conflicting half outranks any doubt, whichever voice dominated the whole clip.
         let opposite = if main_voice == SpanVoice::Other { SpanVoice::His } else { SpanVoice::Other };
-        let rank = |v: SpanVoice| if v == opposite { 3 } else { match v { SpanVoice::Unclear => 2, SpanVoice::Unchecked => 1, _ => 0 } };
+        let rank = |v: SpanVoice| if v == opposite { 3 } else { match v { SpanVoice::Unclear => 2, SpanVoice::Unchecked | SpanVoice::Fragment => 1, _ => 0 } };
         let mut user: Vec<Option<f32>> = vec![None; spans.len()];
         for (i, _, _, _) in &checks {
             let mine: Vec<&(SpanVoice, Option<f32>)> = checks.iter().zip(&verdicts).filter(|((j, ..), _)| j == i).map(|(_, v)| v).collect();
@@ -1367,7 +1612,7 @@ impl Pipeline {
         for (((_, half, words, _), (voice, _)), rs) in checks.iter().zip(&verdicts).zip(&ranges) {
             if half.is_some() { display.checked(words, rs, *voice); }
         }
-        let tally: Vec<(u64, SpanVoice)> = spans.iter().zip(&voices).map(|(s, v)| (voiced_in(s, 0, u64::MAX), *v)).collect();
+        let tally: Vec<(u64, SpanVoice)> = span_voiced.iter().copied().zip(voices.iter().copied()).collect();
         // How a check got its answer, or why it got none (a label: `heimdall_voice::Miss`), in its record.
         let how = |r: &mut serde_json::Value, a: &PartAnswer| {
             if let Err(m) = &a.scores {
@@ -1415,6 +1660,10 @@ impl Pipeline {
             return asks.into_iter().map(|ask| match ask {
                 Ask::Line((s, e)) => PartAnswer::new(Ok(s), e, "line"),
                 Ask::Kept((e, s)) => PartAnswer::new(Ok(e.as_ref().map_or(s, |e| self.heimdall_voice.mic_scores_on(e, device))), e, "kept"),
+                Ask::Pending(part, _) => match part.answer_or_miss(deadline) {
+                    Ok(e) => PartAnswer::new(Ok(self.heimdall_voice.mic_scores_on(&e, device)), Some(e), "asked"),
+                    Err(m) => PartAnswer::new(Err(m), None, "asked"),
+                },
                 Ask::Fresh(c) => {
                     self.mic_voices.probe.spans.push(c.clone());
                     if c.len() < heimdall_voice::MIC_MIN_SAMPLES {
@@ -1428,9 +1677,16 @@ impl Pipeline {
         let encoder = self.heimdall_voice.encoder.clone().filter(|e| e.available());
         // Every fresh part on its way first, then each waited for while the others are still wanted; what is left
         // unanswered is given up together when this returns.
-        let ways: Vec<std::result::Result<PartAnswer, heimdall_voice::Part>> = asks.into_iter().map(|ask| match ask {
+        // Speculative parts can expire before a forced final. Keep only their
+        // trimmed clips for one retry under the final's original deadline.
+        let mut retries = std::collections::HashMap::new();
+        let ways: Vec<std::result::Result<PartAnswer, heimdall_voice::Part>> = asks.into_iter().enumerate().map(|(i, ask)| match ask {
             Ask::Line((s, e)) => Ok(PartAnswer::new(Ok(s), e, "line")),
             Ask::Kept((e, s)) => Ok(PartAnswer::new(Ok(e.as_ref().map_or(s, |e| self.heimdall_voice.mic_scores_on(e, device))), e, "kept")),
+            Ask::Pending(part, clip) => {
+                retries.insert(i, clip);
+                Err(part)
+            }
             Ask::Fresh(clip) => match &encoder {
                 None => Ok(PartAnswer::new(Err(Miss::Unavailable), None, "asked")),
                 Some(_) if clip.len() < heimdall_voice::MIC_MIN_SAMPLES => Ok(PartAnswer::new(Err(Miss::TooShort), None, "asked")),
@@ -1450,7 +1706,17 @@ impl Pipeline {
         }
         let mut heard: Vec<Option<std::result::Result<Embedding, Miss>>> = Vec::with_capacity(ways.len());
         for i in 0..ways.len() {
-            let answer = ways[i].as_ref().err().map(|p| p.answer_or_miss(by));
+            let mut answer = ways[i].as_ref().err().map(|p| p.answer_or_miss(by));
+            if matches!(answer, Some(Err(Miss::Estimate | Miss::Cold))) && std::time::Instant::now() < by {
+                if let (Some(encoder), Some(clip)) = (&encoder, retries.remove(&i)) {
+                    if matches!(answer, Some(Err(Miss::Cold))) {
+                        encoder.warm();
+                    }
+                    if let Some(part) = encoder.identify_part_until(clip, by, short) {
+                        answer = Some(part.answer_or_miss(by));
+                    }
+                }
+            }
             if matches!(answer, Some(Err(_))) && by > short {
                 by = short;
                 shorten(&ways[i + 1..]);
@@ -1497,7 +1763,7 @@ impl Pipeline {
             return (None, serde_json::Value::Null, false);
         }
         let ranges: Vec<Vec<(u64, u64)>> = pieces.iter().map(|p| piece_ranges(p, left_out)).collect();
-        let voiced: Vec<u64> = pieces.iter().map(|p| voiced_in(p, 0, u64::MAX)).collect();
+        let mut voiced: Vec<u64> = pieces.iter().map(|p| voiced_in(p, 0, u64::MAX)).collect();
         // How each piece is had: the whole-line check's very audio, its capture's answer (with its level and whether
         // Heimdall was audible then), its capture's check still on the encoder, asked now, or not at all.
         enum Way {
@@ -1518,10 +1784,14 @@ impl Pipeline {
                 Some(p) => match std::mem::replace(&mut p.state, RollState::Missed(Miss::Timeout)) {
                     RollState::Heard(k) => {
                         p.state = RollState::Heard(k.clone());
+                        voiced[i] = voiced[i].min(p.effective_ns);
                         Way::Rolled(k, p.level, p.audible)
                     }
                     // Put back once waited for (below).
-                    RollState::Asked(part) => Way::Pending(part, p.level, p.audible),
+                    RollState::Asked(part) => {
+                        voiced[i] = voiced[i].min(p.effective_ns);
+                        Way::Pending(part, p.level, p.audible)
+                    }
                     missed => {
                         p.state = missed;
                         if held[i] { Way::Fresh } else { Way::Unheld }
@@ -1542,7 +1812,12 @@ impl Pipeline {
                 continue;
             }
             match self.audio.get(source).and_then(|r| held_clip(r, &ranges[i])) {
-                Some(c) => {
+                Some(mut c) => {
+                    let tl = trim_trailing_silence(&c).len();
+                    if tl < c.len() {
+                        c.truncate(tl);
+                        voiced[i] = voiced[i].min(tl as u64 * 62_500);
+                    }
                     fresh.push(i);
                     clips.push((i, c));
                 }
@@ -1574,7 +1849,11 @@ impl Pipeline {
         for (i, way) in ways.into_iter().enumerate() {
             match way {
                 Way::Line => {
-                    let level = self.audio.get(source).and_then(|r| held_clip(r, &ranges[i])).map_or(0., |c| heimdall_voice::rms(&c));
+                    let level = self.audio.get(source).and_then(|r| held_clip(r, &ranges[i])).map_or(0., |c| {
+                        let trimmed = trim_trailing_silence(&c);
+                        voiced[i] = voiced[i].min(trimmed.len() as u64 * 62_500);
+                        heimdall_voice::rms(trimmed)
+                    });
                     got[i] = line.1.map(|(s, e)| (Ok(s.clone()), e.clone(), level, false, "line"));
                 }
                 Way::Rolled((e, s), level, audible) => {
@@ -1619,9 +1898,10 @@ impl Pipeline {
                     Some(p) => {
                         p.state = state;
                         p.level = *level;
+                        p.effective_ns = voiced[*i];
                         p.retry_at = None;
                     }
-                    None if room => r.pieces.push(RollPiece::new(ranges[*i].clone(), words[*i].clone(), cuts[*i].clone(), *level, false, state)),
+                    None if room => r.pieces.push(RollPiece::new(ranges[*i].clone(), words[*i].clone(), cuts[*i].clone(), *level, voiced[*i], false, state)),
                     None => {}
                 }
             }
@@ -1683,12 +1963,15 @@ impl Pipeline {
         if self.mic_voices.rolling.get(source).is_some_and(|r| r.start != start) {
             self.mic_voice_roll_end(source);
         }
-        let Some(encoder) = self.heimdall_voice.encoder.clone().filter(|e| e.available()) else { return };
-        let Some(ring) = self.audio.get(source).map(|r| (r.start, r.end())) else { return };
         let pieces = self.active.get(source).map(|u| stable_pieces(&u.prefix)).unwrap_or_default();
+        self.mic_voice_roll_pieces(source, start, &pieces);
+    }
+    fn mic_voice_roll_pieces(&mut self, source: &str, start: u64, pieces: &[Vec<Word>]) {
         if pieces.is_empty() {
             return;
         }
+        let Some(encoder) = self.heimdall_voice.encoder.clone().filter(|e| e.available()) else { return };
+        let Some(ring) = self.audio.get(source).map(|r| (r.start, r.end())) else { return };
         let now = std::time::Instant::now();
         let rolling = self.mic_voices.rolling.entry(source.to_owned()).or_insert_with(|| Rolling::new(start));
         // A cold helper's skip: warmed before anything is asked again (its piece waits `ROLL_COLD` at least).
@@ -1698,7 +1981,7 @@ impl Pipeline {
         rolling.more = false;
         rolling.next_round = Some(now + ROLL_ROUND);
         let mut room = ROLL_INFLIGHT.saturating_sub(rolling.in_flight());
-        for piece in &pieces {
+        for piece in pieces {
             let ranges = piece_ranges(piece, &[]);
             let words = word_times(piece);
             let known = rolling.pieces.iter().position(|p| p.is(&ranges, &words, &[]));
@@ -1710,12 +1993,19 @@ impl Pipeline {
             }
             // Its audio is gone, in part or all (or never came): never asked again; the line's check finds it unheld.
             let clip = if piece.iter().all(|w| held_word(w, ring)) { self.audio.get(source).and_then(|r| held_clip(r, &ranges)) } else { None };
-            let Some(clip) = clip else {
-                if let Some(i) = known {
-                    rolling.pieces[i].retry_at = None;
+            let mut clip = match clip {
+                Some(c) => c,
+                None => {
+                    if let Some(i) = known {
+                        rolling.pieces[i].retry_at = None;
+                    }
+                    continue;
                 }
-                continue;
             };
+            let tl = trim_trailing_silence(&clip).len();
+            if tl < clip.len() {
+                clip.truncate(tl);
+            }
             if room == 0 {
                 rolling.more = true;
                 break;
@@ -1744,9 +2034,10 @@ impl Pipeline {
                     p.state = state;
                     p.retry_at = None;
                     p.level = level;
+                    p.effective_ns = tl as u64 * 62_500;
                     p.audible |= audible;
                 }
-                None => rolling.pieces.push(RollPiece::new(ranges, words, vec![], level, audible, state)),
+                None => rolling.pieces.push(RollPiece::new(ranges, words, vec![], level, tl as u64 * 62_500, audible, state)),
             }
         }
     }
@@ -1767,7 +2058,7 @@ impl Pipeline {
         {
             if let Some(start) = open {
                 if let Some(ring_end) = self.audio.get(source).map(|r| r.end()) {
-                    const SPEC_MIN_NS: u64 = 2_500_000_000;
+                    const SPEC_MIN_NS: u64 = 3_500_000_000;
                     let already_fired = self
                         .mic_voices
                         .speculative_end
@@ -1805,6 +2096,8 @@ impl Pipeline {
     pub(super) fn mic_voice_roll_end(&mut self, source: &str) {
         self.mic_voices.rolling.remove(source);
         self.mic_voices.speculative_end.remove(source);
+        self.mic_voices.pending_spans.retain(|(s, ..), _| s != source);
+        self.mic_voices.pending_exact_words.remove(source);
     }
     /// ---- Recovery (live 14 Dec 23:50:39.999 and 40.517: an early send's check and its final each asked a long line's
     /// whole-line check and head again, and its tail never ran). A check left incomplete (`span_unchecked`) on a line the

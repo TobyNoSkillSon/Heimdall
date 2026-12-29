@@ -606,6 +606,7 @@ pub(crate) mod tests {
     /// 04:24 rule reversed): a phone turn's ack reaches the phone as speech, named with the turn, with its recorded
     /// audio; nothing plays on the Mac, and the agent is told it was said.
     #[test]
+    #[cfg(feature = "phone")]
     fn a_phone_turns_acknowledgement_goes_to_the_phone_not_the_mac() {
         let (_t, tools) = tools();
         let tools = Arc::new(tools);

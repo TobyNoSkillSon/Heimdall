@@ -87,12 +87,78 @@ pub fn is_library_server_argv(args: &[String]) -> bool {
     interpreter && m == "-m" && module == "library" && sub == "serve"
 }
 
+/// transient Xcode build and Interface Builder caching daemons
+/// (`ibtoold`, `IBAgent-*`, `SWBBuildService`, `XCBBuildService`) spawned by `xcodebuild` detach
+/// under launchd and linger idle while inheriting the task's `T3CODE_THREAD_ID`. Like
+/// `library serve`, they are toolchain infrastructure, never a watcher a task left running.
+/// `xcodebuild` itself and any binary outside `Xcode*.app/Contents/` still count as jobs.
+pub fn is_xcode_helper_daemon(exe: &str) -> bool {
+    const MARK: &str = ".app/Contents/";
+    let Some(at) = exe.find(MARK) else { return false };
+    let bundle = exe[..at].rsplit('/').next().unwrap_or("");
+    let is_xcode = bundle == "Xcode"
+        || bundle.starts_with("Xcode-")
+        || bundle.starts_with("Xcode_")
+        || bundle.starts_with("Xcode ");
+    if !is_xcode {
+        return false;
+    }
+    let base = exe.rsplit('/').next().unwrap_or("");
+    matches!(base, "ibtoold" | "SWBBuildService" | "XCBBuildService") || base.starts_with("IBAgent-")
+}
+
+/// Result of positively probing whether `thread` still has any live local command process on this
+/// Mac (an orphaned watcher or an in-session command spawned by its provider session).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandProbe {
+    /// At least one live non-infrastructure command process for `thread` was found.
+    Live,
+    /// Positively confirmed that no live local command process exists for `thread`.
+    None,
+    /// Absence of a live command cannot be proved (shared multi-thread server, non-local or
+    /// unsupported provider, or probe unavailable). Callers must treat `Unknown` as possibly live.
+    Unknown,
+}
+
+fn is_antigravity_host(name: &str, exe: Option<&str>) -> bool {
+    name == "antigravity"
+        || exe.is_some_and(|e| {
+            let base = e.rsplit('/').next().unwrap_or("");
+            base == "antigravity" && e.contains("antigravity-acp")
+        })
+}
+
 /// The watchers of every thread among `procs`; `thread_of` reads a process's `T3CODE_THREAD_ID` (None when it has
 /// none or it cannot be read), `args_of` its command line (None when it cannot be read: then it is no shared server).
 pub fn attribute(procs: &[Proc], thread_of: &dyn Fn(u32) -> Option<String>, args_of: &dyn Fn(u32) -> Option<Vec<String>>) -> HashMap<String, Vec<Watcher>> {
+    attribute_with_exe(
+        procs,
+        thread_of,
+        args_of,
+        &|pid| args_of(pid).and_then(|a| a.into_iter().next()),
+    )
+}
+
+/// Like `attribute`, also consulting `exe_of` (`proc_pidpath` in `scan`) during attribution so
+/// transient Xcode helper daemons launched with a bare `argv[0]` are excluded before any direct,
+/// group-leader, or descendant attribution route.
+pub fn attribute_with_exe(
+    procs: &[Proc],
+    thread_of: &dyn Fn(u32) -> Option<String>,
+    args_of: &dyn Fn(u32) -> Option<Vec<String>>,
+    exe_of: &dyn Fn(u32) -> Option<String>,
+) -> HashMap<String, Vec<Watcher>> {
     let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
-    // The detached shared Library server (bug note 2026-12-14 19:32): its own group's leader with exactly its argv.
-    let shared = |p: &Proc| p.pgid == p.pid && args_of(p.pid).is_some_and(|a| is_library_server_argv(&a));
+    // The detached shared Library server (bug note 2026-12-14 19:32) and transient Xcode helper daemons
+    //: shared/toolchain infrastructure, never a task's watcher.
+    let shared = |p: &Proc| {
+        (p.pgid == p.pid && args_of(p.pid).is_some_and(|a| is_library_server_argv(&a)))
+            || exe_of(p.pid).as_deref().is_some_and(is_xcode_helper_daemon)
+            || args_of(p.pid)
+                .and_then(|a| a.into_iter().next())
+                .as_deref()
+                .is_some_and(is_xcode_helper_daemon)
+    };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for p in procs {
         children.entry(p.ppid).or_default().push(p.pid);
@@ -137,12 +203,153 @@ pub fn attribute(procs: &[Proc], thread_of: &dyn Fn(u32) -> Option<String>, args
 /// Every thread's watchers on this Mac now, each app among them named (`Watcher::app`).
 pub fn scan() -> HashMap<String, Vec<Watcher>> {
     let procs = processes();
-    let mut all = attribute(&procs, &|pid| environment(pid).and_then(|env| env.into_iter().find_map(|e| e.strip_prefix(THREAD_ENV)?.strip_prefix('=').map(str::to_owned))).filter(|t| !t.is_empty()),
-              &|pid| procargs(pid).map(|(args, _)| args));
+    let thread_of = |pid: u32| {
+        environment(pid)
+            .and_then(|env| {
+                env.into_iter()
+                    .find_map(|e| e.strip_prefix(THREAD_ENV)?.strip_prefix('=').map(str::to_owned))
+            })
+            .filter(|t| !t.is_empty())
+    };
+    let args_of = |pid: u32| procargs(pid).map(|(args, _)| args);
+    let mut all = attribute_with_exe(&procs, &thread_of, &args_of, &executable);
     for w in all.values_mut().flatten() {
         w.app = executable(w.pid).as_deref().and_then(app_of);
     }
     all
+}
+
+/// Positively probe whether `thread` (running on `provider`) has any live local command process
+/// among `procs`.
+///
+/// Only per-thread local providers whose command tree is unambiguously attributable (currently
+/// `antigravity`, where each thread runs its own `antigravity` ACP process whose MCP servers stay
+/// in `pgid == session.pid` while every `run_command` shell runs in `pgid != session.pid`) can
+/// return `CommandProbe::None`. Shared multi-thread servers (e.g. `codex app-server`) and
+/// unsupported/unknown providers return `CommandProbe::Unknown` when no live command is positively
+/// observed, so Heimdall never cuts off a live command it cannot inspect.
+pub fn probe_live_commands(
+    procs: &[Proc],
+    thread: &str,
+    provider: Option<&str>,
+    thread_of: &dyn Fn(u32) -> Option<String>,
+    args_of: &dyn Fn(u32) -> Option<Vec<String>>,
+    exe_of: &dyn Fn(u32) -> Option<String>,
+) -> CommandProbe {
+    let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let shared = |p: &Proc| {
+        (p.pgid == p.pid && args_of(p.pid).is_some_and(|a| is_library_server_argv(&a)))
+            || exe_of(p.pid).as_deref().is_some_and(is_xcode_helper_daemon)
+            || args_of(p.pid)
+                .and_then(|a| a.into_iter().next())
+                .as_deref()
+                .is_some_and(is_xcode_helper_daemon)
+    };
+    let is_infra_host = |p: &Proc| {
+        p.pid <= 1
+            || p.pid == std::process::id()
+            || matches!(p.name.as_str(), "T3 Code" | "T3 Code (Beta)")
+            || shared(p)
+            || exe_of(p.pid).as_deref().and_then(app_of).is_some()
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in procs {
+        children.entry(p.ppid).or_default().push(p.pid);
+    }
+
+    let watchers = attribute_with_exe(procs, thread_of, args_of, exe_of);
+    if watchers.get(thread).is_some_and(|ws| {
+        ws.iter().any(|w| exe_of(w.pid).as_deref().and_then(app_of).is_none())
+    }) {
+        return CommandProbe::Live;
+    }
+
+    if provider != Some("antigravity") {
+        return CommandProbe::Unknown;
+    }
+
+    let mut session_pids: Vec<u32> = Vec::new();
+    let mut unreadable_host = false;
+    for p in procs {
+        if is_infra_host(p) {
+            continue;
+        }
+        if is_antigravity_host(&p.name, exe_of(p.pid).as_deref()) {
+            match thread_of(p.pid).as_deref() {
+                Some(t) if t == thread => session_pids.push(p.pid),
+                None => unreadable_host = true,
+                Some(_) => {}
+            }
+        }
+    }
+
+    for &host_pid in &session_pids {
+        let mut stack = children.get(&host_pid).cloned().unwrap_or_default();
+        let mut seen = 0usize;
+        while let Some(cid) = stack.pop() {
+            seen += 1;
+            if seen > 512 {
+                return CommandProbe::Unknown;
+            }
+            let Some(cp) = by_pid.get(&cid) else { continue };
+            if shared(cp) || exe_of(cp.pid).as_deref().and_then(app_of).is_some() {
+                continue;
+            }
+            if cp.pgid != host_pid {
+                return CommandProbe::Live;
+            }
+            stack.extend(children.get(&cid).cloned().unwrap_or_default());
+        }
+    }
+
+    for p in procs {
+        if is_infra_host(p) {
+            continue;
+        }
+        if thread_of(p.pid).as_deref() != Some(thread) {
+            continue;
+        }
+        if session_pids.contains(&p.pid) || session_pids.contains(&p.pgid) {
+            continue;
+        }
+        return CommandProbe::Live;
+    }
+
+    if unreadable_host {
+        return CommandProbe::Unknown;
+    }
+
+    CommandProbe::None
+}
+
+/// Live OS probe for `probe_live_commands` on this Mac. Returns `Unknown` on non-macOS or if the
+/// process list cannot be read.
+pub fn probe_live_commands_live(thread: &str, provider: Option<&str>) -> CommandProbe {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (thread, provider);
+        CommandProbe::Unknown
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if provider != Some("antigravity") {
+            return CommandProbe::Unknown;
+        }
+        let procs = processes();
+        if procs.is_empty() {
+            return CommandProbe::Unknown;
+        }
+        let thread_of = |pid: u32| {
+            environment(pid)
+                .and_then(|env| {
+                    env.into_iter()
+                        .find_map(|e| e.strip_prefix(THREAD_ENV)?.strip_prefix('=').map(str::to_owned))
+                })
+                .filter(|t| !t.is_empty())
+        };
+        let args_of = |pid: u32| procargs(pid).map(|(args, _)| args);
+        probe_live_commands(&procs, thread, provider, &thread_of, &args_of, &executable)
+    }
 }
 
 /// The apps among a thread's watchers, and the rest (its jobs), in that order.
@@ -442,6 +649,116 @@ mod tests {
         assert_eq!((apps.iter().map(|w| w.pid).collect::<Vec<_>>(), jobs.iter().map(|w| w.pid).collect::<Vec<_>>()), (vec![1, 3, 4], vec![2]));
         assert_eq!(app_names(&apps), "Steam and Preview");
         assert_eq!(app_names(&apps[..1]), "Steam");
+    }
+
+    /// transient Xcode build/IB helper daemons (`ibtoold`, `IBAgent-*`,
+    /// `SWBBuildService`, `XCBBuildService`) inherit `T3CODE_THREAD_ID` and linger idle after `xcodebuild`
+    /// exits, and must not hold finished tasks open. `xcodebuild` itself and non-Xcode scripts still count.
+    #[test]
+    fn transient_xcode_helper_daemons_are_not_watchers_but_xcodebuild_is() {
+        for yes in [
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/ibtoold",
+            "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/ibtoold",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Xcode/Overlays/IBAgent-iOS",
+            "/Applications/Xcode.app/Contents/SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/MacOS/SWBBuildService",
+            "/Applications/Xcode.app/Contents/SharedFrameworks/XCBuild.framework/Versions/A/PlugIns/XCBBuildService.bundle/Contents/MacOS/XCBBuildService",
+        ] {
+            assert!(is_xcode_helper_daemon(yes), "{yes}");
+        }
+        for no in [
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/actool",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/xcrun",
+            "/tmp/fixture/bin/ibtoold",
+            "/Applications/XcodeHelper.app/Contents/MacOS/ibtoold",
+        ] {
+            assert!(!is_xcode_helper_daemon(no), "{no}");
+        }
+        let procs = vec![
+            p(200, 1, 200, "ibtoold"),
+            p(201, 1, 201, "IBAgent-iOS"),
+            p(202, 1, 202, "SWBBuildService"),
+            p(300, 1, 300, "xcodebuild"),
+            p(301, 1, 301, "ibtoold"), // user binary outside Xcode.app
+        ];
+        let env = |_: u32| Some("mcp:fixture".to_owned());
+        let args = |pid: u32| Some(vec![match pid {
+            200 => "/Applications/Xcode.app/Contents/Developer/usr/bin/ibtoold",
+            201 => "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Xcode/Overlays/IBAgent-iOS",
+            202 => "/Applications/Xcode.app/Contents/SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/MacOS/SWBBuildService",
+            300 => "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+            _ => "/tmp/fixture/bin/ibtoold",
+        }.to_owned()]);
+        let got = attribute(&procs, &env, &args);
+        let mut pids: Vec<u32> = got.get("mcp:fixture").map(|w| w.iter().map(|w| w.pid).collect()).unwrap_or_default();
+        pids.sort();
+        assert_eq!(pids, vec![300, 301], "{got:?}");
+
+        // Indirect attribution routes (`leader` and `below`) when `ibtoold` is launched with bare argv[0] = "ibtoold":
+        // `exe_of` (`proc_pidpath`) excludes it during attribution so neither a group member nor a parent shell inherits its thread.
+        let indirect = vec![
+            p(400, 1, 400, "ibtoold"),     // bare argv[0], real exe inside Xcode.app
+            p(401, 1, 400, "sh"),          // group member whose leader is ibtoold (env hidden)
+            p(410, 1, 410, "bash"),        // ancestor shell (env hidden) whose only child is ibtoold
+            p(411, 410, 411, "ibtoold"),   // bare argv[0], real exe inside Xcode.app
+        ];
+        let ind_env = |pid: u32| matches!(pid, 400 | 411).then(|| "mcp:fixture".to_owned());
+        let ind_args = |pid: u32| Some(vec![if matches!(pid, 400 | 411) { "ibtoold" } else { "sh" }.to_owned()]);
+        let ind_exe = |pid: u32| {
+            matches!(pid, 400 | 411).then(|| "/Applications/Xcode.app/Contents/Developer/usr/bin/ibtoold".to_owned())
+        };
+        let ind_got = attribute_with_exe(&indirect, &ind_env, &ind_args, &ind_exe);
+        assert!(ind_got.is_empty(), "bare-basename ibtoold must not attribute via leader or below: {ind_got:?}");
+    }
+
+    /// positive OS process probe separates an idle Antigravity session
+    /// (MCP servers only, or session stopped, even with lingering `ibtoold`) from a genuinely running
+    /// shell command (child in its own process group, even when macOS hides `/bin/zsh`'s env) and
+    /// returns `Unknown` for shared/non-Antigravity providers.
+    #[test]
+    fn probe_live_commands_distinguishes_idle_from_live_and_unknown() {
+        let tid = "mcp:fixture";
+        let host_exe = "/tmp/fixture/.t3/tools/antigravity-acp/darwin-arm64/versions/abc/antigravity";
+        let ib_exe = "/Applications/Xcode.app/Contents/Developer/usr/bin/ibtoold";
+        // Idle Antigravity host + MCP servers in its own pgid + lingering ibtoold -> None.
+        let idle = vec![
+            p(100, 50, 100, "antigravity"),
+            p(101, 100, 100, "filmcraft-cli"),
+            p(102, 100, 100, "heimdall-emergency"),
+            p(200, 1, 200, "ibtoold"),
+        ];
+        let env_idle = |pid: u32| matches!(pid, 100 | 101 | 102 | 200).then(|| tid.to_owned());
+        let exe_idle = |pid: u32| match pid {
+            100 => Some(host_exe.to_owned()),
+            200 => Some(ib_exe.to_owned()),
+            _ => None,
+        };
+        assert_eq!(probe_live_commands(&idle, tid, Some("antigravity"), &env_idle, &|_| None, &exe_idle), CommandProbe::None);
+        // Antigravity host stopped completely -> None.
+        assert_eq!(probe_live_commands(&[p(200, 1, 200, "ibtoold")], tid, Some("antigravity"), &env_idle, &|_| None, &exe_idle), CommandProbe::None);
+        // Running command shell under Antigravity (own pgid != host.pid, even with hidden env) -> Live.
+        let mut busy = idle.clone();
+        busy.push(p(300, 100, 300, "zsh"));
+        busy.push(p(301, 300, 300, "cargo"));
+        assert_eq!(probe_live_commands(&busy, tid, Some("antigravity"), &env_idle, &|_| None, &exe_idle), CommandProbe::Live);
+        // Orphaned real watcher -> Live.
+        let mut with_watcher = idle.clone();
+        with_watcher.push(p(400, 1, 400, "python3"));
+        let env_w = |pid: u32| matches!(pid, 100 | 101 | 102 | 200 | 400).then(|| tid.to_owned());
+        assert_eq!(probe_live_commands(&with_watcher, tid, Some("antigravity"), &env_w, &|_| None, &exe_idle), CommandProbe::Live);
+        // Unreadable Antigravity host env with hidden-env shell child -> Unknown (never None).
+        let unreadable = vec![
+            p(100, 50, 100, "antigravity"),
+            p(300, 100, 300, "zsh"),
+        ];
+        assert_eq!(
+            probe_live_commands(&unreadable, tid, Some("antigravity"), &|_| None, &|_| None, &exe_idle),
+            CommandProbe::Unknown,
+        );
+        // Shared/non-Antigravity providers without an observed watcher -> Unknown (never None).
+        for prov in [Some("codex"), Some("claudeAgent"), Some("opencode"), None] {
+            assert_eq!(probe_live_commands(&[], tid, prov, &|_| None, &|_| None, &|_| None), CommandProbe::Unknown, "{prov:?}");
+        }
     }
 
     #[test]

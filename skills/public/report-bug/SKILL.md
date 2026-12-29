@@ -21,5 +21,6 @@ Before you show a report or pull request for approval, remove personal data: nam
 emails, keys, and transcript content it does not need. Every issue and pull request needs their explicit yes, each
 time; never file anything silently.
 
-Use [GitHub Issues](https://github.com/TobyNoSkillSon/Heimdall/issues) for bugs and ideas.
-If the user cannot sign in, leave the draft with them.
+Use [GitHub Issues](https://github.com/TobyNoSkillSon/Heimdall/issues) for bugs and ideas. If the user cannot sign in, leave them a draft.
+
+"This install" may name another place for bugs on this Mac. Then use that place and skip this skill.

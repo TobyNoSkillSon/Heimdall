@@ -35,7 +35,7 @@ def settings(feed, key, build):
 
 def signed_team(path):
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', '-R',
-                    'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
+                    '=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
                     str(path)], check=True)
     details = subprocess.check_output(['/usr/bin/codesign', '-dv', str(path)], stderr=subprocess.STDOUT)
     team = re.search(rb'^TeamIdentifier=([A-Z0-9]{10})$', details, re.M)

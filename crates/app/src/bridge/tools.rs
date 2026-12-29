@@ -1893,18 +1893,41 @@ impl Tools {
         retry.pending=Some(lines);
         retry.addressed=addressed;
         drop(retry);
-        let (toby,retry,gate,address)=(self.toby.clone(),self.skip_retry.clone(),self.agent_enabled.clone(),self.speech_policy.addressed_flag());
+        let (toby,retry,gate,address,mic_decisions)=(self.toby.clone(),self.skip_retry.clone(),self.agent_enabled.clone(),self.speech_policy.addressed_flag(),self.speech_policy.mic_decisions_watcher());
         let tx=self.agent_commands.lock().unwrap().clone();
         std::thread::spawn(move || {
             let begun=std::time::Instant::now();
             let mut quiet:Option<std::time::Instant>=None;
-            loop {
+            // `after_skip` raced the user's in-flight wake (decider sent at
+            // 18:21:51.997, supervisor ran `drop_held_speech` at 18:21:52.099) and sent a separate `skipped-reply:`
+            // notice 59 ms early. Check `awaiting_final()` before `mic_decisions.strong_count() > 1` to linearize with
+            // `mic_decision()` -> `final_arrived()`, and re-check under `retry`'s lock to linearize with
+            // `drop_held_speech()` -> `drop(pending_reservation)`.
+            let reserved=|| toby.holds() || toby.awaiting_final() || mic_decisions.strong_count()>1;
+            let (lines,addressed)=loop {
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 if retry.lock().unwrap().pending.is_none() {return;}
-                if toby.holds() {quiet=None;} else if quiet.get_or_insert_with(std::time::Instant::now).elapsed()>=RETRY_GRACE {break;}
-                if begun.elapsed()>=RETRY_LIMIT {break;}
-            }
-            let (lines,addressed)={let mut r=retry.lock().unwrap();let addressed=std::mem::take(&mut r.addressed);(r.pending.take(),addressed)};
+                let elapsed=begun.elapsed();
+                let timed_out=elapsed>=RETRY_LIMIT;
+                if !timed_out {
+                    if reserved() {quiet=None;continue;}
+                    if quiet.get_or_insert_with(std::time::Instant::now).elapsed()<RETRY_GRACE {continue;}
+                } else if mic_decisions.strong_count()>1 && elapsed<RETRY_LIMIT+super::hold::FINAL_WAIT {
+                    continue;
+                }
+                let mut r=retry.lock().unwrap();
+                if r.pending.is_none() {return;}
+                let elapsed=begun.elapsed();
+                let timed_out=elapsed>=RETRY_LIMIT;
+                if (!timed_out && reserved())
+                    || (mic_decisions.strong_count()>1 && elapsed<RETRY_LIMIT+super::hold::FINAL_WAIT)
+                {
+                    if !timed_out {quiet=None;}
+                    continue;
+                }
+                let addressed=std::mem::take(&mut r.addressed);
+                break (r.pending.take(),addressed);
+            };
             let Some(lines)=lines else {return};
             let (Ok(permit),Some(tx))=(gate.permit(),tx) else {return};
             let (ack,_)=std::sync::mpsc::channel();

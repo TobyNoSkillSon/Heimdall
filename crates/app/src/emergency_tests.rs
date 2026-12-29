@@ -4921,6 +4921,7 @@ fn the_unmarked_1742_shape_stays_safe_beside_an_answer_a_steer_followed() {
 // exact id), relayed as `send_dropped` and `hold_input` hand it on, delivered by the real controller to the fake T3; then a PDF by its path. The T3 message names each image as a
 // private file the relay can read, in the phone's order, with no inline data; the phone's chat row (`row_json`, through
 // `phone_safe`) shows the words and a count, never a path, an image line or the document's text.
+#[cfg(feature = "phone")]
 mod phone7_relay {
     use super::*;
     use crate::remote::attachments::{compose_turn, phone_safe};

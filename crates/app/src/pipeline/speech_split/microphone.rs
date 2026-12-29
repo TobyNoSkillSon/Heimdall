@@ -143,8 +143,27 @@ impl Pipeline {
         // Never load the call roster or append owner prints to its store.
         let mut store = speakers::identity::EnrollmentStore::default();
         store.heimdall = self.heimdall_voice.profiles.clone();
+        for e in &self.heimdall_voice.user.anchors {
+            store.enroll("User", e.clone())?;
+        }
         for e in &self.heimdall_voice.user.embeddings {
             store.enroll("User", e.clone())?;
+        }
+        let device = self
+            .sources
+            .get(source)
+            .map(|i| i.label.trim())
+            .unwrap_or("");
+        if let Some(dev) = self
+            .heimdall_voice
+            .user
+            .devices
+            .get(device)
+            .filter(|d| !device.is_empty() && d.embeddings.len() >= heimdall_voice::USER_MIN_SAMPLES)
+        {
+            for e in &dev.embeddings {
+                store.enroll("User", e.clone())?;
+            }
         }
         let key = format!("mic-{id}-{end}");
         let input = Input {

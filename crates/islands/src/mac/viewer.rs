@@ -841,14 +841,22 @@ const receipt=(id,status)=>{const entry=pending.get(id);if(!entry)return;
  const detail={id,status};entry.done(detail);window.dispatchEvent(new CustomEvent("heimdall-receipt",{detail}));};
 Object.defineProperty(window,"__heimdallReceipt",{value:receipt});
 window.heimdall=Object.freeze({send(action,value,label){
- // The host has one callback per durable refresh. Share it within this document.
- const generic=String(action).toLowerCase()==='refresh';
+ // Only a repeat of the same action can share the durable receipt.
+ const isRefresh=a=>{const s=String(a||'').trim().toLowerCase(),i=s.lastIndexOf('.'),v=i>=0?s.slice(i+1):s;return v==='refresh'||v==='refresh_now'||v==='reload'||v.startsWith('refresh_');};
+ const trackerAct=action==='applications.refresh';
+ const generic=!trackerAct&&isRefresh(action);
+ const verb=String(action);
  if(generic&&genericRefresh){
+  if(!genericRefresh.retry&&genericRefresh.verb!==verb){
+   const detail={id:++serial,status:'busy'};
+   window.dispatchEvent(new CustomEvent("heimdall-receipt",{detail}));
+   return Promise.resolve(detail);
+  }
   if(!genericRefresh.retry)return genericRefresh.promise;
   pending.delete(genericRefresh.id);
  }
  const id=++serial;
- const entry={id,tracker:action==='applications.refresh',refresh:action==='applications.refresh'||generic};
+ const entry={id,verb,tracker:trackerAct,refresh:trackerAct||generic};
  entry.promise=new Promise(done=>{entry.done=done});
  pending.set(id,entry);
  if(generic){
@@ -883,6 +891,14 @@ document.addEventListener('DOMContentLoaded',()=>{
   if(!button.disabled)window.heimdall.send('applications.refresh',null,'Refresh applications');
  });
 },{once:true});"#;
+
+/// Whether a report action is a refresh request that uses a durable request ID and native receipt tracking
+/// (`refresh`, `refresh_now`, `reload`, `refresh_*`, or `<page>.<verb>` with those verbs).
+pub(crate) fn is_refresh_action(action: &str) -> bool {
+    let a = action.trim().to_ascii_lowercase();
+    let verb = a.rsplit_once('.').map_or(a.as_str(), |(_, v)| v);
+    matches!(verb, "refresh" | "refresh_now" | "reload") || verb.starts_with("refresh_")
+}
 
 /// A retry before dispatch acknowledgement must reuse the durable ID. A
 /// restarted viewer may have only the host's reservation to go on.
@@ -1292,7 +1308,7 @@ pub struct FileViewer {
     action_row: RefCell<Option<Retained<ActionRow>>>,
     action_receipt: RefCell<Option<(String,String,Option<String>)>>,
     report_path: String,
-    pending_refresh: RefCell<Option<(String, u64)>>,
+    pending_refresh: RefCell<Option<(String, u64, String)>>,
     audio: RefCell<Option<Retained<AudioPlayerView>>>,
     video: RefCell<Option<Retained<NSView>>>,
     poster: RefCell<Option<Image>>,
@@ -1466,18 +1482,23 @@ impl FileViewer {
             }
         }
         let f = self.on_report.borrow().clone();
-        if action.eq_ignore_ascii_case("refresh") || action == "applications.refresh" {
+        if is_refresh_action(&action) {
             // The bridge id is page-local. Stamp a durable request here, after the
             // source check, and keep the original value separate from our metadata.
             let previous = self.pending_refresh.borrow().clone();
+            // The JS map is lost on navigation. Keep the verb with the durable
+            // request so a different button cannot take over its callback.
+            let verb = action.trim().to_ascii_lowercase();
+            if previous.as_ref().is_some_and(|p| p.2 != verb) { return reply("busy") }
             let active = self.action_receipt.borrow().clone();
             if let Some((key, status, _)) = active.as_ref().filter(|(_, s, _)| matches!(s.as_str(), "queued" | "accepted")) {
+                if previous.is_none() { return reply("busy") }
                 if key.starts_with("html-refresh:") {
-                    *self.pending_refresh.borrow_mut() = Some((key.clone(), body["id"].as_u64().unwrap_or(0)));
+                    *self.pending_refresh.borrow_mut() = Some((key.clone(), body["id"].as_u64().unwrap_or(0), verb));
                     return reply(status)
                 }
                 if let Some(id) = key.strip_prefix("html-pending:") {
-                    *self.pending_refresh.borrow_mut() = Some((format!("html-refresh:{id}"), body["id"].as_u64().unwrap_or(0)));
+                    *self.pending_refresh.borrow_mut() = Some((format!("html-refresh:{id}"), body["id"].as_u64().unwrap_or(0), verb));
                     return reply("unresolved")
                 }
                 return reply("failed")
@@ -1487,7 +1508,7 @@ impl FileViewer {
             let request = refresh_request(previous.as_ref().map(|p| p.0.as_str()), active.as_ref().map(|p| p.0.as_str()));
             let envelope = serde_json::json!({"request":request,"path":self.report_path,"payload":value});
             if !f.is_some_and(|f| f(action, envelope, label)) { return reply("failed") }
-            *self.pending_refresh.borrow_mut() = Some((format!("html-refresh:{request}"), body["id"].as_u64().unwrap_or(0)));
+            *self.pending_refresh.borrow_mut() = Some((format!("html-refresh:{request}"), body["id"].as_u64().unwrap_or(0), verb));
             return
         }
         let saved = save && value["saved"].is_string();
@@ -1501,7 +1522,7 @@ impl FileViewer {
         *self.action_receipt.borrow_mut() = Some(next);
         // Only a matching dispatch result (never the reservation) reaches JS.
         let pending = self.pending_refresh.borrow().clone();
-        if let Some((_, id)) = pending.filter(|(expected, _)| expected == key) {
+        if let Some((_, id, _)) = pending.filter(|(expected, _, _)| expected == key) {
             let result = match status {
                 "queued" | "accepted" => status,
                 "failed" | "done" => {
@@ -3644,6 +3665,27 @@ mod tests {
         assert_eq!(refresh_request(Some(&pending), None), first);
         assert_eq!(refresh_request(None, Some(&format!("html-pending:{first}"))), first);
         assert_ne!(refresh_request(None, Some("html-refresh:11")), "11");
+    }
+
+    #[test]
+    fn refresh_action_predicate_matches_dotted_and_suffixed_refresh_verbs() {
+        for ok in [
+            "refresh",
+            "Refresh",
+            "REFRESH",
+            "refresh_now",
+            "refresh_full",
+            "reload",
+            "applications.refresh",
+            "report_job.refresh_now",
+            "v13.refresh_full",
+            "report.reload",
+        ] {
+            assert!(is_refresh_action(ok), "expected refresh action: {ok}");
+        }
+        for no in ["save", "pick", "keep", "report.delete", "applications.prepare_cv", "refreshing", "panel.act"] {
+            assert!(!is_refresh_action(no), "unexpected refresh action: {no}");
+        }
     }
 
     #[test]

@@ -77,6 +77,52 @@ pub fn settle_result(tool: &str, r: &mut Value) {
         }
     }
 }
+/// quiet grace before a positively verified dead `kind == "command"`
+/// entry from an earlier (superseded) run in T3's `pendingBackgroundTasks` can be reconciled
+/// (matches `KEPT_QUIET_MS`; Antigravity ACP left Run 1's `call_5697886877963570700` stuck in
+/// `running` across Runs 1–6).
+pub const STALE_SUPERSEDED_COMMAND_QUIET_MS: u64 = 2 * 60 * 1000;
+/// quiet grace before a positively verified dead `kind == "command"`
+/// entry on the latest run (or without `runId`) in T3's `pendingBackgroundTasks` can be reconciled.
+pub const STALE_COMMAND_QUIET_MS: u64 = 5 * 60 * 1000;
+
+/// Whether a finished thread's T3 `pendingBackgroundTasks` hold is a candidate stale `command` hold:
+/// - explicitly no active run (`activeRunId: null`), no pending requests, and T3 marks the thread
+///   "waiting" with non-empty `pendingBackgroundTasks`;
+/// - strict allowlist: EVERY entry has `kind == "command"` (never `"subagent"`, never `"monitor"`
+///   — PR or non-PR — never `"background_task"`, and never an unknown or missing kind);
+/// - `updatedAt` has been quiet at least `STALE_SUPERSEDED_COMMAND_QUIET_MS` when every entry
+///   carries a `runId` different from `latestRunId`, or `STALE_COMMAND_QUIET_MS` otherwise.
+///
+/// Quiet time alone NEVER overrides live work: callers MUST ALSO confirm positive OS process
+/// absence (`watchers::CommandProbe::None`) AND zero Heimdall-tracked local, delegated, and
+/// supervised work (across all runs) before overriding the hold.
+pub fn stale_command_hold(t: &Value, now_ms: u64) -> bool {
+    if t.get("activeRunId") != Some(&Value::Null) || t["pendingRequestCount"].as_u64().unwrap_or(0) > 0 {
+        return false;
+    }
+    let waiting = (t["t3Status"] == "waiting" && t["status"] == "completed") || waits_on_own_work(t);
+    let Some(tasks) = t["pendingBackgroundTasks"].as_array().filter(|tasks| waiting && !tasks.is_empty()) else {
+        return false;
+    };
+    if !tasks.iter().all(|x| x["kind"] == "command") {
+        return false;
+    }
+    let Some(updated_ms) = t["updatedAt"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+    else {
+        return false;
+    };
+    let latest = t["latestRunId"].as_str().filter(|s| !s.is_empty());
+    let all_superseded = latest.is_some_and(|cur| {
+        tasks.iter().all(|x| x["runId"].as_str().is_some_and(|r| !r.is_empty() && r != cur))
+    });
+    let threshold = if all_superseded { STALE_SUPERSEDED_COMMAND_QUIET_MS } else { STALE_COMMAND_QUIET_MS };
+    now_ms.saturating_sub(updated_ms) >= threshold
+}
+
 /// The work of its own that holds a thread T3 calls "waiting", in words: live, whatever the shown status says (review
 /// 22 Nov S5). "completed" is for showing only; a close, an archive, a move or a restart reads this, because
 /// Heimdall's own child records miss work started before it followed and awaited background tasks.
@@ -792,6 +838,52 @@ mod tests {
         r["thread"]["pendingBackgroundTasks"] = json!([]);
         assert_eq!(holds_work(&r["thread"]), None, "finalising holds nothing");
         assert_eq!(holds_work(&json!({"status":"completed","pendingBackgroundTasks":[{"kind":"command"}]})), None, "only where T3 says waiting");
+    }
+    /// strict `kind == "command"` allowlist; subagents, PR and
+    /// non-PR monitors, `background_task`, unknown/missing kinds, active runs, pending requests,
+    /// and list rows are never matched, even hours later.
+    #[test]
+    fn stale_command_hold_allows_only_quiet_commands() {
+        let base_ms = chrono::DateTime::parse_from_rfc3339("2026-12-26T15:32:55.903Z").unwrap().timestamp_millis() as u64;
+        let shell = |tasks: Value| {
+            let mut r = json!({"thread":{"status":"waiting","activeRunId":null,"latestRunId":"run:ordinal:6",
+                "pendingRequestCount":0,"updatedAt":"2026-12-26T15:32:55.903Z","pendingBackgroundTasks":tasks},
+                "recentRuns":[{"runId":"run:ordinal:6","status":"completed"}]});
+            settle_result("t3_thread_read", &mut r);
+            r["thread"].clone()
+        };
+        // Exact Dec 26 incident: Run 1 command stuck while Run 6 completed.
+        let superseded = shell(json!([{"taskId":"call_5697886877963570700","runId":"run:ordinal:1","kind":"command","description":"Ran command"}]));
+        assert!(!stale_command_hold(&superseded, base_ms + STALE_SUPERSEDED_COMMAND_QUIET_MS - 1_000));
+        assert!(stale_command_hold(&superseded, base_ms + STALE_SUPERSEDED_COMMAND_QUIET_MS));
+        // Same-run or runId-less command uses the 5-min grace (still requires CommandProbe::None at caller).
+        let same_run = shell(json!([{"taskId":"call_6","runId":"run:ordinal:6","kind":"command","description":"render the chart"}]));
+        let no_run = shell(json!([{"kind":"command","description":"render the chart"}]));
+        for t in [&same_run, &no_run] {
+            assert!(!stale_command_hold(t, base_ms + STALE_SUPERSEDED_COMMAND_QUIET_MS));
+            assert!(!stale_command_hold(t, base_ms + STALE_COMMAND_QUIET_MS - 1_000));
+            assert!(stale_command_hold(t, base_ms + STALE_COMMAND_QUIET_MS));
+        }
+        // Strict allowlist: subagent, PR monitor, non-PR monitor, background_task, unknown kind, missing kind,
+        // mixed command+monitor, active run, pending request, missing updatedAt, and list rows are never matched.
+        let subagent = shell(json!([{"taskId":"a1","runId":"run:ordinal:1","kind":"subagent","description":"Review"}]));
+        let pr_watch = shell(json!([{"taskId":"pull-request-watch:github.com/o/r#1","runId":"run:ordinal:1","kind":"monitor"}]));
+        let non_pr_monitor = shell(json!([{"taskId":"mon-1","runId":"run:ordinal:1","kind":"monitor","description":"watch build"}]));
+        let bg_task = shell(json!([{"taskId":"img-1","runId":"run:ordinal:1","kind":"background_task","description":"Image generation"}]));
+        let unknown_kind = shell(json!([{"taskId":"x-1","runId":"run:ordinal:1","kind":"future_work"}]));
+        let missing_kind = shell(json!([{"taskId":"x-2","runId":"run:ordinal:1"}]));
+        let mixed = shell(json!([{"taskId":"c1","runId":"run:ordinal:1","kind":"command"},{"taskId":"m1","runId":"run:ordinal:1","kind":"monitor"}]));
+        let mut active = superseded.clone();
+        active["activeRunId"] = json!("run:ordinal:7");
+        let mut req = superseded.clone();
+        req["pendingRequestCount"] = json!(1);
+        let mut no_ts = superseded.clone();
+        no_ts.as_object_mut().unwrap().remove("updatedAt");
+        let list_row = json!({"status":"running","t3Status":"waiting","latestRunId":"run:ordinal:6","updatedAt":"2026-12-26T15:32:55.903Z",
+            "pendingBackgroundTasks":[{"taskId":"c1","runId":"run:ordinal:1","kind":"command"}]});
+        for t in [&subagent, &pr_watch, &non_pr_monitor, &bg_task, &unknown_kind, &missing_kind, &mixed, &active, &req, &no_ts, &list_row] {
+            assert!(!stale_command_hold(t, base_ms + 4 * 3_600_000), "{t}");
+        }
     }
     /// Bug note 2026-11-20T17-56-51: the live `link` of 22 Nov becomes the app's own thread link.
     #[test]

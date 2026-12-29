@@ -96,6 +96,7 @@ fn edition_identity_is_separate_for_heimdall_t3() {
         assert_eq!((heimdall_emergency::mcp::NAME, keychain::APP_BUNDLE), ("heimdall_t3", "Heimdall.app"));
         // Parity gap 1 (21 Nov): Heimdall T3 drives the phone when it is the daily Heimdall (t3native_daily.rs); no
         // bridge is configured until it has started one.
+        #[cfg(feature = "phone")]
         assert!(super::PHONE && (crate::presence::file().is_none() || std::env::var_os(crate::presence::FILE_ENV).is_some()));
         let data = std::path::Path::new("/d");
         assert_eq!(crate::islands::live::edition_dir(super::PUBLIC || super::T3_IDENTITY, data), Some(data.join("floating-islands")));
