@@ -47,7 +47,7 @@ When a worker finishes research, a benchmark, or a side-by-side comparison, it o
 - [T3 Code](https://github.com/pingdotgg/t3code) 0.0.46 or newer. If it is missing, Setup downloads it from its makers and checks their signature; Heimdall never bundles a copy.
 - An agent account in T3 Code (Claude Code, Codex, Grok, or Antigravity), or your own OpenAI-compatible server via OpenCode ([custom-provider.md](docs/custom-provider.md)). Without an agent, Heimdall still listens, records, and searches locally, but nobody answers.
 
-> **Alpha (`v0.2.4`).** Ad-hoc signed, not notarised. Homebrew and the agent install clear `com.apple.quarantine` automatically; with the release zip, open it once and click **Open Anyway** in System Settings → Privacy & Security. Updating keeps your `<home>/.heimdall` folder, settings, and history.
+> **Alpha (`v0.2.5`).** Ad-hoc signed, not notarised. Homebrew and the agent install clear `com.apple.quarantine` automatically; with the release zip, open it once and click **Open Anyway** in System Settings → Privacy & Security. Updating keeps your `<home>/.heimdall` folder, settings, and history.
 
 ## Privacy, read this first
 
