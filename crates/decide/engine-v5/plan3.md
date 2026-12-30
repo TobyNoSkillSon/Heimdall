@@ -1,6 +1,6 @@
-# Engine climb 3: exact inference toward the hardware floor (Toby, 29 Oct evening)
+# Legacy V5 inference measurements
 
-Toby: "make it faster inference, Metal kernels, all that; I need you to get as close to max theoretical speed as we can."
+These measurements cover the MLX engine. The public V13 runtime uses the separate `nax/` implementation.
 
 Rules: the same weights at the same precision (BF16), every layer, the full prompt. No lossy switch (`D1E_STATE_TOKENS`,
 `D1E_SKIP_LAYERS`, `D1E_Q8`) is used. Guard on runs/v5/final:

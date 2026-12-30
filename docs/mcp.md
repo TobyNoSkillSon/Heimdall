@@ -1,6 +1,7 @@
 # Heimdall's MCP tools
 
-Heimdall serves one MCP server to its own agent (Pi). This page is that server's contract: how to add or change a
+Heimdall Alpha 0.2.5 serves tools to its T3 Code relay. Pi bridge, process and token details below
+describe the legacy built-in agent. This page is that server's contract: how to add or change a
 tool, the rules every tool follows, the tool families, and the tools whose behaviour the schema does not tell.
 
 Read this when: you want to add or change a tool, find which tool does something, debug a tool call, or schedule a
@@ -51,7 +52,7 @@ list; Pi lists the new catalog at its first start on that build.
 | Voices and guests | `name_voice`, `listen_to` | [speakers.md](speakers.md) |
 | Taste (personal edition only) | `taste_note`, `taste_search` | `crates/agent/src/taste.rs` |
 | Settings | `settings` (`personalise`, older name, hidden) | [settings.md](settings.md) |
-| Itself | `reload_me` | [crates/agent/README.md](../crates/agent/README.md) |
+| Legacy agent only | `reload_me` | The T3 relay returns `NOT_RELOADED` and schedules nothing. Changed skills and tools reach the next T3 session. |
 | Other apps | `computer` | [below](#controlling-apps) |
 | Text at the caret | `write_at_caret` | [below](#text-at-the-caret) |
 | Long results | `more` (the rest of a result cut at 8,000 characters) | [below](#rules-of-the-rebuild-20-nov) |
@@ -301,17 +302,16 @@ line and exits (status 2 with a one-line error):
 Heimdall --schedule-wake [--data-dir DIR] (--in SECONDS | --at HH:MM) --message TEXT [--id OPERATION]
 ```
 
-`DIR` defaults to the app's data folder ([home.md](home.md)); the binary is `Heimdall.app/Contents/MacOS/Heimdall`.
+`DIR` defaults to the app's data folder ([home.md](home.md)); the binary is `Heimdall Alpha.app/Contents/MacOS/Heimdall`.
 `--in 0` is due at once; `--id` makes a retried command the same wake. The running app fires it within 30 s of its
 time; a stopped app at its next start, marked late. Check: `list_wakes` shows it.
 
 ## Shared panels
 
-A page the user should use on both the Mac and the paired phone is one `panel`, not an `islands_view` plus a
-`phone_show`. The `panel` description (`PANEL` in `crates/agent/src/mcp_contract.rs`) teaches it; the app side is
-`crates/app/src/panels.rs` and `panels_runtime.js`.
+The public app displays panels on the Mac. Use `panel` with a stable `id`, an absolute HTML path in
+`source.path` and `target: "mac"`. Use `islands_view` for read-only pages. The public edition has no
+paired phone or `phone_show` tool.
 
-- One target: a stable `id`, `source.path` (an absolute HTML file), `target: "both"`.
 - Controls live in the page's own HTML: buttons `data-heimdall-action="<id>"` (optional `data-value`), fields and
   checkboxes `data-heimdall-input="<key>"`. Every action id is declared in the call's `actions` with its `safety`;
   the app refuses an action the panel does not declare.
@@ -320,10 +320,6 @@ A page the user should use on both the Mac and the paired phone is one `panel`, 
 - Declarative: the page works with its own scripts off and never relies on them to send or show anything. The panel
   runtime the app injects does the sending. The page never confirms an action itself: a `confirm` action shows the
   panel's own bar and waits for their tap on it.
-- Local only: a panel goes to their Mac and their paired phone over the bridge. Showing one shares or publishes nothing.
-- `islands_view` and `phone_show` keep their jobs, and their schemas are unchanged: pages they only look at.
-
-Test: `panel_description_teaches_one_shared_declarative_page` in `crates/agent/tests/mcp_v2.rs`.
 
 ## Tests
 

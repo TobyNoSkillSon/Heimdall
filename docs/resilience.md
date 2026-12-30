@@ -206,6 +206,12 @@ processes (source: the IORegistry's per-client `accumulatedGPUTime`).
 
 ## The agent does not answer
 
+In Heimdall Alpha 0.2.5, check that T3 Code is running, connected and signed in to the selected account.
+Check the agent thread in T3 Code. [Setup verification](setup.md#installed-by-an-agent-with-no-setup-window)
+distinguishes a working connection, a ready thread and a spoken test reply.
+
+The Pi, built-in engine and direct provider recovery paths below apply only to builds with those components.
+
 | Symptom | Cause | What Heimdall does | What you do |
 |---|---|---|---|
 | Red "Agent runtime is missing from Heimdall" or "Agent runtime in Heimdall is damaged" · "Reinstall Heimdall" | Agent On's pre-flight (on a helper thread, `preflight.rs`) found the Node and Pi runtime sealed in the app missing, its integrity receipt wrong, or the wrong Node or Pi version | Nothing is downloaded or repaired | Reinstall Heimdall ([install.md](install.md)) |

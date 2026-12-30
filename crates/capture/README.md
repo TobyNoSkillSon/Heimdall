@@ -35,7 +35,7 @@ Events arrive on `CaptureReceiver` as `CaptureEvent::{SourceAdded, Audio(AudioCh
   `HEIMDALL_TAP_LAB_DIR` (an empty directory) and `HEIMDALL_TAP_LAB_WAV` (a 48 kHz PCM16 WAV), then run with
   `-- --ignored`. Rules for live runs: [docs/capture.md](../../docs/capture.md).
 - `tests/playback_match_lab.rs` (ignored) runs `playback_match` on archived audio from a read-only copy of a store:
-  `HEIMDALL_ECHO_LAB_SESSION`, `HEIMDALL_ECHO_LAB_CASES` ([lab/aec/2026-11-27-playback-match.md](../../lab/aec/2026-11-27-playback-match.md)).
+  `HEIMDALL_ECHO_LAB_SESSION`, `HEIMDALL_ECHO_LAB_CASES`.
 
 ## See also
 

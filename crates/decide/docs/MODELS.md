@@ -1,10 +1,15 @@
 # Deciding model provenance
 
-Checked 11 October 2026 against the immutable source snapshots in
-`scripts/models.lock.json` and `scripts/sources.lock.json` (the 600M rows and `sources.lock.json` were removed on
-14 Nov; see git history).
+## Public Decider V13
 
-## Intelligent Wakeup
+`Toby-NoSkillSon/heimdall-decider-v13` is a fine-tune of `jhu-clsp/mmBERT-base` (ModernBERT), both MIT.
+Setup downloads the W8A8 weights pinned in `crates/app/src/model_downloads.lock.json`. The [runtime map](../README.md)
+covers the bundled libraries. V9 was an earlier mmBERT model.
+
+The remaining sections record earlier experiments and releases. Their defaults, lab paths and checks refer
+to those versions. The public app does not load these checkpoints.
+
+## Intelligent Wakeup (research)
 
 Selected `TCLResearchEurope/int_wakeup-whisper_base-ctx20-ft4`, revision
 `b917d9777f1c8316d12fa5c963c8f1a6e08f8835`. Selection criterion: follow-up
@@ -43,51 +48,22 @@ Sources:
 - https://huggingface.co/datasets/TCLResearchEurope/intelligent_wakeup
 - https://huggingface.co/openai/whisper-base
 
-## d1-2B (Decider V8, the default; V7 the rollback, V6 and V5 older ones)
+## Legacy d1-2B models
 
-Default since 4 Dec 2026: Decider V8 in 4-bit, `d1/d1-2B-heimdall-v8-4bit`, in every edition (Toby, 10:53: "we will
-keep V8… we will start using V8 and we will see whether it's better or not… perhaps we are not measuring the right
-thing"; 09:48: "for use we will only use 4 bit versions because they are way faster"). V8 is V7 fine-tuned further on the
-V8 dataset (`lab/decider-v8`, `training-material/d1/runs/v8/final`, step 2,133; same architecture, tokenizer, questions
-and engine), shipped in 4-bit only: `lab/decider-v8/export/export_4bit.py`, the same MLX affine group-64 quantization of
-the text-trunk linear layers as V5-V7's `-4bit` folders (it reproduces V7's byte for byte). Its own pre-set rules did not
-all pass (fewer mid-thought sends was not shown: `lab/decider-v8/MORNING-1204.md`); Toby chose to ship it and judge it
-in use. The personal bundle ships V8 4-bit, V7 in all three precisions and V6 at 16 and 8 bits (V5 and V6 4-bit were deleted on 5 Dec 2026 and no longer ship; a setting naming them runs the nearest shipped folder); the public edition downloads V8
-4-bit from `huggingface.co/Toby-NoSkillSon/heimdall-d1-v8` (published in 4-bit only) and V6 at 8 and 16 bits.
+V5 fine-tuned `LiquidAI/d1-2B` at `cfe5760ff5d5998f91d9ac56bd4b2dbd96996d41`. V6 continued training the
+text trunk and extended language coverage. V7 and V8 were successive fine-tunes, published in 4-bit form
+as `Toby-NoSkillSon/heimdall-d1-v7` and `Toby-NoSkillSon/heimdall-d1-v8`. V8 used MLX affine group-64
+quantization. The legacy runtime paired `libd1v5_engine.dylib` with `mlx.metallib`.
 
-V7, the rollback (`decider_model: "v7"`), default from 4 Dec 2026 09:48 until V8 the same morning and live on Toby's Mac
-since 15 Nov: V6 fine-tuned on Toby's real-use moments (`lab/decider-v7`), published 4-bit only at
-`huggingface.co/Toby-NoSkillSon/heimdall-d1-v7`. Training stays full-precision 16-bit; only use is 4-bit.
-
-V6, kept in the bundle at 16 and 8 bits as a rollback (`decider_model: "v6"`; its 4-bit folder deleted 5 Dec 2026), default from 4 November to 4 December ("Install V6"): `d1/d1-2B-heimdall-v6`, a full fine-tune of the text trunk from V5
-(`runs/v5/final`), `training-material/d1/runs/v6/final` (step 1006, refitted default temperature 1.57), trained on
-`Projects/Heimdall-decider-v6-data/data/v6` (V5 replay plus Polish and eight more languages, corrected wait labels,
-names and hotkey lessons; plan `Assistant/Plans/decider-v6/PLAN.md`). Its six release gates pass
-(`runs/v6/report.json`); int8 scored identically to BF16 there and int4 within noise. Same architecture, tokenizer,
-questions and engine as V5; `-8bit` and `-4bit` from `runs/v6/quant/v6/int8` and `int4`. The default and the choice:
-`decider_model`, `decider_precision`, `src/precision.rs`.
-
-V5, the rollback until 5 Dec 2026, when its weights were deleted on Toby's yes (`decider_model: "v5"` now runs V7), live from 29 October to 4 November: `d1/d1-2B-heimdall-v5`, local fine-tune of `LiquidAI/d1-2B` at
-`cfe5760ff5d5998f91d9ac56bd4b2dbd96996d41`, `training-material/d1/runs/v5/final` (step 2000), trained on
-`Projects/Heimdall-decider-v5-data/data/v5` (dispatch with English ack lines, command_check, suggest; names header on
-every row). The folder holds the five files the engine reads: config.json, tokenizer.json, tokenizer_config.json,
-model.safetensors (BF16, 3.84 GB) and calibration.json (default temperature 2.06). Runtime: the d1v5 engine
-(`crates/decide/engine-v5`, Rust on mlx-rs 0.32 / MLX v0.32.2) as `runtime-v5/libd1v5_engine.dylib` plus
-`mlx.metallib`. SHA-256 and sizes: `scripts/models.lock.json`, `scripts/runtime-v5.lock.json`. Licence: LFM Open
-License v1.0 (`licenses/LFM-Open-License-1.0.txt`, taken from d1-2B).
+These checkpoints use Liquid AI’s LFM Open License v1.0 (`licenses/LFM-Open-License-1.0.txt`).
 
 ## d1-omni-600M
 
-History: its runtime, tests and lock rows were removed on 14 Nov (git keeps them; V5 is the rollback behind V6). The
-local reference checkout in `crates/decide/ref/` is untracked and was left in place.
+The 600M runtime, tests and lock rows were retired.
 
 Default from 25 to 29 October: `d1-omni-600M-heimdall-v4-F16.gguf`, local fine-tune from
 the `d1-train` base (sha 0713bb05), `training-material/d1/runs/v4` (same dispatch question
-with instant-ack lines as v3, `src/send_v3.rs`). Installed on Toby's call (25 Oct, "Install v4")
-over the v3 parity and dispatch numbers in `lab/decider-v4/PLAN.md`. Rollback model: v3
-(24 Oct, `runs/v3`, still bundled). Earlier defaults: v2 (17 Oct, `runs/v2`), v1 (14 Oct,
-`runs/v1`), base HF `02b55d70`. Rolling back is reverting the commit that switched
-`DEFAULT_MODEL`. SHA-256 and byte size are pinned in `scripts/models.lock.json`.
+with instant-ack lines as v3, `src/send_v3.rs`). Earlier versions used v3, v2, v1 and the base checkpoint.
 Production requests are text only for every question, including fixed commands.
 The projector is neither loaded (including GPU recovery) nor bundled. The legacy
 media tags/waveforms remain readable for archive evaluation. Bundling excludes the original model;
@@ -112,7 +88,7 @@ One asynchronous owner runs one question at a time, with full recomputation
 escaping, marker readout and checkpoint temperature handling remain native.
 The Rust production boundary never sends files or PCM, including when decoding
 an old archived audio/image input. Capture audio and clip references remain in
-the archive. A model probability is not calibrated for Toby's dispatch policy.
+the archive. A model probability is not calibrated for the application’s dispatch policy.
 
 F16 was selected for reference parity and to avoid the reported audio answer
 changes from quantization. An ONNX conversion is now available, including audio;
@@ -125,7 +101,7 @@ alternative was timed or that it is the fastest possible runtime.
 ### Licence
 
 Weights and upstream d1 code are © Liquid AI, Inc. under **LFM Open License
-v1.0**, copied verbatim in `LFM-OPEN-LICENSE-1.0.txt`. It grants use, modification
+v1.0**, copied verbatim in `licenses/LFM-Open-License-1.0.txt`. It grants use, modification
 and redistribution, subject to the commercial-use limit. Section 1 defines the
 threshold as annual revenue **$10,000,000 or more**; Section 5 conditions commercial
 rights on not exceeding the threshold and excludes entities exceeding it.
@@ -136,7 +112,7 @@ patent, trademark and attribution notices must be retained, including any NOTICE
 No automatic SaaS, inference-provider or downstream-application licence exception
 was found in the supplied terms. Heimdall's crate interfaces are original MIT
 code; that does not relicense the model. The original Python reference is never
-bundled. llama.cpp/ggml retain their MIT notices (`LLAMA-CPP-LICENSE.txt`). Include
+bundled. llama.cpp/ggml retain their MIT notices (`licenses/llama.cpp-ggml-MIT.txt`). Include
 licences for statically compiled third-party dependencies when packaging.
 
 Sources:

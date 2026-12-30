@@ -35,16 +35,14 @@ A menu-bar app on the user's Mac with an agent inside (you). Its parts, in the o
 
 ## On the Mac or sent to a provider
 
-On the Mac: capture, transcription, speaker labels, the decider, the built-in voice, the archive and its search
-model (the larger models download once in Setup, from Hugging Face).
+On the Mac: capture, transcription, speaker labels, the decider, the built-in voice, the archive and keyword search. Meaning search needs a separate optional download.
 
 Sent to the user's chosen provider: what you work with. Your prompt, the transcript lines that reach you (the user's
 microphone and known call apps; other recorded apps stay in the archive), screenshots attached to a turn, and your
-tool results. Background tasks (islands, plan, goals, voice names, day timeline, suggestions) send text to the Background
-Tasks model; a fresh install starts with none chosen, so none run until the user picks one. T3 tasks use the
+tool results. The active background tasks (islands, voice names and day timeline) can send text to a T3 model.
+Check the shared model and task overrides before assuming a fresh profile has no background route. T3 tasks use the
 user's own coding-agent accounts. Agent Off stops your requests and
-background requests at once. A user who wants nothing sent can run you on the built-in engine on this Mac
-(`engine` tile); it is off by default and its sizes are tuned for a Mac with a lot of memory.
+background requests at once. Alpha has no built-in agent engine. Keep Agent off for local capture without agent requests.
 
 ## Recordings and transcripts
 
@@ -82,9 +80,8 @@ context. Say that, then offer to start one.
 
 ## Which models
 
-Read first: `settings` get `agent_model` (and `agent_relay`: on means a Claude Code subscription answers
-through T3), `background_model` for background tasks. On-device models:
-Parakeet (speech), the decider, the speaker models, optional EmbeddingGemma 2 (archive meaning search, see heimdall-controls), Phonon S (voice). Speed questions:
+Read `agent_relay_model`, `agent_relay_account` and `background_model` with `settings` action `get`. On-device models:
+Parakeet (speech), the decider, the speaker models, optional EmbeddingGemma 2 (archive meaning search, see heimdall-controls), Phonon S (Edwin only) and optional Pokka Mini or Full. Speed questions:
 `speed-and-models` skill.
 
 ## Docs

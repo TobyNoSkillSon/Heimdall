@@ -1,6 +1,6 @@
 # listen
 
-Heimdall's transcription engine: Silero VAD → Parakeet TDT ASR (Metal) → Smart Turn, per source, on one inference
+Heimdall's transcription engine: Silero VAD → Parakeet Ultra TDT ASR (Metal or Core ML) → Smart Turn, per source, on one inference
 thread, with name biasing and a language prior. Local models only; inference never touches the network. macOS on
 Apple Silicon is required for Parakeet. No workspace dependencies and no Python, Swift or server at run time.
 
@@ -17,7 +17,7 @@ Code: `crates/listen/src/`.
 | `src/worker.rs` | `ListenWorker` (`spawn`, `spawn_reloadable`, `spawn_configurable`), `QueueConfig`, `WorkerEvent`, side, correction and external lanes |
 | `src/asr.rs` | `asr::Parakeet` (`load_backend`, `set_vocabulary`), TDT decoding, word times |
 | `src/metal/` | Metal encoder, prediction and joint kernels and plans; vendored tensor GEMM (MIT, see `THIRD_PARTY.md`) |
-| `src/coreml.rs` | Core ML recovery and rollback backend |
+| `src/coreml.rs` | Core ML backend for older hardware, explicit selection and recovery |
 | `src/onnx.rs`, `src/silero.rs` | `onnx::{Silero, SmartTurn, VadState}`; Silero as a native NEON kernel (ORT stays the test reference) |
 | `src/features.rs` | Smart Turn's Whisper-style log-mel frontend |
 | `src/vocabulary.rs` | name biasing and the language prior ([listen-vocabulary.md](../../docs/listen-vocabulary.md)) |
@@ -32,7 +32,7 @@ Code: `crates/listen/src/`.
 
 ## Contracts for callers
 
-- Live capture uses `ListenWorker::spawn(QueueConfig::default(), factory)`. The factory loads `Parakeet` and builds
+- Live capture uses `ListenWorker::spawn_configurable`. The factory loads `Parakeet` and builds
   `ListenEngine` on the worker thread; Core ML models never cross threads. `push` only admits audio; drain
   `pop_event` independently. `shutdown` stops admission, drains and flushes. Never call the synchronous
   `ListenEngine::push` from a capture callback.
@@ -71,9 +71,12 @@ Code: `crates/listen/src/`.
 
 ## Backends and GPU recovery
 
-- `HEIMDALL_PARAKEET_BACKEND`: `metal` (default) or `coreml`. `HEIMDALL_METAL_TDT=step` restores the host-driven Metal
-  decoder for diagnosis. `HEIMDALL_SMART_TURN_BACKEND`: `cpu` (default for offline tools) or `metal`. The app passes
-  its own choice from the `parakeet_backend` and `turn_backend` settings ([settings.md](../../docs/settings.md)).
+- The public app defaults to `parakeet_backend = "metal"` and `turn_backend = "cpu"`. On the M1/M2 hardware
+  tier, Parakeet automatically uses Core ML (CPU and Neural Engine). Selecting `coreml` explicitly uses that
+  path on newer chips too. See [settings.md](../../docs/settings.md).
+- For tools using `Parakeet::load`, `HEIMDALL_PARAKEET_BACKEND` accepts `metal` (default), `coreml` or `cpu`
+  (Core ML on CPU only). `HEIMDALL_METAL_TDT=step` selects host-driven Metal decoding.
+  `HEIMDALL_SMART_TURN_BACKEND` accepts `cpu` (default) or `metal`.
 - Metal Smart Turn needs the tuned checkpoint's verified `.metal.json`/`.metal.bin` pair (derived with
   `crates/listen/scripts/compile_turn_plan.py`; private weights, never in Git) and an Apple9 GPU or newer.
 - Every command buffer is checked before readback. Parakeet retries a whole window or batch after rebuilding all Metal
@@ -95,7 +98,7 @@ Code: `crates/listen/src/`.
   from `crates/listen/scripts/reference_features.py` (pinned Transformers frontend, no neural models).
 - Replay: `cargo run --release -p listen --bin heimdall-listen-file -- <wav>` prints JSON events; `--whole` runs ASR
   only, `--realtime` paces 20 ms arrivals, `--models <dir>` picks a model root. Each file becomes a `mic:` source.
-- Measurement scripts live in `lab/listen/scripts/`.
+- The development measurement scripts are outside this source release.
 
 ## See also
 

@@ -25,7 +25,7 @@ Code: `skills/` (the general skills' source), `crates/agent/src/skills.rs` (seed
 | Ships | in the app and the public repository | nowhere |
 
 - **The private prompt layer.** `environment.md` opens with a list between two markers that Heimdall rewrites at every
-  Pi start (`environment::generated`): the Mac, the edition and folders, the agent's model, providers, background
+  prompt refresh (`environment::generated`) with the Mac, the edition and folders, the agent's model, providers, background
   model, microphone and app audio, Control Apps, whether T3 Code, the agent command-line tools, Vella and Arsenal are
   there or not, and the user's own skills. Every line is read from a file's existence, `sysctl` or `settings.json`;
   nothing reads the Keychain or raises a prompt. Everything under the second marker is the user's: setup notes the
@@ -35,9 +35,10 @@ Code: `skills/` (the general skills' source), `crates/agent/src/skills.rs` (seed
 - **Loading.** `harness::private_layer` puts the file under the general prompt for Pi (`APPEND_SYSTEM.md`) and for the
   relay (`relay_prompt::text`), with the same path names filled. The general prompt says that where a rule in "This
   install" differs from a general one, the user's wins.
-- **Private skills.** Pi gets two `--skill` folders, the private one first (`skills::folders`), and keeps the first
-  skill of a name. So a private skill named like a general one replaces it, and a private `my-<name>` adds to
-  `<name>`: the general prompt tells the agent to read both. A `my-` skill holds only the additions.
+- **Skill precedence.** The T3 relay (`relay_prompt::skills_block`) reads private skills first.
+  It then reads the general profile directory if it exists, even when empty. Only an absent directory
+  triggers the bundled fallback. The first occurrence of a name wins. A private `X` replaces general `X`.
+  To extend it, keep only the additions in `my-X` and read both. The user's additions take precedence.
 - **Class.** Every `SKILL.md` declares its class under `metadata:` in its frontmatter (`skill_index::class`):
 
   ```
@@ -87,7 +88,7 @@ The system prompt carries only what applies on nearly every turn, or must hold e
 - **Lines with placeholders the harness fills at launch** (`HEIMDALL_TOOL_LOG`, `HEIMDALL_CONNECTORS_DOC`,
   `HEIMDALL_MEMORY_DIR` and others): skills are plain files and are not filled, so these stay in the prompt.
 
-Everything procedural, occasional or long goes in a skill. Pi lists each skill's name and description in the system
+Everything procedural, occasional or long goes in a skill. The relay lists each skill's name and description in the system
 prompt and the agent reads the body when the topic comes up; the prompt says so in one line. Where a moved rule is
 safety or every-turn, the prompt keeps one line pointing at it.
 
@@ -118,7 +119,7 @@ Heimdall's general skills:
 | A new user's tour: what Heimdall does, a live demo, personalising | `onboarding` |
 | Questions about itself: what it hears and sees, what happens to recordings, why it has no web search | `about-heimdall` |
 | Changing Heimdall's own switches, devices, voice and models with `settings` | `heimdall-controls` |
-| Changing itself: Pi settings, skills, the private layer, reloading | `heimdall-setup` |
+| Editing skills and standing rules for the next T3 session | `heimdall-setup` |
 | Offering a bug report to the developer | `report-bug` |
 | Adding or changing a skill and copying it into every harness | `update-skills` (shared) |
 
@@ -142,33 +143,32 @@ folder each harness loads (Pi, Claude Code, Codex, OpenCode, Grok) and the guard
 ```mermaid
 flowchart LR
   Src["skills/ in the repo"] --> Bundle["bundle.sh: Resources/skills"]
-  Bundle --> Seed["seed at each Pi start"]
+  Bundle --> Seed["seed general skills"]
   Seed --> Profile["data/agent/skills"]
   Bundle --> Up["upgrade: unedited skills follow the release"]
   Up --> Profile
-  Own["data/agent/private/skills"] --> Pi["Pi --no-skills --skill (private first)"]
-  Profile --> Pi
+  Own["data/agent/private/skills"] --> Relay["T3 session · private names first"]
+  Profile --> Relay
+  Bundle -. profile directory absent .-> Relay
 ```
 
 - `scripts/bundle.sh` copies `skills/public/` and `skills/shared/` into `Heimdall.app/Contents/Resources/skills/`, in
   both editions.
-- Pi starts with `--no-skills --skill <data>/agent/private/skills --skill <data>/agent/skills`
-  (`crates/agent/src/harness.rs`): only Heimdall's two folders, never skills installed for other agents.
-- At each Pi start, `agent::skills::seed` copies every bundled skill of the two general sets that the
+- `agent::skills::seed` copies every bundled skill of the two general sets that the
   folder's `.seeded` list does not name and that has no folder of that name. Each copy goes to a temporary name and is
   renamed into place; the name is then added to `.seeded`. A fresh install needs no setup, an edited skill is never
   overwritten by seeding, and a removed one never comes back.
 - A development build reads the checkout's `skills/`.
-- After an agent edits the profile's folder, Heimdall calls `reload_me` and the new Pi process reads it.
+- Heimdall Alpha 0.2.5 has no built-in agent to restart. `reload_me` returns `NOT_RELOADED`.
+  The next T3 session receives the updated index.
 
 ### Change a skill
 
 1. A rule true for every user: edit the general skill under `skills/<set>/<name>/SKILL.md`. One user's own rule: edit
-   or add `my-<name>` in their `<data>/agent/private/skills/`, with `class: private`; nothing else is needed but a
-   reload. Keep the frontmatter's `description` free of `": "` (Pi drops such a skill silently).
+   or add `my-<name>` in their `<data>/agent/private/skills/`, with `class: private`. Use a single-line description.
 2. Follow `update-skills` to copy it into each harness folder that loads it, including the profile's
    `<data>/agent/skills`.
-3. Check: `cargo test -p agent --test skills`, then `reload_me` and confirm the agent lists the skill.
+3. Check: `cargo test -p agent --test skills`, then confirm the next T3 session lists the skill at the expected path.
 
 ## Skill upgrades
 

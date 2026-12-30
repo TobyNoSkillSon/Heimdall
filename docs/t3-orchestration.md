@@ -61,7 +61,7 @@ its outside client with T3's meaning.
 | `t3_thread_read` | `threadId` or `threadIds` (up to 5); optional `last` (1 to 20; messages 3, activity 10 by default), `view` (`messages`/`activity`), `itemId` and `textOffset`, `details` | State line, then the last messages whole, oldest first, within 48 KB (`orchestrator::RESULT_BYTES`); a larger newest message continues by `itemId`/`textOffset`. `activity`: one line per timeline item with its id. `details` adds runs and settings. |
 | `t3_thread_send` | `threadId`, `message`; optional `mode` (`auto`/`steer`/`queue`/`restart`), `confirm` | One line: delivery and state. A queued delivery names its queued run id, which `t3_queue` (`edit` or `cancel`) takes as `queuedRunId`. |
 | `t3_tools` | optional `query`, or `tool` for one tool's schema | The rest of T3's live catalog; inside-only tools answer with the Heimdall tool to use. |
-| `t3_call` | `tool`, `args`, optional `confirm`, optional `threads` (up to 100, archive only) | Calls any catalog tool. Args are checked against the live input schema; `clientRequestId` is filled with the action id; T3's error text comes back with secret-looking parts redacted; non-idempotent calls are recorded so a replay never repeats them. Thread reads, lists, sends and the model catalog come back in the compact forms. `t3_thread_wait` is capped at 55 s. |
+| `t3_call` | `tool`, `args`, optional `confirm`, optional `threads` (up to 100, archive only) | Calls any catalog tool. Args are checked against the live input schema; `clientRequestId` is filled with the action id; T3's error text comes back with secret-looking parts redacted; non-idempotent calls are recorded so a replay never repeats them. Thread reads, lists, sends and the model catalog come back in the compact forms. `t3_thread_wait` defaults to 45 s and clamps `timeoutMs` to 1–45,000 ms (`workers::WAIT_MAX_MS`). |
 
 ### delegate_task defaults
 
@@ -128,11 +128,10 @@ said only the first time in a Heimdall process (`Workers::once`).
 
 ### Confirmation
 
-Confirmation is only for destructive or outward-facing calls (the list with reasons:
-`lab/gates-1123.md`). These return `CONFIRM_REQUIRED` with an exact question (`orchestrator::named_guard`,
+These calls return `CONFIRM_REQUIRED` with an exact question (`orchestrator::named_guard`,
 `DESTRUCTIVE`):
 
-- always: deleting a project or a scheduled task;
+- always: deleting a project or a scheduled task, or changing or clearing `customInstructions` in an environment update, even in nested arguments;
 - on a thread Heimdall did not start: interrupting, stopping a workflow, restarting (`t3_thread_send` mode `restart`),
   editing, promoting or cancelling its queue, answering its question, merging it back, handing off its worktree, or
   any other call T3 marks destructive.
@@ -141,7 +140,7 @@ Only the user's click on Yes approves one call; a spoken yes does not. The agent
 the `ask` card's `request_id`.
 
 Never asked (`orchestrator::FREE`, `ADDITIVE`), whoever started the thread: archiving (unarchive undoes it), a
-thread's model settings, the queue's order and T3's environment settings. The user's request, relayed by the agent, is
+thread's model settings, the queue's order and other T3 environment settings. The user's request, relayed by the agent, is
 enough. To archive several threads, `t3_call` takes `args {action: "archive"}` and `threads`; they archive at once
 (`orchestrator::archive_batch`, at most `BATCH_MAX`).
 
@@ -285,7 +284,7 @@ so Heimdall treats it as stale:
   no event feed, hence the 30 s pass.
 - `t3_thread_configure` changes model, options or provider instance. Same-instance changes apply on the next turn; a
   different instance switches provider with T3's own handoff. Heimdall's policy is one model family per thread, and
-  configuring a thread it did not start needs the user's click.
+  model configuration is free of confirmation regardless of who started the thread.
 - `t3_thread_configure` does not move T3's composer: a model picked in T3's window on another provider instance is
   held there (client localStorage) until the next message typed in it, outlasts any configure, and no T3 API reads or
   clears it. After an in-place relay move the island says the window's picker may still show the old model (bug note

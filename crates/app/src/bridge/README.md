@@ -1,8 +1,8 @@
 # bridge: the app's agent glue
 
-The app side of the agent harness: the agent thread and its commands, every MCP tool the agent calls, typed sends and
-notices, the Agent window feed, and when Heimdall speaks or keeps quiet. `crates/agent` owns the Pi process, the
-delivery ledger and the MCP host.
+In the public build, `startup.rs` selects `Adapter::Relay`. T3 Code runs the agent thread. The bridge handles
+typed input, notices, the window feed and speech. `crates/agent` provides the delivery ledger and MCP host.
+Pi startup, provider checks, session files and compaction fallback below apply only to the legacy built-in agent.
 
 Read this when: you want to find the file that owns an agent-side behaviour in the app (a tool, speech timing, typed
 messages, the Agent window feed, startup context, compaction fallback), or run the bridge's tests.
@@ -18,7 +18,7 @@ Code: `crates/app/src/bridge/`; tests in `crates/app/src/bridge/tests/`, declare
 | `tools.rs` | `Tools` and `agent::mcp::ToolHost`: every MCP tool the agent calls (screen, archive, island, speech, drawing, T3, settings); `window_action`, `notice_action`, `notice`, `reload`; the agent's quota frames feed `background_gate`; `stop_pressed` (the island's speech Stop) |
 | `delivery.rs` | typed sends (`validate_message`: empty or over 1 MiB is refused), outbox notices, `notice_outcome(s)`, agent state published to the window and island |
 | `window.rs` | the Agent window feed: session history on open, then each streamed entry |
-| `adapters.rs` | harness adapters: the dry-run logger, the unavailable stand-in, the recording adapter that archives each payload before transport |
+| `adapters.rs` | harness adapters: the public relay, the dry-run logger, the unavailable stand-in, the recording adapter that archives each payload before transport |
 | `health.rs` | agent health copy, de-duplicated, never raw transport errors |
 | `intent.rs` | the durable menu and file stop intent |
 | `compaction_fallback.rs` | when Pi's compaction fails (spent quota or credit, refused sign-in, history too long), Heimdall writes the summary itself on the next model whose window holds it, never the provider that just failed; a last-resort cut keeps the newest turns |
@@ -40,7 +40,7 @@ Interface: `bridge::{AgentRuntime, Tools, Command}` and the helpers `pipeline/` 
 
 ## Tests
 
-- `cargo nextest run -p app -E 'test(/^bridge::/)'` runs the bridge against a fake Pi
+- `cargo nextest run -p app -E 'test(/^bridge::/)'` selects bridge tests. Legacy tests use a fake Pi
   (`crates/agent/tests/fixtures/mock-adapter.py`).
 - `pi_supervisor_tests::joined_loop_guard_aborts_turn_journals_once_and_keeps_pi_session` is timing-sensitive and can
   miss its deadline on a loaded Mac.

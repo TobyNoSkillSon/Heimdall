@@ -21,7 +21,7 @@ ChatGPT: the app's own template bitmap, not redrawn: cropped to the mark's bound
 
 ## Grok, Gemini and Antigravity (added 2026-12-04, pub1204/picker)
 
-Toby, 4 Dec 09:41: "there is no logo for Grok and there is no logo for Gemini." Each mark is its owner's source vector,
+Each mark is its owner's source vector,
 unedited, rasterised by `sources/marks.py` (exact nonzero coverage at 24 × 24 samples per pixel, cropped to the mark's
 bounds, centred on the 16-pt canvas, black on transparent, used as a template like the others). The source files are
 kept in `sources/`.
@@ -39,7 +39,7 @@ Code's own picker shows the arch there), Gemini's for Gemini models where a mode
 
 ### Brand-use terms (read 2026-12-04; a licence check is still needed before any public release)
 
-- **xAI (Grok)**: https://x.ai/legal/brand-guidelines refused automated reads (HTTP 403); a search summary of that page
+- **xAI (Grok)**: `x.ai/legal/brand-guidelines` refused automated reads (HTTP 403); a search summary of that page
   quotes "Use our Marks only to accurately refer to us or our services" and "Logo files must be used as downloaded, with
   no changes". Not read first-hand. A monochrome template at 16 pt may count as a change; no official download was
   found. Before release: read the page in a browser, or ask xAI.
@@ -52,8 +52,7 @@ Code's own picker shows the arch there), Gemini's for Gemini models where a mode
 - **Google (Antigravity)**: the press page offers the icon in full colour, one colour and white (PNG, SVG). Its "Press
   Guidelines" did not load for an automated read. Not read.
 
-Until that check, the three marks are fine for Toby's own build; the public edition should ship them only after the
-check passes (or fall back to the `network` symbol by dropping their three arms in `menu::provider_image`).
+Check brand terms before reusing the marks. The generic `network` symbol is available as a fallback.
 
 Muse Code (21 Dec 2026) — all three paths from the muse provider icon in /Applications/T3 Code (Beta).app/Contents/Resources/app.asar, viewBox 0 0 287.56 191. Monochrome menu templates generated with python3 sources/marks.py svg sources/muse-t3code.svg 14 muse.
 

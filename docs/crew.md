@@ -30,7 +30,7 @@ Both editions have the crew: it needs only T3, which both have.
 ## Rules the code holds
 
 - **Only through the crew.** `Workers::crew_guard` refuses `t3_thread_send`, `task_cancel` and every non-read
-  `t3_call` on a crew thread (`CREW_THREAD`), whoever calls: the agent, the relay, the phone. Reads stay free.
+  `t3_call` on a crew thread (`CREW_THREAD`), whoever calls: the agent, the relay or, in personal builds, the phone. Reads stay free.
 - **Idle threads may be tidied.** An idle crew thread (no turn preparing, queued, starting, running or waiting, by
   Heimdall's record) may be archived or settled with `t3_call` `t3_thread_organize`; `crew_tell` reopens it. Everything
   else on it still goes through the crew (bug note 2026-11-24T05-42-14).

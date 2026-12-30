@@ -1,10 +1,9 @@
 # In-app updates (Heimdall Alpha)
 
-The public edition, Heimdall Alpha, can update itself from GitHub releases of `TobyNoSkillSon/Heimdall`
-(`source::REPO`). In this alpha the updater is off: it runs only when the app is started with `HEIMDALL_UPDATE=1`, and
-updates come through Homebrew (`brew upgrade --cask heimdall`) or a new zip. Each release carries a zip, its checksum file and an Ed25519 signature over that file; the app checks
-all of it, swaps the bundle through a helper and rolls back if the new version does not start. The personal edition
-has no updater.
+Heimdall Alpha 0.2.5 checks GitHub for updates by default. It downloads an update only after you choose Update.
+The app version is `0.2.5` without a prerelease suffix, so the updater skips releases marked as prereleases on
+GitHub, including newer alphas. For those, use `brew upgrade --cask heimdall` or the
+[release ZIP](https://github.com/TobyNoSkillSon/Heimdall/releases). The personal edition has no updater.
 
 Read this when: you want to make a release, change which releases a build is offered, change how a download is
 checked, debug a failed or rolled-back update, or roll an update back by hand.
@@ -26,16 +25,18 @@ flowchart LR
 
 ## Make a release
 
-1. Build the public edition: `scripts/bundle.sh --edition public` writes `dist/public/Heimdall Alpha.app` with
+1. For an ad-hoc public build, `scripts/bundle.sh --adhoc` writes `dist/public/Heimdall Alpha.app` with
    `Contents/Helpers/heimdall-install-tool` ([install.md](install.md)).
-2. Package it: `HEIMDALL_UPDATE_SIGNING_KEY=<key file> scripts/package_release.sh`. It writes
+2. Set `HEIMDALL_RELEASE_VERIFIER` to a trusted offline verifier that accepts the public edition and
+   `HEIMDALL_UPDATE_SIGNING_KEY` to the signing key file. The default verifier in this checkout only handles
+   personal candidates. With the public verifier, `scripts/package_release.sh` checks both the original and the
+   unpacked copy against the expected identity, source commit and inventory. It writes
    `dist/releases/<version>/` (`HEIMDALL_RELEASE_OUTPUT_DIR` overrides) with `Heimdall-Alpha-<version>-arm64.zip`,
    `SHA256SUMS` and `SHA256SUMS.sig`, and prints the cask's `version` and `sha256` lines. It refuses: a key file not
-   mode 600, a version that differs from the workspace's, a bundle that is not the public edition, a test fixture, an
-   ad-hoc signature, a bundle without models, a missing required executable, an existing output folder, and a
+   mode 600, a version that differs from the workspace's, a bundle that is not the public edition, a test fixture, a
+   mismatched signing identity, a bundle without models, a missing required executable, an existing output folder, and a
    signature the compiled-in key does not accept. It uploads nothing.
-3. Publish by hand: a GitHub release tagged `v<version>` with the three files, marked prerelease while the version has
-   a prerelease part (`-alpha.N`). Then put the new version and `sha256` into the cask,
+3. Publish by hand: a GitHub release tagged `v<version>` with the three files, marked prerelease for Alpha builds. Then put the new version and `sha256` into the cask,
    `packaging/homebrew/heimdall.rb`, and push it to the tap's `Casks/` folder, with
    `packaging/homebrew/cask_renames.json` at the tap's root (it moves installs under the old name; keep it there).
 
@@ -44,7 +45,7 @@ releases keep the Alpha name. The tap carries `cask_renames.json` (`packaging/ho
 under the old name `heimdall-alpha` moves to `heimdall` at the next `brew update`; after that, `brew upgrade --cask
 heimdall` upgrades it.
 
-Check: the release page lists exactly the three files, and a build of the previous version offers the update.
+Check: the release page lists exactly the three files, and the tap checksum matches the ZIP. Test offers only on an eligible channel.
 
 ## Signing keys
 
@@ -75,7 +76,7 @@ Check: the release page lists exactly the three files, and a build of the previo
 - Checks at launch when due, then every 24 hours (`state::DAY`); a thread wakes hourly, so a Mac that slept checks
   soon after waking, and a failed check retries within about an hour. One request to the release list; nothing else
   is sent.
-- Never while busy: the agent in a run, Heimdall speaking, or the built-in engine loading a model
+- Never while busy: the agent in a run, Heimdall speaking, or (in legacy builds) the built-in engine loading a model
   (`updates::busy_reason`). A due check waits; Update is refused while busy.
 - Nothing downloads until the user clicks Update. A verified download waits up to 15 minutes for idle
   (`IDLE_WAIT`), then hands off and the app quits.
@@ -95,9 +96,9 @@ In a private `heimdall-update.XXXXXX` temp folder, before anything is stopped or
 4. The bundle is `com.tobynoskillson.heimdall` at exactly the release's version, with every executable in
    `Product::ALPHA.required` (the app, the speakers worker, `heimdall-clip`, `heimdall-emergency`, the install tool)
    and no link leaving the bundle.
-5. `codesign --verify --deep --strict` passes, and its designated requirement equals the running app's. Why: the same
-   requirement keeps macOS permissions and Keychain access. A build signed with another certificate (any self-built
-   app) fails here and changes nothing.
+5. Both signatures verify with `codesign --verify --deep --strict`. Certificate builds must match the running
+   app’s designated requirement. An ad-hoc build accepts another ad-hoc build with the same bundle identifier.
+   The signed checksums establish the source of the download in that case.
 6. `com.apple.quarantine` is removed from the staged copy (the app is not notarised).
 
 Downloads are HTTPS only, redirects included, with no cookies, cache or credentials (`fetch.rs`).

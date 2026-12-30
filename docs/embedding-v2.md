@@ -1,13 +1,12 @@
-# Embedding v2: the conductor's controls
+# Embedding v2 and automatic cutover
 
 Embedding scheme v2 embeds each thing once: one vector per settled screen stretch (`screen_span`), per fixed piece of
 audio while audio is present (`audio_chunk`), per spoken line or long-line piece (`line_text`) and per command
-(`command_text`), in its own tables beside the archive. The design and the user's binding decisions are in
-`lab/embedding-map-1207/SPEC.md`; the night order is its §6. This page is how the night pass drives it in the running
-app, without a restart.
+(`command_text`), in its own tables beside the archive. Meaning search reads v2 alone, even before cutover.
 
-v2 is dark until `T_cut` is recorded: with no `embedding_v2` block in settings.json and no `T_cut` stored, the app runs
-today's path unchanged and v2 writes nothing (no rows, no files).
+With no `embedding_v2` settings block, `control::apply` records `T_cut` automatically once the media adapter
+works in memory. A stored cut is reused. The optional block controls parameters and maintenance operations.
+Setting `on: false` cannot disable v2 or restore the old index.
 
 ## How it is driven
 
@@ -95,8 +94,8 @@ So the conductor either copies the night check's chosen values into `params` by 
   "updated_wall_ns": 1796000000000000000,
   "t_cut_wall_ns": 1796000000000000000,
   "steps": {
-    "apply":  { "state": "done|refused", "t_cut_wall_ns": 0, "flipped_on": false, "rolled_back": false,
-                "search_all_v2": false, "params": {}, "params_in_force": {}, "unknown_param_keys": [],
+    "apply":  { "state": "done|refused", "t_cut_wall_ns": 0, "flipped_on": false,
+                "params": {}, "params_in_force": {}, "unknown_param_keys": [],
                 "errors": [], "pending_op": "a4-1", "updated_wall_ns": 0 },
     "<op name>": { "op_id": "a4-1", "state": "running|done|failed|refused", "started_wall_ns": 0,
                    "updated_wall_ns": 0, "stats": {}, "error": null, "dry_run": true },
@@ -107,7 +106,7 @@ So the conductor either copies the night check's chosen values into `params` by 
 }
 ```
 
-- `steps.apply` is written on every apply of a present block. `state = "refused"` means at least one request was
+- `steps.apply` is written on automatic cutover and on every apply of a present block. `state = "refused"` means at least one request was
   refused; `errors` says which (the rest of the block still applied).
 - An op is done when `steps.<name>.op_id` is the id you wrote and `state` is `done`. `running` means it is between
   slices (each slice runs at most 5 s, then live work and queries get the worker); `waiting` means its last slice
@@ -116,80 +115,18 @@ So the conductor either copies the night check's chosen values into `params` by 
   means it did not start (the reason is in `error`). Stats accumulate across slices of one op id.
 - `steps.live` is written at most once a minute and only when a live tick did something.
 - The `status` op's `stats`: `items` and `vectors` per kind, `open_items`, `queue` (`due`, `waiting`, `retired`),
-  `old_chunk_embeddings`, `t_cut_wall_ns`, `search_all_v2`, `verified`, `verified_for_t_cut`, `evidence_set`,
+  `old_chunk_embeddings`, `t_cut_wall_ns`, `verified`, `verified_for_t_cut`, `evidence_set`,
   `last_op_id`, `vectors_replaced` (since launch; must stay 0 except the one allowed words re-embed), `params`.
 
-## The night procedure (SPEC §6), in order
+## Check the cutover
 
-Before every step: the Mac on AC (`pmset -g batt`), swap not growing, the user asleep, Heimdall untouched. Write the
-settings JSON (merge the block into the existing settings.json; never drop other keys), then poll the status file
-every few seconds until the step's done field shows. Each op below needs a new `id`; the other keys of the block stay
-as they are (keep `on`, `search_all_v2`, `params` in every write).
+Read `steps.apply.t_cut_wall_ns` in the status file. `flipped_on` describes the apply that first recorded
+the cut. Later starts reuse the timestamp. If no cut was recorded, check the media adapter and
+`steps.apply.errors` for a failed parameter-file check. No manual search switch is needed.
 
-### Night A (after the install, with the GO INSTALL)
-
-1. **A4 evidence-named set.** `{"op":{"id":"a4-1","name":"evidence_set"}}`. Done: `steps.evidence_set.state = "done"`
-   and the `status` op shows `evidence_set.complete = true`. Stop rule: not complete → skip A6 (it frees under 0.5 GB).
-2. **A6 cleanup, dry run.** `{"op":{"id":"a6-dry-1","name":"cleanup","dry_run":true}}`. Done: `state = "done"`; read
-   the candidate count from `steps.cleanup.stats` (expect ≈173,104).
-3. **A6 cleanup, real.** `{"op":{"id":"a6-1","name":"cleanup","dry_run":false,"expected":<dry-run count>}}`. Done:
-   `state = "done"`; check deleted within 1% of `expected`, zero non-768 rows deleted, a sample TTS note's vectors
-   still resolve. Stop rule: `failed`/`refused` or drift → stop, report.
-4. **Delete the two unused copies.** `{"op":{"id":"copies-dry-1","name":"delete_copies","dry_run":true}}`, check
-   `stats.files` names only `a24cb2e2e641d6b8.hvx` and `daf818c923fede9f.hvx` and neither is in
-   `stats.current_key_files`, then `{"op":{"id":"copies-1","name":"delete_copies","dry_run":false}}`. Done:
-   `state = "done"`, `stats.freed_bytes` reported.
-5. **A7 media check** is the conductor's (10 minutes, zero new Heimdall files in `$TMPDIR`). Stop rule: any temp file →
-   v2 stays off.
-6. **A8 `T_cut`.** `{"on":true}` (add `"allow_file_media":true` only if the user's decision allows the file path).
-   Done: `steps.apply.flipped_on = true` and `t_cut_wall_ns` set. Verify on the live app: one spoken line gives one v2
-   vector and no old vector (`status` op: `vectors.line_text` +1, `old_chunk_embeddings` unchanged); old passes idle.
-   Refused (`errors` names the media gate) → v2 stays off; report.
-
-### Night B (or the rest of Night A with ≥ 3 hours left)
-
-7. **B1 projection.** `{"on":true,"op":{"id":"b1-1","name":"project"}}`. Done: `steps.project.state = "done"`;
-   `stats` counts near spans ≈91,000, chunks ≈109,600, lines ≈80,000, pieces ≈12,000 (within 10%). The op yields to
-   live work every 5 s; it resumes by itself while the app runs, and after a restart under the same id while v2 stays
-   on (projection replays are no-ops).
-8. **B2 backfill.** `{"on":true,"op":{"id":"b2-1","name":"backfill"}}`. Done: `state = "done"`, `stats.queued_left`
-   0 (retired items aside), `stats.vectors_replaced` 0. An unfinished backfill resumes after a restart under the same
-   id while v2 stays on. Refused on the file media path (`error`). Stop rule: swap
-   growth over 0.5 GB or a temp file → stop the op (below) and report.
-9. **B3 verify.** `{"on":true,"op":{"id":"b3-1","name":"verify","backup":"<A3 backup heimdall.sqlite>","questions":"<questions.json>"}}`.
-   Done: `steps.verify.state = "done"`; `stats.pass` true and `stats.t_cut_wall_ns` equal to `T_cut`. The result is
-   stored as the verified marker. Stop rule: `pass` false → search stays split, old vectors untouched; report.
-10. **B4 switch.** Gone (9 Dec): search reads v2 alone in every build from `day1208/embed` after da1ff3bc.
-11. **B5 delete old search vectors, dry run.** `{"op":{"id":"b5-dry-1","name":"delete_old","dry_run":true}}`.
-    Done: `state = "done"`; read the counts.
-12. **B5 real** (only after the user's yes on a card). `{"op":{"id":"b5-1","name":"delete_old","dry_run":false}}`. Refused
-    unless `T_cut` is set and the evidence-named set (A4) is complete; the verify pass and the switch are no longer
-    required. A refusal ends the op (`state = "refused"`, the reason in `error`). Done: `state = "done"`; no `embed_vectors` blob
-    deleted, zero non-768 deleted, a TTS note's vectors still resolve, disk freed reported. The backup stays.
-13. **Reclaim** (9 Dec). `{"op":{"id":"r-1","name":"reclaim"}}` gives the index's free pages back to the disk on the
-    app's writer, `RECLAIM_PAGES` per job, pausing for live work like every op and resuming under the same id after a restart. Deletes nothing; a file not in incremental mode fails the op. Done: `state = "done"`,
-    `stats.free_pages_left = 0`, `stats.bytes_freed` the space returned. The CLI's `compact` cannot do this while the
-    app runs (the app holds the compactor lock).
-
-`{"op":{"id":"s-N","name":"status"}}` writes the counts at any point.
-
-**Stopping an op.** A new op replaces the one running: to stop any op (B1, B2, B5 in particular), write
-`{"op":{"id":"stop-N","name":"status"}}` with a new id. The stopped op's `steps.<name>.state` stays `running` with its
-last stats; resume it later with a new id (every op is resumable: projection and backfill replay as no-ops, cleanup
-re-checks every candidate). `{"on":false}` also drops a pending op. Restarting the app does not stop an unfinished
-projection or backfill: it resumes under its id while the block still names it (8 Dec); any other op stops with the
-app and runs again only under a new id.
-
-## Rollback
-
-- **Before B5:** `{"on":false}`. `T_cut` and the search switch are cleared at once, search answers from the old index,
-  and the app's old embedder passes resume on the next turn (they embed whatever old chunks are missing). v2 tables
-  stay (derived data; they can be dropped at any time). A later `{"on":true}` records a new `T_cut` and needs a new
-  verify. Gap: between `T_cut` and the rollback the old projection wrote only text/utterance and text/command rows
-  (no speech_audio, turns, moments, other_audio or screen states); those stretches stay searchable by their lines in
-  the old index and by v2 items only.
-- **After B5:** copy the old `chunk_embeddings` rows and their vectors back from the A3 backup (embedding tables only),
-  then `{"on":false}`. This copy is the conductor's; control has no op for it.
+Historical projection (`project`) and embedding (`backfill`) are separate from live cutover. Use a unique
+operation ID for each and inspect its status before continuing. A failed verification does not switch
+search back to the old vectors.
 
 ## What happens at the cut (SPEC §4 "Cutover seam")
 
@@ -199,8 +136,7 @@ for anything starting at or after `T_cut` (a sound bucket or screen state crossi
 text/command rows and `video_screen_events` keep being written; content before `T_cut` keeps projecting as today. The
 app's embedding thread stops both old passes and runs the v2 live tick every 5 s (projection, then a warm burst), with
 search queries and Arsenal's yield still winning turns. Known limit: an old chunk from before `T_cut` whose content
-changes after it (a speaker renamed, a late final) loses its old vector until rollback or B5; v2's history covers it
-after B1/B2.
+changes after it (a speaker renamed, a late final) needs v2 historical projection and backfill for coverage.
 
 Code: `crates/archive/src/embed_v2/control.rs`, the seam guards `timeline::v2_cut`/`v2_owns` in
 `crates/archive/src/timeline.rs` and `screen_timeline.rs`, the thread in `crates/app/src/embeddings.rs`, the block in
@@ -249,14 +185,14 @@ A live burst holds the worker at most 5 s and stops between batches for a waitin
 Frames whose model size is not a fixed point of the size rule (ultrawide, 2560×1080 → 1200×480 → 1248×480) are
 resized a second time, as the worker resized the file path's PNG.
 
-## Status (8 Dec 2026, day re-run, branch `day1208/embed`)
+## Historical test results (8 Dec 2026, before release)
 
 The day re-run of the night check passed (`lab/embedding-v2-day/2026-12-08/params.json`, gate `pass`): parity
 redesigned (runtime against runtime on identical inputs; stored vectors only where the input rebuilds exactly), the
 detector as implemented with `periodic`, floors that mark, mic gate on, sound-only on. Merged with lanes media and vad
 (the app sends v2 media in memory: `source::MemoryMediaAdapter`).
 
-Remains:
+Limits recorded at that test, not a current release checklist:
 - Merge with lane "vad": implement `embed_v2::presence::Presence` over the new VAD blocks; live presence today is
   the history rule (words plus app sound), and the live mic gate is not wired.
 - Nothing has run against a real archive: B1 counts, backfill speed, real HEVC/audio decode, the evidence scan on

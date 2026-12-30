@@ -18,10 +18,10 @@ This page describes the public edition, Heimdall Alpha, from 0.2: its agent runs
 ## Before you start
 
 - A Mac with Apple silicon on macOS 14.4 or later (`LSMinimumSystemVersion` in `scripts/bundle.sh`).
-- About 5 GB of free disk and a network connection for the first-run models (below).
+- 10 GB of free disk recommended and a network connection for the first-run models (below).
 - A microphone. Setup does not finish without one.
 - T3 Code (Setup installs it from its makers when it is missing) and an agent account signed in there: Claude Code,
-  Codex, Grok or Antigravity. Without one, Heimdall listens, records and shows islands, and
+  Codex, Muse, Grok, Antigravity or OpenCode. Without one, Heimdall listens, records and shows islands, and
   nobody answers.
 
 ## Install and first run
@@ -45,14 +45,14 @@ This page describes the public edition, Heimdall Alpha, from 0.2: its agent runs
    it shows into a coding agent ([`Heimdall setup`](#heimdall-setup-setup-from-a-coding-agent)).
 5. Wait on Getting ready until every required row is green.
 6. Say "Heimdall, show me what you can do" (with the assistant's name if you changed it). Setup closes.
-7. Check it worked: the agent answers out loud with a short demo, and Heimdall's mark stays in the menu bar. Heimdall
+7. Check it worked: with a connected agent and speech enabled, the agent answers out loud with a short demo, and Heimdall's mark stays in the menu bar. Heimdall
    lives in the menu bar only from then on.
 
 ```mermaid
 flowchart LR
   A[Welcome] --> B[Name] --> C[Connect T3 Code] --> D[Listening] --> E[Voice] --> F[Allow]
   F --> G[Microphone] --> H[Home folder] --> J[Coding agents]
-  J --> K[Vella] --> M[Customise] --> N[Getting ready] --> O["Say the phrase"]
+  J --> K[Vella] --> L[Arsenal] --> M[Customise] --> N[Getting ready] --> O["Say the phrase"]
 ```
 
 ## The steps
@@ -62,15 +62,16 @@ flowchart LR
 | 1 | Welcome to Heimdall | Set Up, or **Let my agent set it up** | The second shows the one line to paste into a coding agent, with Copy |
 | 2 | What should I call you? | The user's name (optional) | Saved as the user's name; the greeting uses it |
 | 3 | Connect T3 Code | Install (when missing), Connect, Write for a coding agent | T3 Code runs Heimdall's agent; Connect is the user's consent ([Connect T3 Code](#connect-t3-code)) |
-| 4 | How should I listen? | Decider V13 | Continue selects the precision without downloading models |
-| 5 | How should I sound? | One of Phonon S's 25 voices (Edwin by default) | Continue starts the model downloads ([What downloads](#what-downloads)). A voice picked here is kept over a mark's voice ([voices.md](voices.md)) |
+| 4 | How should I listen? | Decider V13 | The public build uses V13 W8A8. Downloads wait for Voice |
+| 5 | How should I sound? | Edwin is bundled. Setup suggests optional Pokka Mini and also offers Full. Skip (silent) turns speech off | Continue starts the model downloads ([What downloads](#what-downloads)). A voice picked here is kept over a mark's voice ([voices.md](voices.md)) |
 | 6 | Allow Heimdall | Allow All | macOS asks for the Microphone (required) and System Audio Recording (optional); Screen Recording and Accessibility (optional) need the user in System Settings |
 | 7 | Can you hear me? | The microphone (default: macOS's default input) | [The microphone](#the-microphone) |
 | 8 | Where should I keep my files? | The home folder (default: the user's home folder) | Heimdall's own files go in `<home>/.heimdall` ([home.md](home.md)) |
 | 9 | Let coding agents work without asking? | Set Up, Leave as Is | [harness-autonomy.md](harness-autonomy.md) |
 | 10 | Do you want dictation with Vella? | Add Vella, Not now | Trusts the tap, then installs the Homebrew cask `tobynoskillson/tap/vella`; without Homebrew, opens Vella's page ([vella.md](vella.md)) |
-| 11 | Customise me | A mark; the name, which is also the wake word | Each mark brings its own name and voice; a typed name or a voice picked in step 5 is kept ([personalise.md](personalise.md)) |
-| 12 | Getting ready | Nothing to click | A checklist; once all green, the user says the phrase ([Getting ready](#getting-ready)) |
+| 11 | Do you want Arsenal? | Add Arsenal, Use it if installed, or Not now | Optional local AI tools |
+| 12 | Customise me | A mark; the name, which is also the wake word | A typed name and an explicit voice choice take precedence over a mark’s defaults ([personalise.md](personalise.md)) |
+| 13 | Getting ready | Nothing to click | A checklist; once required checks pass, the user says the phrase ([Getting ready](#getting-ready)) |
 
 - The microphone is the only required permission. Listening runs on the microphone alone; app audio joins when System
   Audio Recording is allowed, at any later time, without restarting the microphone ([capture.md](capture.md)).
@@ -88,7 +89,7 @@ Heimdall's agent is a thread in T3 Code. Heimdall has no agent, provider keys or
 2. **Connect** is the user's consent. Heimdall pairs through T3 Code's own command (a 30-day token, shown in T3 Code's
    Settings → Connections, where it can be revoked).
 3. **Heimdall's MCP entry**: Connect writes the `heimdall` server into each coding agent T3 Code finds (Claude Code,
-   Codex, Grok, Antigravity, OpenCode), and into one found later while the page shows; Write adds a single one; the
+   Codex, Muse, Grok, Antigravity, OpenCode), and into one found later while the page shows; Write adds a single one; the
    line under the list adds it by hand. Connect, Write or Coding Agents ▸ Set Up in this version also lets Heimdall
    keep the entry of the agent the relay runs on; without one of them (a Connect carried from alpha.2 does not count),
    it touches no coding agent's file.
@@ -103,9 +104,9 @@ memory search and islands keep working meanwhile; Getting ready's Agent row is g
 
 ## What downloads
 
-Continue on step 4 starts the downloads (`model_store::first_run_groups`). They come from the official Hugging Face
+Continue on step 5 (Voice) starts the downloads (`model_store::first_run_groups`). They come from the official Hugging Face
 repositories at pinned revisions (`crates/app/src/model_downloads.lock.json`), go into `<home>/.heimdall/models`, and
-each file is checked against its SHA-256. Three models download at once, Parakeet, the speakers and the decider first (what
+each file is checked against its SHA-256. Up to four groups download at once, Parakeet, the speakers and the decider first (what
 listening waits for); each resumes after a dropped connection and retries by itself after a failure, and a failed one
 never holds up the rest.
 
@@ -124,17 +125,14 @@ Parakeet, the speaker models, the decider, MossFormer2 (1.22 GB total, excluding
 
 ## Getting ready
 
-One row each. The phrase card appears only when every model download has finished and every row is green; an
-optional row never holds it back. A red row says why and offers its fix. Once every model is in, their rows become one
-"Models" row with their total size, so the card fits under the list at the window's default size; when the card
-arrives or moves (more rows above it), the page scrolls it into view (VM run 14 Nov: ten rows pushed it under the
-fold).
+The phrase card appears when all required downloads and checks are ready. Optional rows can stay grey.
+A failed download offers Retry. Completed downloads collapse into a single Models row.
 
 | Row | Green when | Otherwise |
 |---|---|---|
-| Parakeet, Speakers, MossFormer2, Memory ranking (the reranker; never its model's name) | downloaded and its SHA-256 matched | progress; Retry after a failure |
+| Parakeet, Speakers, MossFormer2 | downloaded and its SHA-256 matched | progress; Retry after a failure |
 | Microphone | sound arrived from the chosen input in the last 5 s | "Waits for listening", "Opening the microphone…", "Listening for sound…"; red after `MIC_SILENT` (10 s) of silence: "No sound from …" or "No microphone found" with Choose… (back to step 7); "Couldn't start listening: …" with Retry; "Microphone access is off in System Settings" with Allow… while macOS denies it (`setup_ready::microphone_access`) |
-| Voice | Phonon S loaded with the chosen voice and Heimdall's own voice learnt from it | "Speaking is off" with Turn On; "Couldn't learn the voice yet" with Retry |
+| Voice | the selected voice is ready, or None (Silent) is selected | "Speaking is off" with Turn On; "Couldn't learn the voice yet" with Retry |
 | Listening | Parakeet loaded, listening running and the Microphone row green | "Waits for the microphone", "Waits for its models"; "Allow Heimdall first" with Allow…; "Listening is off" with Turn On |
 | Decider | downloaded, its SHA-256 matched, loaded and answering | its download progress, Retry after a failed download; a failed load retries by itself |
 | Archive search | Keyword search only | optional [meaning search](models.md#optional-archive-search) |
@@ -144,7 +142,7 @@ fold).
 
 ## Say the phrase to finish
 
-Getting ready cannot be clicked through. Once every row is green, a card shows the phrase "Heimdall, show me what you
+Getting ready cannot be clicked through. Once every required row is green, a card shows the phrase "Heimdall, show me what you
 can do" (with the assistant's name; always English) and five level bars that move only while sound comes in. The user
 says it, and Setup closes when Heimdall hears it.
 
@@ -162,7 +160,7 @@ says it, and Setup closes when Heimdall hears it.
 
 ## Updating from alpha.2
 
-`brew upgrade --cask heimdall-alpha` (or the newer zip) replaces the app; the folder, settings and archive stay.
+`brew upgrade --cask heimdall` (or the newer zip) replaces the app; the folder, settings and archive stay.
 
 - **The agent** moves to T3 Code. The settings file keeps alpha.2's own choice, so alpha.2 reads it if it is put back.
 - **The conversation** with alpha.2's built-in agent is carried into the new conversation record (`<data>/journal`) at
@@ -188,7 +186,7 @@ macOS lets no program grant these. Setup and the command open the right place an
 | Screen Recording (optional) | System Settings ▸ Privacy & Security ▸ Screen Recording: turn on Heimdall Alpha |
 | Accessibility (optional) | System Settings ▸ Privacy & Security ▸ Accessibility: turn on Heimdall Alpha |
 | System Audio Recording (optional) | Click Allow in the prompt after Allow All; unanswered or denied, Getting ready's System audio row offers Allow… |
-| An agent account | Sign in to one in T3 Code (Claude Code, Codex, Grok or Antigravity); for Claude Code, run `claude` in a terminal once |
+| An agent account | Sign in to one in T3 Code (Claude Code, Codex, Muse, Grok, Antigravity or OpenCode); for Claude Code, run `claude` in a terminal once |
 | T3 Code's Connect | The Connect click, or `--t3 connect` given to the user's own agent |
 | The phrase | Say it on Getting ready |
 | Developer Tools (optional, faster agents) | System Settings ▸ Privacy & Security ▸ Developer Tools: turn on T3 Code and Heimdall Alpha ([below](#faster-agent-commands-developer-tools)) |
@@ -264,8 +262,8 @@ Set up Heimdall for me. Run "/Applications/Heimdall Alpha.app/Contents/MacOS/Hei
 | `heimdall setup --defaults [flags] [--json]` | Applies the defaults (below); any flag given takes precedence |
 | `heimdall setup [flags] [--json]` | Applies only the flags given |
 | `heimdall setup --check [--json]` | Getting ready's rows now |
-| `heimdall setup --wait [--timeout SECONDS] [--json]` | `--check` every 5 s until all green, a row needs the user, the agent fails, or the timeout (default 1800) |
-| `heimdall setup --finish [--timeout SECONDS]` | Once every row but the phrase is green, waits for the user to say the phrase |
+| `heimdall setup --wait [--timeout SECONDS] [--json]` | `--check` every 5 s until required checks pass, a row needs the user, the agent fails, or the timeout (default 1800) |
+| `heimdall setup --finish [--timeout SECONDS]` | Once every required row but the phrase is green, waits for the user to say the phrase |
 | `heimdall setup --list-microphones [--json]` | Every connected input, one per line (`--json`: an object with `uid`, `name`, `default`); the `uid` and `name` go into settings.json's `microphone` |
 | `heimdall setup --verify [--ask] [--json]` | The installing agent's checklist, one `PASS`, `FAIL` or `SKIP` line per item with a `fix:` line under each failure; exit 0 when every required item passes, 1 otherwise. `--ask` sends the agent one typed test turn and waits up to 120 s for its spoken reply ([below](#installed-by-an-agent-with-no-setup-window)) |
 | `heimdall setup --wizard` | Opens the Setup window |
@@ -277,23 +275,24 @@ Set up Heimdall for me. Run "/Applications/Heimdall Alpha.app/Contents/MacOS/Hei
 | `--provider` | `t3` (the agent runs in T3 Code; `claude-code` means the same), `custom` (an OpenAI-compatible endpoint through OpenCode in T3 Code; needs `--custom-url`) | 3 |
 | `--custom-url URL` | the endpoint's base URL: `https://`, or `http://` only for `localhost` and `127.0.0.1` ([custom-provider.md](custom-provider.md)) | 3 |
 | `--custom-key-env VAR` | the name of the environment variable that holds the endpoint's key (never the key itself); left out for an endpoint without a key | 3 |
-| `--decider-precision` | `4` (default), `8`, `16` | 4 |
-| `--voice NAME` | one of Phonon S's voices | 5 |
+| `--decider-precision` | legacy values `4` (CLI default), `8`, `16` all download the same Decider V13 W8A8 files | 4 |
+| `--voice NAME` | Edwin, the only bundled Phonon S preset | 5 |
 | `--open-permissions` | | 6: Allow All; the macOS prompts appear for the user |
 | `--home PATH` | an existing folder (default: keep the current one); applied last, as the move relaunches Heimdall | 8 |
-| `--t3` | `connect` (default with `--provider` or `--defaults`), `skip` | 3 |
+| `--t3` | `connect` (default for `t3`, including `--defaults`), `skip` | 3 |
 | `--harnesses` | `set`, `leave` (default) | 9 |
 | `--vella` | `add`, `skip` (default) | 10 |
+| `--arsenal` | `add` or `skip` (default). The parser accepts this flag even where public help omits it. | 11 |
 | `--user-name TEXT` | the user's name | 2 |
-| `--mark NAME` | `helmet`, `sparkle`, `leaf`, `moon.stars`, `bird`, `cat`, `hare`, `flame`, `bolt`, `crown`, `eye`, `atom` (`setup_cli::MARKS`); brings its name and voice unless `--name` or `--voice` is given | 11 |
-| `--name TEXT` | the assistant's name and wake word (default Heimdall) | 11 |
+| `--mark NAME` | `helmet`, `sparkle`, `leaf`, `moon.stars`, `bird`, `cat`, `hare`, `flame`, `bolt`, `crown`, `eye`, `atom` (`setup_cli::MARKS`); brings its name and voice unless `--name` or `--voice` is given | 12 |
+| `--name TEXT` | the assistant's name and wake word (default Heimdall) | 12 |
 | `--json` | | one JSON object per line |
 
 ### Defaults
 
 - Agent: `t3`, always: T3 Code installed if missing and connected. There is nothing to ask.
-- Everything else is the window's suggestion: the V13 decider, Edwin, the name Heimdall, the current home folder,
-  Vella skipped, the coding agents left as they are.
+- The CLI requests Decider V13 and leaves the current voice, name and home unchanged unless specified.
+  Vella and Arsenal are skipped and coding agents keep their settings.
 
 ### Output and exit codes
 
@@ -304,7 +303,7 @@ plain text.
 
 | Code | Meaning |
 |---|---|
-| 0 | Every row green (`--check`, `--wait`), the user said the phrase (`--finish`), or the choices were handed to the app |
+| 0 | Every required row green (`--check`, `--wait`), the user said the phrase (`--finish`), or the choices were handed to the app |
 | 2 | Needs the user: a click, a sign-in in T3 Code, or the phrase; `detail` says which |
 | 4 | The agent failed |
 | 1 | Anything else: Heimdall not running, a bad flag, rows still working when `--check` or the timeout ran |
@@ -346,7 +345,7 @@ Heimdall's MCP server has no setup tools; an agent uses the command ([mcp.md](mc
   tick (every 2 s) and applies each choice as the Setup window's matching action (`setup_cli::actions_for`).
 - The app rewrites `<data>/setup/status.json` with Getting ready's rows every `HEARTBEAT` (10 s), and `--check` reads
   it. A status older than `STALE` (30 s) means Heimdall is not running, and the command exits 1.
-- `--finish` is applied only if Getting ready is all green at that moment in the app, never on the status file's word.
+- `--finish` is applied only if every required Getting ready check passes at that moment in the app, never on the status file's word.
 
 `<data>` is Heimdall's data folder, normally `<home>/.heimdall` ([home.md](home.md)).
 
@@ -359,8 +358,8 @@ chat, one at a time, writes the config files itself and starts the app. The Setu
    (`~/Library/Application Support/com.tobynoskillson.heimdall/home.json`, `{"home": "<absolute path>"}`) and
    `<home>/.heimdall/settings.json`, each to a temporary name and then moved over.
 2. The settings file carries `"setup_by_agent": true` and only the keys Setup's choices set: `identity`,
-   `speech_voice`, `microphone`, `decider_precision`, `t3_connect_allowed`, `relay_entries_allowed`,
-   `harness_autonomy`, `agent_relay_model`, `agent_relay_account`, `background_model` and `allowed_accounts`
+   `speech_voice`, `microphone`, `t3_connect_allowed`, `relay_entries_allowed`,
+   `harness_autonomy`, `agent_relay_model`, `agent_relay_account` and `background_model`
    ([settings.md](settings.md)). A key left out takes its default.
 3. At launch, `setup_by_agent` makes Heimdall treat Setup as finished: no window, the model downloads start, macOS's
    microphone prompt appears, the internal flags Setup would have written are filled in, and the agent gets its first
@@ -375,17 +374,17 @@ chat, one at a time, writes the config files itself and starts the app. The Setu
 
 | # | Item | Passes when |
 |---|---|---|
-| 1 | `running` | Heimdall is running and no Setup window is open |
+| 1 | `running` | Setup is complete and no Setup window has opened since launch |
 | 2 | `microphone` | the permission is granted |
 | 3 | `screen-recording` | granted (optional) |
 | 4 | `accessibility` | granted (optional) |
 | 5 | `t3` | T3 Code is connected and answering |
-| 6 | `agent` | an agent account or custom model can run the main agent (it names which) |
-| 7 | `turn` | with `--ask`, the test turn "Self-check from the installer: reply with one short sentence." was answered; SKIP without it |
+| 6 | `agent` | an agent is selected and its T3 thread is ready |
+| 7 | `turn` | with `--ask`, the test turn "Self-check from the installer: reply with one short sentence." completed playback for that specific request ID with a positive word count. SKIP without a test |
 | 8 | `custom` | the custom endpoint answers a tiny test request; SKIP when none is set |
 | 9 | `decider` | downloaded and loaded (it names the model, such as Decider V13) |
-| 10 | `voice` | Phonon S is loaded and the agent's reply was spoken |
-| 11 | `background` | the last background job ran on the chosen background model, not a fallback; SKIP with no background model or no job yet |
+| 10 | `voice` | the Voice row is ready, including silent mode. Earlier playback is informational. Use `turn` to verify speech |
+| 11 | `background` | the latest run in the past 24 hours answered on a configured model. SKIP without a selection or recent run |
 | 12 | `models` | every first-run model is downloaded and its SHA-256 matched |
 
 Each line reads `PASS|FAIL|SKIP <n> <key>: <detail>`, with a `fix:` line under a failure; `--json` prints one object
@@ -404,23 +403,20 @@ All (`crates/app/src/launch_permissions.rs`):
   Privacy & Security ▸ Microphone; turn Heimdall Alpha on. The pill goes when the grant is back.
 - Screen Recording (while Seeing is on) or Accessibility, once held by this app and gone now: the same pill for that
   pane, and Screen Recording is asked for again. Never held: nothing, since both are optional.
-- A provider key or T3 pairing the earlier build saved and this one can't read: a red pill "Saved key unreadable ·
-  <provider>" and, while Setup is open, the Agent row's Re-enter Key…. Unlocking the Keychain does not help; entering
-  the key again in Providers saves it for this build. A locked Keychain says "Keychain locked" and asks to unlock it
-  first ([crates/app/src/keychain_notice.rs](../crates/app/src/keychain_notice.rs)).
+- If an update breaks T3 pairing, reconnect through Connect T3 Code. Agent sign-ins belong to T3 Code.
 
 ## When Setup is closed or stops
 
 - Closing the window before Setup is finished asks "Quit Heimdall? Setup isn't finished." (Quit, Cancel). There is no
   half-set-up Heimdall.
-- A relaunch for any reason reopens Setup at the step it was on (`setup_wizard::resume_step`). A relaunch past step 4
+- A relaunch for any reason reopens Setup at the step it was on (`setup_wizard::resume_step`). A relaunch past step 5
   starts any download that had not begun.
 - Later, `heimdall setup --wizard` opens the window again. The menu's Home Folder… opens it at the home step, and the
   menu's status line offers Set Up… when a permission was taken away.
 
 ## See also
 
-- [harness-autonomy.md](harness-autonomy.md): what step 10's Set Up changes in each coding agent
+- [harness-autonomy.md](harness-autonomy.md): what step 9's Set Up changes in each coding agent
 - [home.md](home.md): the home folder, the data folder and moving them
 - [models.md](models.md): providers, model choice and first-run downloads
 - [chatgpt.md](chatgpt.md): the Codex (ChatGPT) sign-in

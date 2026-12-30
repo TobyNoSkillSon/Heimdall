@@ -28,7 +28,7 @@ done; on "sent but not yet shown" say it was sent, never that it is done.
 | "stop looking", "stop recording the screen" | `seeing` | `false` / `true` |
 | "be quiet", "stop talking out loud" | `speaking` | `false` (replies still show on the island) |
 | "talk faster", "slower" | `voice_speed` | percent of natural speed, 80 to 160 |
-| "use the Bryony voice" | `voice` | a voice the current speaking model lists |
+| "use the Edwin voice" | `voice` | a voice the current speaking model lists |
 | "call yourself Ivy", "call me Sam" | `name`, `user_name` | text, at most 32 characters |
 | "no beep when I talk to you" | `wake_sound` | `false` |
 | "wait a moment before you say 'on it'" | `ack_delay` | seconds, 0 to 10 |
@@ -38,9 +38,9 @@ done; on "sent but not yet shown" say it was sent, never that it is done.
 
 ## Voice and name
 
-- Phonon S, the built-in voice, suggests Edwin, Spencer, Preston and Bryony: `get voice` lists those four, and any
-  other Phonon S preset is accepted by its exact name. `speaking_model` is `phonon` or `own_engine` (the user's own speech server, added under Personalisation ▸
-  Voice ▸ Add Provider ▸ Own Voice Engine…).
+- Phonon S ships with Edwin only. Optional multilingual packs use `pokka_mini` or `pokka_full`.
+  Check the selected pack and available speakers before setting `voice`. Use `phonon` for Edwin or
+  `own_engine` for a configured speech server.
 - How you sound is the user's setting: change it only when they ask.
 - Your `name` is also your wake word; there is no separate wake-word setting. Short names wake less reliably; say so
   once if they pick one.
@@ -48,14 +48,11 @@ done; on "sent but not yet shown" say it was sent, never that it is done.
 
 ## Models and providers
 
-- `agent_model`: `local`, `local/<engine model>`, or an added model's name or id; its provider must be connected.
-  It and `agent_context` restart you (the tool says how). `agent_thinking` takes a level the model lists.
-- `agent_relay` on: a Claude Code subscription answers as you through T3; `agent_relay_model` and
-  `agent_relay_account` take what T3 lists.
-- `background_model` and `background_task` (item `islands`, `plan`, `goals`, `voice_names`, `day_timeline`, `suggestions`): the
-  model background jobs use, and which jobs run.
-- Money: `agent_speed` `fast` (priority tier, billed higher on an API key) and `background_model` item `paid_fallback`
-  `true` only when the user asks for exactly that.
+- The relay is required. Use `agent_relay_model` for a listed T3 model and `agent_relay_account`
+  for an allowed T3 instance or `automatic`. Use `get` to check current choices.
+- Alpha rejects changes to `engine`, `agent_model`, `agent_context`, `agent_thinking` and `agent_speed`.
+- `background_model` takes `t3:<instance>/<model>` with optional `@<level>`. Use `shared` for supported
+  task overrides. Paid API fallback is unavailable. Switch jobs with `background_task`.
 - Which model to pick and why: the `models` and `speed-and-models` skills.
 
 ## What needs the user
@@ -63,7 +60,7 @@ done; on "sent but not yet shown" say it was sent, never that it is done.
 - Not in the tool, so the user does it in the menu or System Settings: provider sign-ins and API keys, adding or
   removing models, macOS permissions (Microphone, Screen Recording, Accessibility), keyboard shortcuts, Quit. There is
   no speaker-device setting: Heimdall plays to the Mac's default output.
-- Turning yourself off (`agent` false, or `engine` false while you run on it) needs `owner_asked` quoting at least
+- Turning yourself off (`agent` false) needs `owner_asked` quoting at least
   three words of one of their recent lines.
 - `computer_control` (Control Apps) is not theirs to approve: when a request needs a press, menu or click and it is
   off, set it true yourself and carry on, with no words of theirs and no question. Typing never needs it. A file edit

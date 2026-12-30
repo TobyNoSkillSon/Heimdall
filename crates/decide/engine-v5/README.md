@@ -1,35 +1,9 @@
-# d1v5-engine
+# Legacy d1v5-engine
 
-The decider's inference engine, in Rust on MLX (`mlx-rs` 0.32, MLX v0.32.2): a text state and questions in, each
-option's probability out, from one forward pass read at the answer slot. Heimdall loads it as a dylib through
-`crates/decide/src/d1.rs`; it runs Decider V6 and V5 (same architecture and tokenizer) at 16, 8 or 4 bits.
-
-Read this when: you want to build or place the decider runtime, change the engine or its C ABI, or turn a speed path
-off to diagnose a wrong answer.
-Code: `crates/decide/engine-v5/src/`, `scripts/build_decider_v5.sh`.
-
-## Build and place it
-
-The crate is standalone (its own empty `[workspace]`, own `target/`), so workspace builds never compile MLX.
-
-1. From the repository root run `scripts/build_decider_v5.sh`. It runs `build/fetch-deps.sh` when
-   `target/deps-src` lacks MLX or metal_cpp, fetches the Rust crates once if the cargo registry lacks them, builds at
-   nice 19 with two jobs (`HEIMDALL_JOBS` overrides), offline, and copies
-   `libd1v5_engine.dylib` and `mlx.metallib` to `models/decide/runtime-v5/` (git-ignored;
-   `HEIMDALL_D1V5_RUNTIME_DIR` overrides).
-2. `scripts/build_decider_v5.sh --lock` also rewrites `crates/decide/scripts/runtime-v5.lock.json`;
-   `scripts/bundle_models.py` refuses files that differ from it.
-3. Check: the script prints the size and SHA-256 of both files; the app's log names the loaded decider.
-
-- The dylib embeds its build folder's paths, so a build in another checkout has another SHA-256: rebuild with `--lock`
-  and commit the lock, or reuse the placed files.
-- `build/fetch-deps.sh` puts MLX v0.32.2 and its C++ dependencies (mlx, fmt, json, metal_cpp, gguflib) in
-  `target/deps-src`: copied from a local mlx-sys build when it finds one, else cloned at pinned tags; metal_cpp is
-  then downloaded from the `METAL_CPP_URL` that MLX's `CMakeLists.txt` pins.
-- `.cargo/config.toml` points mlx-sys's cmake at those copies (`build/offline.cmake`) and writes `mlx.metallib` to
-  `target/mlx-metal/`. A dylib shipped elsewhere needs `mlx.metallib` beside it (MLX looks beside the binary first).
-- Rust crates come from the local cargo registry (`--offline`, versions in `Cargo.lock`); the script runs
-  `cargo fetch --locked` first only when that offline fetch fails.
+For the public V13 runtime, see [decide](../README.md) and `nax/`. This page describes the separate
+MLX implementation in `src/` for earlier checkpoints. Its standalone Cargo workspace uses `mlx-rs` 0.32
+and MLX v0.32.2. The old deployment paired `libd1v5_engine.dylib` with `mlx.metallib` in `runtime-v5/`.
+The development packaging script for that pair is outside this release.
 
 ## Files
 
@@ -120,8 +94,7 @@ plain path uses `quantized_matmul` everywhere.
 ## Tests and checks
 
 - `cargo test --manifest-path crates/decide/engine-v5/Cargo.toml --release --offline` (package `d1v5-engine`): unit
-  tests in `src/model.rs`, `src/prompt.rs` and `src/cache.rs`. Build at low priority as `scripts/build_decider_v5.sh`
-  does.
+  tests in `src/model.rs`, `src/prompt.rs` and `src/cache.rs`.
 - The binaries load the 2B model; run one at a time, never inside the app. Each refuses to load when used memory plus
   the model would pass `--max-used-gb` (89 by default; `memcheck` 100).
   - `check ids|probs|abi --checkpoint DIR …`: token ids against the Python runner's, probabilities against a reference

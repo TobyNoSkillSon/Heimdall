@@ -1,12 +1,14 @@
 # Decider Engine Adapter (`decider`)
 
+Public 0.2.5 uses Decider V13 for the standard [decision chain](../decision-chain.md). The optional manifest IDs below describe adapter profiles.
+
 Heimdall's `decider` capability routes wake (`send`), screen-command (`command_check`), offer-card (`suggest`), and browser-tab (`tab_switch`) decisions through the shared `heimdall-engines` catalog (contract v1) while keeping all host safety gates, legacy settings, and native fast paths intact.
 
 - **Capability key:** `decider`
 - **Settings item ID:** `engine.decider`
 - **Reserved legacy option:** `legacy` (uses `settings.decider_model` and `settings.decider_precision` as before)
 - **External option IDs:** `pkg:<manifest id>`
-- **Minimal author fixture:** `lab/engines-v1/decider/deterministic-package/`
+- **Public default:** Decider V13 W8A8. The older profile IDs below require separate assets and are outside the first-run download.
 
 ## Runtime Switching and Lazy Legacy Loading
 

@@ -6,7 +6,7 @@ remember the user's judgements and operate other apps. You are its mind: everyth
 these tools.
 
 Read this when: you are an agent connected to Heimdall's MCP server for the first time, you are installing Heimdall
-for a user, or you are connecting another harness (Claude Code, Codex, Grok) to it. The same page is served by the
+for a user, or you are connecting another harness (Claude Code, Codex, Muse, Grok, Antigravity or OpenCode) to it. The same page is served by the
 server as the resource `heimdall://guide`.
 
 ## 1. Check the connection
@@ -52,7 +52,7 @@ server as the resource `heimdall://guide`.
 
 ## 4. Install Heimdall for a user (an agent's checklist)
 
-1. Get the app: `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`, or build it ([install.md](install.md)).
+1. Follow the [approval and backup steps](install-by-agent.md) before installing. Get the app with `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`, or build it ([install.md](install.md)).
 2. Open it once, then drive Setup from the command line: `"/Applications/Heimdall Alpha.app/Contents/MacOS/Heimdall"
    setup --help`, then `setup --plan --defaults --json`, `setup --defaults --open-permissions --json`, `setup --wait
    --json` ([setup.md](setup.md#heimdall-setup-setup-from-a-coding-agent)).
@@ -65,7 +65,7 @@ server as the resource `heimdall://guide`.
 
 ## 5. Connect a harness to the server
 
-Heimdall writes this entry itself at each start for every harness it finds (Claude Code, Codex, Grok, OpenCode;
+With permission, Heimdall configures the supported harnesses it finds (see
 [harness-autonomy.md](harness-autonomy.md)). By hand, with `CLI` the app's
 `Contents/MacOS/heimdall-emergency`:
 
@@ -99,8 +99,7 @@ Only the user's click on a `questions`-form option grants a deny-list exception 
 ### App automation (`computer`)
 Prefer MCP or CLI over UI automation; for UI prefer the hidden work screen (`open` → numbered screenshot, `see`, `click`, `type`, `key`, `scroll`, `done`), which never moves the pointer or steals focus. Native Accessibility (`find`, `press`, `menu`, `pick`, `set`, `type`, `click`) works on standard macOS controls (`find`/`type`/`set` work even when Control Apps is off). Refused: Heimdall, System Settings, passwords, terminals, launchers, installers, Arsenal, Ego agent browser, and payment/buy controls.
 
-### Declarative shared panels (`panel`)
-For a page used on both Mac and paired phone: pass one stable `id`, `source.path`, and `target: "both"`. Put `data-heimdall-action="<id>"` (optional `data-value`) on buttons and `data-heimdall-input="<key>"` on inputs/checkboxes, and declare every action in `actions` with `safety` (`safe` or `confirm`). To update, rewrite the same file and call `panel` with the same `id` and `source.path`. Keep the page declarative so it works with scripts off and never confirms a `confirm` action itself.
+Public 0.2.5 has no paired phone bridge. Use `islands_view` for a page on the Mac.
 
 ## 7. When something fails
 

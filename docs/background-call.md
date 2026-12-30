@@ -1,6 +1,6 @@
 # Background calls
 
-Every background job (the island agent, plan lists, Goals, voice names, the day timeline, suggestions) asks a model
+Every background job (the island agent, voice names, the day timeline) asks a model
 through one shared path, `app::background_call`. This page covers that path: the jobs, the backends, a task's own
 model, the fallback when a backend runs out, calls on T3, the rolling session and how to add a job.
 
@@ -11,18 +11,14 @@ Code: `crates/app/src/background_call.rs`, `background_model.rs`, `background_fa
 
 ## The jobs
 
-Each job is its own short, stateless call that carries its whole input; no job keeps a session except Goals (see
-[A rolling session](#a-rolling-session-goals-only)). Each job has a row in Background Tasks (`ui::BackgroundTask`), its
+Each job is its own short, stateless call that carries its whole input. Each job has a row in Background Tasks (`ui::BackgroundTask`), its
 own on/off switch (`settings.json` `background_off`) and a log and ledger label (the `JOB` constant in its file).
 
 | Task row | Code | Label | Wakes on | Writes |
 |---|---|---|---|---|
-| Island Agent | `island_agent.rs` | `island agent` | code signals of one bound job island: a stage change, a run end, a new picture, a finished helper, a new eval, training loss (`LOSS_POINTS` new points, at most once per `LOSS_EVERY`, 10 min), a heartbeat every `HEARTBEAT` (30 min) when anything changed; per island at least `MIN_GAP` (120 s) between calls and `COALESCE` (90 s) after the first signal, one call in flight | the island's now line, graphic parts, icon, title, helper names, open target and its `sent` line |
-| Plan Lists | `plan_refresher.rs` | `plan refresher` | the user's words or `refresh_plan` (`PERIOD`, 5 min after the last pass); other changes wait `SLOW_LANES` gaps, `QUIET_LANES` gaps after `QUIET_AFTER` (1 h) of silence | proposals for Scheduled, job islands without a thread |
-| Goals | `goals/` | `goals` | see [goals.md](goals.md) | ops on `goals.json` |
+| Island Agent | `island_agent.rs` | `island agent` | code signals of one bound job island: a stage change, a run end, a new picture, a finished helper, a new eval, training loss (`LOSS_POINTS` new points, at most once per `LOSS_EVERY`, 10 min), [island timing](one-system.md#how-job-islands-stay-current) | the island's now line, graphic parts, icon, title, helper names, open target and its `sent` line |
 | Voice Names | `voice_namer.rs` | `voice namer` | its own clock | voice name proposals |
 | Day Timeline | `day_timeline.rs` | `day timeline` | every `PERIOD` (15 min) | the timeline island |
-| Suggestions | `suggester.rs` | `suggester` | the suggest key | the suggestion card ([suggester.md](suggester.md)) |
 
 A thread-bound job island is code-driven: after every T3 pass the binding (`crates/app/src/islands/binding.rs`, `crates/app/src/islands/stages.rs`)
 writes its stage, clock, progress and band with no model. The island agent only makes the island richer; it never
@@ -59,21 +55,17 @@ Callers that are not tasks (`Heimdall --background-probe`, tests, lab runs) use 
 
 ## Backends
 
-Background Tasks ▸ Model sets `settings.json` `background_model` (provider, id). No job knows which backend ran.
+Public 0.2.5 runs background calls through T3 Code. Background Tasks ▸ Model selects a shared
+`t3:<instance>` provider and model. The raw public default is empty, but `Settings::t3native_normalize`
+replaces empty or non-T3 selections in memory with `ui::ISLANDS_DEFAULT` (`t3:claudeAgent`,
+`claude-haiku-5-5`). This default does not establish a connection or count as an explicit choice.
+Adding a [custom provider](custom-provider.md) can fill that unchosen slot through OpenCode.
+T3 runs appear as $0 in the local ledger. Provider charges depend on the account.
 
-| Provider id | Request | Billing |
-|---|---|---|
-| `anthropic` (API key) | Messages, one-hour prompt cache, structured output | Anthropic prices; `LIMIT_USD` ($0.50) a run |
-| `openai` (Sign in with ChatGPT) | Responses | counted at $0 |
-| `opencode-go`, `openrouter`, Custom, Own Engine | Messages, Responses or chat completions, as the model's catalog entry says | counted at $0 |
-| `local` (the built-in engine) | chat completions on the engine's local server (`agent::runtime::BASE_URL`) | counted at $0 |
-| `t3:<instance>` (a harness instance in T3) | one short-lived T3 thread per call | one ledger line at $0 |
+### Legacy built-in agent builds
 
-- `background_model::endpoint_for` resolves a model to an endpoint. A provider without its credential gets an endpoint
-  with no key, and no call is made.
-- `t3:` alone names `ui::T3_DEFAULT_INSTANCE`.
-- The personal edition's default `background_model` is `ui::BACKGROUND_DEFAULT` (Claude Haiku 5.5 on Anthropic); the
-  public edition starts with none, and no job calls until one is chosen.
+These builds also support direct HTTP calls (Anthropic Messages, ChatGPT Responses, OpenCode Go
+and Custom) and the local Splash engine. Only the legacy public build starts without a shared model.
 
 Limits on a priced (Anthropic) run, from `background_call.rs`:
 
@@ -92,11 +84,8 @@ A task may run its own model instead of the shared one: `settings.json` `task_mo
 Background Tasks ▸ a task's Model (`UiAction::SetTaskModel`; an empty provider puts the task back on the shared model).
 
 - Every task reads its own model (`background_model::reads_own_model`); a task without an entry runs the shared model.
-- Suggestions is a tool loop (`background_model::tool_task`), so a T3 pick for it is refused
-  (`background_model::task_accepts`, in the menu action and the settings tool). The t3 edition is the exception: there
-  Suggestions runs on T3 as two calls (see below), so it takes a T3 pick and falls back like any task.
 - Defaults (`background_model::default_task_models`): the public edition has none; the personal edition gives the
-  island agent and Goals `ui::ISLANDS_DEFAULT`.
+  island agent `ui::ISLANDS_DEFAULT`. A one-time migration also sets Goals on older personal profiles.
 - The `settings` tool sets it as `background_model` with the task as item (`shared` goes back); see
   [settings.md](settings.md).
 
@@ -121,7 +110,14 @@ When a call fails because the backend's quota ran out or the backend is unavaila
 next backend in `background_fallback::chain`, and the task returns to its pick at the first call after the pick is
 usable again.
 
-The chain, after the pick itself:
+In public 0.2.5 the chain tries the selected T3 instance, then eligible Claude Code accounts, then
+other T3 agents on a small model or their first listed model. Duplicate choices are skipped.
+There is no direct API, paid-key or Splash fallback. The personal T3 build only tries alternate Claude
+accounts after the pick.
+
+### Legacy built-in agent fallback
+
+After the pick, the legacy chain tries the following providers.
 
 1. The same Claude model on another Claude Code account (T3's Claude instances; with quota known, the one whose quota
    renews soonest first, `agent::accounts::earliest_reset_first`; an account the reading shows spent is skipped).
@@ -136,7 +132,7 @@ The chain, after the pick itself:
 
 A pick that is not a Claude model takes Claude Haiku 5.5 on the Claude steps and the API key.
 
-Rules:
+### Routing rules
 
 - Only a pick on a cloud subscription or API falls back (a T3 instance, the ChatGPT sign-in, OpenCode Go, Anthropic:
   `background_fallback::falls_back`). The built-in engine, Custom and Own Engine never do. Why: they may run on this
@@ -212,11 +208,7 @@ answering marks every instance down. The next answer ends the episode.
 Tool loops (`ask_tools_blocking`) never run on T3: their tools run inside Heimdall and a T3 thread cannot call them,
 so the call fails with `NoToolsOnT3`. Point such a job at an API or local model.
 
-The suggester on a T3 endpoint is no tool loop (`suggester::t3`): two stateless calls through `ask`. The first returns
-the searches it wants (at most two, or none and the answer at once); Heimdall runs them with the tool loop's own code
-(`suggester::run_search`); the second gets their results and answers in the `submit_suggestion` schema, checked by
-`suggester::verify` as before. The t3 edition routes Suggestions there; the personal edition keeps it off T3
-(`background_model::tool_task`).
+The [historical suggestion pipeline](suggester.md) is absent from Alpha 0.2.5.
 
 ### Which T3 instances are offered
 
@@ -225,30 +217,6 @@ when the relay's model list is (`Msg::RelayModels`, when the menu opens): every 
 in `approval-required` and lists models, with each model's effort values and default. The personal edition lists only
 Claude-driver instances; the public edition lists every usable one. A choice is checked against the last list
 (`background_t3::choice_ok`).
-
-## A rolling session (Goals only)
-
-Goals keeps one rolling, cached conversation instead of stateless calls, so the provider's prefix cache serves all but
-the newest turn. Every other job leaves both fields empty and sends the same bytes as before
-(`a_job_without_history_sends_the_same_bytes_as_before_rolling_sessions` pins this).
-
-- A `Call` carries `history: Vec<Turn>` (earlier turns, oldest first: the message as sent and the answer's text) and
-  `session: Option<String>` (the segment's key, `goals-<segment id>`). The job appends each answered turn and starts a
-  new key when it compacts.
-- Messages: each turn's user blocks and answer, then the new message. Breakpoints on the system, the end of the last
-  earlier answer and the new message's last stable stretch (three of the API's four, one-hour TTL). The history is
-  priced as cached prefix; `LIMIT_USD` still holds.
-- Responses and chat completions: the same turns as input items or messages; Responses' `prompt_cache_key` (and the
-  `session_id` and `x-client-request-id` headers) is `heimdall-<session>`.
-- T3: one thread per session key. The first call launches it (title `[heimdall-bg] <job> <session> <tag>`) with the
-  whole history; each later call sends only the new input (`t3_thread_send`, mode `auto`) and reads only that turn's
-  items. The thread stays open after an answer; anything else (a tool, no JSON, a failed run, the deadline) interrupts
-  and archives it. A remembered thread that has not answered exactly `history.len()` turns on the same instance, model,
-  effort, prompt and project, or that refuses the send, is archived and relaunched with the whole history. A new
-  session key archives the old thread; `background_call::t3::end_session(key)` does so on the job's word.
-- The session map is in memory only. Before each session launch the job's session threads no session holds are
-  archived: at most five a sweep (`SWEEP_MAX`), within one 10 s cleanup deadline.
-- A call that falls back sends the whole history to the other backend (a cold cache once).
 
 ## Add a background job
 
@@ -275,8 +243,8 @@ the newest turn. Every other job leaves both fields empty and sends the same byt
 
 ## See also
 
-- [goals.md](goals.md): the Goals shadow that uses the rolling session
-- [suggester.md](suggester.md): the suggestion cards, the one tool-loop job
+- [goals.md](goals.md): goal storage and the retired background job
+- [suggester.md](suggester.md): historical design for suggestion cards
 - [models.md](models.md): the agent's own models and providers
 - [settings.md](settings.md): every settings key, including the `settings` tool
 - [claude-relay.md](claude-relay.md): the relay, which reads the same quota board

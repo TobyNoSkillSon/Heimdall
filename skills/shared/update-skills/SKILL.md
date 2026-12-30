@@ -70,22 +70,21 @@ belong in a skill. `docs/skills.md` says which topic lives where.
    agent can edit their active skill without rebuilding the app. Remove a skill only with explicit authority; preserve
    intentional removals in `.seeded`. A private skill is never the target of such a copy: it has no default to
    follow.
-6. Heimdall loads skills at its start. If Heimdall's own set changed (a general or a private skill; the index in step
-   2 is one of its skills), tell Heimdall in your final reply to call `reload_me`; if you are Heimdall, call
-   `reload_me` yourself once your turn's work is done. A T3 agent picks up a changed skill in its next session.
+6. Verify the edited files now. The next T3 session gets the new index. In Heimdall Alpha, `reload_me`
+   returns `NOT_RELOADED` and schedules nothing.
 
 ## Where each harness loads skills
 
 | Harness | Location | Sets |
 |---|---|---|
-| Heimdall (Pi) | `<data>/agent/skills/` (general) and `<data>/agent/private/skills/` (private); an older profile from before home folders keeps them under `~/Library/Application Support/Heimdall/agent/skills/` | `public/` and `shared/`, plus the user's private skills |
+| Heimdall relay | `<data>/agent/skills/` (general) and `<data>/agent/private/skills/` (private); an older profile from before home folders keeps them under `~/Library/Application Support/Heimdall/agent/skills/` | `public/` and `shared/`, plus the user's private skills |
 | Claude Code | `~/.claude/skills/` | `shared/` and the user's own task skills |
 | Codex | `~/.agents/skills/` | `shared/` and the user's own task skills |
 | OpenCode | reads `~/.claude/skills/` and `~/.agents/skills/` | nothing extra |
 | Grok CLI | reads `~/.claude/skills/` and `~/.agents/skills/` | nothing extra |
 
 So a task skill goes to two places (`~/.claude/skills/` and `~/.agents/skills/`), and a Heimdall skill to one.
-Heimdall's Pi loads only its own folders, never the others.
+The relay scans private skills first, then the general profile directory. An empty general directory stays empty. Bundled skills are the fallback only when that directory is missing.
 
 ## A new build or a new machine
 
@@ -96,7 +95,7 @@ Heimdall's Pi loads only its own folders, never the others.
   release notice lists the conflict (`docs/skills.md`). Read that notice after an update and propose a merge or
   adoption for each conflict. A build without the updater gets a changed general skill only by the guarded copy in
   step 5: copy each general skill that changed since the last installed build (`git diff --stat <old>..<new> --
-  skills/`), then `reload_me`.
+  skills/`), then check the next T3 session.
 - A machine that runs only T3 agents (one T3 Code reaches through its environments) needs the `shared/` set and the
   user's own task skills in its two locations. Start a task on that machine whose brief includes this skill's folder
   table and the skill folders to copy (or the repository to pull), and have it report the folders it wrote.

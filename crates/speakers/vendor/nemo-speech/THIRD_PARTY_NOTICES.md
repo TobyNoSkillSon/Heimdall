@@ -13,20 +13,20 @@ checkouts and are summarized here.
   developed and vendored in llama.cpp)
 - Path: `llama.cpp/ggml`
 - Copyright (c) 2023-2026 The ggml authors
-- License: MIT; upstream text: [`llama.cpp/LICENSE`](llama.cpp/LICENSE)
+- License: MIT; upstream text: `llama.cpp/LICENSE`
 
 ### llama.cpp
 
 - Source: [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)
 - Path: `llama.cpp`
 - Copyright (c) 2023-2026 The ggml authors
-- License: MIT; upstream text: [`llama.cpp/LICENSE`](llama.cpp/LICENSE)
+- License: MIT; upstream text: `llama.cpp/LICENSE`
 
 The pinned llama.cpp checkout also carries this notice for gguf-py, which is
 used by its model-conversion tooling:
 
 - gguf-py: Copyright (c) 2023 Georgi Gerganov; MIT;
-  [`llama.cpp/gguf-py/LICENSE`](llama.cpp/gguf-py/LICENSE)
+  `llama.cpp/gguf-py/LICENSE`
 
 ### Riva common protobuf definitions
 
@@ -34,7 +34,7 @@ used by its model-conversion tooling:
 - Path: `proto/riva-common`
 - Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 - License: MIT; upstream text:
-  [`proto/riva-common/LICENSE`](proto/riva-common/LICENSE)
+  `proto/riva-common/LICENSE`
 
 ### Flashlight Text
 
@@ -42,7 +42,7 @@ used by its model-conversion tooling:
 - Path: `third_party/flashlight-text`
 - Copyright (c) Facebook, Inc. and its affiliates.
 - License: MIT; upstream text:
-  [`third_party/flashlight-text/LICENSE`](third_party/flashlight-text/LICENSE)
+  `third_party/flashlight-text/LICENSE`
 
 ### KenLM
 
@@ -51,10 +51,10 @@ used by its model-conversion tooling:
 - Upstream attribution: language-model inference code by Kenneth Heafield;
   additional file-level copyright notices are retained and summarized below
 - License: primarily GNU Lesser General Public License v2.1 or later;
-  upstream notice: [`third_party/kenlm/LICENSE`](third_party/kenlm/LICENSE);
-  full terms: [`COPYING`](third_party/kenlm/COPYING),
-  [`COPYING.3`](third_party/kenlm/COPYING.3), and
-  [`COPYING.LESSER.3`](third_party/kenlm/COPYING.LESSER.3)
+  upstream notice: `third_party/kenlm/LICENSE`;
+  full terms: `third_party/kenlm/COPYING`,
+  `third_party/kenlm/COPYING.3`, and
+  `third_party/kenlm/COPYING.LESSER.3`
 
 The runtime uses these file-level exceptions:
 
@@ -76,13 +76,13 @@ are explicitly excluded and are not compiled or linked.
 - License: BSD 3-Clause
 - Open JTalk: Copyright (c) 2008-2016 Nagoya Institute of Technology,
   Department of Computer Science;
-  [`src/COPYING`](third_party/open_jtalk/src/COPYING)
+  `third_party/open_jtalk/src/COPYING`
 - Bundled MeCab: Copyright (c) 2001-2008 Taku Kudo and Copyright (c) 2004-2008
   Nippon Telegraph and Telephone Corporation;
-  [`src/mecab/COPYING`](third_party/open_jtalk/src/mecab/COPYING)
+  `third_party/open_jtalk/src/mecab/COPYING`
 - Bundled NAIST Japanese dictionary: Copyright (c) 2009 Nara Institute of
   Science and Technology, Japan;
-  [`src/mecab-naist-jdic/COPYING`](third_party/open_jtalk/src/mecab-naist-jdic/COPYING)
+  `third_party/open_jtalk/src/mecab-naist-jdic/COPYING`
 
 ### CppJieba and limonp
 
@@ -90,7 +90,7 @@ are explicitly excluded and are not compiled or linked.
 - Path: `third_party/cppjieba`
 - Copyright (c) 2013
 - License: MIT; upstream text:
-  [`third_party/cppjieba/LICENSE`](third_party/cppjieba/LICENSE)
+  `third_party/cppjieba/LICENSE`
 - Nested submodule: [`yanyiwu/limonp`](https://github.com/yanyiwu/limonp),
   path `third_party/cppjieba/deps/limonp`, Copyright (c) 2013, MIT;
   upstream text: `third_party/cppjieba/deps/limonp/LICENSE`
@@ -101,7 +101,7 @@ are explicitly excluded and are not compiled or linked.
 - Path: `third_party/cpp-httplib`
 - Copyright (c) 2017 yhirose
 - License: MIT; upstream text:
-  [`third_party/cpp-httplib/LICENSE`](third_party/cpp-httplib/LICENSE)
+  `third_party/cpp-httplib/LICENSE`
 
 ### OpenSSL
 
@@ -151,7 +151,7 @@ applicable agreement is installed with the archive under
 - Copyright 2025 David Reid
 - License: Public Domain (Unlicense) or MIT No Attribution (MIT-0); upstream
   text is reproduced at
-  [`third_party/miniaudio/LICENSE`](third_party/miniaudio/LICENSE)
+  `third_party/miniaudio/LICENSE`
 
 The command-line microphone capture layer compiles miniaudio directly into
 `nemo-speech`. Release archives install its license under

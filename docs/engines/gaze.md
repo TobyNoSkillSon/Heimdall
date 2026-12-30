@@ -1,5 +1,7 @@
 # Eye Tracking Engine Adapter (`gaze`)
 
+Personal builds only. Public 0.2.5 has no camera input or eye tracking. Installing a package cannot enable it.
+
 - Capability key: `gaze` (`heimdall_engines::Capability::Gaze`)
 - Settings item ID: `engine.gaze`
 - Registered builtin ID: `native-gaze` (`gaze::BUILTIN_GAZE_ID`, registered by `app`)
@@ -70,7 +72,7 @@ External gaze packages support three modes, covering both full calibrated replac
 ## Builtin profiles (`builtin: "native-gaze"`)
 
 A first-party profile manifest may replace `executable` with `"builtin": "native-gaze"` and local `defaults` to pick native or personalized Core ML models in place without copying weights:
-- `model` (optional string): one of `auto`, `unigaze-toby6`, `unigaze-toby5`, `mpiifacegaze+unigaze-toby5`, `mpiifacegaze+unigaze-toby`, `mpiifacegaze-toby2+unigaze`, `mpiifacegaze-toby`, `mpiifacegaze`, `blazegaze`, or `vision` (landmarks only).
+- `model` (optional string) selects a profile supported by the camera-enabled build.
 - `calibration_slot` (optional string, 1..=64 safe ASCII `[a-z0-9._-]`): isolates calibrations for that profile without disturbing legacy slots.
 
 `legacy` preserves existing marker-file selection and existing calibration store keys unchanged.

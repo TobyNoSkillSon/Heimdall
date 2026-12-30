@@ -1,15 +1,12 @@
-# agent: the built-in Pi agent harness
+# Agent delivery and the T3 Code relay
 
-This crate runs Heimdall's agent: one supervised Pi RPC process, one logical conversation, the durable delivery ledger
-that feeds it speech, typed messages and notices, the MCP host with the tool contract, the API providers, and the
-ownership and cleanup of every process Pi starts.
+The public app uses a T3 Code thread for conversation and tool execution. The app opens the relay adapter in
+`crates/app/src/bridge/startup.rs` and keeps pending deliveries in `relay-spool.sqlite`. This crate supplies the
+delivery ledger, MCP tools, relay prompt (`relay_prompt.rs`) and message format (`relay_envelope.rs`).
+See the [app bridge](../app/src/bridge/README.md) and [T3 client](../t3/README.md).
 
-Read this when: you want to change how wakes, notices or typed messages reach the agent, how a start, Stop, reload or
-compaction behaves, how Pi is pinned, built and launched, how Pi's child processes are cleaned up, or add a provider
-sign-in; or you need to find the file that owns a harness behaviour.
-Code: `crates/agent/src/`, `crates/agent/runtime/` (the Pi extension and wrappers that ship in the app),
-`crates/agent/prompt/`. App glue: [crates/app/src/bridge/README.md](../app/src/bridge/README.md). T3 control lives in
-[crates/t3/README.md](../t3/README.md).
+The file map also covers the legacy built-in agent. Sections about Pi sessions, process supervision, provider
+sign-in and compaction describe that implementation. The public relay bundle omits Node, Pi and Splash.
 
 ## Files
 
@@ -101,7 +98,7 @@ main executable by `build.rs`), and the pins `package.json`, `package-lock.json`
   `agent/wakes.sqlite`; the heartbeat fires due wakes as `selfwake:<id>` notices and retries undelivered outbox notices
   every `TICK_MS` (30 s). See [docs/mcp.md](../../docs/mcp.md).
 
-## Starts and the one conversation
+## Legacy Pi session startup
 
 - Every start (Agent on, a model switch, a reload, crash recovery, a relaunch or reinstall) resumes the session file
   named by `agent/active-session.json`; only Edit and resend forks it into a new file. A start passes
@@ -135,7 +132,7 @@ main executable by `build.rs`), and the pins `package.json`, `package-lock.json`
   strips both. Tool execution events mark possible effects before completion; missing or failed receipts require
   review, and an uncertain tool-bearing wake is never replayed blindly.
 
-## Compaction and the prompt cache
+## Legacy Pi compaction and the prompt cache
 
 - Heimdall's own compactions (`Bridge::maintain`) start only while the agent is idle and nobody has spoken or been
   answered for `maintenance::QUIET_MS` (30 s), at `provider::COMPACT_AT_PERCENT` (85%) of the request budget, or when
@@ -169,7 +166,7 @@ main executable by `build.rs`), and the pins `package.json`, `package-lock.json`
 - Stop epochs are saved in both the stop intent and the settings, so a valid queued notice survives relaunch while Agent
   off and on still cancels older notices.
 
-## The bundled runtime and Pi's environment
+## Legacy runtime and Pi's environment
 
 - `runtime/package.json` pins Pi (`@earendil-works/pi-coding-agent` 1.4.0); `package-lock.json` pins every npm
   dependency with SHA-512; `node-lock.json` pins the Apple Silicon Node archive (26.8.1) and its SHA-256. There is no
@@ -197,14 +194,14 @@ main executable by `build.rs`), and the pins `package.json`, `package-lock.json`
   in the installed app; the MCP bearer travels on a pipe (`HEIMDALL_MCP_TOKEN_FD`) the extension reads and closes.
   `installed_pi_child_has_no_provider_key_or_mcp_token_in_env_or_argv` checks this.
 
-## MCP bridge
+## Legacy Pi MCP bridge
 
 `runtime/heimdall.ts` uses Pi's pinned `pi-mcp` library as a small generic bridge: it negotiates exactly `2025-06-18`,
 discovers every tool, registers schemas and annotations, forwards text and image results, and sends
 `_meta.heimdallActionId` (Pi's tool-call id) on every call. It has no hard-coded tool list and retries no mutation.
 The tool list and how to add a tool: [docs/mcp.md](../../docs/mcp.md).
 
-## Providers
+## Legacy agent providers
 
 Which providers exist, model limits, budgets and thinking levels are in [docs/models.md](../../docs/models.md); Sign in
 with ChatGPT is in [docs/chatgpt.md](../../docs/chatgpt.md). Facts owned here:
@@ -227,7 +224,7 @@ with ChatGPT is in [docs/chatgpt.md](../../docs/chatgpt.md). Facts owned here:
   reached". A 401 or 403 is final (the wrapper rewrites "upstream request failed" so Pi does not retry it). Each
   attempt must start answering within two minutes; a started stream is never cut.
 
-## Process ownership
+## Legacy Pi process ownership
 
 Every process Pi starts, however it detaches, is found and stopped when its generation ends.
 

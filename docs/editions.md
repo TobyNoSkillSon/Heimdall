@@ -1,8 +1,7 @@
 # Editions: public, personal and t3
 
-Heimdall builds as two editions from one source tree. The public edition, Heimdall Alpha, is the release for other
-people's Macs: one built-in voice, no Python, large models downloaded on first run. The personal edition is the
-owner's build, with every model bundled and a few features of its own.
+Public 0.2.5 combines `public` and `relay-only`. The personal Pi and personal T3 builds have separate
+feature sets. The legacy public build requires `--legacy-agent`.
 
 Read this when: you want to know what a build contains, add or gate an edition-specific feature, change what the
 public bundle may hold, or build a test fixture.
@@ -16,16 +15,16 @@ Code: `crates/app/src/edition.rs` (`edition::PUBLIC`, `NAME`, `BUNDLE_ID`, `VERS
 | Build | `scripts/bundle.sh` (the default) or `--edition public` | `scripts/bundle.sh --edition personal` |
 | Output | `dist/public/Heimdall Alpha.app` | `dist/Heimdall.app` |
 | Name, bundle ID | Heimdall Alpha, `com.tobynoskillson.heimdall` (`heimdall_home::PUBLIC_ID`) | Heimdall, `dev.heimdall.app` (`heimdall_home::PERSONAL_ID`) |
-| Cargo | `--no-default-features --features app/public,app/relay-only` (from 0.2; `bundle.sh --legacy-agent` drops `relay-only`) | default features (`friends`): plain `cargo build`, `cargo test` |
-| Built-in voice | Phonon S only | Drama 3 (default), Phonon S |
-| Models | small ones bundled; the rest download on first run ([models.md](models.md)) | all bundled |
+| Cargo | `--no-default-features --features app/public,app/relay-only` (from 0.2; `bundle.sh --legacy-agent` drops `relay-only`) | separate build outside the public source distribution |
+| Voice | Phonon S (Edwin) bundled, Pokka Mini or Full optional | Drama 3 (default), Phonon S |
+| Models | small ones bundled, four required groups downloaded at setup, other models optional ([models.md](models.md)) | all bundled |
 | Python | none | the Drama 3 voice runtime |
 | Info.plist `HeimdallEdition` | `public` | `personal` |
 | Info.plist `HeimdallAgent` | `relay` (`builtin` with `--legacy-agent`) | `builtin` |
 | Agent | the T3 Code relay thread only (from 0.2) | Pi, the providers, the engine or the relay |
 | `Contents/Resources/docs` | `docs/` as committed, with crate READMEs and `islands/` docs at their repository paths | the same, plus `docs/personal/` |
 | `Contents/Resources/skills` | `skills/public`, `skills/shared` | the same |
-| Updates | in-app updater ([updates.md](updates.md)), off in this alpha: Homebrew or a new download | none |
+| Updates | in-app updater ([updates.md](updates.md)), use Homebrew or the ZIP for GitHub prereleases | none |
 | Signing identity | `HEIMDALL_PUBLIC_SIGN_IDENTITY` or `heimdall.publicSigningIdentity`, else the personal one | `HEIMDALL_SIGN_IDENTITY` or `heimdall.signingIdentity` |
 
 - `app/public` turns on `agent/public`, `listen/public`, `t3/public` and `ui/public`, and leaves out `friends`, so iroh
@@ -54,20 +53,20 @@ Code: `crates/app/src/edition.rs` (`edition::PUBLIC`, `NAME`, `BUNDLE_ID`, `VERS
 
 | Area | Public edition | Where |
 |---|---|---|
-| Voice | Phonon S. A saved Drama 3 or Supertonic choice speaks with Phonon S; the voice-bank fill does not start | `crates/app/src/speech_voice.rs`, `voice_bank.rs` |
-| Speaking menu | Drama 3 only where its model is installed | `crates/ui/src/mac/speaking_menu.rs` |
+| Voice | English Phonon S (Edwin) is the fallback. Setup offers multilingual Pokka Mini by default or Pokka Full. Drama 3 is unavailable. | [voices.md](voices.md) |
 | Turn detection | the stock Smart Turn on the CPU (`turn_backend` default `cpu`) | `crates/app/src/settings.rs` |
 | Agent prompt, task prompt and compaction text | the general text, as in the personal edition | `crates/agent/prompt/` |
 | Islands planner prompt | the public version | `crates/app/prompt/public/` |
 | Speech vocabulary | a short generic list | `crates/listen/src/public-vocabulary.json` |
-| Agent model, background model, pre-added models | nothing chosen until Setup or the menu picks one | `AgentModel::Unchosen`, `BackgroundModel::default` |
-| Pi's working folder | the home folder the user picks; Heimdall's files in `<home>/.heimdall` | [home.md](home.md) |
+| Agent | A T3 Code provider selected in Setup or Agent and Model | [relay](claude-relay.md) |
+| Background model | Blank and non-T3 choices normalize to the public T3 default in memory. No per-task overrides on a fresh profile. | [background calls](background-call.md#backends) |
+| Data | `<home>/.heimdall` | [home.md](home.md) |
 | No-prompt harness setup | asked once in Setup (`harness_autonomy`); nothing changes until Set Up | [harness-autonomy.md](harness-autonomy.md) |
-| Arsenal | offered in Setup; when chosen, the path saved in `arsenal_mcp` is registered as the `arsenal` MCP server per session by `crates/agent/runtime/arsenal.mjs` | [setup.md](setup.md) |
+| Arsenal | Optional in manual Setup, step 11. | [setup.md](setup.md) |
 | Bug reports | the `report-bug` skill offers to file a GitHub issue through the user's own `gh`, only with their yes | `skills/public/report-bug/SKILL.md` |
 | Approval grants | on, as in the personal edition, without the transcript prune's grant (it checks one user's own archive) | `crates/emergency-cli/src/grants.rs`, `crates/agent/src/mcp_contract.rs` |
 | Personas | not in this edition (personal only) | `cfg(not(feature = "public"))` |
-| Personal-only features | compiled out or never started; `mcp_contract.rs` marks personal-only tools | `cfg(feature = "public")`, `edition::PUBLIC` |
+| Personal-only features | Camera, gaze, gestures, personas and the phone bridge are unavailable; `mcp_contract.rs` marks personal-only tools | `cfg(feature = "public")`, `edition::PUBLIC` |
 
 ## What the public bundle may contain
 
@@ -83,27 +82,28 @@ Code: `crates/app/src/edition.rs` (`edition::PUBLIC`, `NAME`, `BUNDLE_ID`, `VERS
 
 ## Runners
 
-Every runner is native code inside the app; nothing else is installed on the user's Mac.
+The public app connects to a separately installed T3 Code. The Pi and Splash rows apply only to legacy builds.
 
 | Part | Runner | Language |
 |---|---|---|
 | Speech to text (Parakeet) | Core ML, plus Heimdall's Metal encoder | Rust, Metal |
 | Voice activity (Silero), Smart Turn, speech separation | ONNX Runtime, linked in | Rust |
-| Decider | `libd1v5_engine.dylib` and `mlx.metallib` | Rust, MLX, Metal |
+| Decider V13 | `libd1v13_engine.dylib`, `libmmbert_nax.dylib` and `mmbert_nax.metallib` | Rust, Metal |
 | Speakers (diarization, voice ID) | `heimdall-speakers-worker` (ggml, ONNX) | Rust, C++ |
 | Voice (Phonon S) | in process | Rust |
 | Memory search (EmbeddingGemma 2) | `heimdall-embedding-worker` (MLX Swift) | Swift, Metal |
-| Agent (Pi) | bundled Node 26.8.1 running Pi 1.4.0 (`crates/agent/runtime/`) | JavaScript |
+| Agent (public) | T3 Code relay thread | External harness |
+| Agent (legacy Pi) | bundled Node 26.8.1 running Pi 1.4.0 (`crates/agent/runtime/`) | JavaScript |
 | Emergency cover CLI | `heimdall-emergency` | Rust |
 | Islands | `FloatingIslands.app`, the `islands` CLI | Rust |
-| Built-in engine | `heimdall-splash` and its native engine ([inference-engine.md](inference-engine.md)) | Rust, Objective-C++, Metal |
+| Built-in engine (legacy) | `heimdall-splash` and its native engine ([inference-engine.md](inference-engine.md)) | Rust, Objective-C++, Metal |
 
 ## Build a test fixture
 
 `scripts/bundle.sh --test-fixture` builds the public edition ad-hoc signed, with an empty models manifest and
 `HeimdallTestFixture` in its Info.plist, into `dist/test-fixture/Heimdall Alpha.app`. It needs no certificate and no
 `models/` folder, so a clean checkout can build what the VM tests install. Listening, the decider, speakers, memory
-search and the voice cannot run in it. `scripts/package_release.sh` refuses a fixture, an ad-hoc signature and a bundle
+search and the voice cannot run in it. `scripts/package_release.sh` refuses a fixture and a bundle
 without models.
 
 ## Known limits of the public edition
@@ -111,12 +111,9 @@ without models.
 - The app is not notarised; a release needs a Developer ID certificate for that.
 - Delegation needs T3 Code; without it the T3 tools answer `T3_UNAVAILABLE` ([t3-orchestration.md](t3-orchestration.md)).
 - Phonon S speaks English only, and the decider's language guess covers English and Polish.
-- The memory-search reranker downloads at first run, like the other large models; without it search keeps embedding
-  order ([chunk-index.md](chunk-index.md)).
-- The built-in engine is off by default, and its sizes in `crates/app/config/inference-engine.json` are tuned for a
-  128 GB Mac.
-- The speaker label for the Mac's owner is a fixed internal name that the decider was trained on; the public prompt
-  tells the agent it is a label. Several tool descriptions and decider questions use the same name.
+- Semantic search uses optional EmbeddingGemma 2. The public app omits the separate reranker ([chunk-index.md](chunk-index.md)).
+- The public bundle omits Splash. A local OpenAI-compatible server can connect through [OpenCode](custom-provider.md).
+- The public speech pipeline uses the generic owner label `User`.
 - "Support the Developer…" in the menu opens the developer's website.
 
 ## The parts of t3native (t3pub/edition, 28 Nov 2026)
@@ -126,7 +123,7 @@ edition takes only the first.
 
 | Part | Feature | Constant (app `edition::`, ui crate root) | What it is |
 |---|---|---|---|
-| (a) | `relay-only` | `RELAY_ONLY` | the agent is the T3 relay thread, always: no Pi process, no Node/Pi runtime, no Splash engine, no API providers or keys; the journal is the conversation record; Setup without Providers and with Connect T3 Code third and required; menu without Engine, Agent and Model listing T3's models and accounts |
+| (a) | `relay-only` | `RELAY_ONLY` | the agent is the T3 relay thread, always: no Pi process, no Node/Pi runtime, no Splash engine, no direct Pi API providers; the journal is the conversation record; Setup without Providers and with Connect T3 Code third (the public app can continue without an agent); menu without Engine, Agent and Model listing T3's models and accounts |
 | (b) | `t3-identity` | `T3_IDENTITY` | Heimdall T3's own name, app ID `dev.heimdall.t3app`, folder, pointer, Keychain names, T3 pairing, MCP name `heimdall_t3` |
 | (c) | `t3-coexist` | `COEXIST` | beside another Heimdall on the Mac: one listener (`listener_guard.rs`, `t3::quiet`), the daily owner of phone and hook (`t3native_daily.rs`), the switchover (`takeover.rs`, `t3native_secrets.rs`, the shared Drama 3 link, the gaze import) |
 | whole | `t3native` | `T3_EDITION` | personal + (a) + (b) + (c), and Heimdall T3's own personal features (hand motions) |
@@ -148,7 +145,7 @@ edition takes only the first.
   agent account, the page says what to do and its button goes on without an agent; Getting ready's agent row is
   optional. Listening, the archive and islands keep working.
 - The coding agents' configs are written only after the user's Write or Set Up (`harness_autonomy::entries_allowed`).
-  Setup has no Arsenal step: it registered Arsenal with the built-in agent only.
+  Manual Setup offers Arsenal separately.
 - Check: `scripts/check.sh`'s `public-relay-edition` step (the public gates plus `public_t3`, `alpha2` and
   `relay_only` tests, with `--features app/public,app/relay-only`).
 
@@ -190,7 +187,7 @@ data rules, and drops the built-in agent: its agent is always the T3 Code relay 
   keeps relay mode on and background jobs on T3 instances whatever a file says.
 - Stays: the relay controller, its grant and scoped server, `heimdall-emergency mcp`, account recovery between T3
   accounts, the Agent switch (off: Heimdall keeps listening and recording and sends the relay nothing).
-- The record: the readers of Pi's session (plan refresher, Goals, chat history, a takeover's context) read
+- The record: the readers of Pi's session (chat history, a takeover's context) read
   `crate::record::ConversationRecord` instead. The store lane's `heimdall-journal` implements it; until it is
   installed (`record::install`) the stub keeps nothing and reads empty.
 - One listener: while the personal or public Heimdall uses a microphone (Core Audio's process objects,

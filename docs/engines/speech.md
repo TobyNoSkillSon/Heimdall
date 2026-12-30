@@ -1,5 +1,7 @@
 # Speech Engine Adapter (`speech`)
 
+Public 0.2.5 bundles Phonon S (Edwin, English). Setup offers optional multilingual Pokka Mini by default and Pokka Full. The Drama 3 profile below is personal-only. See [voices](../voices.md).
+
 [Install or build a voice package](voice-packs.md) · [Cloning and consent](cloning.md)
 
 Capability key: `speech` (`heimdall_engines::Capability::Speech`).

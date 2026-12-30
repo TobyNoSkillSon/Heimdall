@@ -1,5 +1,7 @@
 # Emergency mode
 
+Public 0.2.5 always uses the T3 relay. For a failed account, follow [relay outage recovery](claude-relay.md#relay-outage-relay-only-builds). The Pi takeover and hand-back instructions below apply only to legacy builds.
+
 When Heimdall's own agent cannot answer, a T3 thread takes over as Heimdall's agent, with every tool the built-in
 agent has, until the built-in agent answers again. It is relay mode ([claude-relay.md](claude-relay.md)) switched on by
 itself. This page covers only what is emergency-specific: detection, the indicator, probing, the hand-back and the
@@ -74,7 +76,7 @@ a relay that answers runs as in relay mode.
 | Controller | Runs whenever Heimdall runs, whatever Agent was at launch, and is started again on the 10 s tick if it ended. A message to a controller that is not running is logged. | `Emergency::respawn`, supervisor `emergency_run` |
 | Hold | `Emergency::enter` puts the controller in `Starting` before the Bridge holds, so the first held wake is never taken for late input. From then every voice wake, typed message and waking notice is appended to Pi's session as context marked `emergency::HELD` and relayed; nothing starts a turn. Cache pings and idle compactions wait. | `Bridge::hold_turns` |
 | Indicator | The warning triangle by the notch for as long as emergency mode is on, and one notice such as `Agent out of quota till 03:04 · backup agent on it, nothing to do`. Background Tasks in the menu dim, with one triangle whose tooltip names the reset. Back: the `Recovered` cue "Agent back". | `UiUpdate::AgentRelay`, `Cause::island` |
-| Background | Background model work (plan refresher, island updates, day timeline naming, suggester) pauses quietly: no requests, no failure cues or quota notices; it resumes at the hand-back. Relay mode does not pause it. | `background_gate::emergency_pause` |
+| Background | Background model work (voice names, island updates, day timeline naming) pauses quietly: no requests, no failure cues or quota notices; it resumes at the hand-back. Relay mode does not pause it. | `background_gate::emergency_pause` |
 | Recovery card | Before any relay starts: what can take over (the failed provider's other accounts first, then other providers, the local model, waiting), with a one-minute countdown (`COUNTDOWN_MS`); unanswered, the search runs by itself ([claude-relay.md](claude-relay.md), "Accounts and recovery"). | `emergency_recovery`, `Running::offer` |
 | Announced | The card is said, or shown on the island with Speaking off: "Opus 5.5 on Claude is out of quota until 13:00. In a minute I'll switch to Opus 5.5 on Claude code 2, unless you pick something else on the card.", with an island notice `Claude · Opus 5.5 out till 13:00 · switching in a minute`. The switch shows `Now on Claude code 2 · Opus 5.5`; in relay mode it is also said ("Switched to …"); in emergency mode the relay's own first reply tells the user. | `rec::card_line`, `Running::covering`, `mcp_actions::say` |
 | Relay | Harness order, first message and context file, first-sign-of-life acceptance, the grant, replies, Stop and the send arrow: [claude-relay.md](claude-relay.md). | `crate::emergency` |

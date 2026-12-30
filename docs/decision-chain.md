@@ -25,7 +25,6 @@ flowchart TD
     D -- none --> E["Decider: send / wait / not_for_heimdall"]
     E -- send --> W
     E -- "wait, not_for_heimdall" --> P["Stays pending"]
-    E --> S["Suggest question (suggester.md)"]
 ```
 
 1. Every finished line is archived whatever the verdict.
@@ -35,20 +34,19 @@ flowchart TD
    context, never a wake. With no verdict (encoder down, a short line, a microphone never judged) the line is not the
    user's once their print has identified them (night 1130: context only, no wake, card answer or barge-in); before
    that it stays the user's. A print identifies the user with its first verified line; until then it calls no line
-   Unknown, so any voice may wake by name (pub1204; "yes until your voice is identified"). The phone's live microphone is judged on its own audio and by the Mac's copy. The thresholds are
+   Unknown, so any voice may wake by name (pub1204; "yes until your voice is identified"). The public edition has no phone input. The thresholds are
    in [speakers.md](speakers.md).
 4. Host wakes that skip the decider's argmax (`decide::send::explicit_trigger`): the assistant's name (below) and
    "send it" when it opens its clause, follows a request frame ("can you send it") or joins another command ("write
    the reply and send it"); never inside talk about sending.
-5. Otherwise the decider answers `send`, `wait` or `not_for_heimdall` over a 2,000-token text window
-   (`send::WINDOW`), with the acknowledgement line it picks. It asks `crates/decide/questions/dispatch-v5.json` on
-   every sentence. Oldest turns drop first; unsent text stays in the prompt unless it alone exceeds the window, when
+5. Otherwise the decider answers `send`, `wait` or `not_for_heimdall` over a window of up to 3,648 tokens
+   for V13 (`D1::window`, `send::MAX_WINDOW`). The 2,000-token `send::WINDOW` applies to older D1 models.
+   Oldest turns drop first; unsent text stays in the prompt unless it alone exceeds the window, when
    only its newest suffix is inferred. A `wait` or `not_for_heimdall` never consumes pending text. Typed messages send
    at once and form barriers.
 6. Outside a call, on the user's microphone with no question card up, a `send` within `NEAR_TIE` (0.01) of
    `not_for_heimdall` and at least `wait` counts as a send although it is not the argmax (`send::d1_gate`,
    `D1Gate::NearTie`).
-7. After each line's send decision the same conversation is asked the suggest question ([suggester.md](suggester.md)).
 
 There is no follow-up window: a reply right after Heimdall spoke goes to the decider like any sentence.
 `decide::send::FOLLOW_UP_NS` (30 s) survives only to restore Heimdall's finish time across a restart
@@ -62,7 +60,7 @@ Other triggers (`decide::send::Trigger`):
   the decider's `send` is at least `OPEN_CARD_SEND` (0.35), even if it is not the argmax (`bridge/questions.rs`).
 - `Dropped`: a drop on the notch while speaking (`pipeline/drops.rs`).
 - `Guest`: a listened-to call guest addressing Heimdall by name ([speakers.md](speakers.md)).
-- `PhonePress`, `Typed`. `FollowUp` appears only in old archives.
+- `Typed`. `PhonePress` applies only to builds with the phone bridge. `FollowUp` appears only in old archives.
 
 ## The name as an address
 
@@ -172,7 +170,7 @@ pasteboard, sends Command-V to the frontmost app and puts the old pasteboard bac
 concealed or transient item) unless something new was copied meanwhile; writes take turns (`heimdall_computer::caret`).
 
 Only the user's line on the primary microphone with their voice print verified writes: never another microphone,
-Heimdall's own voice, playback, an unknown voice or a line with no verdict, a call's audio, the phone's microphone or
+Heimdall's own voice, playback, an unknown voice or a line with no verdict, a call's audio, or
 Vella dictation; with Listening off there is no line. Such a line is never sent early; it is
 archived as said (status `written_at_caret`) and reaches the agent's context marked `[written at the caret]`, never as
 a wake. Parsing: `crates/decide/src/write.rs`; the pipeline: `crates/app/src/pipeline/write_command.rs`; tests:
@@ -319,7 +317,7 @@ A Stop on a line a decider `send` woke appends a new `send` row for that line wi
 ## See also
 
 - [speakers.md](speakers.md): voice profiles, Heimdall's own voice, listened-to guests, call-voice interrupts
-- [suggester.md](suggester.md): the suggest question and the cards
+- [suggester.md](suggester.md): historical suggestion design
 - [vella.md](vella.md): dictation that must not wake Heimdall
 - [settings.md](settings.md): `decider_model`, `decider_precision`, hot swap and fallback
 - [models.md](models.md): the decider's files and sizes

@@ -79,7 +79,7 @@ flowchart LR
   stream keeps running) until the writer catches up, or after `ARCHIVE_RETRY` (60 s), then a new epoch starts.
 - Each encoded sample is written once, appended to its epoch's file `video/<epoch>-<ns>.hvs` and synced before its
   `video_samples` row commits (8 Dec; before, a blob `v/<sha256>` in the hot pack, written twice through the WAL).
-  Details: [archive/video-files.md](archive/video-files.md). No MOV trailer is needed. A crash loses only the in-flight frame; committed samples decode from the epoch's saved HEVC parameter sets.
+  See the [video storage implementation](../crates/archive/src/video.rs). No MOV trailer is needed. A crash loses only the in-flight frame; committed samples decode from the epoch's saved HEVC parameter sets.
   Table layout: [archive.md](archive.md).
 - At the next recording start, open epochs of a dead writer are closed after checking their `owner_pid`; another live
   writer's epochs are left alone (`Writer::recover_previous`).

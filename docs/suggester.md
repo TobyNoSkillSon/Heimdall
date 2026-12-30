@@ -1,4 +1,7 @@
-# In-conversation suggester
+# In-conversation suggester (historical design)
+
+Alpha 0.2.5 does not include this automatic card pipeline, its prompts or its replay commands.
+The [hotkey handling](../crates/app/src/pipeline/hotkeys.rs) still supports suggestion labels.
 
 While the user talks with someone, Heimdall sometimes offers one card on the island, built from the last ten minutes
 of talk. The card asks; it never acts. A pick wakes the main agent with the suggestion, the talk it came from, what the

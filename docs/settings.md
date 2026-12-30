@@ -58,11 +58,9 @@ are the ways in.
 | `screen_off` | `false` | Seeing tile (Off = `true`) | Off stops ScreenCaptureKit and clears pending command holds; footage stays. Voice screenshot commands add `[screenshot not taken: screen capture unavailable]`; the agent's screenshot tools fail plainly. On records again once setup was allowed and Screen Recording is granted, whatever Listening says. |
 | `dry_run` | `true` (Agent off) | Agent tile (Off = `true`) | Off closes the transport gate at once, then the agent actor switches to dry run. Queued observations stay local; capture and transcription continue. |
 | `speak_replies` | `true` | Speaking tile | Atomic speech gate; Off interrupts playback without touching capture, the agent or the archive. |
-| `engine_on`, `engine_model`, `engine_quant`, `engine_thinking`, `engine_context` | off, none | Engine tile, Agent ▸ Model | [inference-engine.md](inference-engine.md), [models.md](models.md). |
-| `agent_model`, `api_models` | the edition's | Agent ▸ Model | The agent restarts on the new model or budget; a thinking change for the running model needs no restart. The public edition starts with no added models. [models.md](models.md). |
-| `agent_relay`, `agent_relay_model`, `agent_relay_account` | off, T3's first model, automatic | Agent ▸ Model ▸ Claude Code subscription | Relay on or off, its T3 model and its T3 Claude account; a change restarts a running relay. Only what T3's catalog lists is offered. [claude-relay.md](claude-relay.md). |
-| `agent_speed` | `"standard"` | none | `"fast"` asks OpenAI routes for the priority tier, read per request. [models.md](models.md). |
-| `background_model`, `background_efforts`, `task_models`, `background_off`, `background_fallback_paid` | the edition's | Background Tasks | From each job's next pass. `background_efforts` holds a thinking level per model (a model without one runs each job's own effort). `task_models` is a task's own model and is always written. `background_fallback_paid` (off) lets the fallback end on the paid Anthropic API key. [models.md](models.md), [background-call.md](background-call.md). |
+| `agent_relay`, `agent_relay_model`, `agent_relay_account` | relay required, automatic account | Agent | T3 Code supplies the available models and accounts. |
+| `engine_on`, `engine_model`, `engine_quant`, `engine_thinking`, `engine_context`, `agent_model`, `api_models`, `agent_speed` | legacy | none in Alpha 0.2.5 | Settings from builds with a built-in engine or direct providers. |
+| `background_model`, `background_efforts`, `task_models`, `background_off`, `background_fallback_paid` | the edition's | Background Tasks | From each job's next pass. `background_efforts` holds a thinking level per model (a model without one runs each job's own effort). `task_models` is a task's own model and is always written. Alpha uses T3 only and rejects paid fallback. [models.md](models.md), [background-call.md](background-call.md). |
 | `identity` | Heimdall's own | Personalisation ▸ Name & Icon | Name (also the wake word), user name and mark. [personalise.md](personalise.md). |
 | `speech_voice`, `voice_speed_percent` | the edition's voice, `115` | Personalisation ▸ Voice, Speed | The next sentence. Speed is 80 to 160 percent (`speak::stretch`). [voices.md](voices.md). |
 | `wake_sound` | `true` | Personalisation ▸ Wake Sound | macOS's Tink at a quarter volume (`CUE_VOLUME`) when a spoken request goes to the agent; not for typed requests or with the agent off. Independent of the Speaking tile. Its sound on the microphone is archived as Heimdall's, never as a turn or a wake (`bridge/speech_policy.rs`). |
@@ -157,37 +155,36 @@ order, and a test keeps the two equal).
 |---|---|---|
 | `listening`, `seeing`, `speaking` | Tiles | `true` or `false` |
 | `agent` | Tiles | `true` or `false`; `false` needs `owner_asked` |
-| `engine` | Tiles | `true` or `false`; `true` also makes the engine's model the agent's; `false` while the agent runs on it needs `owner_asked` |
 | `microphone` | Listening | a connected microphone's name, or `built-in` |
 | `extra_microphone` | Listening | `item`: a microphone's name; `true` or `false` (off works on a saved extra that is not connected) |
 | `app_audio` | Listening | `item`: an app's name; `true` (recorded) or `false` |
 | `recording_resolution` | Seeing | `540p`, `720p`, `half` or `native` |
 | `recording_fps` | Seeing | `1`, `2`, `5` or `10` |
 | `islands_on_streams` | Seeing | `true` or `false` |
-| `agent_model` | Agent | `local`, `local/<engine model>`, or an added model's name or id (`provider/name`); its provider must be connected |
-| `agent_thinking` | Agent | a thinking level the selected model lists |
-| `agent_speed` | Agent | `standard` or `fast` |
-| `agent_context` | Agent | tokens; snaps to the menu's nearest stop (the local model: 128000 up to its window) |
-| `agent_relay` | Agent | `true` or `false`; `false` returns to `agent_model` |
-| `agent_relay_model` | Agent | a Claude model T3 lists (id or name); also turns the relay on |
-| `agent_relay_account` | Agent | `automatic`, or a Claude account T3 lists (instance id or name); also turns the relay on |
-| `computer_control` | Agent | `true` or `false`; no words of the user's needed, unless they switched it off themself (below) |
+| `agent_relay` | Agent | `true` only. Alpha requires the relay. |
+| `agent_relay_model` | Agent | a T3 model ID or name |
+| `agent_relay_account` | Agent | `automatic` or an allowed T3 account instance ID or name |
+| `computer_control` | Agent | `true` or `false`; no quoted words required (below) |
 | `name`, `user_name` | Personalisation | text, at most 32 characters (`NAME_CHARS`) |
 | `icon` | Personalisation | `helmet`, an SF Symbol name, an absolute PNG/PDF/SVG path, or SVG source (saved under `<data>/identity/`) |
-| `speaking_model` | Personalisation | `phonon` or `own_engine` (`SPEAKING_MODELS` also lists voices this edition routes to Phonon S) |
+| `speaking_model` | Personalisation | `phonon` (Edwin only), `pokka_mini`, `pokka_full` or a configured `own_engine` |
 | `voice` | Personalisation | a voice of the current speaking model |
 | `voice_speed` | Personalisation | percent of natural speed, 80 to 160 |
 | `wake_sound` | Personalisation | `true` or `false` |
 | `ack_delay` | Personalisation | seconds, 0 to 10: `2`, `2.5`, `"2.5 s"` or `"1500 ms"`; stored as `ack_delay_ms` |
-| `background_model` | Background Tasks | `provider/id`, `local/<engine model>` or `t3:<instance>/<model>`, optionally `@<level>` (`@default`: each task's own). With `item` a task: that task's own model, or `shared`. With `item` `paid_fallback`: `true` or `false` |
-| `background_task` | Background Tasks | `item`: `islands`, `plan`, `voice_names`, `day_timeline` or `suggestions`; `true` or `false` |
+| `background_model` | Background Tasks | `t3:<instance>/<model>`, optionally `@<level>`. Use `shared` for a supported task override. Alpha rejects `paid_fallback`. |
+| `background_task` | Background Tasks | `item` of `islands`, `day_timeline`, `voice_names` or `all` with `true` or `false` |
+| `archive_search` | Archive | `enable` downloads and activates EmbeddingGemma 2 (1.53 GB). `backfill` indexes earlier recordings separately. `get` reports status and progress without starting either. |
 | `show_islands` | Windows | `true` or `false` |
 | `islands_display` | Windows | `follow`, or a connected display's name or a part of it |
 | `launch_at_login` | System | `true` or `false` (through the app's `SMAppService` path) |
 
 ### Guards
 
-- `agent` false, and `engine` false while the agent runs on the local engine, are refused unless `owner_asked` quotes at
+Alpha 0.2.5 rejects changes to `engine`, `agent_model`, `agent_thinking`, `agent_speed` and `agent_context`.
+Keyword archive search works without the [optional download](models.md#optional-archive-search).
+
+- `agent` false is refused unless `owner_asked` quotes at
   least three words found in one of the user's last 30 lines, spoken or typed (`agent_off_check`,
   `Tools::recent_user_lines`). An allowed one is logged (`record_agent_off`) and answers that the agent is switching off;
   no read-back follows, because the agent's own delivery gate closes.
@@ -199,8 +196,7 @@ order, and a test keeps the two equal).
 - Only turning the agent itself off needs the user's words. Everything a setting changes is local and undone by
   setting it back, so no other key asks. The rule and the list of every gate kept and removed:
   [contributing.md](contributing.md#no-ceremony-gates) and `lab/gates-1123.md`.
-- A new `name` or `user_name` answers "end the turn now": Pi reloads after the turn with the new prompt and keeps the
-  conversation. Never quit, kill or restart Heimdall for a setting.
+- Name changes reach the next T3 session’s prompt. No app restart is needed.
 
 Not in the tool: provider sign-ins and API keys, adding or removing API models, speakers (the agent has `name_voice`
 and `listen_to`), shortcuts, and Quit. There is no speaker-device setting: Heimdall plays to the Mac's default output.

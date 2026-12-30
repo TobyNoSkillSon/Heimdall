@@ -1,6 +1,6 @@
 # speak: speech synthesis and playback
 
-Heimdall's voice output: Phonon S, the streaming-voice seam, the
+Heimdall's voice output: Phonon S, optional Pokka, the streaming-voice seam, the
 speech queue, CoreAudio playback with route recovery, speed change, and GPU failure recovery.
 
 Read this when: you change how replies are synthesized or played, the playback hooks, output-device handling, voice
@@ -17,13 +17,14 @@ Code: `crates/speak/src/`; the app's voice routing is `crates/app/src/speech_voi
 | `route.rs` | `default_output`, `default_output_id`, `default_output_is_bluetooth`: the default output read without opening it |
 | `stretch.rs` | WSOLA speed change with pitch kept (`MIN_PERCENT` 80, `MAX_PERCENT` 160) |
 | `voice.rs` | `StreamingVoice`, `stream_sentence`, `stream_line`, `PLAYBACK_RATE` 44,100 Hz |
+| `pokka.rs`, `pokka_gate.rs` | Pokka synthesis and availability checks |
 | `phonon.rs`, `phonon/voices.json` | Phonon S in process |
 | `gpu_recovery.rs`, `gpu_recovery_core.rs` | GPU fault handling shared with `decide` and `speakers` |
 | `coverage.rs` | the word check: alignment with protected meaning and repeated-phrase rejection |
 | `drama3.rs`, `memory_line.rs`, `compute_flag.rs` | the personal edition's own voice engine client and its memory and compute coordination |
 | `scripts/` | `fetch_phonon.py`, `phonon.lock.json` |
 
-The public bundle ships Phonon S as its only built-in voice ([editions.md](../../docs/editions.md)).
+The public bundle includes Phonon S with Edwin only. Pokka Mini (the default selection in Setup) and Pokka Full are optional downloads ([editions.md](../../docs/editions.md)).
 
 Both editions read a saved Supertonic choice as Phonon S with Edwin.
 
@@ -65,11 +66,11 @@ fails if any speak source opens an input or a voice-processing unit.
 ## Phonon S and streaming voices
 
 - `speak::phonon` runs Phonon S (`gradium/phonon-31m-en`, Apache-2.0) in process on the CPU through the pinned `ptts`
-  git crate (rev `49b9033`, built without `hub`, so it never downloads), with the 37 English presets of
-  `gradium/phonon-voices` in `phonon/voices.json`.
+  git crate (rev `49b9033`, built without `hub`, so it never downloads), using Edwin from
+  `gradium/phonon-voices`. `phonon/voices.json` lists the wider upstream catalogue.
 - `models/phonon-31m-en` is filled by `crates/speak/scripts/fetch_phonon.py` from the local Hugging Face cache, pinned
   in `crates/speak/scripts/phonon.lock.json` and bundled by `scripts/bundle_models.py`.
-- `StreamingVoice` is implemented by Phonon S here and by ElevenLabs and the own-engine voice in
+- `StreamingVoice` is implemented by Phonon S and Pokka here and by ElevenLabs and the own-engine voice in
   `crates/app/src/speech_voice.rs`. `stream_sentence` and `stream_line` add sentence labels for the island, resample to
   44.1 kHz and apply the same WSOLA stretch.
 - Voice speed is applied after synthesis by `stretch`; stored bank lines are kept at natural speed and stretched on

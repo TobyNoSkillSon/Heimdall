@@ -13,8 +13,8 @@ page; follow a page's link rather than restating it.
 ## Install
 
 To install, ask your coding agent to do it: give it [install-by-agent.md](install-by-agent.md). It runs as an
-interactive installer, one short question at a time (or none, when you say "just install it"), downloads and verifies
-the release, installs Heimdall and T3 Code, and tests the result end to end.
+interactive installer. It checks the Mac first, asks for approval, then verifies the release, installs Heimdall,
+connects T3 Code and tests the result.
 
 - Install Heimdall and T3 Code, verify the download, set it up and test it → [install-by-agent.md](install-by-agent.md)
 - By hand, with Homebrew or the zip, then Setup's window → [setup.md](setup.md#install-and-first-run)
@@ -29,7 +29,7 @@ the release, installs Heimdall and T3 Code, and tests the result end to end.
   still guards them → [harness-autonomy.md](harness-autonomy.md)
 - You want to know where Heimdall keeps its files, or move its home folder → [home.md](home.md)
 - You want to build the app from source, install it, roll back or uninstall → [install.md](install.md)
-- You want to update (Homebrew or a new download; the in-app updater is off in this release) → [updates.md](updates.md)
+- You want to update (Homebrew, release ZIP or the in-app update check) → [updates.md](updates.md)
 - You want to know what the public and personal editions contain → [editions.md](editions.md)
 - Something is wrong: a symptom, its cause, the fix, and where the logs are → [resilience.md](resilience.md)
 - You want to change the code: build, test, where code goes, the docs standard → [contributing.md](contributing.md)
@@ -37,7 +37,7 @@ the release, installs Heimdall and T3 Code, and tests the result end to end.
 ## The agent and its tools
 
 - Which models and providers the agent runs, budgets, compaction, first-run downloads → [models.md](models.md)
-- Sign in with a ChatGPT or Codex subscription → [chatgpt.md](chatgpt.md)
+- Legacy direct ChatGPT sign-in (use T3 Code for Codex in Alpha) → [chatgpt.md](chatgpt.md)
 - Connect an account or an MCP server → [connectors.md](connectors.md)
 - The agent's own MCP tools: families, the contract, how to add one → [mcp.md](mcp.md)
 - Where a rule belongs (prompt or skill), and how a skill reaches each harness → [skills.md](skills.md)
@@ -63,8 +63,8 @@ the release, installs Heimdall and T3 Code, and tests the result end to end.
 - Who is speaking: diarization, naming voices, call guests → [speakers.md](speakers.md)
 - Name biasing and the language prior in transcription → [listen-vocabulary.md](listen-vocabulary.md)
 - Dictation with Vella that must not wake Heimdall → [vella.md](vella.md)
-- Suggestion cards during conversations → [suggester.md](suggester.md)
-- The local inference engine → [inference-engine.md](inference-engine.md)
+- Historical design for conversation suggestions → [suggester.md](suggester.md)
+- Legacy built-in inference engine (not bundled in Alpha 0.2.5) → [inference-engine.md](inference-engine.md)
 - Code maps → [crates/listen/README.md](../crates/listen/README.md),
   [crates/speakers/README.md](../crates/speakers/README.md), [crates/decide/README.md](../crates/decide/README.md),
   [crates/speak/README.md](../crates/speak/README.md),
@@ -85,7 +85,7 @@ the release, installs Heimdall and T3 Code, and tests the result end to end.
 
 - What an island can show: `islands_put` fields and parts → [islands-capabilities.md](islands-capabilities.md)
 - Goals, Scheduled, Settled, job islands and reports as one system → [one-system.md](one-system.md)
-- The Goals list and its shadow job → [goals.md](goals.md)
+- Goal records and evidence → [goals.md](goals.md)
 - The floating viewer: open a file, page size, pinch, choices back → [viewer.md](viewer.md)
 - How island text must read → [islands/docs/island-style.md](../islands/docs/island-style.md)
 - HTML drawn inside a job island → [islands/docs/model-html.md](../islands/docs/model-html.md)

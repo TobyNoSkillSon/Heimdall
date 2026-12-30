@@ -47,8 +47,8 @@ Code: `crates/speakers/src/`, `crates/speakers/native/`, `crates/speakers/vendor
 1. Fetch the models and the test data: `python3 crates/speakers/scripts/fetch_models.py --test-data` (writes
    `models/speakers/`; needs ffmpeg). Without the flag the script fetches only the models, as a build needs: the AMI
    meeting ES2004a (`ES2004a.Array1-01.wav`, 33.6 MB), its two RTTMs and the 480 s clip `ami-480.wav` cut from it are
-   test and scoring data, and neither the app bundle nor the public edition carries them (Foster item 11, 3 Dec;
-   `scripts/check_public_bundle.py` refuses them). Delete them by hand when done; a later plain fetch leaves them.
+   test and scoring data, and neither the app bundle nor the public edition carries them.
+   `scripts/check_public_bundle.py` refuses them. Delete them by hand when done; a later plain fetch leaves them.
 2. Run `cargo test -p speakers`. Tests whose test data is missing print a skip naming the `--test-data` fetch;
    `heimdall-speakers-score`, `-memory` and `-memory-call` need it too.
 3. Opt-in, ignored by default:

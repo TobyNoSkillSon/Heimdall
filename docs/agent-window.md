@@ -1,5 +1,7 @@
 # Agent window
 
+Public 0.2.5 uses the [T3 relay](claude-relay.md) and [journal](journal.md). The Pi event stream, reload and session controls below describe legacy builds.
+
 The Agent window shows the agent's live conversation (thinking, replies, tool calls and results) and lets the user
 type, stop, reload, edit and resend, and review a wake whose outcome is uncertain. This page is the contract between
 the agent runtime and that window, and the island cards (questions, Connect T3) that ride the same channel.

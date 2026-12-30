@@ -96,8 +96,7 @@ A harness that is not installed is skipped.
 ## Heimdall's MCP server in every harness
 
 Every harness T3 runs reaches Heimdall through one stdio MCP server, the bundled `heimdall-emergency [--data-dir D]
-mcp` (Toby, 19 Nov: "the only tool that the new thread would need to connect to, make sure that he has access to, is
-the Heimdall MCP"). The same pass writes it, with the installed CLI's path, so a moved or updated app fixes itself at
+mcp`. The same pass writes it, with the installed CLI's path, so a moved or updated app fixes itself at
 the next start. `--data-dir` is left out when the data folder is Heimdall's default, as `heimdall-emergency mcp install`
 does. A lab build, a test or a CLI run outside the bundle writes no MCP entry (`Setup::mcp` is None).
 
@@ -105,6 +104,9 @@ does. A lab build, a test or a CLI run outside the bundle writes no MCP entry (`
 |---|---|
 | Claude Code, every `.claude.json` (`$HOME/.claude.json`, each `$HOME/.claude-*`, a T3 instance's `homePath`) | `mcpServers.heimdall = {"type":"stdio","command":"<cli>","args":[…,"mcp"],"env":{}}`, the `mcp install` entry |
 | Codex (`config.toml`) | `[mcp_servers.heimdall]` `command = "<cli>"`, `args = [ …, "mcp"]`, `env_vars = ["T3CODE_THREAD_ID"]` (Codex gives stdio servers a cleaned environment; the server needs T3's thread id); `enabled = true` only over an `enabled = false` |
+| Muse | `mcpServers.heimdall` in the Muse settings profile |
+| OpenCode Ultra | `mcp.heimdall` in its separate OpenCode profile |
+| Antigravity | stdio entry in `mcp_config.json` |
 | Grok (`config.toml`) | `[mcp_servers.heimdall]` `command = "<cli>"`, `args = [ …, "mcp"]`, `enabled = true` (the shape `grok mcp add` writes) |
 | OpenCode (`opencode.json`) | `mcp.heimdall = {"type":"local","command":["<cli>", …,"mcp"],"enabled":true}`, edited as text: only that entry's span changes (or the entry, or an `mcp` object holding it, is added last), so key order, duplicate keys and layout stay byte for byte. Refused, file untouched and the harness not shown as set: comments (`.jsonc`), a top level or `mcp` that is not an object, `mcp` or the entry given twice, or the name held by a server whose command is not a `heimdall-emergency` |
 
@@ -192,37 +194,32 @@ the paths as names inside it; the folder is never a home, top-level or protected
 path must lie right inside it, and the grant still covers exactly the listed paths, once each, for 30 minutes. The
 card shows the count and size, the folder once and the names under it, scrolling inside the option's well.
 
-### A launch agent on a card (bug note 2026-11-30T15-01-46)
+### A launch agent on a card
 
-Toby clicked "Remove it" on a card about Agon's idle Ghidra launch agent and the deny list still refused the bootout:
-no grant could name one. An option's `grant.launchAgent {label, plist, thread?}` now does, exactly (`grants::LaunchAgent`):
+An option can grant a single launch agent operation with `grant.launchAgent {label, plist, thread?}` (`grants::LaunchAgent`).
 
 - one of the user's own launch agents: a launchd label (letters, digits, `.`, `-`, `_`) and its plist right inside
   `~/Library/LaunchAgents`. `/Library/LaunchAgents`, launch daemons and a plist under `grant.delete` are refused before
   the card is shown, and the refusal names this grant;
-- his click allows exactly `launchctl bootout gui/<uid>/<label>` (the uid written out, never `$(id -u)`) and one plain
+- a click allows exactly `launchctl bootout gui/<uid>/<label>` (the uid written out, never `$(id -u)`) and one plain
   `rm` of the plist's absolute path, once each, within 30 minutes; any other `launchctl` change (`unload`, `disable`,
   `bootstrap`, `kickstart`, another label, domain or uid) and any write into the folder stay refused;
 - only for the session the card was for: `thread`, the T3 thread that will remove it (a worker's), or the relay's own
   when omitted, and their `delegate_task` children (`Ledger::launch_agents_only_for`, from `T3CODE_THREAD_ID`). The
   thread is signed into the grant;
 - the card draws the label and the plist beside a gear;
-- Claude's own deny rules never name what the click grants (`harness::CLAUDE_GRANTABLE`): a deny rule holds over the
-  hook's allow, so on 5 Dec 19:58 (bug note 2026-12-05T19-59-28) the hook allowed the bootout and the plist's `rm` and
-  Claude still refused them by `Bash(launchctl bootout *)` and `Edit(~/Library/LaunchAgents/**)`. Those two rules are
-  retired; the hook alone refuses both without a grant. Known gap: T3's `delegate_task` children now have plain
+- Claude’s static deny rules take precedence over a hook. The hook handles these two exact actions and
+  refuses them without a grant. Known gap: T3's `delegate_task` children now have plain
   `mcp:<uuid>` thread ids that `approvals::delegate_parent` cannot decode, so a child of the card's session does not
   inherit the grant (T3's thread list carries `parentThreadId`; the hook does not read it).
 
-### One app's privacy entry on a card (bug note 2026-12-12T19-52-07)
+### One app's privacy entry on a card
 
-On 12 Dec 19:52 Toby clicked "Yes, clear it" to reset Vella's broken Accessibility entry and the deny list still
-refused `tccutil reset Accessibility dev.vella.dictation`: no grant could name one. An option's
-`grant.tccReset {service, bundle}` now does, exactly (`grants::TccReset`):
+An option can grant a single privacy reset with `grant.tccReset {service, bundle}` (`grants::TccReset`).
 
 - one service as `tccutil` names it (letters only, never `All`) and one app's bundle id (letters, digits, `.`, `-`,
   two parts or more); a reset with no bundle id would clear the service for every app and is never granted;
-- his click allows exactly `tccutil reset <service> <bundle>`, written out (no option, no expansion, never under
+- a click allows exactly `tccutil reset <service> <bundle>`, written out (no option, no expansion, never under
   `xargs` or another runner), once within 30 minutes, alone or beside a few readers; any other `tccutil`, service or
   app stays refused;
 - only for the session the card was for, as a launch agent's (review of fa3ed5fb3): `thread`, the T3 thread that will
@@ -233,25 +230,6 @@ refused `tccutil reset Accessibility dev.vella.dictation`: no grant could name o
 - Claude's `Bash(tccutil *)` deny rule is retired into `harness::CLAUDE_GRANTABLE` (it would hold over the hook's
   allow); `Bash(tccutil reset All*)` stays, with `Bash(/usr/bin/tccutil reset All*)` and `Bash(command tccutil reset
   All*)`, and the hook refuses every other `tccutil` without a grant.
-
-### The transcript prune (bug note 2026-11-30T13-19-30)
-
-About 9,100 transcript files whose copies the Vault archive holds byte-exact could not be cleared through cards of 64
-paths. `heimdall-emergency prune-transcripts` (`prune.rs`) is the built-in path, approved in one card:
-`grant.pruneTranscripts` "once", or "daily" (once now and every morning from then on).
-
-- It reads `~/.claude*/projects/<project>/…` (never a project's `memory/`) and Antigravity's
-  `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/…`; plain files only, untouched for 7 days.
-- Each file is checked at run time: `System/bin/vault-archive cat --include-forgotten <path>` at nice 19 is hashed
-  against the file (SHA-256 and length). Not archived, archived with other bytes, unreadable, or changed between the
-  check and the delete: kept. Empty folders left behind go; the roots stay.
-- Without a live grant a run is refused (exit 2) and removes nothing; `--check` reports what would go with no click;
-  `schedule` shows the daily switch, `schedule off` turns it off.
-- The daily run is off by default. Only a click on a "daily" option turns it on
-  (`<data>/approvals/transcript-prune-schedule.json`, where no agent tool may write). The app then runs it once a day
-  between 05:00 and 08:59 local time, on mains power, for at most two hours (`crates/app/src/transcript_prune.rs`).
-- Every removed file is logged with its size in `<data>/logs/transcript-prune.log`; each run's totals go to
-  `<data>/transcript-prune/runs.jsonl`.
 
 ## Write commands the gate can judge
 
@@ -296,7 +274,6 @@ cargo test -p app harness_autonomy
 
 - `crates/emergency-cli/src/deny.rs`: the deny list and the gate's reading of shell lines.
 - `crates/emergency-cli/src/approvals.rs`: both hooks' answers, a launch agent's grant included.
-- `crates/emergency-cli/src/prune.rs`: the transcript prune against temporary folders and a fake `vault-archive`.
 - `crates/emergency-cli/src/harness.rs`: each harness's settings and drift; Heimdall's MCP entry per harness (fresh,
   an old path, already right and never rewritten, other servers kept, an inline entry left alone, none wanted);
   OpenCode's permission rules never written (fresh, existing, restrictive, ordered nested exceptions, repair, re-run)

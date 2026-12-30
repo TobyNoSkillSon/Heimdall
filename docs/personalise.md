@@ -49,11 +49,11 @@ No change needs a Heimdall restart.
 | Menu (Quit, tooltip, Personalise), island text, the mark in the bar and notch | `ui::identity` | at once |
 | Wake spotter and decider context (`decide::names`) | name, user name | the next decision |
 | Speech recognizer's name bias (`listen::vocabulary`) | name | a speech-model reload the app starts |
-| Agent prompt (`agent::identity`, filled at each Pi start) | name, user name | a Pi reload after the running turn; the conversation is kept |
+| Agent prompt | name, user name | when the next T3 session receives its prompt |
 | Task preamble (`prompt/worker.md`) | name, user name | the next start |
 | Voice | `speech_voice` | the next sentence |
 
-A new name or user name makes the `settings` tool answer "end the turn now"; Pi reloads after the turn.
+The T3 relay has no built-in Pi process to reload.
 
 No prompt, tool description or notice names a person. They say `{user}`, which `agent::identity::fill` replaces with the
 user name where the text is built ("the user" while no name is chosen). Text the user wrote and tool output are never

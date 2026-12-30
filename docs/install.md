@@ -34,8 +34,7 @@ Tools, once per Mac:
 
    Why Xcode and not the Command Line Tools: the speakers compiler lock names Xcode's clang, the memory-search helper
    builds with Xcode's Swift (`xcrun swift`), and the Metal compiler is Xcode's.
-3. [Homebrew](https://brew.sh), then the build tools: `brew install cmake python`. CMake builds MLX for the decider
-   engine; Python 3.11 or later runs the build scripts (macOS's own `python3` is older). Nothing Python ships in the
+3. [Homebrew](https://brew.sh), then the build tools: `brew install cmake python`. Python 3.11 or later runs the build scripts (macOS's own `python3` is older). Nothing Python ships in the
    app. Only for the speaker tests: `brew install ffmpeg`, which cuts their meeting clip
    (`crates/speakers/scripts/fetch_models.py --test-data`).
 4. Gotcha: installing Homebrew installs the Command Line Tools and selects them. Run the `xcode-select -s` line of step
@@ -60,24 +59,17 @@ lock, and stops on a missing or changed one. Fill `models/` in this order:
 
 1. `python3 crates/listen/scripts/fetch_models.py` (speech, voice activity, Smart Turn).
 2. `python3 crates/speak/scripts/fetch_phonon.py` (Phonon S).
-3. `python3 crates/speakers/scripts/fetch_models.py` (speaker naming: the two models only; the speaker tests' meeting
-   audio comes with `--test-data`, see [crates/speakers/README.md](../crates/speakers/README.md#tests)).
-4. `scripts/build_decider_v5.sh --lock` (the decider's MLX engine and metallib). Its MLX sources come from
-   `crates/decide/engine-v5/build/fetch-deps.sh`, which copies a local MLX build when one exists and otherwise clones
-   the pinned tags and downloads metal-cpp; a first run also fetches the engine's Rust crates (`cargo fetch`).
-5. `python3 scripts/build_embedding_native.py` (the memory-search helper).
-6. Commit the rewritten locks: `git add crates/decide/scripts/runtime-v5.lock.json
-   crates/archive/embedding/assets.lock.json && git commit -m "Locks for this build"`. Why: the decider engine and
-   the embedding helper embed their build folder's paths and the compiler's version, so a build on another Mac or in
-   another checkout has another SHA-256 than the committed lock, and `scripts/bundle.sh` refuses uncommitted changes.
+3. Supply the three native Decider V13 files under `models/decide/runtime-v13/` listed in
+   [runtime-v13.lock.json](../crates/decide/scripts/runtime-v13.lock.json). The public checkout does not include
+   the pinned binaries or a script to reproduce them. The release app contains signed copies, whose hashes can
+   differ from the build inputs. Without matching assets, use the [release](https://github.com/TobyNoSkillSon/Heimdall/releases)
+   or build a model-free UI fixture with `scripts/bundle.sh --test-fixture`.
+4. Run `python3 scripts/build_embedding_native.py` for the memory-search helper. Review changes to
+   `crates/archive/embedding/assets.lock.json` before committing a local build.
 
-Build jobs: the decider engine and the embedding helper build at nice 19 with two jobs; `HEIMDALL_JOBS=<n>` gives
-them more. `scripts/bundle.sh`'s cargo builds use every core unless `CARGO_BUILD_JOBS=<n>` says otherwise.
-
-The built-in engine's files come from a verified cache filled by `scripts/bundle_splash.sh` from the pins in
-`scripts/splash-engine.lock.json` ([inference-engine.md](inference-engine.md)).
-
-The public edition downloads its large models on first run instead of bundling them ([models.md](models.md)).
+The public edition downloads Parakeet Ultra, speaker models, Decider V13 weights and voice separation on first run
+([models.md](models.md)). It uses T3 Code for the agent. To use a separate local server such as Splash, follow
+[Custom provider](custom-provider.md).
 
 ## Build a signed app
 
@@ -89,7 +81,7 @@ The public edition downloads its large models on first run instead of bundling t
 3. Check the line `Signed bundle (<edition>): <path>` at the end, then
    `/usr/bin/codesign --verify --deep --strict "dist/public/Heimdall Alpha.app"`.
 
-First launch of a public build from the build folder (Foster item 9, 3 Dec): opened from `dist/public/`, Downloads, a
+First launch of a public build from the build folder: opened from `dist/public/`, Downloads, a
 disk image or anywhere else outside `/Applications` and `~/Applications`, Heimdall Alpha first shows one alert, "Move
 Heimdall Alpha to Applications?". Why: only the copy in Applications may use the login Keychain
 (`installed_at` in `crates/keychain/src/lib.rs`), so a copy run from the build folder can't save or read provider keys.
@@ -172,7 +164,7 @@ public edition offers to move itself there at launch (above).
    ```
 
    The `designated =>` lines must be identical. On a difference, stop: do not ad-hoc sign, change certificates or reset
-   permissions to make it pass. An `--adhoc` build has no stable requirement to compare: skip this step for it, and
+   permissions to make it pass. For two ad-hoc builds, still verify both signatures and bundle IDs. Skip only the requirement comparison and
    expect macOS to drop the old build's microphone, screen and accessibility grants. At its next launch Heimdall asks
    for the microphone again, or shows a red pill that opens the System Settings pane of a grant it lost
    ([setup.md](setup.md#after-an-update)).
@@ -214,7 +206,7 @@ After the swap, before the new build starts:
 
 - Skills: an existing profile keeps its own copies of bundled skills ([skills.md](skills.md)). When `skills/` changed
   since the installed build (`git diff --stat <old>..<new> -- skills/`), copy the changed skills as
-  [skills.md](skills.md) describes, or ask Heimdall to `reload_me` after it starts.
+  [skills.md](skills.md) describes, then start a fresh T3 session.
 - Claude Code permission hook, only if the user agreed to it:
   `"$destination/Contents/MacOS/heimdall-emergency" hook install`. It replaces an earlier entry in
   `$HOME/.claude/settings.json`, so it is safe at every install and keeps the hook on the installed app
@@ -222,7 +214,8 @@ After the swap, before the new build starts:
 - No-prompt harness setup: Heimdall reapplies it at each start where the user chose it. To apply it now,
   `"$destination/Contents/MacOS/heimdall-emergency" harness apply`; `harness check` only reports
   ([harness-autonomy.md](harness-autonomy.md)).
-- Relay MCP server, only if the user agreed to it: `"$destination/Contents/MacOS/heimdall-emergency" mcp install`
+- `heimdall-emergency mcp` runs the stdio server. Use `heimdall-emergency harness inspect INSTANCE` to inspect a profile without calling a tool.
+- Relay MCP server registration for Claude Code, only if the user agreed to it: `"$destination/Contents/MacOS/heimdall-emergency" mcp install`
   writes Heimdall's server into each Claude Code user config, replacing an earlier entry; running Claude sessions pick
   it up when they next start. `mcp uninstall` removes it ([claude-relay.md](claude-relay.md)).
 

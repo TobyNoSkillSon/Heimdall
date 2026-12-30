@@ -39,9 +39,21 @@ are uncertain. Matched messages are send positives; an attached image gives a sc
 necessarily asked for). Unmatched messages are unknown, not negatives. There is no negative addressedness corpus; do
 not invent one.
 
-## Run a replay
+## Replay with your own inputs
 
-Use `CARGO_TARGET_DIR=target/tune` for every Cargo command.
+Supply a JSONL manifest matching `Recording` and `Segment` in `src/lib.rs`, local PCM segments and the
+listen models. The source release omits the recordings, sample manifests, labels and lab scripts.
+
+From the workspace root, create the output base before running the replay.
+
+```sh
+mkdir -p lab/eval/data
+cargo run --release -p heimdall-eval -- --manifest PATH --models DIR --out lab/eval/data/replay
+```
+
+## Development corpus workflow
+
+The following steps require the separate development corpus and scripts. They assume `CARGO_TARGET_DIR=target/tune`.
 
 1. `python3 lab/eval/build_corpus.py`, then `cargo build --release -p heimdall-eval`.
 2. `target/tune/release/heimdall-eval --labels-only --manifest lab/eval/data/manifest.jsonl --out lab/eval/data/vad-labels`.
@@ -66,6 +78,7 @@ path.
 
 ## Screen-phrase benchmark
 
+The benchmark requires `lab/screen-phrase-bench/inventory.json` and generated TTS clips, both outside this release.
 `heimdall-eval screen-phrase-bench` checks that a spoken screen phrase selects the frame on screen when the phrase
 began. Synthetic TTS utterances (`lab/screen-phrase-bench/gen_tts.py`, `inventory.json`) are spliced at exact onsets,
 mixed with noise, run through the listen engine and the production `PhraseMatcher`, and resolved with

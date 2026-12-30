@@ -89,7 +89,7 @@ all at once: the window server stopped answering every windowed app until he for
   tick. One helper per data folder at a time (a lock for its whole life), and the holder also counts work screens
   system-wide, so the cap of five holds even while an old helper finishes. Every step is a line in
   `<data>/workscreen/watch.log`; `lab/.../stress/watch_smoke.sh` checks this logic without any display.
-- **Stress tests only in a macOS VM** (the Vault's standing rule, 14 Nov). `lab/.../stress/stress.py` refuses to run
+- **Stress tests only in a macOS VM**. `lab/.../stress/stress.py` refuses to run
   anywhere else; on the live Mac only a one- or two-screen check, with the user present and agreeing.
 - **Proposed for Heimdall's screen recording (not changed):** `crates/screen/src/macos.rs` records every display
   ScreenCaptureKit lists, work screens included, and restarts on every display change. Skipping displays whose

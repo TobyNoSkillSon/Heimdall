@@ -1,19 +1,21 @@
 # Agent models and on-device models
 
-Which models Heimdall's agent can run, how large one request may get, when history compacts, how thinking and speed
-are set, which model background jobs use, and which on-device models the public edition downloads on first run.
+Heimdall Alpha 0.2.5 runs its agent in T3 Code. Choose an account and model with
+`agent_relay_account` and `agent_relay_model` in [settings](settings.md). A [custom endpoint](custom-provider.md)
+runs through OpenCode in T3 Code. Background jobs use T3 models without a paid API fallback.
 
-Read this when: you want to add or change a provider, change a model's context budget or compaction thresholds,
-change thinking levels or Fast mode, change the background model, change the first-run downloads, or point downloads
-at a test mirror.
-Code: `crates/agent/src/provider.rs` (`PROVIDERS`, `ApiModel`, `Limits`, `AgentModel`), `crates/agent/src/runtime.rs`
-(`configure`, `configure_api_carrying`), `crates/app/src/model_store.rs`, `crates/app/src/model_downloads.lock.json`.
+See [first-run downloads](#first-run-downloads-public-edition), [optional voices](voices.md) and
+[optional archive search](#optional-archive-search) for the local models.
 
-**Never delete a pinned model.** Every file the app bundle ships from `models/` is pinned by a lock file, whatever the
-status of other model versions (30 Nov 2026: Decider V5 and V6 were deleted in a disk cleanup though V5 is the shipped
-decider, and the next bundle could not be built). Before deleting anything under `models/`, run
+**Never delete a pinned model.** Every file the app bundle ships from `models/` is pinned by a lock file, regardless of age. Before deleting anything under `models/`, run
 `scripts/pinned_models.py --check <path>` (exit 1 names the pinned files); each folder holding pinned files carries a
 `PINNED-BY-HEIMDALL-BUNDLE.txt` marker (`scripts/pinned_models.py --mark`, rerun after a lock changes).
+
+## Legacy agent reference
+
+The sections from Providers through Background Tasks describe the older built-in Pi agent and direct providers.
+Heimdall Alpha 0.2.5 has no Pi runtime, Splash engine or direct agent provider menu. References to the public
+edition in these sections describe earlier releases.
 
 Connect flows live elsewhere: ChatGPT in [chatgpt.md](chatgpt.md), the other providers in
 [crates/agent/README.md](../crates/agent/README.md). Every settings key: [settings.md](settings.md).
@@ -164,7 +166,7 @@ The four required download groups total 1.22 GB. Setup verifies all seven Decide
 - The pins: `crates/app/src/model_downloads.lock.json` (each file's URL with its revision, size and SHA-256), written by
   `scripts/downloads_lock.py` from the listen, decide, embedding and speaker locks. `scripts/downloads_lock.py --check`
   says whether it is current; a test holds it to those locks.
-- How (`model_store.rs`): four required groups at once (`PARALLEL`), including speech separation. within a model one file at a time to `<path>.part`, resumed with an HTTP Range request, its size and SHA-256
+- How (`model_store.rs`): up to four groups at once (`PARALLEL`), including speech separation. Within a model one file at a time to `<path>.part`, resumed with an HTTP Range request, its size and SHA-256
   checked from disk, then renamed into place. Each request is capped at 90 s and the next resumes where it stopped; a
   checksum mismatch fails the file at once. A failed model retries by itself after 2 minutes, then twice as long each
   time up to 30 minutes, and the menu says why listening is off. One Heimdall downloads at a time (a lock file in
@@ -174,8 +176,7 @@ The four required download groups total 1.22 GB. Setup verifies all seven Decide
   A later launch resumes any not finished. Getting ready shows one row per model with size, progress, a check when in
   place, and the reason with Retry when it failed. Start never waits.
 - Listening stays off until Parakeet, the speaker models and a decider are in place, and starts by itself when they
-  land, without a relaunch. A precision chosen later downloads; the nearest present one runs until it lands, then it
-  swaps in.
+  land, without a relaunch. The public download always uses Decider V13 W8A8.
 - Tests use a local HTTP server; `HEIMDALL_NETWORK_TESTS=1` adds one real download of a small pinned Parakeet file.
 
 ### Test mirror
@@ -188,7 +189,7 @@ a run faster but never give it other bytes. A value with a path, or not `http(s)
 
 ## Memory search's local models
 
-Two models serve memory search (`timeline_search`), both through the native helper in
+Across editions, two models serve memory search (`timeline_search`), both through the native helper in
 `crates/archive/embedding/native`. Rule: a model runs at its own published precision. BF16 checkpoints run as BF16,
 checked against BF16 tolerances; nothing runs in FP32 beyond weights of a few MB, and quantized weights are never
 converted up.

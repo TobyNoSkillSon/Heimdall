@@ -1,5 +1,7 @@
 # Hand Gesture Engine Adapter (`gesture`)
 
+Personal builds only. Public 0.2.5 has no camera input or hand tracking. Installing a package cannot enable it.
+
 - Capability key: `gesture` (`heimdall_engines::Capability::Gesture`)
 - Settings item ID: `engine.gesture`
 - Registered builtin ID: `native-gesture` (`gaze::BUILTIN_GESTURE_ID`, registered by `app`)

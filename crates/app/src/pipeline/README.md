@@ -20,7 +20,7 @@
 | `utterances.rs` | listen events into utterances, admission before commands, finals handed to the agent, waiting calls |
 | `commands.rs` | spoken commands: proposals from partials, window decodes and finals, the decider's verdict, execution, island cues |
 | `send_worker.rs` | the decider worker (send, wait, not for Heimdall) and its foreground bounds ([decision-chain.md](../../../../docs/decision-chain.md)) |
-| `silent_send.rs` | silent send: d1's send wakes the agent at once while the user's turn stays open; their further words steer that run, and the ack, the wake sound and speech wait for the turn's end ([decision-chain.md](../../../../docs/decision-chain.md#silent-send)) |
+| `silent_send.rs` | silent send: the decider’s send wakes the agent at once while the user's turn stays open; their further words steer that run, and the ack, the wake sound and speech wait for the turn's end ([decision-chain.md](../../../../docs/decision-chain.md#silent-send)) |
 | `decider.rs`, `decider_swap.rs` | the Decider section's state and the decider hot-swap (precision or version), ordered with every decision |
 | `hotkeys.rs` | the live decider label keys: ⌃⌘\ forces a wake, ⌃⌘' asks for a suggestion; both kept as labels |
 | `heard_twice.rs` | one utterance heard on two microphones reaches the decider and the agent once |
@@ -37,10 +37,9 @@
 | `ack.rs` | the instant acknowledgement, `Settings::ack_delay_ms`, and the island's send arrow held to the same moment (`hold_island`) |
 | `drops.rs` | drops onto the notch: joined to the user's open turn within `GRACE` (3 s), else sent alone |
 | `vella.rs` | dictation to Vella: dictated lines never wake ([vella.md](../../../../docs/vella.md)) |
-| `suggest.rs` | the in-conversation suggester's window, card and pick ([suggester.md](../../../../docs/suggester.md)) |
 | `speech_split.rs`, `speech_split/` | speech correction and per-word attribution (CPU helper; `speech_split/replay.rs`) |
-| `settings_apply.rs` | applying and saving settings, starting the local engine, the menu's values ([settings.md](../../../../docs/settings.md)) |
-| `engine_models.rs` | the menu's Engine section: precisions, downloads, deletes, which one loads ([inference-engine.md](../../../../docs/inference-engine.md)) |
+| `settings_apply.rs` | applying and saving settings, the menu's values ([settings.md](../../../../docs/settings.md)) |
+| `engine_models.rs` | legacy built-in agent’s Engine section: precisions, downloads, deletes, which one loads ([inference-engine.md](../../../../docs/inference-engine.md)) |
 | `actions.rs` | `ui::UiAction` handling |
 | `menu_problem.rs` | the menu's orange line: only problems the user can act on |
 | `resilience.rs` | each part's health, freeze checks, the lower recovery rungs, the agent pre-flight ([resilience.md](../../../../docs/resilience.md)) |

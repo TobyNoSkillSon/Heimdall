@@ -20,21 +20,23 @@
 
 ## How it works
 
-Say what you need out loud: *"Check the 0.2.3 model lockfile and smoke tests, then open a report."* Heimdall transcribes and decides locally without a wake word, starts the job as a thread in [T3 Code](https://github.com/pingdotgg/t3code), tracks parallel workers in floating islands, and answers by local voice or an interactive HTML report.
+Say what you need out loud: *"Check the latest model lockfile and smoke tests, then open a report."* Heimdall transcribes and decides locally without a wake word, starts the job as a thread in [T3 Code](https://github.com/pingdotgg/t3code), tracks parallel workers in floating islands, and answers by local voice or an interactive HTML report.
 
 <p>
   <img src="docs/images/how-it-works.svg" alt="Data flow: local audio goes through Parakeet Ultra, local voice matching, Decider V13, and local archive on your Mac; text and requested or Work Screen screenshots cross to your T3 Code relay thread and parallel workers; workers deliver HTML reports and status to Floating Islands and the Floating Viewer, ordinary report clicks return to the relay while bound Refresh goes straight to the owning worker, and the relay delivers local spoken replies">
 </p>
 
 - **No wake word, local audio.** Decider V13 (`mmBERT-base` W8A8, MIT) decides on Apple silicon when speech is meant for Heimdall; live transcription, local voice matching, spoken synthesis, and the archive run on device in `<your home folder>/.heimdall`.
-- **Parallel T3 Code threads & Hidden Work Screen.** Runs on the coding agent account you already use (Claude Code, Codex, Grok, Antigravity) or any OpenAI-compatible server via OpenCode ([custom-provider.md](docs/custom-provider.md)), with an invisible virtual display for operating native and web apps without moving your cursor ([workscreen.md](docs/workscreen.md)).
+- **Parallel T3 Code threads & Hidden Work Screen.** Runs on the coding agent account you already use (Claude Code, Codex, Muse, Grok, Antigravity or OpenCode) or any OpenAI-compatible server via OpenCode ([custom-provider.md](docs/custom-provider.md)), with an invisible virtual display for operating native and web apps without moving your cursor ([workscreen.md](docs/workscreen.md)).
+
+See the [condensed technical explanation](docs/condensed-technical-explanation.md) for the path from microphone to reply.
 
 ## Floating islands and reports
 
 When a worker finishes research, a benchmark, or a side-by-side comparison, it opens the file directly in Heimdall's **Floating Viewer** (`islands_view`) — a dark native panel that floats over every app and full-screen Space ([viewer.md](docs/viewer.md)).
 
 - **Interactive HTML reports & comparisons.** Pages auto-reload in place when rewritten (keeping scroll position), support smooth trackpad pinch zoom, and drag out from the title icon as self-contained HTML copies. Report buttons send actions back to your agent (`window.heimdall.send`), and pages bound to an owner send `Refresh` straight to that worker.
-- **Live job & plan islands.** Each delegated thread gets its own job island with its harness icon, live stage, progress, and one-click approval buttons. `Today`, `Goals`, and `Schedule` dock beside your work so running jobs, day timelines, and upcoming wakes stay visible ([one-system.md](docs/one-system.md)).
+- **Live job & plan islands.** Each delegated thread gets its own job island with its harness icon, live stage, progress, and one-click approval buttons. `Today` and `Schedule` dock beside your work so running jobs, day timelines, and upcoming wakes stay visible ([one-system.md](docs/one-system.md)).
 - **Built-in public skills.** Ships 14 public skills (`islands-and-plan`, `writing-briefs`, `question-cards`, `t3-tasks`, `memory`, `models`, `report-bug`, and more) guiding agents on report delivery, side-by-side comparison pages, and parallel worktrees.
 
 <p>
@@ -45,7 +47,7 @@ When a worker finishes research, a benchmark, or a side-by-side comparison, it o
 
 - A Mac with Apple silicon, macOS 14.4 or later (macOS 26 recommended), 32 GB of RAM recommended, and at least 10 GB of free disk space.
 - [T3 Code](https://github.com/pingdotgg/t3code) 0.0.46 or newer. If it is missing, Setup downloads it from its makers and checks their signature; Heimdall never bundles a copy.
-- An agent account in T3 Code (Claude Code, Codex, Grok, or Antigravity), or your own OpenAI-compatible server via OpenCode ([custom-provider.md](docs/custom-provider.md)). Without an agent, Heimdall still listens, records, and searches locally, but nobody answers.
+- An agent account in T3 Code (Claude Code, Codex, Muse, Grok, Antigravity or OpenCode), or your own OpenAI-compatible server via OpenCode ([custom-provider.md](docs/custom-provider.md)). Without an agent, Heimdall still listens, records, and searches locally, but nobody answers.
 
 > **Alpha (`v0.2.5`).** Ad-hoc signed, not notarised. Homebrew and the agent install clear `com.apple.quarantine` automatically; with the release zip, open it once and click **Open Anyway** in System Settings → Privacy & Security. Updating keeps your `<home>/.heimdall` folder, settings, and history.
 
@@ -122,7 +124,7 @@ No large model weights are in git. The app bundles the small ones; Setup downloa
 |---|---|---|---|---|
 | Bundled | Voice activity & end of turn | Silero VAD, Smart Turn v3.2 CPU | small | MIT, BSD-2-Clause |
 | Bundled | Fallback voice | Phonon S (`gradium/phonon-31m-en`, Edwin voice, English) | ~70 MB | Apache-2.0 |
-| Required | Speech to text | Parakeet Ultra Core ML (`FluidInference/parakeet-ultra-coreml`) | 632 MB | CC BY 4.0 |
+| Required | Speech to text | Parakeet Ultra (Metal or Core ML) (`FluidInference/parakeet-ultra-coreml`) | 632 MB | CC BY 4.0 |
 | Required | Wake decision | Decider V13 W8A8 ([Toby-NoSkillSon/heimdall-decider-v13](https://huggingface.co/Toby-NoSkillSon/heimdall-decider-v13), from `jhu-clsp/mmBERT-base`) | 335 MB | MIT |
 | Required | Speaker naming | Nemotron 3 Diarization, ReDimNet2 B6 | 158 MB | OpenMDW-1.1, MIT |
 | Required | Voice separation | MossFormer2 (`ipsilondev/MossFormer2-SS-16K-ONNX`) | 91 MB | Apache-2.0 |
@@ -150,7 +152,11 @@ Full licence texts and attributions live in `licenses/`, [NOTICE](NOTICE), and [
 - **Voice & barge-in:** built-in Phonon S is English-only (Pokka 1.0 adds multilingual voices optionally); echo cancellation ships off, so use headphones for barge-in.
 - **T3 Code orchestration & Setup wizard:** T3 Code evolves rapidly (requires `0.0.46+`); clean-machine setup is still lightly tested.
 
-Disabled by default in this alpha: in-app auto-updater (update with your agent, Homebrew, or the zip). Excluded from the public edition: personal-only features (personas, camera/gaze, companion phone bridge).
+For a local agent, connect an OpenAI-compatible server through OpenCode. Splash is one optional server and is installed separately.
+
+The [updater](docs/updates.md) checks automatically, but 0.2.5 skips GitHub prereleases. Use Homebrew or the release ZIP for newer alphas.
+
+Excluded from the public edition: personal-only features (personas, camera/gaze, companion phone bridge).
 
 ## Feedback and pull requests
 

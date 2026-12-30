@@ -1,4 +1,7 @@
-# Built-in inference engine
+# Built-in inference engine (legacy)
+
+This describes builds that include Splash. Heimdall Alpha 0.2.5 ships without Splash or an Engine tile.
+Its agent runs in T3 Code. See [models](models.md) for the local speech and archive models.
 
 Heimdall can run a local language model on the Mac: Splash's native engine, driven by `heimdall-splash`, a Rust
 server with no Python. The app owns the engine's lifecycle separately from Listening, Seeing, Speaking and the agent,
@@ -90,9 +93,7 @@ never do. All process and HTTP work runs on the manager's helper thread.
   `EngineModel::download`, at most four updates a second (`PROGRESS_EVERY`, 250 ms). Cancel stops the group and removes
   the `.incomplete` partials it left.
 - The weights live in Heimdall's own hub, `<data>/splash/hub` (`models::engine_hub`, Hugging Face hub layout), never
-  in the shared ~/.cache/huggingface ("the cache, it should always be clear"); the emergency check looks
-  there too. Homebrew Splash's downloads in the shared cache are not reused. The user's Qwen3.8 27B weights moved from the
-  shared cache to `Projects/Heimdall/models/engine/hub` on 28 Nov; the install links `<data>/splash/hub` to it.
+  in the shared Hugging Face cache.
 - Each successful pull records the hub-cache files it fetched in `<data>/splash/downloads/<sha256 of the link>.json`
   (mode 0600).
 - Selecting a model whose precision is missing downloads it, then selects it unless another model was picked

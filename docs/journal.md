@@ -26,8 +26,7 @@ by its own name (`checkpoint`, `notification`, …), kept whole.
   WebP; a GIF, BMP or ICO is converted to PNG for it (`"from":"image/gif"`), and anything else (SVG, HEIC, a type the
   store refuses) is kept as `<data>/journal/images/<sha256>.<ext>` with `"in":"journal"`. An image never stops capture.
 - Secrets are masked in tool calls and results (text and data): API keys, `Bearer`/`Basic` credentials, secret
-  `name=value` values (the tool log's redaction) and PEM private-key bodies become `[redacted]` (integrator, 20 Nov;
-  the Vault rule "never expose credentials").
+  `name=value` values (the tool log's redaction) and PEM private-key bodies become `[redacted]`.
 - Reasoning is whatever the provider exposes: Claude's summary text; when only an encrypted form exists the record has
   `data.opaque = true` and no text (design facts §1).
 - `host_ns` (capture's mach host time) is set on Heimdall's own events, so footage joins by it. Items read back from

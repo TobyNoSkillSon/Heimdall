@@ -116,14 +116,9 @@ On clean session teardown (`Drop`):
 
 On timeout, protocol violation, blocked-writer abort, or unrecoverable pipe failure, the host skips grace periods and immediately `SIGKILL`s the process group and reaps the child.
 
-## Minimal working package fixture
+## Example wire transcript
 
-A deterministic offline reference package (no model inference) lives at `lab/engines-v1/example.echo/`:
-
-- Manifest: [lab/engines-v1/example.echo/manifest.json](../../lab/engines-v1/example.echo/manifest.json)
-- Executable: [lab/engines-v1/example.echo/bin/engine](../../lab/engines-v1/example.echo/bin/engine)
-
-Example wire transcript:
+For a runnable package layout, see the [offline speech template](voice-packs.md#try-the-offline-template). The following exchange illustrates the decider protocol.
 
 ```json
 {"v":1,"id":"hello-1","type":"hello","data":{"capability":"decider","defaults":{"prefix":"echo"}}}

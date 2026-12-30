@@ -1,8 +1,6 @@
 # What an island can show
 
-The fields and parts an island carries, how a job island follows its work, and when it leaves. For the island agent,
-the plan refresher, the island checker (`scripts/refresher-check` reads this page) and any agent that puts islands on
-the user's screen.
+The fields and parts an island carries, how a job island follows its work, and when it leaves. Use this reference when creating or updating an island.
 
 Read this when: you want to put or update an island with `islands_put`, pick a part for the work, bind an island to a
 T3 thread, know why an island left or stayed, or read what is up with `islands_list`.

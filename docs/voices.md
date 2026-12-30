@@ -10,14 +10,11 @@ Code: `crates/app/src/speech_voice.rs` (`VoiceChoice`, `Voices`, `Route`), `crat
 
 ## What the picker offers
 
-- **Phonon S**: the built-in voice, Gradium's 31M-parameter English model with 37 presets. The picker shows four
-  suggested presets (`ui::speech_voice::SUGGESTED_PRESETS`), chosen from the presets' catalogue descriptions:
-  - Edwin (UK man), the default (`speak::phonon::DEFAULT_PRESET`)
-  - Spencer (UK man)
-  - Preston (US man)
-  - Bryony (UK woman)
-
-  A saved preset outside these stays listed, so the choice stays visible.
+- **Phonon S** ships with Edwin only. This English voice works without a voice-pack download.
+- **Pokka Mini** (15 languages, 30 voices, about 162 MB) and **Pokka Full** (25 languages, 40 voices,
+  about 497 MB) are optional downloads. Choose a pack, language and speaker on Setup’s Voice page.
+  Polish requires Full. Use Play Sample to check the choice.
+- **Skip (silent)** selects None (Silent) and lets you finish Setup without speech. A ready Voice row alone cannot confirm playback.
 - **Own Voice Engine…**: any OpenAI-compatible speech server on this Mac (below).
 
 Supertonic and ElevenLabs are no longer offered. A saved Supertonic speaks as Phonon S in this edition; a connected
@@ -51,7 +48,7 @@ sound." (`PREVIEW_TEXT`).
 
 - Samples are cached at natural speed in `<data>/voice-samples/<voice>.wav` and stretched to the chosen speed when
   they play.
-- Phonon S's presets are rendered ahead 90 s after start on a low-priority thread, one at a time, only while
+- The Edwin sample is rendered ahead 90 s after start on a low-priority thread, one at a time, only while
   Heimdall is silent and the user is not talking. A click or a reply ends the render; it is tried again later. Phonon
   S is unloaded afterwards unless it is the voice. Own Engine and ElevenLabs samples render on their first click.
 - A sample never starts while the user is talking (or in their pause), while Heimdall is audible or while agent

@@ -1,7 +1,7 @@
 # Speakers
 
 Who is speaking: live diarization of call audio, voice identity, quiet naming of new voices, guests Heimdall listens
-to, Heimdall's own voice, and whose line a microphone utterance is. Everything runs locally; the speakers SDK
+to, Heimdall's own voice, and whose line a microphone utterance is. Voice matching runs locally. Optional name suggestions can send transcript excerpts to the background model. The speakers SDK
 captures no audio, draws no UI and requests no permissions.
 
 Read this when: you want to change how call voices are named, you want to know why a line is labelled "Unknown",
@@ -170,9 +170,7 @@ The user can tell Heimdall to act on a call guest's requests ("listen to Vim", "
 
 ## Who may interrupt in a call
 
-Narrowed night 1130 (bug note 2026-11-29T08-17-16; "It should only go to the decider when it
-identifies that this is the user's voice, or a voice of someone who I'm supposed to listen to… Anything else doesn't
-interrupt you and doesn't stop you"). Only the user's identified voice (Barge-in below) and a guest the user listens to
+Only the user's identified voice (Barge-in below) and a guest the user listens to
 can stop Heimdall. The night 1127 rules stand beside it: a call voice never holds a reply, and a cut stops what plays
 and what is queued, with nothing kept to replay later (the agent gets a context note: "Someone on the call started
 talking, so you stopped…").
@@ -194,8 +192,7 @@ talking, so you stopped…").
 ## People in the room
 
 A person in the room is heard on the user's own microphone, where the call tracker does not run
-(`pipeline/room_voice.rs`; bug note 2026-11-28T05-39-06 item 2: "hey, listen to this guy… he'll be able to interrupt
-you… just normal working").
+(`pipeline/room_voice.rs`).
 
 - A primary-microphone line judged not the user's (`Unknown` below; not playback, not Heimdall) is labelled from the
   same `speakers.json`: a named person it matches (`identify`), a coded voice it matches (`voice_match`), or, for a
@@ -246,36 +243,27 @@ the user's voice print (`UserVoice`, `user-voice.json`) and Heimdall's voices.
 | Heimdall | Heimdall score ≥ `MIC_HEIMDALL_MIN` (0.50) and above the user's | archived as Heimdall (`archive_only`, reason `heimdalls_voice`), never sent to the decider or agent |
 | User | user score ≥ `MIC_USER_MIN` (0.55) and ≥ 0.10 above Heimdall's | the user's line |
 | Unknown | not the user while Heimdall was audible through speakers, or a reliable utterance (≥ 1.5 s of speech at `SPEECH_RMS` or louder) scoring under `MIC_OTHER_MAX` (0.40) | labelled "Unknown": context only, never wakes, sends early, answers a card or authorises `listen_to` (decider outcome `held_not_user`) |
-| Unverified | anything else: short or unclear, encoder down, never judged (a secondary microphone) | once the user's print has identified them, not the user's (night 1130): in the transcript and the decider's context, labelled "Unverified" on a judged microphone (live bug 14 Dec, `mic_label.rs`; the user's wake key still claims it), never a wake, early send, card answer, `listen_to` authority, cancel or barge-in. Persona mode still hears it, but it never ends the mode. With no print yet: stays the user's |
+| Unverified | anything else: short or unclear, encoder down, never judged (a secondary microphone) | once the user's print has identified them, not the user's (night 1130): in the transcript and the decider's context, labelled "Unverified" on a judged microphone (live bug 14 Dec, `mic_label.rs`; the user's wake key still claims it), never a wake, early send, card answer, `listen_to` authority, cancel or barge-in. With no print yet: stays the user's |
 
 - Microphone labels (`mic_label.rs`, review 14 Dec): "Unknown" only for a voice a check called someone else's
-  (Unknown verdict, playback, a phone line whose Mac copy was) with no name; a listened guest keeps their name and
+  (Unknown verdict, playback) with no name; a listened guest keeps their name and
   Heimdall's own voice and echo stay "Heimdall". A final with no verdict, once the print has identified the user, is
   "Unverified", never "Unknown": no verdict is not another person. A partial no check has verified yet shows its
-  microphone ("Mic", or "Phone" for the phone's live microphone), never a verdict; with no identified print it shows
-  the user's label as before. At admission the label follows the verdict the line has then (a phone line settles by
-  its Mac copy), and "Unknown" is never turned back into the user's. Only lines archived under the user's label reach
+  microphone ("Mic"), never a verdict; with no identified print it shows
+  the user's label as before. At admission the label follows the verdict the line has then, and "Unknown" is never turned back into the user's. Only lines archived under the user's label reach
   the user's chat (`chat_history.rs`, `chat_sync`); an Unverified line stays out of it unless the wake key claims it.
 
 - Yes until the voice is identified (pub1204; "brand new user, first of all it should be yes until
   your voice is identified"). A print has authority only once it has verified one of the user's lines (`User` verdict;
   `UserVoice::identified`, saved as `identified_ms` in `user-voice.json`). Until then an Unknown verdict stays
   Unverified (reason `unidentified`), every voice on the microphone keeps the rule from before any print, and d1 alone
-  still waits for a known voice. Setup's phrase makes a print that is not yet identified: on 3 Dec Morgan's print from
-  Setup scored his EarPods voice as someone else's, and nothing he said woke Kuzya. While unidentified, three agreeing
+  still waits for a known voice. Setup's phrase makes a print that is not yet identified. While unidentified, three agreeing
   supported wakes on a microphone the print does not fit start that microphone's set, with no floor against Setup's
   sample. A print file from before 4 Dec learned from wakes counts as identified; one from Setup's phrase alone does
   not.
 
 - Over Heimdall's echo only the audio of the words the text echo guard kept is judged.
-- Only an identified voice has the user's authority (night 1130, bug notes 2026-11-29T08-17-16 and 2026-11-29T00-19-22;
-  "the interruptions from me can only happen when you identify my voice as mine"). The phone's live
-  microphone is judged too, on its own audio (with its own set of the user's voice per phone microphone), and the
-  Mac's verdict on its copy of the same words verifies it or overrides it. A phone line that came first with no
-  verdict waits up to `phone_wins::HOLD` (3 s) for the Mac's copy while the Mac's microphone still hears that speech; a
-  verified line never waits. A check that answers after the final's 0.7 s is asked again at the final. Measured on 30
-  Nov's archive (four days, primary microphone): 309 of 1,374 lines had no verdict; 13 of 86 wakes came from such lines
-  (6 too short, 5 with no audio clip, 2 scored between the thresholds).
+- The public app checks speech on the Mac. It has no paired phone microphone.
 - Until the user's voice is known (fewer than `USER_MIN_SAMPLES` = 3 samples), the decider alone never wakes the agent;
   only the wake name does (decider outcome `held_no_user_voice`).
 - Playback from the Mac's own output (`pipeline/playback.rs`), from every recorded app but Heimdall's own output,
@@ -348,11 +336,11 @@ Attribution for weights, corpora and annotations (`crates/speakers/THIRD_PARTY.m
 - Core ML comparator: https://huggingface.co/aufklarer/ReDimNet2-B6-CoreML
 - AMI manual references: https://github.com/pyannote/AMI-diarization-setup/tree/67c2d539286e89f68952d5dcf83912bd9f01dfae
 - AMI forced-alignment references: https://github.com/nttcslab-sp/diar-forced-alignment/tree/9527b7c64846fb38316a610f32e9d3466bd6d8b7/AMI/test
-- AMI corpus mirror: https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004a/audio/ES2004a.Array1-01.wav
+- AMI meeting audio: `ES2004a.Array1-01.wav` (see the [test data fetcher](../crates/speakers/scripts/fetch_models.py)).
 
 The AMI meeting, its two RTTMs and the 480 s clip cut from it are test and scoring data: only
 `crates/speakers/scripts/fetch_models.py --test-data` fetches them, a build's plain fetch brings the two models alone,
-and no app bundle or public edition carries them (Morgan item 11, 3 Dec).
+and no app bundle or public edition carries them.
 - Opus reference source: https://github.com/xiph/opus/tree/7b05f44f4baadf34d8d1073f4ff69f1806d5cdb4
 
 ## See also

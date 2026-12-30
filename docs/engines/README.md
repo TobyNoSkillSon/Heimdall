@@ -1,5 +1,7 @@
 # Heimdall Engine Packages (v1)
 
+Public 0.2.5 supports speech, transcription and decider packages. The schema also defines `gaze` and `gesture` for personal builds. Camera input is unavailable in the public app.
+
 Heimdall discovers and hosts optional external engine packages and first-party built-in profiles on the Mac through the shared `heimdall-engines` crate (`crates/engines`, Rust import `heimdall_engines`).
 
 Existing settings and built-in providers stay intact behind the reserved choice `legacy` (`"Current setting"`). Engine selections and trust approvals are persisted separately in `<data_root>/engines-state.json` and `<data_root>/engines-trust.json`. No existing settings are migrated and no assets or model weights are copied.

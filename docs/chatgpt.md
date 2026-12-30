@@ -1,5 +1,7 @@
 # ChatGPT subscription (the Codex provider)
 
+Public 0.2.5 uses Codex through [T3 Code](claude-relay.md). Sign in there and choose the provider in Heimdall. The direct sign-in below applies only to legacy Pi builds.
+
 Heimdall's agent can run on the user's ChatGPT plan through OpenAI's "Sign in with ChatGPT" token sharing. The menu
 and Setup call it Codex.
 

@@ -12,12 +12,17 @@ Code: `crates/islands` (`src/model/` pure models, `src/mac/` AppKit and Core Ani
 
 ## Build and run
 
+Run from the workspace root on macOS. For the optional test harnesses, add `--features lab` to the build.
+
+```sh
+cargo build --release -p islands --bins
+export FLOATING_ISLANDS_DIR="$(mktemp -d)"
+target/release/FloatingIslands --max-hours 1 &
+target/release/islands put demo --title Demo --state running
+target/release/islands quit
 ```
-nice -n 19 cargo build --release -p islands -j 2   # target/release/FloatingIslands and target/release/islands
-target/release/FloatingIslands [--max-hours N]      # quits itself after N h (default 24; 0 = no limit)
-target/release/FloatingIslands --parent-pid PID     # quits when that process exits
-target/release/islands clear && target/release/islands quit
-```
+
+The helper and CLI must share the same data folder. The example uses a temporary folder for an isolated run.
 
 - Heimdall bundles the helper (`scripts/bundle_islands.sh`) and starts it with `--max-hours 0 --parent-pid <its pid>`
   (`supervisor::helper_args`).
@@ -57,9 +62,9 @@ lingers `LINGER` 1.5 s. While hidden, an open viewer is not closed by clicks els
 | `open`, `closed` | the open button; the X or Close | |
 | `tick` | a plan item ticked | `done` or `undo`; the item id |
 | `due` | a Scheduled item fell due (it stays in Scheduled) | `now`; the item id |
-| `approval` | a proposal or item answer | `yes`, `no`, `later` or the proposal's own; the item or proposal id |
+| `approval` | an item answer (old Scheduled suggestion clicks cannot add promises) | `yes`, `no`, `later` or the proposal's own; the item or proposal id |
 | `waiting` | a choice on Scheduled's guarantee line | the choice; the waiting item's id |
-| `seen` | a proposal first drawn to the user | the proposal id |
+| `seen` | legacy proposal event, ignored | the proposal id |
 | `report` | a page in the viewer called `window.heimdall.send` | see [viewer.md](../docs/viewer.md) |
 
 What Heimdall does with plan-list responses: [one-system.md](../docs/one-system.md).
@@ -152,7 +157,7 @@ islands responses [--consume] [--json] · islands quit · islands dir
 - `put` merges into the existing file, so a place the user chose survives unless `--side`, `--at` or `--auto` is given.
 - `--step`, `--item` and `--kv` replace their lists on each call (`none` clears). `--open` and `--image` resolve a
   relative path against the caller's folder; a bare domain gets https.
-- `plan add` and `move` refuse Scheduled and Settled: promises are proposed for the user's yes and Settled fills from
+- `plan add` and `move` refuse Scheduled and Settled: promises require the user's own words and Settled fills from
   proof, both through Heimdall's `plan_edit` ([one-system.md](../docs/one-system.md)). `ISLANDS_LAB_PLAN_WRITES=1`
   lifts this for lab fixtures.
 - `put`, `rm` and `clear` never touch a plan list; `clear` also deletes pending responses.
@@ -170,19 +175,13 @@ islands responses [--consume] [--json] · islands quit · islands dir
 - A click on a pill opens it; a click on an open island's title row minimises it (also right-click › Minimise, Esc on
   a viewer, `islands close`). The X (24 pt target) or right-click › Close closes it for good (`closed` response). The
   pointer passing over an island does nothing.
-- The right column tidies itself (`model/tidy.rs`; bug notes 2026-11-30T09-45-54 and 09-46-45, the user: "allocation that
-  is automatic without mine or yours intervention"):
-  - Pills hug their content, right-aligned, and the column packs from its top: an island once thrown high there
-    leaves no gap (`tidy::pin`; "all of them look the same and there is like empty space on the
-    right"). A job card is one line: its provider badge (`JOB_BADGE`, 26 pt), its title and one word ("Failed",
-    "Stopped", its stage or share); what it is doing, or why it failed, opens with the card. Reports wear the green
-    check, viewers their file's symbol.
-  - Ageing: a closed finished or failed job leaves once its file is untouched (no rewrite, no open or close) for
-    `DONE_IDLE` 30 min or `FAILED_IDLE` 2 h, with a `closed` response whose action is `aged`. Documents (viewers and
-    report islands) never age: they go only when the user closes them or tells Heimdall to ("I don't
-    want them to just vanish"). Running or waiting work, an open island, one asking for attention or one placed by
-    hand stays.
-  - Every island always shows; nothing folds ("I want all of the islands to be always shown").
+- The right column tidies itself (`model/tidy.rs`).
+  - Pills hug their content and pack from the top. A job card shows its badge, title and status.
+    Open it for details. Public builds use a neutral badge.
+  - Closed jobs age out after 30 minutes for completed work or two hours for failures. The helper sends a
+    `closed` response with action `aged`. Viewers, reports, open or manually placed islands, active work
+    and requests for attention stay visible.
+  - The helper keeps all islands visible without folding the stack.
 - Answers ask first: a button, a proposal's action or a viewer's action turns its row into `Sure?  Confirm  Cancel`;
   Confirm within 4 s (`confirm::WINDOW`) sends it. "Later" goes in one click.
 - Drag anywhere to carry an island. Released at 500 pt/s or faster (velocity over the last 80 ms), it is thrown: the
@@ -211,10 +210,7 @@ Nothing here drives the user's pointer or keyboard. The harness flags need `--fe
   height, room made in the stack, the files and rest at the slot.
 - `FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --render <out>`: offscreen PNGs of the plan islands and contact sheets
   of each animation; no window shown.
-- `islands/lab/one_system.sh [out]`: every one-system state offscreen; reports any layer not at rest.
-- `islands/lab/lane_islands.sh <out>`: the confirm row offscreen.
-- `lab/crew-island/render.sh [out]`: the Crew island offscreen in every state (`FLOATING_ISLANDS_RENDER_BACKDROP=light`
-  draws a light desktop behind).
+- The separate development render scripts and fixtures are outside this source release.
 - Viewer checks: [viewer.md](../docs/viewer.md).
 
 ## See also

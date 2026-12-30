@@ -76,7 +76,7 @@ Code: `crates/ui/src/island/object/` (platform-neutral model), `crates/ui/src/is
     `FrameModel::jiggle` marks those frames and the motion judge leaves them out of its width-reversal count.
 - `layout.rs`: the template, size classes and constants (`STOP`, `WIDE_W` 700, `SCREEN_MARGIN` 160, `ATTACH` 52,
   `ASK_RING_D` 20), `reply_max_w`, `composer_placeholder` (the composer's only placeholder words).
-  Display scaling (Morgan item 3): rows are placed for a 32 pt notch and move with the notch's real bottom edge
+  Display scaling: rows are placed for a 32 pt notch and move with the notch's real bottom edge
   (about 24 pt at a 14" Larger Text, 38 pt at a 16" More Space), the veil included. Below the default scalings
   (`Display::below_default`, under 982 pt) a shape is never deeper than `Display::shape_max_h` (the window less the
   spring's overshoot) and a grant's list shows fewer names; at the defaults and taller the tuned bounds are unchanged.

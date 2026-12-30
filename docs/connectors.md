@@ -1,5 +1,7 @@
 # Connecting accounts and MCP servers
 
+Public 0.2.5 uses the MCP servers available to the selected T3 harness. Route 3 and the Pi configuration instructions apply only to legacy builds.
+
 For the agent: how to connect the user's accounts (Gmail, Calendar, Slack and the rest) and MCP servers, and how to
 say whether one can be reached. The app bundles this page and the agent's prompt points to it.
 
@@ -15,7 +17,7 @@ change, so check the one you name before you promise it.
 - **Accounts with a claude.ai connector** (Gmail, Google Calendar, Google Drive, Slack, Notion, Stripe and many more):
   route 1. Reach them through a Claude Code task, not directly.
 - **Codex**: route 2.
-- **A server added to you** (your own Pi): route 3.
+- **A server added to Pi** (legacy builds only): route 3.
 - **Discord** is not in the connector directory. Say so; there is no route for it here.
 
 ## Route 1: claude.ai connectors through a Claude Code task

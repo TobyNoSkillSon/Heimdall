@@ -1,8 +1,7 @@
 # Heimdall architecture
 
 Heimdall is a macOS menu-bar assistant written in Rust. It listens to the user's microphone and chosen apps,
-transcribes on the Mac, decides on the Mac when speech is meant for it, hands those turns to an agent (Pi, on an API
-model or the local engine), and answers by speaking, through the notch island and Floating Islands, and through the
+transcribes on the Mac, decides on the Mac when speech is meant for it, sends those turns to a T3 Code relay thread, and answers by speaking, through the notch island and Floating Islands, and through the
 agent's tools. Everything it hears, sees and says goes into one local archive.
 
 Read this when: you are new to the code, you want to know which crate owns a behaviour, you want to follow audio from
@@ -11,11 +10,9 @@ Code: `Cargo.toml`, `crates/`, `crates/app/src/main.rs`, `crates/app/src/live_lo
 
 ## The picture
 
-One app binary, `heimdall` (`crates/app`), with native AppKit UI through objc2 (no web views, no Swift). Helper
-processes it starts and owns: the Pi agent runtime (`crates/agent`), the speaker-identity worker
-(`heimdall-speakers-worker`), the local inference engine (`heimdall-splash`), and the Floating Islands helper app
-(`FloatingIslands.app`, `crates/islands`). The app talks to Pi over RPC; Pi calls Heimdall back through Heimdall's
-own MCP server.
+The public 0.2.5 app (`crates/app`) runs the speaker worker and Floating Islands. It connects to a separate
+T3 Code installation. The [relay](claude-relay.md) calls Heimdall's MCP server and the [journal](journal.md)
+records the conversation. Pi and the Splash inference engine ship only with legacy built-in agent builds.
 
 ## The live path
 
@@ -26,7 +23,7 @@ flowchart LR
   cap --> arc
   lis --> pipe["pipeline: utterances and commands"]
   pipe --> dec["decide: send, wait or not for Heimdall"]
-  dec -- send --> agent["agent: Pi"]
+  dec -- send --> agent["T3 Code relay"]
   agent -- "MCP tool calls" --> tools["Heimdall MCP tools"]
   tools --> isl["notch island and Floating Islands"]
   tools --> view["viewer"]
@@ -42,15 +39,13 @@ flowchart LR
    returns `listen::WorkerEvent`s to `Pipeline::worker_event`. Speaker identity comes from `crates/speakers`.
 3. The pipeline (`crates/app/src/pipeline/`) builds utterances, catches spoken commands, and at a turn end asks the
    decider (`crates/decide`, `pipeline/send_worker.rs`) whether to send it. See [decision-chain.md](decision-chain.md).
-4. A sent turn goes to the agent supervisor (`crates/app/src/bridge/`) as a wake; `crates/agent` owns the one Pi
-   process, its durable delivery ledger and the MCP host. Every payload is archived before it is sent.
-5. Pi's tool calls arrive at Heimdall's MCP server ([mcp.md](mcp.md)): island notes and questions, Floating Islands,
+4. A sent turn goes to the agent supervisor (`crates/app/src/bridge/`) as a wake. The relay receives the turn through T3.
+5. The relay's tool calls arrive at Heimdall's MCP server ([mcp.md](mcp.md)): island notes and questions, Floating Islands,
    the viewer, timeline search, screenshots, speech, T3 workers ([t3-orchestration.md](t3-orchestration.md)).
 6. Replies are spoken by `crates/speak` ([voices.md](voices.md)) and shown by `crates/ui` through `ui::Ui::send`.
    Clicks and menu choices come back as `ui::UiAction` to `Pipeline::action` (`pipeline/actions.rs`).
 
-When the agent cannot answer, emergency mode hands turns to a cover thread ([emergency.md](emergency.md),
-[claude-relay.md](claude-relay.md)).
+See [relay outage recovery](claude-relay.md#relay-outage-relay-only-builds) for account failures.
 
 ## Crate map
 
@@ -59,7 +54,7 @@ export leaves out.
 
 | Folder | Package | What it is | Workspace | Behaviour lives in |
 |---|---|---|---|---|
-| `crates/agent` | `agent` | Pi process and its ownership, delivery ledger, runtime pins, MCP host and tool contract, providers | member | [crates/agent/README.md](../crates/agent/README.md), [mcp.md](mcp.md) |
+| `crates/agent` | `agent` | Relay prompts, legacy Pi process, delivery ledger, runtime pins, MCP host and tool contract, providers | member | [crates/agent/README.md](../crates/agent/README.md), [mcp.md](mcp.md) |
 | `crates/app` | `app` | the `heimdall` binary: CLI, live loop, pipeline, agent glue, settings, background jobs | member | [crates/app/README.md](../crates/app/README.md) |
 | `crates/archive` | `heimdall-archive` | the single archive store, timeline chunks, compaction, `heimdall-clip` | member | [archive.md](archive.md), [archive-clip.md](archive-clip.md) |
 | `crates/capture` | `capture` | microphone and app-audio taps, host clock, raw archive writes | member | [capture.md](capture.md) |
@@ -82,7 +77,7 @@ export leaves out.
 | `crates/voicebank` | `voicebank` | pre-generated voice lines and the clip store | member | [crates/voicebank/README.md](../crates/voicebank/README.md) |
 
 Crate dependencies (`path` dependencies in each `Cargo.toml`; arrows point at the dependency). Most crates also
-depend on `heimdall-home`, left out here. `app` starts `islands` and `splash` as separate processes; neither is a
+depend on `heimdall-home`, left out here. `app` starts `islands` and, in legacy builds, `splash` as separate processes; neither is a
 Cargo dependency.
 
 ```mermaid
@@ -104,7 +99,7 @@ flowchart TD
 - `crates/`: shipping source, one crate per domain where the boundary is clean.
 - `islands/`: the Floating Islands file protocol ([islands/README.md](../islands/README.md)) and its rules
   (`islands/docs/`); the app is `crates/islands`.
-- `skills/`: skills bundled into the app, in four sets (`heimdall`, `public`, `shared`, `workers`); see
+- `skills/`: skills bundled into the app, in two sets (`public` and `shared`). See
   [skills.md](skills.md).
 - `scripts/`: build, check and release (`bundle.sh`, `check.sh`, `affected_crates.py`, `verify_release_candidate.py`,
   `bundle_models.py`, `check_public_bundle.py`) and their tests. How to use them: [contributing.md](contributing.md).
@@ -120,8 +115,8 @@ The user picks a home folder; Heimdall's own files live in `<home>/.heimdall`. P
 
 ## Editions
 
-One source tree builds two editions: public (the default build of `scripts/bundle.sh`, Cargo feature `app/public`)
-and personal (plain `cargo build`). What differs and how each is built: [editions.md](editions.md).
+The public bundle enables `app/public,app/relay-only`. These are also the default features of the app crate.
+See [editions.md](editions.md) for all build configurations.
 
 ## See also
 

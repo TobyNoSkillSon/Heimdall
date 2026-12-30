@@ -69,5 +69,5 @@ The active profile's models/SKILL.md is editable by the user's own agent without
 holds routing explanations and defaults; runtime provider selection and billing enforcement are separate code.
 Bundled defaults ship in app updates: the updater replaces this file only while it is unedited, and keeps an edited
 copy, saving the new default beside it as a conflict in the release notice. The user's own routing goes in a private
-`my-models` skill (the `update-skills` skill says where), which no update touches; then `reload_me`. Preserve local
+`my-models` skill (the `update-skills` skill says where), which no update touches. Check it in the next T3 session. Preserve local
 edits; propose adopting or merging new defaults.

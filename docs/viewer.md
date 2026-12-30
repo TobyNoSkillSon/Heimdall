@@ -41,9 +41,7 @@ What the viewer does:
   minimises it), so a job island that leaves takes no viewer with it.
 - It watches its file and the file's folder (a save by rename is seen; events coalesce over 150 ms). An open viewer
   reloads itself when its file changes, keeping the scroll position where the new page still reaches it, with nothing
-  to click (bug note 2026-12-01T12-45-20: "I want the islands to be by default automatically
-  reloaded. I don't want to click a button to reload an island."; this replaced night 1116's updated mark,
-  `model/viewer_refresh.rs`). Minimised, it reads the file when opened.
+  to click (`model/viewer_refresh.rs`). Minimised, it reads the file when opened.
 - A page in it cannot reload itself once loaded (`location.reload()`, a meta refresh, a navigation to its own
   address are refused, `viewer_refresh::self_navigation_allowed`); links the user clicks and `#fragments` go.
 - Closing it pauses audio and video; removing the island stops them.
@@ -341,8 +339,7 @@ nice -n 19 cargo build --release -p islands --features lab -j 2
 - `FloatingIslands --viewer-shots <out> islands/lab/fixtures`: offscreen renders of every kind at real size, no window
   shown and no lab folder needed. It includes `html-asks-wide` (fixture `wide.html`), the report bridge (fixture
   `report-bridge.html`, `viewer-bridge` lines), a live-refresh check (`viewer-refresh` lines) and the paint check
-  (`viewer-paint` lines, a hidden page the lab shows later by a DOM change among them, and `paint-blank.png`,
-  [lab/viewer-paint-1215](../lab/viewer-paint-1215/README.md)) in `report.txt`. The run sets its own trust: `<out>/trusted`
+  (`viewer-paint` lines, a hidden page the lab shows later by a DOM change among them, and `paint-blank.png`) in `report.txt`. The run sets its own trust: `<out>/trusted`
   is its one report folder (bridge and load pages), `<out>/untrusted` is under none (`viewer-lab` lines), so `<out>`
   must not sit in a tmp, Temp or Downloads folder.
   `VIEWER_SHOTS_PAGE=/abs/page.html` adds one real page as `viewer-page.png`. Zoomed cases: `image-100`, `image-300`

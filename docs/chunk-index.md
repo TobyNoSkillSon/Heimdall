@@ -1,5 +1,7 @@
 # Timeline search and the reranker
 
+In 0.2.5, [embedding v2](embedding-v2.md) is the sole index for meaning search. The older chunk and vector pipeline below describes legacy storage. Text and command rows still support literal queries.
+
 The archive's search index cuts the shared capture clock into searchable chunks (speech, sound, screen states,
 45-second moments), embeds them, and answers `timeline_search` by words, time, tags or meaning, with an optional
 reranker that reorders the best worded hits.

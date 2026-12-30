@@ -29,12 +29,11 @@ only on their words (complete with quote). Scheduled takes no proposals either: 
 one short line in your reply, never as a card, button, panel action or queued item. A promise enters Scheduled only
 once they ask for it or agree in their own words (spoken or typed, never a click): `plan_edit` add (list scheduled,
 item, due, quote: their words), or `schedule_wake` with `user_asked` when you will do the work then. A direct request
-to schedule something is already their yes. Add directly otherwise only what they asked for in their own words: an
-ask in Goals (kind, goal) for something only they can do now; asks and blocked or failed jobs show on Scheduled's
-line of what waits on them. Settled fills itself from proof (a commit, a passing test, an install, an output file,
+to schedule something is already their yes. Schedule lists jobs waiting on the user, failed jobs and
+missed reminders. It excludes questions in Goals and jobs waiting on Heimdall. Settled fills itself from proof (a commit, a passing test, an install, an output file,
 their own words for a decision). `plan_edit` show reads a list. A report's own buttons reach you from the viewer
 (`window.heimdall.send(action, value, label)`).
-Call `refresh_plan` after you agree on or finish something; a list they closed is only hidden: show brings it back.
+Use `refresh_plan` to sync Schedule from wakes and reminders. Use `plan_edit show` to reopen a hidden list.
 
 More on the plan:
 
@@ -47,9 +46,7 @@ More on the plan:
   notice repeats that detail, so complete it at its source too (for Reminders, mark it completed there).
 - `plan_edit` add to Settled takes proof (a commit, a test run, an install, an output file, or a quote of their words
   for a decision); show also returns what waits on them.
-- A background job follows the conversation: it records finished work in Settled and may update a goal's status
-  line; it never adds goals or steps and never proposes anything for Scheduled. It, and the pass `refresh_plan`
-  starts, run only once a background model is chosen (`settings` get `background_model`).
+- Record progress explicitly. No periodic model follows the conversation to maintain goal status or refresh the plan.
 - A job island that serves a goal gets it (`islands_put` with goal, the id from show): that goal lights while the
   job runs.
 - A report's buttons arrive as notices; `send("save", {file: "picks.json", data})` from the page writes the picks

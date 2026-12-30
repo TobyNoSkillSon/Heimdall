@@ -28,23 +28,32 @@ as long and tests time out.
    [architecture.md](architecture.md#crate-map)).
 2. Before you hand the change on, run `scripts/check.sh --change` (compares with `main`; pass another base as the
    second argument). It runs the tests and doctests of every crate the change can reach and the script tests.
-3. After a large change, run `scripts/check.sh --tests`: every workspace test and doctest, the script tests and the
-   public-edition gates.
+3. After a large change, run `scripts/check.sh --tests`: the workspace suite, script tests, edition checks and
+   production binary checks.
 4. Read the last line: `CHECK PASSED`, or `CHECK FAILED` after the last 30 lines of each failed step's log.
 
 The modes (`scripts/check.sh`; an unknown flag exits 2 with the usage line):
 
 | Mode | Runs | Needs a clean tree |
 |---|---|---|
-| `--change [BASE]` | tests and doctests of the changed crates, their dependents and crates that read their files (`scripts/affected_crates.py`), plus the script tests. When `app`, `agent` or `listen` is reached, also the public-edition gate tests. A change outside `crates/` (manifests, `Cargo.lock`, `.config/nextest.toml`, scripts, skills, docs) runs everything. | no |
-| `--tests` | every workspace test and doctest, the script tests, and the public-edition gate tests (built with `-p app -p agent -p listen --no-default-features --features app/public`) | no |
-| (none, full) | everything `--tests` runs, plus the signed personal candidate (`scripts/bundle.sh --edition personal` into `target/release-candidate`) and its verify, then the model tests one at a time (`scripts/model_tests.py`) | yes: sources committed |
+| `--change [BASE]` | tests and doctests of the changed crates, their dependents and crates that read their files (`scripts/affected_crates.py`), plus the script tests. Affected crates select the edition checks below. A change outside `crates/` (manifests, `Cargo.lock`, `.config/nextest.toml`, scripts, skills, docs) runs everything. | no |
+| `--tests` | workspace tests (Splash separately), non-Splash doctests, script tests, all edition checks and `app-bins` | no |
+| (none, full) | the test suite with conditional public gates, plus the signed personal candidate (`scripts/bundle.sh --edition personal` into `target/release-candidate`) and its verify, then the model tests one at a time (`scripts/model_tests.py`) | yes: sources committed |
 | `--status` | prints the run in progress in this worktree, or the last run's result | — |
 
 The full mode builds the personal edition, which needs assets and a signing identity a public checkout does not have.
 Contributors use `--change` and `--tests`.
 
-What the script does for you:
+### Edition checks
+
+- `public-edition` tests `app`, `agent`, `listen` and `t3` with `--no-default-features --features app/public`.
+- `public-relay-edition` checks the shipping configuration, `--no-default-features --features app/public,app/relay-only`,
+  for `app`, `agent`, `t3`, `ui`, `heimdall-emergency` and `heimdall-journal`. It includes migration and relay-only tests.
+- `t3native-edition` tests the personal T3 build with `app/t3native` across the crates listed in `T3NATIVE_CRATES`.
+- `app-bins` checks the production app binary in all four feature combinations. In `--change`, each edition
+  check runs when its crate list intersects the affected set. The public relay check also triggers `app-bins`.
+
+### Check output
 
 - Every step runs, even after another fails. Nothing installs, launches the installed app or requests permissions.
 - One run per worktree at a time (a `lockf` lock in the git directory). A second run stops at once and names the
@@ -55,8 +64,7 @@ What the script does for you:
 - `target/test` and `target/release-candidate` are the build cache. Keep them.
 - Every step runs at normal priority with every core. `HEIMDALL_JOBS` overrides the job count.
 - `scripts/check.sh` is the short run for a personal install: the fast build profile, and the public edition's gates
-  only when public code changed. `scripts/check.sh --release` is the long run for a public release: every edition, and
-  the full release profile.
+  only when public code changed. `scripts/check.sh --release` is the long run for a public release. It always runs both public gates and builds the personal candidate with the full release profile.
 - `scripts/check.sh --models` runs only the model tests, as the full check does, under the shared GPU lock. A lock
   whose holder pid is dead is removed at once.
 - Test temp files go to a private RAM disk the script creates and ejects on exit. Why: the archive journal commits
@@ -83,12 +91,11 @@ No spoken unlocks or ceremony gates on features; an on switch means on. Confirma
 - A new feature ships with a switch (a setting, a menu item). Turned on, it works: no phrase to say first, no quoted
   words of the user's (`owner_asked`), no card to click, no live check before it acts.
 - A request the agent relays from the user (spoken or typed) is enough for anything reversible and local: archiving,
-  model settings, camera and device choices, switches.
+  model settings, device choices, switches.
 - A click (`CONFIRM_REQUIRED`) or the user's quoted words stay only for: deleting the user's data or model weights;
   sending, posting or messaging as the user (pressing Send or Return, answering in their thread); paying or buying;
   macOS system settings; installs and quits (`GO INSTALL`). Turning the agent itself off also keeps the user's words.
-- Adding a gate outside that list needs the user's yes first. `lab/gates-1123.md` lists every gate removed and kept on
-  23 Nov, with the reason for each.
+- T3 also asks before changing or clearing custom instructions and for [guarded operations](t3-orchestration.md#confirmation).
 
 ## Where code goes
 
